@@ -4,7 +4,9 @@ mod factory;
 mod public_events;
 
 use crate::AgentRuntime;
-use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    AgentRecoveryService, AgentRuntimeService,
+};
 use context_management_contracts::{
     context::service::{ContextService, context_attachments::ContextAttachmentsService},
     session::service::SessionService,
@@ -40,8 +42,11 @@ impl Plugin for AgentRuntimePlugin {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
+            .optional::<core_runtime_services::llm::profiles::SessionProfiles>()
             .optional::<core_runtime_services::llm::SessionModelRoutes>()
             .require::<SessionService>()
+            .optional::<AgentRecoveryService>()
+            .optional::<core_runtime_services::event_scopes::EventScopesService>()
             .optional::<PublicEventMappingService>()
             .optional::<ContextAttachmentsService>()
             .optional::<ToolRuntimeService>()
@@ -58,6 +63,31 @@ impl Plugin for AgentRuntimePlugin {
             public_events::register(&ctx, &registry)?;
         }
         ctx.provide(Arc::new(AgentRuntimeService { api: Box::new(api) }))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 由宿主绑定数据目录和所有权锁，服务与执行器分别装卸。
+pub struct RecoveryPlugin;
+impl Plugin for RecoveryPlugin {
+    type Config = (
+        Arc<AgentRecoveryService>,
+        Arc<core_runtime_services::recovery::WorkspaceReviewService>,
+    );
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+    fn name(&self) -> &str {
+        "agent_runtime.recovery.v1"
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+    async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::clone(&service.1))
+            .map_err(io::Error::other)?;
+        ctx.provide(Arc::clone(&service.0))
             .map_err(io::Error::other)?;
         Ok(())
     }

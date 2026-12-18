@@ -300,3 +300,70 @@ fn fixture_identity() -> TextProviderIdentity {
         config_digest: [0; 32],
     }
 }
+
+#[test]
+fn settings_id_is_rechecked_when_scoped_routes_change() {
+    use codeagent_plugin_model_custom::{ProviderManagement, ProviderManagementPolicy};
+    use core_contracts::ModelRouteScope;
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let runtime = Runtime::new(Handle::current());
+            let context = runtime.context();
+            let expected = ModelRef {
+                provider_id: Some("late".into()),
+                model_id: "family/model".into(),
+            };
+            let owner = codeagent_plugin_cac_llm::Factory
+                .activate(&context, expected.clone())
+                .await
+                .unwrap();
+            let settings = ProviderManagement::new(
+                serde_json::from_value(serde_json::json!({"model":"family/model"})).unwrap(),
+                ProviderManagementPolicy {
+                    valid_base_url: |_| true,
+                    has_environment_credential: |_| false,
+                    profile_available: |_| true,
+                    protect_credential: |_| unreachable!(),
+                },
+            )
+            .unwrap();
+            let route = || {
+                let info = ModelProviderInfo {
+                    id: "late".into(),
+                    name: "Late".into(),
+                    models: vec![expected.model_id.clone()],
+                    default_model: expected.model_id.clone(),
+                };
+                let adapter =
+                    Arc::new(FixtureProvider(expected.model_id.clone())) as Arc<dyn ModelAdapter>;
+                (info, [(expected.model_id.clone(), adapter)].into())
+            };
+            context
+                .get::<LlmRuntime>()
+                .unwrap()
+                .call(|catalog, _| {
+                    let resolve = |scope| settings.settings_default(catalog, scope).unwrap();
+                    let scope = ModelRouteScope::new("owner", Some("workspace".into()));
+                    let other = ModelRouteScope::new("other", Some("workspace".into()));
+                    let sibling = ModelRouteScope::new("owner", Some("sibling".into()));
+                    assert_eq!(resolve(Some(&scope)), None);
+                    let handle = catalog
+                        .register_scoped_adapters(&scope, vec![route()], vec![])
+                        .unwrap();
+                    assert_eq!(resolve(Some(&scope)).as_ref(), Some(&expected));
+                    assert_eq!(resolve(None), None);
+                    assert_eq!(resolve(Some(&other)), None);
+                    assert_eq!(resolve(Some(&sibling)), None);
+                    drop(handle);
+                    assert_eq!(resolve(Some(&scope)), None);
+                    let (info, adapters) = route();
+                    let _global = catalog.register_adapter(info, adapters).unwrap();
+                    assert_eq!(resolve(None).as_ref(), Some(&expected));
+                    assert_eq!(resolve(Some(&other)).as_ref(), Some(&expected));
+                })
+                .unwrap();
+            owner.dispose().await.unwrap();
+        });
+}

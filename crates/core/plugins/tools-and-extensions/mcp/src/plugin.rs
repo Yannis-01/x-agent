@@ -10,6 +10,7 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
+use core_runtime_services::event_scopes::EventScopesService;
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::public_events::PublicEventMappingService;
 use mcp_contracts::{McpService, McpToolHookExecutorService};
@@ -47,6 +48,7 @@ impl Plugin for McpPlugin {
             .optional::<SettingsWriter>()
             .optional::<HttpServerService>()
             .optional::<PublicEventMappingService>()
+            .optional::<EventScopesService>()
     }
 
     async fn apply(
@@ -69,7 +71,7 @@ impl Plugin for McpPlugin {
                 ),
             }
         }
-        // 传输适配器在场时登记问询事件的公开投影；适配器缺席不影响 MCP 服务本身。
+        // 传输适配器在场时登记 MCP 对外事件；适配器缺席不影响 MCP 服务本身。
         if let Ok(registry) = context.service_snapshot::<PublicEventMappingService>() {
             public_events::register(&context, &registry)?;
         }
@@ -80,8 +82,21 @@ impl Plugin for McpPlugin {
         let discovery = context
             .service_snapshot::<ToolSessionDiscoveryService>()
             .map_err(io::Error::other)?;
-        let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
+        let mut store = LocalConfigStore::new(config.directory.as_ref(), settings);
+        store.locked_servers = config.locked_servers.clone();
+        if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_LOCKED_MCP_SERVERS") {
+            let raw = raw
+                .into_string()
+                .map_err(|_| io::Error::other("invalid MCP server list encoding"))?;
+            let names = serde_json::from_str::<Vec<String>>(&raw)
+                .unwrap_or_else(|_| raw.split(',').map(|name| name.trim().to_owned()).collect());
+            store
+                .locked_servers
+                .extend(names.into_iter().filter(|name| !name.is_empty()));
+        }
+        let store = Arc::new(store);
         let (registry, run) = registry::launch(registry::RegistryOptions {
+            receipts: config.receipts.clone(),
             store,
             runtime,
             discovery,
@@ -114,6 +129,8 @@ impl Plugin for McpPlugin {
         // `server.reload`：重新读取配置，让作用域内的连接与之一致，见 `reload`
         // 模块。
         crate::reload::mount(&context, Arc::clone(&registry))?;
+        // 会话切换工作目录后，项目级的配置改从新的目录读取，见 `cwd` 模块。
+        crate::cwd::mount(&context, Arc::clone(&registry))?;
         // mcp_tool 型 Hook 通过这个服务在已有的连接上调用工具。
         context
             .provide(Arc::new(McpToolHookExecutorService(

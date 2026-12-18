@@ -29,6 +29,7 @@ use crate::codeagent::compact_range::config::{CompactRangeMode, read_enabled_fro
 use crate::codeagent::compact_range::guidance::guidance_section;
 use crate::codeagent::compact_range::message_id::{MESSAGE_ID_ADAPTER_NAME, MessageIdAdapter};
 use crate::codeagent::compact_range::state::RangeState;
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session::pre_compact::register_fields;
 
 pub use crate::codeagent::compact_range::config::CompactRangeConfig;
@@ -80,12 +81,8 @@ impl Plugin for CompactRangePlugin {
             CompactRangeMode::Enabled => true,
             CompactRangeMode::Default => enabled_from_settings(&context).await,
         };
+        // 插件随会话作用域反复装配，禁用状态每次装配都成立：不逐次记日志。
         if !enabled {
-            tracing::info!(
-                target: LOG_TARGET,
-                plugin_name = CompactRangeService::NAME,
-                "range_compression_disabled"
-            );
             return Ok(());
         }
         subscribe_lifecycle(&context, &range)?;
@@ -129,10 +126,11 @@ fn subscribe_lifecycle(
     let created_range = Arc::clone(range);
     context
         .on(
-            Listener::<SessionCreatedEvent>::observer(move |_, payload| {
+            Listener::<SessionCreatedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
                 let range = Arc::clone(&created_range);
                 async move {
-                    range.rebuild_session(&payload.session_id).await;
+                    range.rebuild_session(&session_id).await;
                     Ok(())
                 }
             })
@@ -142,10 +140,11 @@ fn subscribe_lifecycle(
     let restored_range = Arc::clone(range);
     context
         .on(
-            Listener::<SessionStateRestoredEvent>::observer(move |_, payload| {
+            Listener::<SessionStateRestoredEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
                 let range = Arc::clone(&restored_range);
                 async move {
-                    range.rebuild_session(&payload.session_id).await;
+                    range.rebuild_session(&session_id).await;
                     Ok(())
                 }
             })
@@ -154,11 +153,14 @@ fn subscribe_lifecycle(
         .map_err(std::io::Error::other)?;
     let closed_range = Arc::clone(range);
     context
-        .on(Listener::<SessionClosedEvent>::observer(move |_, payload| {
-            closed_range.reset_session(&payload.session_id);
-            async { Ok(()) }
-        })
-        .options(ListenerOptions::global()))
+        .on(
+            Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                closed_range.reset_session(&session_id);
+                async { Ok(()) }
+            })
+            .options(ListenerOptions::global()),
+        )
         .map_err(std::io::Error::other)?;
     Ok(())
 }

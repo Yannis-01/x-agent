@@ -1,21 +1,48 @@
-//! 权限与审批插件对外发布的共享契约：权限通知事件、按会话切换和查询权限模式的端口，
-//! 按会话统计待审批请求数量的查询端口与服务槽，以及询问归属的继承树路由规则。
+//! 权限与审批插件对外发布的共享契约：权限通知事件、权限结论改写事件、按会话切换和查询
+//! 权限模式的端口，按会话统计待审批请求数量的查询端口与服务槽，以及询问归属的会话路由规则。
 //!
 //! 权限插件实现模式端口并发布 [`SessionPermissionModeSwitchService`] 和
 //! [`SessionPermissionModeQueryService`]；审批插件实现 [`CountPendingPermissionAsks`]
 //! 并发布 [`PendingPermissionAsksService`]。其他插件只依赖本 crate，经 Cordis 服务引用调用，
 //! 不依赖权限或审批插件的实现。
 
+pub mod ask_extras;
+pub mod decision_rewrite;
 pub mod directory_scope;
 pub mod events;
-pub mod inheritance_tree;
 pub mod pending_asks;
 
+pub use ask_extras::{PermissionAskExtrasArgs, PermissionRequestWillAsk};
+pub use decision_rewrite::{
+    DecisionRewriteCall, DecisionRewriteValue, PermissionDecisionRewriteEvent,
+    PermissionDecisionRewriteRequest,
+};
 pub use events::permission_routing_session_id;
-pub use inheritance_tree::subagent_root_agent_id;
 pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
 };
+
+/// 拒绝分类码：由权限插件按拒绝来源写入 `PreToolDecision::Deny.code`，并贯通到
+/// `ToolOutcome::Denied.code`，供事件消费方区分拒绝类别。分类码是稳定标识，不是展示文案。
+pub mod denial_code {
+    /// 命中显式拒绝规则。
+    pub const RULE: &str = "rule_denied";
+    /// 路径安全检查拒绝（目标路径在允许目录之外或命中显式路径拒绝规则）。
+    pub const PATH_SAFETY: &str = "path_safety_denied";
+    /// 当前权限模式直接拒绝（非 auto 分类器）。
+    pub const MODE: &str = "mode_denied";
+    /// 非交互式启动没有可以答复的调用方，需要确认的操作直接拒绝。
+    pub const NON_INTERACTIVE: &str = "non_interactive_denied";
+    /// auto 模式分类器判定拒绝。
+    pub const AUTO_CLASSIFIER: &str = "auto_classifier_denied";
+    /// auto 模式分类器不可用，写操作按拒绝处理。
+    pub const AUTO_CLASSIFIER_UNAVAILABLE: &str = "auto_classifier_no_verdict";
+
+    /// 拒绝是否来自 auto 模式分类器（含分类器不可用）。只有这类拒绝触发 `PermissionDenied`。
+    pub fn is_auto_classifier(code: Option<&str>) -> bool {
+        matches!(code, Some(AUTO_CLASSIFIER | AUTO_CLASSIFIER_UNAVAILABLE))
+    }
+}
 
 use cordis_plugin_sdk::{Context, Service};
 use std::{future::Future, pin::Pin, sync::Arc};

@@ -14,7 +14,7 @@ use codeagent_plugin_permission::{
     permission_modes::{AutoClassifier, AutoClassify},
     permission_rules::workspace_rule_scope,
 };
-use context_management_contracts::SessionId;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
 use serde_json::{Value, json};
@@ -113,9 +113,12 @@ async fn sdv_mode_decision_matrix() {
         );
     }
     let inside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let inside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/work/project/a.txt" });
     let read_only = json!({ "isReadOnly": true });
-    let cases: [(&str, Value, &str); 7] = [
+    let cases: [(&str, Value, &str); 9] = [
+        ("default", inside_read, "allow"),
         ("default", read_only.clone(), "ask"),
+        ("default", inside_write.clone(), "ask"),
         ("plan", read_only.clone(), "allow"),
         ("plan", json!({ "isReadOnly": false }), "deny"),
         ("acceptEdits", inside_write, "allow"),
@@ -123,6 +126,9 @@ async fn sdv_mode_decision_matrix() {
         ("dontAsk", read_only.clone(), "deny"),
         ("auto", json!({ "isReadOnly": false }), "deny"),
     ];
+    let outside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" });
+    set_mode(&root, "default").await;
+    assert_eq!(code(&decide(&root, "ask-tool", outside_read).await), "ask");
     for (mode, input, expected) in cases {
         set_mode(&root, mode).await;
         assert_eq!(
@@ -145,11 +151,20 @@ async fn sdv_mode_from_session_creation_decides() {
     let root = runtime.context();
     let mut params = std::collections::BTreeMap::new();
     params.insert("permission_mode".to_owned(), json!("plan"));
-    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
-        session_id: SessionId::from("s"),
-        cwd: WORKSPACE.into(),
-        params,
-    })
+    root.emit::<SessionCreatedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionCreatedPayload {
+                cwd: WORKSPACE.into(),
+                params,
+                parent_session_id: None,
+                parent_type: Default::default(),
+            },
+        )
+        .with_session_id("s"),
+    )
     .unwrap();
 
     let read_only = json!({ "isReadOnly": true });
@@ -406,9 +421,10 @@ async fn sdv_path_safety_external_allow() {
 
 /// SDV for bypassPermissions not being confined to the allowed directories.
 /// # Brief
-/// In bypassPermissions mode a path outside the allowed directories and a cd outside followed by
-/// git are allowed like any other ask; the other four confined modes keep their results, and an
-/// explicitly configured external directory deny rule still denies in bypassPermissions mode.
+/// In bypassPermissions mode a path outside the allowed directories is allowed like any other ask:
+/// only an explicitly configured external directory deny rule denies it. The cd outside followed
+/// by git combination is a built-in deny and still denies in bypassPermissions mode. The other
+/// four confined modes keep their results.
 #[tokio::test]
 async fn sdv_path_safety_bypass_skips_directory_check() {
     let (runtime, plugin) = mounted(config()).await;
@@ -422,7 +438,7 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
         code(&decide(&root, "ask-tool", outside_write.clone()).await),
         "allow"
     );
-    assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "allow");
+    assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "deny");
     for (mode, expected) in [
         ("default", "ask"),
         ("plan", "deny"),
@@ -468,7 +484,8 @@ async fn sdv_path_safety_bypass_skips_directory_check() {
 /// # Brief
 /// In auto mode a path outside the allowed directories no longer overrides the classifier: its
 /// Allow, Ask and Deny are returned as given. Without a classifier the existing fallback applies,
-/// so an outside read is allowed and an outside write is denied.
+/// so an outside read is allowed and an outside write is denied. The built-in cd+git deny runs
+/// before the classifier and denies regardless of the classifier outcome.
 #[tokio::test]
 async fn sdv_path_safety_auto_keeps_classifier_result() {
     let outside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/a.txt" });
@@ -488,11 +505,8 @@ async fn sdv_path_safety_auto_keeps_classifier_result() {
             expected,
             "{classify:?} outside write"
         );
-        assert_eq!(
-            code(&decide(&root, "Bash", cd_git.clone()).await),
-            expected,
-            "{classify:?} cd+git"
-        );
+        // cd+git 是内置拒绝：分类器仍被调用，但它的结论被路径安全层改写为拒绝。
+        assert_eq!(code(&decide(&root, "Bash", cd_git.clone()).await), "deny");
         assert_eq!(*scripted.1.lock().unwrap(), 2);
         plugin.dispose().await.unwrap();
     }
@@ -524,7 +538,10 @@ async fn sdv_path_safety_dotfile_cdgit() {
     )
     .await;
     let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.git/config" });
-    assert_eq!(code(&decide(&root, "ask-tool", dotfile).await), "deny");
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "deny"
+    );
     let plain = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/src/main.rs" });
     assert_eq!(code(&decide(&root, "ask-tool", plain).await), "ask");
     let git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
@@ -532,6 +549,55 @@ async fn sdv_path_safety_dotfile_cdgit() {
     let local_git = json!({ "command": "cd /work/project && git status", "isReadOnly": true });
     assert_eq!(code(&decide(&root, "Bash", local_git).await), "ask");
     plugin.dispose().await.unwrap();
+}
+
+/// SDV for the dotfile check following the configured Dotfile rule and the mode.
+/// # Brief
+/// Without a Dotfile rule, writing a dotfile inside the working directories keeps the mode result:
+/// default asks and bypassPermissions allows. A configured Dotfile ask rule asks in default mode
+/// and is skipped in bypassPermissions mode, like every other ask. A configured Dotfile deny rule
+/// denies in both modes.
+#[tokio::test]
+async fn sdv_path_safety_dotfile_follows_mode_unless_configured() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    let environment = mount_environment(&root).await;
+    let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.env" });
+    set_mode(&root, "default").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "ask"
+    );
+    set_mode(&root, "bypassPermissions").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "allow"
+    );
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("dot-ask", "Dotfile", DecisionVote::Ask)],
+    )
+    .await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "allow"
+    );
+    set_mode(&root, "default").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", dotfile.clone()).await),
+        "ask"
+    );
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("dot-deny", "Dotfile", DecisionVote::Deny)],
+    )
+    .await;
+    set_mode(&root, "bypassPermissions").await;
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile).await), "deny");
+    plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 
 /// SDV for the whitelist running before rules.
@@ -574,7 +640,7 @@ async fn sdv_orchestration_rule_deny_short_circuit() {
     .await
     .unwrap();
     assert!(
-        matches!(&decision, PermissionDecision::Deny { reasons } if reasons.len() == 1 && reasons[0].contains("rules:"))
+        matches!(&decision, PermissionDecision::Deny { reasons, .. } if reasons.len() == 1 && reasons[0].contains("rules:"))
     );
     plugin.dispose().await.unwrap();
     environment.dispose().await.unwrap();
@@ -659,11 +725,13 @@ async fn sdv_non_interactive_launch_denies_asks() {
     let denied = decide(&root, "ask-tool", json!({ "isReadOnly": true }))
         .await
         .unwrap();
-    let PermissionDecision::Deny { reasons } = denied else {
+    let PermissionDecision::Deny { reasons, .. } = denied else {
         panic!("an ask in a non-interactive launch must be denied: {denied:?}")
     };
     assert!(
-        reasons.iter().any(|reason| reason.contains("non-interactive")),
+        reasons
+            .iter()
+            .any(|reason| reason.contains("non-interactive")),
         "{reasons:?}"
     );
 

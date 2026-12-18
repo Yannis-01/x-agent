@@ -4,32 +4,68 @@
 mod support;
 
 use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceService};
-use context_management_contracts::SessionId;
+use context_management_contracts::EventEnvelope;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionDeletedEvent, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::{
     SessionCreatedPayload, SessionDeletedPayload, SessionRestoreSource, SessionStateRestoredPayload,
 };
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use core_wire::requests::workspace::{WorkspaceCreateRequest, WorkspacesCreateBody};
 use std::{collections::BTreeMap, sync::Arc};
 use support::{FakeSessions, wait_for};
 
-fn created(session: &str, cwd: &std::path::Path) -> SessionCreatedPayload {
-    SessionCreatedPayload {
-        session_id: SessionId::from(session),
-        cwd: cwd.to_path_buf(),
-        params: BTreeMap::new(),
-    }
+/// 测试用统一外层：会话标识写在 `session_id`，业务属性不再带会话。
+fn session_envelope<P>(session: &str, properties: P) -> EventEnvelope<P> {
+    EventEnvelope::new(
+        "00000000-0000-7000-8000-000000000000",
+        "test",
+        "1970-01-01T00:00:00.000Z",
+        properties,
+    )
+    .with_session_id(session)
 }
 
-fn restored(session: &str, cwd: &std::path::Path) -> SessionStateRestoredPayload {
-    SessionStateRestoredPayload {
-        session_id: SessionId::from(session),
-        source: SessionRestoreSource::Open,
-        cwd: cwd.to_path_buf(),
-        created_at: None,
-    }
+fn created(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionCreatedPayload> {
+    session_envelope(
+        session,
+        SessionCreatedPayload {
+            cwd: cwd.to_path_buf(),
+            params: BTreeMap::new(),
+            parent_session_id: None,
+            parent_type: Default::default(),
+        },
+    )
+}
+
+fn restored(session: &str, cwd: &std::path::Path) -> EventEnvelope<SessionStateRestoredPayload> {
+    session_envelope(
+        session,
+        SessionStateRestoredPayload {
+            source: SessionRestoreSource::Open,
+            cwd: cwd.to_path_buf(),
+            created_at: None,
+            parent_session_id: None,
+            parent_type: None,
+        },
+    )
+}
+
+fn cwd_changed(
+    session: &str,
+    previous: &std::path::Path,
+    directory: &std::path::Path,
+) -> EventEnvelope<SessionCwdChangePayload> {
+    session_envelope(
+        session,
+        SessionCwdChangePayload {
+            previous_directory: previous.to_path_buf(),
+            directory: directory.to_path_buf(),
+            trusted: true,
+        },
+    )
 }
 
 fn harness_missing() -> std::path::PathBuf {
@@ -264,8 +300,8 @@ async fn another_plugin_calls_the_workspace_protocol_through_the_service() {
 }
 /// SDV for event-driven association.
 /// # Brief
-/// Publish session events and verify that associations follow session creation and deletion, and
-/// that restoring a session leaves associations untouched.
+/// Publish session events and verify that associations follow session creation, directory changes
+/// and deletion, and that restoring a session leaves associations untouched.
 #[tokio::test]
 async fn session_events_maintain_associations() {
     let harness = support::start().await;
@@ -315,6 +351,18 @@ async fn session_events_maintain_associations() {
         .expect("event dispatched");
     assert_eq!(ids("ws_1").await.len(), 2);
 
+    // `cd` 换绑：会话改关联到新目录对应的 Workspace，旧 Workspace 的登记保留。
+    context
+        .emit::<SessionCwdChangeEvent>(cwd_changed("session-2", &a, &b))
+        .expect("event dispatched");
+    wait_for(|| async { ids("ws_1").await.len() == 1 && ids("ws_2").await.len() == 2 }).await;
+    let moved = service
+        .call_async(|service, _| async move { service.list_sessions("ws_2").await })
+        .await
+        .expect("service reachable")
+        .expect("sessions listed");
+    assert!(moved.iter().any(|id| id.as_str() == "session-2"));
+
     // 会话恢复不改变关联：已关联的会话保持原样，未关联的会话不会因为恢复而被关联。
     let before = ids("ws_1").await;
     context
@@ -325,16 +373,21 @@ async fn session_events_maintain_associations() {
         .expect("event dispatched");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(ids("ws_1").await, before);
-    assert_eq!(ids("ws_2").await.len(), 1);
+    assert_eq!(ids("ws_2").await.len(), 2);
 
     // 永久删除只移除关联，Workspace 登记保留。
     context
-        .parallel::<SessionDeletedEvent>(SessionDeletedPayload {
-            session_id: SessionId::from("session-3"),
-        })
+        .parallel::<SessionDeletedEvent>(session_envelope(
+            "session-3",
+            SessionDeletedPayload {
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
         .await
         .expect("event dispatched");
-    assert!(ids("ws_2").await.is_empty());
+    assert_eq!(ids("ws_2").await.len(), 1);
+    assert!(ids("ws_2").await.iter().any(|id| id.as_str() == "session-2"));
     let after_delete = service
         .call_async(|service, _| async move { service.list_workspaces(None).await })
         .await

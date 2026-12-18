@@ -8,10 +8,12 @@ use cmdline_contracts::{
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::json;
 
-use crate::{HeadlessBackend, HeadlessRequest, HeadlessService, PermissionMode};
+use crate::{ExecutionMode, HeadlessBackend, HeadlessRequest, HeadlessService, PermissionMode};
 
 mod factory;
+mod shared_host;
 pub use factory::{Activation, Factory};
+pub use shared_host::SharedHeadlessPlugin;
 
 const PRINT: &str = "headless.print";
 const PROMPT: &str = "prompt";
@@ -91,6 +93,22 @@ impl Plugin for HeadlessCommandGroupPlugin {
         )
         .with_positional(PROMPT, "The prompt to send", true);
         command.options = vec![
+            value(
+                "model-address",
+                "Standalone loopback model socket (requires --model codeagent.provider.loopback-text/NAME)",
+            ),
+            value(
+                "worktree",
+                "Create a named Git worktree for this run (-w NAME)",
+            ),
+            value(
+                "execution-mode",
+                "Execution ownership: standalone (default) or shared",
+            ),
+            value(
+                "sdk-url",
+                "Explicit shared service URL; never fall back to another service",
+            ),
             value(
                 MODEL,
                 "Model written as <provider>/<model>; the default model is used when omitted",
@@ -202,6 +220,16 @@ fn names(value: Option<&str>) -> Option<Vec<String>> {
 }
 
 fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
+    let sdk_url = text(intent, "sdk-url")?.map(str::to_owned);
+    let execution_mode = match text(intent, "execution-mode")? {
+        None if sdk_url.is_some() => ExecutionMode::Shared,
+        None | Some("standalone") if sdk_url.is_none() => ExecutionMode::Standalone,
+        Some("shared") => ExecutionMode::Shared,
+        _ => return Err(ArgumentError(
+            "--execution-mode must be standalone or shared; standalone conflicts with --sdk-url"
+                .into(),
+        )),
+    };
     let prompt = intent
         .positionals
         .get(PROMPT)
@@ -255,7 +283,23 @@ fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
         }
         (allowed, tools) => allowed.or(tools),
     };
+    let model_address = text(intent, "model-address")?.map(|raw| {
+        let address = raw.parse::<std::net::SocketAddr>().ok()
+            .filter(|a| a.ip().is_loopback() && a.port() != 0);
+        let valid = execution_mode == ExecutionMode::Standalone &&
+            model.as_ref().is_some_and(|(provider, _)| provider == "codeagent.provider.loopback-text");
+        address.filter(|_| valid).ok_or_else(|| ArgumentError(
+            "--model-address requires standalone, a loopback socket and --model codeagent.provider.loopback-text/NAME".into()))
+    }).transpose()?;
     Ok(HeadlessRequest {
+        model_address,
+        execution_mode,
+        sdk_url,
+        worktree: text(intent, "worktree")?.map(str::to_owned),
+        cwd: Some(
+            std::env::current_dir()
+                .map_err(|_| ArgumentError("current directory is unavailable".into()))?,
+        ),
         prompt: prompt.to_owned(),
         model,
         agent,

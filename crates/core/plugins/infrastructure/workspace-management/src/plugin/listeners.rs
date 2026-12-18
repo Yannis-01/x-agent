@@ -1,18 +1,22 @@
 //! 订阅会话事件，自动维护 Workspace 与会话的关联。
 //!
-//! - `session/created`：按创建时的工作目录建立关联。
-//! - `session/next/deleted`：会话永久删除后移除关联。
+//! - `session-management/session/created`：按创建时的工作目录建立关联。
+//! - `session-management/session/cwd_change`：按切换后的工作目录换绑关联。
+//! - `session-management/session/next/deleted`：会话永久删除后移除关联。
 //!
-//! 会话恢复不改变关联，因此不订阅恢复事件；缺失的关联由启动对账补齐。
+//! 会话恢复不改变关联，因此不订阅恢复事件；缺失或过期的关联由启动对账修复。
 //!
 //! 监听随插件代次登记和撤销。处理失败只记录日志：会话本身不受影响，缺失的关联由下一次
 //! 启动对账补齐。
 
 use crate::workspace::WorkspaceState;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{SessionCreatedEvent, SessionDeletedEvent};
 use context_management_contracts::session::session::{
     SessionCreatedPayload, SessionDeletedPayload,
 };
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use std::{io, sync::Arc};
 
@@ -21,10 +25,11 @@ use crate::LOG_TARGET;
 /// 为当前代次登记两个会话事件监听。
 pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::Result<()> {
     let created = state.clone();
-    ctx.on(
-        Listener::<SessionCreatedEvent>::new(move |_ctx, payload: SessionCreatedPayload| {
+    ctx.on(Listener::<SessionCreatedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionCreatedPayload>| {
             let state = created.clone();
-            let (session_id, cwd) = (payload.session_id, payload.cwd);
+            let session_id = envelope.session_id();
+            let cwd = envelope.properties.cwd;
             async move {
                 record(
                     state.attach(&session_id, &cwd).await,
@@ -32,16 +37,33 @@ pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::R
                 );
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
+        },
     )
-    .map_err(io::Error::other)?;
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    let moved = state.clone();
+    ctx.on(Listener::<SessionCwdChangeEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionCwdChangePayload>| {
+            let state = moved.clone();
+            let session_id = envelope.session_id();
+            let directory = envelope.properties.directory;
+            async move {
+                record(
+                    state.attach(&session_id, &directory).await,
+                    "session_cwd_change_association_failed",
+                );
+                Ok(())
+            }
+        },
+    )
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
 
     let deleted = state;
-    ctx.on(
-        Listener::<SessionDeletedEvent>::new(move |_ctx, payload: SessionDeletedPayload| {
+    ctx.on(Listener::<SessionDeletedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
             let state = deleted.clone();
-            let session_id = payload.session_id;
+            let session_id = envelope.session_id();
             async move {
                 record(
                     state.detach(&session_id).await,
@@ -49,10 +71,10 @@ pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::R
                 );
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
+        },
     )
-    .map_err(io::Error::other)?;
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
     Ok(())
 }
 

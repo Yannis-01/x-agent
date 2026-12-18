@@ -147,6 +147,7 @@ fn pending_request_conforms_to_sdk_schema() {
             subject: "alice".to_owned(),
             workspace: None,
             session: Some("s".to_owned()),
+            directory: None,
         },
         correlation: AskCorrelation {
             category: "test".to_owned(),
@@ -171,9 +172,13 @@ fn pending_request_conforms_to_sdk_schema() {
         effect_state: AlwaysEffectState::NotRequested,
         cancelled_by: None,
         notes: Vec::new(),
-        inheritance_tree: None,
+        identity: None,
+        extras: Default::default(),
     });
-    let requests = pending_requests(std::slice::from_ref(&pending)).unwrap();
+    let items = std::slice::from_ref(&pending);
+    assert!(pending_requests(items, Some("other")).unwrap().is_empty());
+    assert_eq!(pending_requests(items, Some("s")).unwrap().len(), 1);
+    let requests = pending_requests(items, None).unwrap();
     assert_eq!(requests[0].id, "p1");
     assert!(matches!(
         requests[0].status,

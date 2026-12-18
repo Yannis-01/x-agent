@@ -113,6 +113,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "language_service",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/language-service",
+      "package": "codeagent-plugin-language-service",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
@@ -141,10 +148,17 @@
       "delivery": "mvp"
     },
     {
-      "plugin_id": "agent_coordination",
+      "plugin_id": "subagent",
       "domain": "execution-and-scheduling",
-      "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
-      "package": "codeagent-plugin-agent-coordination",
+      "directory": "crates/core/plugins/execution-and-scheduling/subagent",
+      "package": "codeagent-plugin-subagent",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "agent_team",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-team",
+      "package": "codeagent-plugin-agent-team",
       "delivery": "mvp"
     },
     {
@@ -179,8 +193,8 @@
       "plugin_id": "acp_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/acp-integration",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-acp-integration",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "cli_integration",
@@ -292,6 +306,20 @@
       "domain": "observability",
       "directory": "crates/core/plugins/observability/observability-service",
       "package": "codeagent-plugin-observability-service",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "lightweight_memory_monitor",
+      "domain": "observability",
+      "directory": "crates/core/plugins/observability/lightweight-memory-monitor",
+      "package": "codeagent-plugin-lightweight-memory-monitor",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "otel_telemetry",
+      "domain": "observability",
+      "directory": "crates/core/plugins/observability/otel-telemetry",
+      "package": "codeagent-plugin-otel-telemetry",
       "delivery": "mvp"
     },
     {

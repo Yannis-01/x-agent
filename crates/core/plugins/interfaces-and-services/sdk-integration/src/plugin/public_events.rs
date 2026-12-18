@@ -4,7 +4,7 @@
 //! 契约即可声明映射；本模块提供传输适配器，并在挂载时接收组合根尚未迁出的映射。
 
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::sse_event::{EventAppendError, EventAppendInput};
+use core_contracts::sse_event::{EventAppendError, EventAppendInput, PublicEventEnvelope};
 use core_runtime_services::event_scopes::{
     EventScopeBinding, EventScopeRegistry, EventScopesService,
 };
@@ -21,7 +21,7 @@ use std::{
 use super::sse_event_bus::SseEventBusService;
 
 pub use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
+    ErasedMapping, EventDelivery, EventMapping, EventVisibility, Notification, NotificationScope,
     PublicEventMappingRegistrar, PublicEventMappingService, PublicEventPublisher,
 };
 
@@ -30,6 +30,8 @@ struct Publisher {
     identity: String,
     sequence: AtomicU64,
 }
+
+const LOG_TARGET: &str = "sdk_integration::public_events";
 
 impl Publisher {
     fn new(scopes: Arc<dyn EventScopeRegistry>) -> Result<Self, std::io::Error> {
@@ -98,6 +100,54 @@ impl Publisher {
         }
         Ok(())
     }
+    /// 注册器形态的落账路径：路由完全由信封外层推导，发布键以信封编号按接收者去重。
+    ///
+    /// 发送范围（实例级/全局）在登记时已折算为目录可见性；会话级信封按宿主目录解析
+    /// 归属，工作区级信封写一条工作区记录，进程级信封进全局流——实例流对进程级
+    /// 信封的可见性由读侧视图决定。不消耗旧路径的序号。
+    async fn publish_envelope(
+        &self,
+        mut envelope: PublicEventEnvelope,
+        _delivery: EventDelivery,
+    ) -> Result<(), EventAppendError> {
+        let session_id = envelope.session_id.clone();
+        let workspace = envelope.workspace.clone();
+        let binding = match (session_id.as_deref(), workspace.as_deref()) {
+            // 会话级事实：只信宿主签发的会话目录；未绑定的会话静默丢弃。
+            (Some(session_id), _) => {
+                let Some(binding) = self.scopes.session(session_id) else {
+                    tracing::warn!(target: LOG_TARGET, "public_envelope_session_unbound");
+                    return Ok(());
+                };
+                envelope.workspace = binding.origin().workspace.clone();
+                binding
+            }
+            // 工作区级事实：一条工作区记录。工作区流客户端与会话绑定无关，
+            // 工作区暂无会话时也发布（与旧 Binding 口径一致）。
+            (None, Some(workspace)) => {
+                let binding = self
+                    .scopes
+                    .workspace(workspace)
+                    .map_err(|_| EventAppendError::InvalidContext)?;
+                envelope.workspace = binding.origin().workspace.clone();
+                binding
+            }
+            // 进程级事实：进入全局流。
+            (None, None) => self.scopes.process(),
+        };
+        let receiver = binding
+            .origin()
+            .session
+            .clone()
+            .or_else(|| binding.origin().workspace.clone())
+            .unwrap_or_else(|| "process".into());
+        let key = format!("{}:{receiver}", envelope.uuid);
+        let issued_at = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+        binding
+            .publish_input(key, issued_at, EventAppendInput::from_envelope(envelope))
+            .await
+            .map(|_| ())
+    }
 }
 
 impl PublicEventPublisher for Publisher {
@@ -107,6 +157,14 @@ impl PublicEventPublisher for Publisher {
         visibility: EventVisibility,
     ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
         Box::pin(Publisher::publish(self, notification, visibility))
+    }
+
+    fn publish_envelope<'a>(
+        &'a self,
+        envelope: PublicEventEnvelope,
+        delivery: EventDelivery,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
+        Box::pin(Publisher::publish_envelope(self, envelope, delivery))
     }
 }
 
@@ -176,7 +234,6 @@ impl Service for PublicEventAdapters {
 #[derive(Default)]
 pub struct PublicEventAdapterConfig {
     pub mappings: Vec<ErasedMapping>,
-    pub runtime: Option<core_runtime_services::runtime_public_events::RuntimePublicEvents>,
 }
 
 pub struct PublicEventAdaptersPlugin;
@@ -208,15 +265,6 @@ impl Plugin for PublicEventAdaptersPlugin {
                 context.cancellation(),
             )))
             .map_err(std::io::Error::other)?;
-        if let Some(runtime) = &input.runtime {
-            context
-                .provide(Arc::new(
-                    core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                        project: runtime.project,
-                    },
-                ))
-                .map_err(std::io::Error::other)?;
-        }
         let registrar = Arc::new(MappingRegistrar {
             root: context.context().root(),
             publisher: OnceLock::new(),
@@ -236,3 +284,7 @@ impl Plugin for PublicEventAdaptersPlugin {
             .map_err(std::io::Error::other)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/public_events.rs"]
+mod tests;

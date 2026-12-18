@@ -1,8 +1,11 @@
 //! 在真实的 Cordis 运行时上验证业务插件对“创建进程”事件的回答。
 #![allow(dead_code)]
-use cordis_plugin_sdk::{Context, EventRouting, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service};
+use cordis_plugin_sdk::{
+    Context, EventRouting, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
+};
 use permission_contracts::directory_scope::{
-    DirectoryScopeError, QuerySessionDirectoryScope, SessionDirectoryScope, SessionDirectoryScopeService,
+    DirectoryScopeError, QuerySessionDirectoryScope, SessionDirectoryScope,
+    SessionDirectoryScopeService,
 };
 use sandbox_execution_contracts::{
     EndReason, Implementation, Mode, SandboxAssessment, SandboxDecision, SandboxProcess,
@@ -40,12 +43,20 @@ impl<S: Service + 'static> Plugin for Provide<S> {
     fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
         cordis_plugin_sdk::InjectSpec::none()
     }
-    async fn apply(&self, ctx: PluginRunContext, config: &Self::Input) -> Result<(), Self::ApplyError> {
-        ctx.provide(Arc::clone(config)).map(|_| ()).map_err(std::io::Error::other)
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        ctx.provide(Arc::clone(config))
+            .map(|_| ())
+            .map_err(std::io::Error::other)
     }
 }
 
-pub fn config(max_in_flight: usize) -> codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
+pub fn config(
+    max_in_flight: usize,
+) -> codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
     let nonzero = |v| std::num::NonZeroUsize::new(v).unwrap();
     codeagent_plugin_sandbox_orchestration::SandboxOrchestrationConfig {
         output_limit_bytes: nonzero(4096),
@@ -59,14 +70,19 @@ pub async fn mount() -> Runtime {
 }
 
 /// 挂载业务插件；返回它的句柄，测试结束前一直持有。
-pub async fn mount_orchestration(runtime: &Runtime, max_in_flight: usize) -> cordis_plugin_sdk::FiberHandle {
+pub async fn mount_orchestration(
+    runtime: &Runtime,
+    max_in_flight: usize,
+) -> cordis_plugin_sdk::FiberHandle {
     runtime
         .context()
-        .spawn(PreparedPlugin::prepare(
-            codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
-            config(max_in_flight),
+        .spawn(
+            PreparedPlugin::prepare(
+                codeagent_plugin_sandbox_orchestration::SandboxOrchestrationPlugin,
+                config(max_in_flight),
+            )
+            .unwrap(),
         )
-        .unwrap())
         .await
         .unwrap()
 }
@@ -81,7 +97,9 @@ pub fn session_scope() -> SessionDirectoryScope {
 }
 
 fn sandbox_test_dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join("codeagent-sandbox-test").join(name)
+    std::env::temp_dir()
+        .join("codeagent-sandbox-test")
+        .join(name)
 }
 
 /// 会话的工作目录。
@@ -106,7 +124,8 @@ pub async fn mount_scope(root: &Context) {
         fn session_directory_scope<'a>(
             &'a self,
             _session_id: &'a str,
-        ) -> permission_contracts::BoxFuture<'a, Result<SessionDirectoryScope, DirectoryScopeError>> {
+        ) -> permission_contracts::BoxFuture<'a, Result<SessionDirectoryScope, DirectoryScopeError>>
+        {
             Box::pin(async move { Ok(session_scope()) })
         }
     }
@@ -230,7 +249,8 @@ struct Echoed(String, Option<Arc<Hold>>);
 impl SandboxProcess for Echoed {
     fn wait(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
         Box::pin(async move {
             if let Some(hold) = &self.1 {
                 hold.wait().await;
@@ -252,7 +272,8 @@ impl SandboxProcess for Echoed {
 
     fn terminate(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxRunOutcome, SandboxStartError>> + Send + '_>>
+    {
         Box::pin(async move { self.wait().await })
     }
 }
@@ -261,7 +282,8 @@ impl SandboxRuntime for FakeRuntime {
     fn assess(
         &self,
         _request: Arc<SandboxRunRequest>,
-    ) -> Pin<Box<dyn Future<Output = Result<SandboxAssessment, SandboxUnavailable>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<SandboxAssessment, SandboxUnavailable>> + Send + '_>>
+    {
         self.assessments.fetch_add(1, Ordering::AcqRel);
         let assessment = self.assessment.lock().unwrap().clone();
         Box::pin(async move { assessment })
@@ -351,7 +373,8 @@ pub struct Answer {
 pub fn refused(answer: &Answer) -> String {
     match &answer.answer {
         Ok(shell_contracts::ShellSandboxReturn::Finished(outcome))
-            if outcome.exit_code == Some(codeagent_plugin_sandbox_orchestration::REFUSED_EXIT_CODE) =>
+            if outcome.exit_code
+                == Some(codeagent_plugin_sandbox_orchestration::REFUSED_EXIT_CODE) =>
         {
             outcome.stderr.clone()
         }
@@ -379,4 +402,3 @@ pub async fn offer(context: &Context, request: ShellSpawnRequest) -> Answer {
         local: local.load(Ordering::Acquire),
     }
 }
-

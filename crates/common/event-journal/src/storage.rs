@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use time::OffsetDateTime;
@@ -49,6 +49,7 @@ pub(super) struct Storage {
     segments: Vec<Segment>,
     entries: VecDeque<Entry>,
     workspaces: HashMap<String, Vec<u64>>,
+    global_envelopes: Vec<u64>,
     publications: HashMap<String, u64>,
     position: u64,
     failed: bool,
@@ -133,6 +134,7 @@ impl Storage {
             segments: Vec::new(),
             entries: VecDeque::new(),
             workspaces: HashMap::new(),
+            global_envelopes: Vec::new(),
             publications: HashMap::new(),
             failed: false,
         };
@@ -223,6 +225,11 @@ impl Storage {
                 .entry(workspace.clone())
                 .or_default()
                 .push(sequence);
+        }
+        // 「全局发」的进程级事实（带发布方信封并落了标记）对每个工作区视图可见。
+        // 旧式进程记录（信封由账本合成、无标记）保持只进全局流，读侧行为不变。
+        if record.workspace.is_none() && record.global_delivery {
+            self.global_envelopes.push(sequence);
         }
         let expected = usize::try_from(sequence - self.manifest.floor - 1)
             .map_err(|_| JournalError::Corrupt)?;
@@ -401,6 +408,10 @@ impl Storage {
                 workspace_entries.drain(..start);
             }
             self.workspaces.retain(|_, positions| !positions.is_empty());
+            let start = self
+                .global_envelopes
+                .partition_point(|&position| position <= floor);
+            self.global_envelopes.drain(..start);
         }
         Ok(())
     }
@@ -421,22 +432,26 @@ impl Storage {
         view: &EventView,
         after: u64,
         limit: usize,
+        max_bytes: u64,
     ) -> Result<ReadPlan, JournalError> {
         self.check_position(after)?;
         let candidates: Vec<_> = match &view.workspace {
-            Some(workspace) => self
-                .workspaces
-                .get(workspace)
-                .map(|positions| {
-                    let start = positions.partition_point(|&position| position <= after);
-                    positions
-                        .iter()
-                        .skip(start)
-                        .take(limit + 1)
-                        .copied()
-                        .collect()
-                })
-                .unwrap_or_default(),
+            Some(workspace) => {
+                // 工作区视图 = 本工作区的记录 + 全局发的信封进程记录，按序号合并。
+                let workspace_positions = self
+                    .workspaces
+                    .get(workspace)
+                    .map(|positions| positions.as_slice())
+                    .unwrap_or_default();
+                let mut merged: Vec<u64> = workspace_positions
+                    .iter()
+                    .copied()
+                    .chain(self.global_envelopes.iter().copied())
+                    .collect();
+                merged.sort_unstable();
+                let start = merged.partition_point(|&position| position <= after);
+                merged.into_iter().skip(start).take(limit + 1).collect()
+            }
             None => {
                 let start = usize::try_from(after - self.manifest.floor)
                     .map_err(|_| JournalError::Corrupt)?;
@@ -461,6 +476,16 @@ impl Storage {
             let index = usize::try_from(position - self.manifest.floor - 1)
                 .map_err(|_| JournalError::Corrupt)?;
             bytes += u64::from(self.entries.get(index).ok_or(JournalError::Corrupt)?.bytes);
+            if bytes > max_bytes {
+                if positions.is_empty() {
+                    return Err(JournalError::Io(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "event exceeds subscriber page budget",
+                    )));
+                }
+                more = true;
+                break;
+            }
             positions.push(position);
         }
         let position = if more {

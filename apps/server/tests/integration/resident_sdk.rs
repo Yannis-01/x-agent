@@ -1,6 +1,6 @@
 //! Independent applications use the public SDK and the shipped host, with no service installation.
 use codeagent_sdk::{
-    ResidentOptions, connect_or_start_resident, connect_or_start_resident_with_options,
+    ConnectionMode, ResidentOptions, connect_or_start_resident_with_options, connect_with,
 };
 use std::{
     path::{Path, PathBuf},
@@ -49,8 +49,9 @@ async fn client_process() {
         );
         return;
     }
-    let client = connect_or_start_resident().await.unwrap();
-    let health = client.global_health().await.unwrap();
+    let shared = codeagent_sdk::connect().await.unwrap();
+    let health = shared.client.global_health().await.unwrap();
+    shared.close().await.unwrap();
     assert!(health.data.unwrap().healthy);
     let url = health.request.uri().authority().unwrap().to_string();
     std::fs::write(
@@ -75,16 +76,8 @@ async fn concurrent_apps_start_share_detach_and_restart() {
     let user_dirs = [
         ("HOME", tmp.path().join("home")),
         ("USERPROFILE", tmp.path().join("home")),
-        ("LOCALAPPDATA", tmp.path().join("local")),
-        ("XDG_DATA_HOME", tmp.path().join("xdg")),
     ];
-    #[cfg(target_os = "macos")]
-    let base = tmp.path().join("home/Library/Application Support");
-    #[cfg(windows)]
-    let base = tmp.path().join("local");
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let base = tmp.path().join("xdg");
-    let dir = base.join("codeagent/resident");
+    let dir = tmp.path().join("home/.cac");
     let _cleanup = Cleanup(dir.clone());
     let app = |name: &str| {
         let workspace = tmp.path().join(format!("project-{name}"));
@@ -132,11 +125,12 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         codeagent_sdk::sdk_api_key(),
     );
     options_from_cli.auth_token = Some(exported["token"].as_str().unwrap().into());
-    let external = codeagent_sdk::create_code_agent_client(options_from_cli)
+    let external = connect_with(ConnectionMode::Attach(options_from_cli))
         .await
         .unwrap();
     assert!(
         external
+            .client
             .global_health()
             .await
             .unwrap()
@@ -144,8 +138,23 @@ async fn concurrent_apps_start_share_detach_and_restart() {
             .unwrap()
             .healthy
     );
+    external.close().await.unwrap();
     assert!(!dir.join("service-registration-v1.sha256").exists());
     // Both original client processes are gone; an independent application can still attach.
+    let shared = connect_with(ConnectionMode::Shared(options(&dir)))
+        .await
+        .unwrap();
+    assert!(
+        shared
+            .client
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    shared.close().await.unwrap();
     let client = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();
@@ -176,6 +185,21 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         .envs(user_dirs.iter().cloned());
     assert!(default_stop.status().unwrap().success());
     assert!(!read_grant(&dir).status.success());
+    assert!(
+        connect_or_start_resident_with_options(options(&dir))
+            .await
+            .is_err()
+    );
+    let started = Command::new(HOST)
+        .args(["host", "start", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
     let new = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();
@@ -186,6 +210,278 @@ async fn concurrent_apps_start_share_detach_and_restart() {
             .global_health()
             .await
             .map_or(true, |r| r.error.is_some())
+    );
+}
+
+#[tokio::test]
+async fn resident_catalog_and_session_selection_share_only_the_trusted_project() {
+    use codeagent_sdk::types::responses::config::ProviderConfigProvidersResult;
+    use serde_json::{from_value, json};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let data = home.join(".cac");
+    let project = temp.path().join("project");
+    let directory = project.to_str().unwrap();
+    let _cleanup = Cleanup(data.clone());
+    let settings = |dir: &Path, file: &str, provider: &str, model: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let doc = json!({"enterprise":{"providers":{(provider):{
+            "apiBaseUrl":"https://127.0.0.1:1/v1", "apiKey":"test-only",
+            "protocol":"openai", "mainModel":model
+        }}}});
+        std::fs::write(dir.join(file), doc.to_string()).unwrap();
+    };
+    settings(&data, "settings.json", "first", "model-a");
+    settings(
+        &project.join(".cac"),
+        "settings.local.json",
+        "second",
+        "model-b",
+    );
+    let start = || {
+        let result = Command::new(HOST)
+            .args(["host", "start", "--data-dir"])
+            .arg(&data)
+            .current_dir(temp.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("CODEAGENT3_CONFIG_DIR", &data)
+            .env_remove("CODEAGENT3_SETTINGS_DIR")
+            .env_remove("CODEAGENT3_FLAG_SETTINGS_PATH")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "resident startup failed");
+    };
+    start();
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let query = from_value(json!({"directory":directory,"refresh":true})).unwrap();
+    let catalog = || client.config_providers(Some(&query));
+    let assert_user_only = |result: ProviderConfigProvidersResult| {
+        assert!(
+            result
+                .providers
+                .iter()
+                .any(|p| p.id == "first" && p.models.contains_key("model-a"))
+        );
+        assert!(!result.providers.iter().any(|p| p.id == "second"));
+        assert!(!result.default.contains_key("second"));
+    };
+    // No selector, then an existing directory with no workspace registration.
+    assert_user_only(client.config_providers(None).await.unwrap().data.unwrap());
+    assert_user_only(catalog().await.unwrap().data.unwrap());
+    let create = from_value(json!({"directory":directory})).unwrap();
+    let user_choice = json!({"model":{"providerID":"first","id":"model-a"}});
+    let user_session = client
+        .session_create(Some(&create), &from_value(user_choice.clone()).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(user_session.model.unwrap().id, "model-a");
+    let registered = client
+        .workspaces_create(&from_value(json!({"cwd":directory})).unwrap())
+        .await
+        .unwrap();
+    let id = registered.data.unwrap().id;
+    let by_id = from_value(json!({"workspace":id})).unwrap();
+    let by_both = from_value(json!({"workspace":id,"directory":directory})).unwrap();
+    let bound = from_value(json!({"workspace":id,"directory":directory})).unwrap();
+    let choice = json!({"model":{"providerID":"second","id":"model-b"}});
+    let create_project = from_value(choice.clone()).unwrap();
+    assert_user_only(catalog().await.unwrap().data.unwrap());
+    let restricted = client.config_providers(Some(&by_id)).await.unwrap();
+    assert_user_only(restricted.data.unwrap());
+    let trust =
+        |trusted: bool| from_value(json!({"directory":directory,"trusted":trusted})).unwrap();
+    client
+        .workspaces_trust_update(&trust(true))
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    // Create before querying the trusted catalog: the ID must work without a warm snapshot.
+    let bound_session = client
+        .session_create(Some(&bound), &create_project)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(bound_session.model.unwrap().id, "model-b");
+    for selector in [&query, &by_id, &by_both] {
+        let result = client.config_providers(Some(selector)).await.unwrap();
+        let rows = result.data.unwrap().providers;
+        for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
+            assert!(
+                rows.iter()
+                    .any(|p| p.id == provider && p.models.contains_key(model))
+            );
+        }
+    }
+    let browser = client
+        .interceptors()
+        .request
+        .r#use(std::sync::Arc::new(|mut req| {
+            req.headers_mut()
+                .insert("sec-fetch-mode", "cors".parse().unwrap());
+            Ok(req)
+        }));
+    assert!(!catalog().await.unwrap().response.status().is_success());
+    let denied = client.config_providers(Some(&by_id)).await.unwrap();
+    assert_eq!(denied.response.status().as_u16(), 403);
+    assert_eq!(
+        client
+            .config_providers(None)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .as_u16(),
+        403
+    );
+    let update = from_value(choice.clone()).unwrap();
+    // An ordinary request with the very same credential cannot borrow native access.
+    assert!(
+        client
+            .session_update(&user_session.id, None, &update)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .is_client_error()
+    );
+    client.interceptors().request.eject(browser);
+    let changed = client
+        .session_update(&user_session.id, None, &update)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(changed.model.unwrap().id, "model-b");
+    let restore = from_value(user_choice).unwrap();
+    client
+        .session_update(&user_session.id, None, &restore)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    let session = client
+        .session_create(Some(&create), &from_value(choice.clone()).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(session.model.unwrap().id, "model-b");
+    for (provider, model) in [("first", "model-a"), ("second", "model-b")] {
+        let update = from_value(json!({"model":{"providerID":provider,"id":model}})).unwrap();
+        for session_id in [&session.id, &bound_session.id] {
+            let changed = client
+                .session_update(session_id, None, &update)
+                .await
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(changed.model.unwrap().id, model);
+        }
+    }
+    let provider = |path| {
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        settings["provider"].clone()
+    };
+    assert_eq!(provider(data.join("settings.json")), "first");
+    assert_eq!(provider(project.join(".cac/settings.local.json")), "second");
+    let other = temp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    client
+        .workspaces_create(&from_value(json!({"cwd":other})).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    client
+        .workspaces_trust_update(&from_value(json!({"directory":other,"trusted":true})).unwrap())
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    let other_query = from_value(json!({"directory":other})).unwrap();
+    let mismatch = from_value(json!({"directory":other,"workspace":id})).unwrap();
+    let conflict = client.config_providers(Some(&mismatch)).await.unwrap();
+    assert_eq!(conflict.response.status().as_u16(), 404);
+    assert_user_only(
+        client
+            .config_providers(Some(&other_query))
+            .await
+            .unwrap()
+            .data
+            .unwrap(),
+    );
+    assert_user_only(client.config_providers(None).await.unwrap().data.unwrap());
+    drop(client);
+    assert!(stop(&data));
+    start();
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let restored = client
+        .session_get(&session.id, None)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(restored.model.unwrap().id, "model-b");
+    let restored_catalog = client.config_providers(Some(&by_id)).await.unwrap();
+    assert!(
+        restored_catalog
+            .data
+            .unwrap()
+            .providers
+            .iter()
+            .any(|p| p.models.contains_key("model-b"))
+    );
+    client
+        .workspaces_trust_update(&trust(false))
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    let restricted = client.config_providers(Some(&by_id)).await.unwrap();
+    assert_user_only(restricted.data.unwrap());
+    let rejected = client
+        .session_create(Some(&bound), &create_project)
+        .await
+        .unwrap();
+    assert_eq!(rejected.response.status().as_u16(), 400);
+    assert_user_only(
+        client
+            .config_providers(Some(&query))
+            .await
+            .unwrap()
+            .data
+            .unwrap(),
+    );
+    let user_choice = from_value(json!({"model":{"providerID":"first","id":"model-a"}})).unwrap();
+    let changed = client
+        .session_update(&session.id, None, &user_choice)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(changed.model.unwrap().id, "model-a");
+    assert_eq!(provider(project.join(".cac/settings.local.json")), "second");
+    // Persisted metadata cannot authorize a new selection after revocation.
+    let update = from_value(choice).unwrap();
+    assert!(
+        client
+            .session_update(&session.id, None, &update)
+            .await
+            .unwrap()
+            .response
+            .status()
+            .is_client_error()
     );
 }
 
@@ -271,11 +567,20 @@ fn read_grant(data: &Path) -> std::process::Output {
 
 fn start_resident_at(data: &Path, address: &str) -> (std::process::Child, serde_json::Value) {
     use std::time::{Duration, Instant};
+    // This fixture explicitly starts an owner; automatic discovery cannot clear UserStop.
+    codeagent_plugin_updates_and_operations::shared_host::HostOperation::acquire(
+        data,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .set_running(true, None)
+    .unwrap();
     let mut host = Command::new(HOST)
         .arg("resident-run")
         .arg("--data-dir")
         .arg(data.canonicalize().unwrap())
         .args(["--bind", address])
+        .current_dir(data)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -411,4 +716,129 @@ async fn sdk_passes_custom_startup_budget_and_preserves_helper_timeout() {
         connect_or_start_resident_with_options(opts).await,
         Err(codeagent_sdk::ResidentError::Timeout)
     ));
+}
+
+/// SDV: The new SDK launcher keeps standalone storage separate from a stopped shared owner.
+#[tokio::test]
+async fn sdv_standalone_sdk_owns_only_its_private_child() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    assert!(
+        Command::new(HOST)
+            .args(["stop", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let prior = std::fs::read(data.join("lifecycle.json")).unwrap();
+    let mut options = codeagent_sdk::ServerOptions::new(&data, &data);
+    options.binary_path = Some(HOST.into());
+    options.timeout_ms = Some(30000);
+    let child = connect_with(ConnectionMode::Standalone(options))
+        .await
+        .unwrap();
+    assert!(
+        child
+            .client
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    child.close().await.unwrap();
+    assert_eq!(prior, std::fs::read(data.join("lifecycle.json")).unwrap());
+    assert!(!data.join("resident-v1.bin").exists());
+    assert!(!data.join("db/codeagent.sqlite").exists());
+    let dir = std::fs::read_dir(data.join("runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!dir.join("lifecycle.json").exists());
+    let owner = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("service.lock"))
+        .unwrap();
+    owner.try_lock().unwrap();
+}
+
+/// SDV: Opt-in idle shutdown releases the owner without persisting UserStop.
+#[tokio::test]
+async fn sdv_idle_policy_is_live_and_never_disables_demand_start() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(client.global_health().await.unwrap().data.unwrap().healthy);
+    drop(client);
+    let grant = read_grant(&data);
+    assert!(grant.status.success());
+    let grant: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
+    std::fs::write(
+        data.join("host.json"),
+        r#"{"host":{"idle_grace_seconds":0}}"#,
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(read_grant(&data).status.success());
+    std::fs::write(
+        data.join("host.json"),
+        r#"{"host":{"idle_exit_enabled":true,"idle_grace_seconds":0}}"#,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = codeagent_plugin_updates_and_operations::shared_host::status(&data).unwrap();
+        assert!(status.control.desired_running);
+        if !status.running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "idle host did not exit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::write(data.join("host.json"), "{}").unwrap();
+    let next = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(next.global_health().await.unwrap().data.unwrap().healthy);
+    let current: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    assert_ne!(grant["instance_id"], current["instance_id"]);
+}
+
+/// SDV: An explicit restart hands off the same data root without UserStop.
+#[tokio::test]
+async fn sdv_restart_reuses_durable_endpoint_and_changes_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let client = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let old: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    let reply = Command::new(HOST)
+        .args(["host", "restart", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(view["desired_running"], true);
+    assert_eq!(view["installed_version"], view["running_version"]);
+    let current: serde_json::Value = serde_json::from_slice(&read_grant(&data).stdout).unwrap();
+    assert_eq!(old["address"], current["address"]);
+    assert_ne!(old["instance_id"], current["instance_id"]);
+    drop(client);
 }

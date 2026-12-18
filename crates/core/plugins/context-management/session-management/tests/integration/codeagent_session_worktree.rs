@@ -7,6 +7,8 @@ use support::*;
 use agent_plugin_http::Method;
 use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
+use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use codeagent_plugin_session_management::codeagent::session_worktree::{
     SessionWorktree, config::WORKTREE_META_KEY, config::WORKTREE_PLUGIN_NAME,
 };
@@ -364,7 +366,8 @@ async fn boot_worktree_stack(
                 let ev_exit = Arc::clone(&ev_exit);
                 async move {
                     ctx.on(
-                        Listener::<SessionCwdChangeEvent>::observer(move |_, payload| {
+                        Listener::<SessionCwdChangeEvent>::observer(move |_, envelope| {
+                            let (_, payload) = unpack(envelope);
                             let ev_cwd = Arc::clone(&ev_cwd);
                             async move {
                                 ev_cwd.lock().unwrap().push(payload);
@@ -375,7 +378,8 @@ async fn boot_worktree_stack(
                     )
                     .unwrap();
                     ctx.on(
-                        Listener::<SessionWorktreeEnterEvent>::observer(move |_, payload| {
+                        Listener::<SessionWorktreeEnterEvent>::observer(move |_, envelope| {
+                            let (_, payload) = unpack(envelope);
                             let ev_enter = Arc::clone(&ev_enter);
                             async move {
                                 ev_enter.lock().unwrap().push(payload);
@@ -386,7 +390,8 @@ async fn boot_worktree_stack(
                     )
                     .unwrap();
                     ctx.on(
-                        Listener::<SessionWorktreeExitEvent>::observer(move |_, payload| {
+                        Listener::<SessionWorktreeExitEvent>::observer(move |_, envelope| {
+                            let (_, payload) = unpack(envelope);
                             let ev_exit = Arc::clone(&ev_exit);
                             async move {
                                 ev_exit.lock().unwrap().push(payload);
@@ -650,11 +655,15 @@ async fn rejected_switch_cannot_report_success_or_remove_an_active_checkout() {
     let root = runtime.context();
     root.notify_serial::<SessionClosedEvent>(
         EventRouting::Broadcast,
-        SessionClosedPayload {
-            session_id: id.clone(),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        },
+        envelope_for::<SessionClosedEvent, _>(
+            &id.clone(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ),
     )
     .await
     .unwrap();
@@ -663,12 +672,16 @@ async fn rejected_switch_cannot_report_success_or_remove_an_active_checkout() {
     sessions.reject_switch.store(true, Ordering::Relaxed);
     root.notify_serial::<SessionStateRestoredEvent>(
         EventRouting::Broadcast,
-        SessionStateRestoredPayload {
-            session_id: id.clone(),
-            source: SessionRestoreSource::Open,
-            cwd: repo.path().to_owned(),
-            created_at: None,
-        },
+        envelope_for::<SessionStateRestoredEvent, _>(
+            &id.clone(),
+            SessionStateRestoredPayload {
+                source: SessionRestoreSource::Open,
+                cwd: repo.path().to_owned(),
+                created_at: None,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ),
     )
     .await
     .unwrap();
@@ -711,12 +724,16 @@ async fn copied_parent_metadata_never_grants_child_worktree_ownership() {
         .context()
         .notify_serial::<SessionStateRestoredEvent>(
             EventRouting::Broadcast,
-            SessionStateRestoredPayload {
-                session_id: child.clone(),
-                source: SessionRestoreSource::Open,
-                cwd: repo.path().to_owned(),
-                created_at: None,
-            },
+            envelope_for::<SessionStateRestoredEvent, _>(
+                &child.clone(),
+                SessionStateRestoredPayload {
+                    source: SessionRestoreSource::Open,
+                    cwd: repo.path().to_owned(),
+                    created_at: None,
+                    parent_session_id: None,
+                    parent_type: None,
+                },
+            ),
         )
         .await
         .unwrap();
@@ -990,6 +1007,10 @@ async fn worktree_hooks_override_git_create_and_remove() {
                         let removed = Arc::clone(&removed);
                         Box::pin(async move {
                             removed.lock().unwrap().push(req.hook_name);
+                            std::fs::remove_dir_all(std::path::PathBuf::from(
+                                req.input["worktree_path"].as_str().unwrap(),
+                            ))
+                            .unwrap();
                             Ok(HookBatchResult {
                                 outcome: HookOutcome::Success,
                                 results: vec![HookResult {
@@ -1240,11 +1261,15 @@ async fn optional_settings_reapply_preserves_only_open_worktree_guards() {
 
     root.notify_serial::<SessionClosedEvent>(
         EventRouting::Broadcast,
-        SessionClosedPayload {
-            session_id: active.clone(),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        },
+        envelope_for::<SessionClosedEvent, _>(
+            &active.clone(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ),
     )
     .await
     .unwrap();
@@ -1258,12 +1283,16 @@ async fn optional_settings_reapply_preserves_only_open_worktree_guards() {
         .unwrap();
     root.notify_serial::<SessionStateRestoredEvent>(
         EventRouting::Broadcast,
-        SessionStateRestoredPayload {
-            session_id: active.clone(),
-            source: SessionRestoreSource::Open,
-            cwd: repo.path().to_owned(),
-            created_at: None,
-        },
+        envelope_for::<SessionStateRestoredEvent, _>(
+            &active.clone(),
+            SessionStateRestoredPayload {
+                source: SessionRestoreSource::Open,
+                cwd: repo.path().to_owned(),
+                created_at: None,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ),
     )
     .await
     .unwrap();
@@ -1450,11 +1479,15 @@ async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
     assert_eq!(status_409, 409);
 
     // SessionClosedEvent clears in-memory guard, then SessionStateRestoredEvent rehydrates from SessionMeta
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: session_id.clone(),
-        cwd: None,
-        reason: SessionCloseReason::Other,
-    })
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &session_id.clone(),
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
     .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -1470,12 +1503,16 @@ async fn restore_rehydrates_and_close_cleans_in_memory_guard_denies_escape() {
     fake_session
         .change_cwd(&session_id, repo_root.clone())
         .unwrap();
-    root.emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
-        session_id: session_id.clone(),
-        source: SessionRestoreSource::Open,
-        cwd: repo_root.clone(),
-        created_at: None,
-    })
+    root.emit::<SessionStateRestoredEvent>(envelope_for::<SessionStateRestoredEvent, _>(
+        &session_id.clone(),
+        SessionStateRestoredPayload {
+            source: SessionRestoreSource::Open,
+            cwd: repo_root.clone(),
+            created_at: None,
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
     .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(

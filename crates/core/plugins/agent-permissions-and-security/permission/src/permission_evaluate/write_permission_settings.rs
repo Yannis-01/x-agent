@@ -110,18 +110,7 @@ fn settings_error(error: SettingsError) -> PermissionError {
     }
 }
 
-/// 某个配置来源下的三组规则原始字符串。
-#[derive(Clone, Debug, Default)]
-pub struct RulesOfSource {
-    /// 规则来源。
-    pub source: PermissionRuleSource,
-    /// 允许规则。
-    pub allow: Vec<String>,
-    /// 拒绝规则。
-    pub deny: Vec<String>,
-    /// 询问规则。
-    pub ask: Vec<String>,
-}
+pub use crate::contracts::permission_rules::RulesOfSource;
 
 impl RulesOfSource {
     fn list_mut(&mut self, behavior: RuleBehavior) -> &mut Vec<String> {
@@ -319,6 +308,45 @@ impl SettingsPermissionRuleWriter {
             raw_rule_string: raw_rule,
             editable: true,
         })
+    }
+
+    /// 把默认权限模式写入用户级配置的 `permissions.defaultMode`。
+    pub async fn write_default_mode(
+        &self,
+        directory: Option<&Path>,
+        mode: &str,
+    ) -> Result<(), PermissionError> {
+        let workspace = self.bind(directory).await?;
+        let read = self
+            .provider
+            .read_config(&workspace, Some(ConfigSource::User))
+            .await
+            .map_err(settings_error)?;
+        let ConfigRead::Layer(view) = read else {
+            return Err(PermissionError::StoreFailure(
+                "settings layer is not readable".into(),
+            ));
+        };
+        let hash = view
+            .layer
+            .hash
+            .ok_or_else(|| PermissionError::StoreFailure("settings layer has no hash".into()))?;
+        let edits = [SettingsEdit::Set {
+            path: "permissions.defaultMode".to_owned(),
+            value: SettingsValue::from(serde_json::json!(mode)),
+        }];
+        self.writer
+            .write_fields(
+                &workspace,
+                configuration_and_feature_flags_contracts::settings::WriteFields::edits(
+                    WritableSource::User,
+                    hash,
+                    edits.to_vec(),
+                ),
+            )
+            .await
+            .map_err(settings_error)?;
+        Ok(())
     }
 
     /// 删除一条规则，按原始字符串精确匹配。返回是否删除了规则。

@@ -126,6 +126,12 @@ async fn startup_flags_project_public_fields_without_replacing_the_persistent_us
         .unwrap()
         .unwrap();
     assert_eq!(user, doc(json!({"model":"disk"})));
+    let (additional, flags) = models
+        .call(|service, _| service.startup_model_layers())
+        .unwrap()
+        .unwrap();
+    assert!(additional.is_empty());
+    assert_eq!(flags, doc(json!({"model":"temporary"})));
 
     let mut explicit = binding(home);
     explicit.flag_document = Some(doc(json!({"model":"explicit"})));
@@ -330,5 +336,38 @@ async fn empty_file_filter_keeps_defaults_and_reprojects_flags_after_late_regist
         Err(SettingsError::InvalidRequest(_))
     ));
     engine.close_workspace(&workspace);
+    fiber.retire().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_flags_are_independent_of_disabled_file_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let flag = doc(
+        json!({"provider":"temporary","enterprise":{"providers":{"temporary":{"mainModel":"flag"}}}}),
+    );
+    let (fiber, _) = mount(
+        &ctx,
+        home,
+        StartupSettings {
+            enabled_sources: Some(vec![ConfigSource::User]),
+            flag_document: Some(flag.clone()),
+        },
+    )
+    .await;
+    let file = ProjectModelSettings::resolve(&home.join("workspace")).unwrap();
+    ctx.get::<ModelProviderSettings>()
+        .unwrap()
+        .call(|service, _| {
+            assert_eq!(
+                service.startup_model_layers().unwrap(),
+                (Document::new(), flag)
+            );
+            assert!(service.project_selectors(&file).unwrap().is_empty());
+            assert!(service.project_snapshot(&file).unwrap().is_none());
+        })
+        .unwrap();
     fiber.retire().await.unwrap();
 }

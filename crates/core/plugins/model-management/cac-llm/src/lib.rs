@@ -7,6 +7,7 @@ mod env_access;
 mod hooks;
 mod https;
 mod inference;
+pub mod model_port;
 mod model_registry;
 mod plugin;
 mod prepared_call;
@@ -25,7 +26,7 @@ pub use inference::{CodecRegistry, ScopedModelRuntime};
 pub use model_registry::provider_for_turn;
 pub use plugin::{
     CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, LlmRequestPlugin, LlmRuntimePlugin,
-    ProviderRegistration,
+    ModelPortPlugin, ProviderRegistration,
 };
 pub use transport::HTTPS_MODEL_REQUEST_TARGET;
 

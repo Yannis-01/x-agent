@@ -10,7 +10,9 @@ use std::sync::Arc;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopContinuationWaterfall, LoopStageEvent,
 };
-use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionMediaService, SessionService,
+};
 use context_management_contracts::session_management::compact::CompactManualRequestedDecision;
 use context_management_contracts::session_management::service::compact::{
     CompactManualRequestedEvent, CompactReactiveService, CompactService,
@@ -21,6 +23,7 @@ use cordis_plugin_sdk::{
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_reactive::CompactReactive;
+use crate::codeagent::event_envelope::unpack;
 
 /// 挂载响应式压缩触发插件的 Cordis 插件。
 pub struct CompactReactivePlugin;
@@ -45,6 +48,7 @@ impl Plugin for CompactReactivePlugin {
         InjectSpec::none()
             .require::<CompactService>()
             .optional::<SessionService>()
+            .optional::<SessionMediaService>()
             .optional::<LlmRuntimeService>()
     }
 
@@ -77,8 +81,9 @@ impl Plugin for CompactReactivePlugin {
                     match reactive.on_manual_requested(&args).await {
                         // 未接管：把原始入参（含自定义指令）交给下游订阅方。
                         Ok(CompactManualRequestedDecision::Continue) => next.run(args).await,
-                        // 接管未成功（失败或中止）：以错误结束事件，由主流程直接结束这次手动压缩。
+                        // 事件链本身失败：原样上报，主流程按接管未成功结束这次手动压缩。
                         Err(error) => Err(error),
+                        // 接管结果（含「已接管但未成功」的失败变体）：作为决策交给主流程。
                         Ok(taken) => Ok(taken),
                     }
                 })
@@ -95,8 +100,9 @@ impl Plugin for CompactReactivePlugin {
         .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let reactive = reactive.clone();
-            move |_, payload| {
-                reactive.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                reactive.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

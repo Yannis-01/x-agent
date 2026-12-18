@@ -1,14 +1,82 @@
+//! 工具进度公开发布的验证：类型化领域事件带公开可见性与会话归属。
+//!
+//! 归属解析和落盘由总线接收侧完成，这里只确认发布的事实带够所需信息，
+//! 以及缺少发布条件时如实跳过。
+
 use super::*;
-use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions};
-use core_contracts::sse_event::{
-    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
-};
-use core_runtime_services::event_scopes::{
-    EventOrigin, EventScopeBinding, EventScopeRegistry, PublicEventRequest, PublicEventRequested,
-    ScopeObserver,
-};
-use core_runtime_services::runtime_public_events::{RuntimePublicEvent, RuntimePublicEvents};
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
+use core_contracts::CallContext;
 use std::sync::{Arc, Mutex};
+
+/// 监听器记录的进度事实。
+#[derive(Clone, Debug, PartialEq)]
+struct SeenProgress {
+    visibility: ev::EventVisibility,
+    session: Option<String>,
+    payload: ev::ToolCallProgress,
+}
+
+fn addressed_request() -> CallContext {
+    let mut request = CallContext::new(
+        "run-1".into(),
+        "run-1".into(),
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        "subject".into(),
+    );
+    request.session_id = Some("session".into());
+    request.tool_message_id = Some("msg-1".into());
+    request
+}
+
+fn fields() -> ProgressFields {
+    ProgressFields {
+        output: "new\n".into(),
+        full_output: "old\nnew\n".into(),
+        elapsed_time: 1.5,
+        line_count: 2,
+        byte_count: 8,
+    }
+}
+
+fn runtime() -> Runtime {
+    Runtime::new(tokio::runtime::Handle::current())
+}
+
+/// 在注入的插件上下文上登记进度监听，返回用于发布的根上下文和记录。
+async fn host_progress_listener(
+    runtime: &Runtime,
+) -> (cordis_plugin_sdk::Context, Arc<Mutex<Vec<SeenProgress>>>) {
+    let seen: Arc<Mutex<Vec<SeenProgress>>> = Arc::default();
+    let sink = seen.clone();
+    let context = runtime.context();
+    let owner = context
+        .inject(
+            "test.progress-publication",
+            InjectSpec::none(),
+            move |ctx| {
+                let sink = sink.clone();
+                async move {
+                    ctx.on(Listener::<ev::ToolCallProgressEvent>::observer_sync(
+                        move |_, event| {
+                            sink.lock().unwrap().push(SeenProgress {
+                                visibility: event.visibility,
+                                session: event.session_id.clone(),
+                                payload: event.properties.clone(),
+                            });
+                            Ok(())
+                        },
+                    ))
+                    .unwrap();
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+    owner.ready().await.unwrap();
+    (context, seen)
+}
 
 #[test]
 fn fields_are_read_from_the_tool_report() {
@@ -48,217 +116,42 @@ fn a_report_missing_one_of_the_five_fields_is_not_published() {
     }
 }
 
-fn addressed_request() -> CallContext {
-    let mut request = CallContext::new(
-        "run-1".into(),
-        "run-1".into(),
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
-        "subject".into(),
-    );
-    request.session_id = Some("session".into());
-    request.turn_id = Some("turn-1".into());
-    request.agent_instance_id = Some("runtime-1-i1".into());
-    request.tool_message_id = Some("msg-1".into());
-    request
+#[tokio::test]
+async fn progress_is_published_as_a_public_domain_event() {
+    let runtime = runtime();
+    let (context, seen) = host_progress_listener(&runtime).await;
+    let request = addressed_request();
+    assert!(publish_progress(&context, &request, "call-1", &fields()));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].visibility, ev::EventVisibility::Public);
+    assert_eq!(seen[0].session.as_deref(), Some("session"));
+    assert_eq!(seen[0].payload.session_id.as_str(), "session");
+    assert_eq!(seen[0].payload.message_id, "msg-1");
+    assert_eq!(seen[0].payload.call_id, "call-1");
+    assert_eq!(seen[0].payload.output, "new\n");
+    assert_eq!(seen[0].payload.full_output, "old\nnew\n");
+    assert_eq!(seen[0].payload.line_count, 2);
 }
 
-fn fields() -> ProgressFields {
-    ProgressFields {
-        output: "new\n".into(),
-        full_output: "old\nnew\n".into(),
-        elapsed_time: 1.5,
-        line_count: 2,
-        byte_count: 8,
-    }
-}
-
-fn runtime() -> cordis_plugin_sdk::Runtime {
-    cordis_plugin_sdk::Runtime::new(tokio::runtime::Handle::current())
-}
-
-fn project_progress(
-    event: &RuntimePublicEvent,
-) -> Result<Option<EventAppendInput>, EventAppendError> {
-    let RuntimePublicEvent::ToolProgress(event) = event else {
-        return Ok(None);
-    };
-    Ok(Some(EventAppendInput::new(
-        "session.next.tool.progress",
-        Some(event.session_id.to_string()),
-        serde_json::json!({
-            "messageID": event.message_id,
-            "callID": event.call_id,
-            "output": event.output,
-        }),
-    )))
-}
-
-fn accepted(request: &PublicEventRequest) -> EventAppendReceipt {
-    EventAppendReceipt {
-        event: ServerEvent {
-            id: "test:1".into(),
-            sequence: 1,
-            event_type: request.input.event_type.clone(),
-            session_id: request.input.session_id.clone(),
-            parent_session_id: None,
-            payload: request.input.payload.clone(),
-            created_at: String::new(),
-        },
-    }
-}
-
-struct SessionScopes(EventScopeBinding);
-
-impl EventScopeRegistry for SessionScopes {
-    fn process(&self) -> EventScopeBinding {
-        self.0.clone()
-    }
-    fn workspace(&self, _: &str) -> Result<EventScopeBinding, String> {
-        Ok(self.0.clone())
-    }
-    fn bind_session(&self, _: &str, _: &str, _: u64) -> Result<EventScopeBinding, String> {
-        Err("the business owner binds sessions".into())
-    }
-    fn session(&self, session: &str) -> Option<EventScopeBinding> {
-        (session == "session").then(|| self.0.session(session.into(), 1))
-    }
-    fn release_session(&self, _: &str, _: u64) {}
-    fn observe(&self, _: ScopeObserver) -> Result<EventRegistration, String> {
-        Err("the test installs its bridge explicitly".into())
-    }
-}
-
-/// One runtime with the publication services installed and a session scope bound.
-async fn host(
-    fail: bool,
-) -> (
-    cordis_plugin_sdk::Context,
-    Arc<Mutex<Vec<(EventOrigin, String, serde_json::Value)>>>,
-) {
+#[tokio::test]
+async fn progress_without_session_or_message_is_skipped() {
     let runtime = runtime();
     let context = runtime.context();
-    let namespace = context.new_event_namespace();
-    let workspace = EventScopeBinding::new(
-        context
-            .with_event_namespace(namespace)
-            .unwrap()
-            .with_child_event_scope(),
-        namespace,
-        EventOrigin {
-            workspace: Some("workspace".into()),
-            ..Default::default()
-        },
-    );
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = seen.clone();
-    let scope = workspace.scope().clone();
-    let owner = context
-        .inject(
-            "test.progress-public-events",
-            InjectSpec::none(),
-            move |ctx| {
-                let workspace = workspace.clone();
-                let sink = sink.clone();
-                let scope = scope.clone();
-                async move {
-                    ctx.provide(Arc::new(RuntimePublicEvents {
-                        project: project_progress,
-                    }))
-                    .unwrap();
-                    ctx.provide(Arc::new(EventScopesService(Arc::new(SessionScopes(
-                        workspace.clone(),
-                    )))))
-                    .unwrap();
-                    ctx.with_event_namespace(namespace)
-                        .unwrap()
-                        .with_event_scope(scope)
-                        .unwrap()
-                        .on(Listener::<PublicEventRequested>::observer_sync(
-                            move |_, request: PublicEventRequest| {
-                                sink.lock().unwrap().push((
-                                    request.origin.clone(),
-                                    request.input.event_type.clone(),
-                                    request.input.payload.clone(),
-                                ));
-                                request.acknowledge(if fail {
-                                    Err(EventAppendError::Unavailable)
-                                } else {
-                                    Ok(accepted(&request))
-                                });
-                                Ok(())
-                            },
-                        )
-                        .options(ListenerOptions::scoped()))
-                        .unwrap();
-                    Ok::<(), std::io::Error>(())
-                }
-            },
-        )
-        .await
-        .unwrap();
-    owner.ready().await.unwrap();
-    (context, seen)
-}
-#[tokio::test]
-async fn progress_with_full_origin_is_published_under_the_tool_scope() {
-    let (context, seen) = host(false).await;
-    let published = publish_progress(&context, &addressed_request(), "call-1", "run-1", &fields());
-    assert!(published);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].1, "session.next.tool.progress");
-    let origin = &seen[0].0;
-    assert_eq!(origin.session.as_deref(), Some("session"));
-    assert_eq!(origin.turn.as_deref(), Some("turn-1"));
-    assert_eq!(origin.execution.as_deref(), Some("run-1"));
-    assert_eq!(origin.agent.as_deref(), Some("runtime-1-i1"));
-    assert_eq!(origin.tool.as_deref(), Some("call-1"));
-    assert_eq!(seen[0].2["messageID"], "msg-1");
-    assert_eq!(seen[0].2["callID"], "call-1");
-    assert_eq!(seen[0].2["output"], "new\n");
-}
-
-#[tokio::test]
-async fn progress_without_a_message_is_not_published() {
-    let (context, seen) = host(false).await;
-    for missing in ["turn", "agent", "message"] {
-        let mut request = addressed_request();
-        match missing {
-            "turn" => request.turn_id = None,
-            "agent" => request.agent_instance_id = None,
-            _ => request.tool_message_id = None,
-        }
-        assert!(
-            !publish_progress(&context, &request, "call-1", "run-1", &fields()),
-            "{missing} is required to publish"
-        );
-    }
-    assert!(seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn progress_for_an_unbound_session_is_not_published() {
-    let (context, seen) = host(false).await;
-    let mut request = addressed_request();
-    request.session_id = Some("other-session".into());
+    let mut missing_session = addressed_request();
+    missing_session.session_id = None;
     assert!(!publish_progress(
         &context,
-        &request,
+        &missing_session,
         "call-1",
-        "run-1",
         &fields()
     ));
-    assert!(seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_failed_write_is_reported_to_the_caller() {
-    let (context, _) = host(true).await;
+    let mut missing_message = addressed_request();
+    missing_message.tool_message_id = None;
     assert!(!publish_progress(
         &context,
-        &addressed_request(),
+        &missing_message,
         "call-1",
-        "run-1",
         &fields()
     ));
 }

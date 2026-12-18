@@ -1,13 +1,16 @@
-//! `session.goal.updated` 的公开投影：目标写入成功后按会话路由，载荷沿用契约结构。
+//! `session.goal.updated` 的注册器映射：登记即声明，信封原样交给发布口。
+//!
+//! 事件本身由 [`crate::goal::events`] 发射；本模块在插件激活时登记一条映射：这个事件发
+//! SSE、实例级发送（按信封外层的会话路由）。映射不提供投影或路由闭包：路由由信封外层
+//! 推导，载荷直通，对外形状由读侧的翻译表处理。
 
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingService,
+    EventDelivery, EventMapping, ErasedMapping, PublicEventMappingService,
 };
-use goal_contracts::{EventSessionGoalUpdated, SessionGoalUpdatedEvent};
+use goal_contracts::SessionGoalUpdatedEvent;
 
-/// 在插件激活时登记目标更新事件的公开投影；传输适配器缺席时由调用方跳过。
+/// 在插件激活时登记目标更新事件的公开映射；传输适配器缺席时由调用方跳过。
 pub(super) fn register(
     context: &PluginRunContext,
     registry: &PublicEventMappingService,
@@ -17,25 +20,8 @@ pub(super) fn register(
 
 fn mappings() -> Vec<ErasedMapping> {
     vec![
-        EventMapping::<SessionGoalUpdatedEvent>::new(
-            "session_goal_updated",
-            &["session.goal.updated"],
-            EventVisibility::Workspace,
-            notification,
-        )
-        .into(),
+        EventMapping::<SessionGoalUpdatedEvent>::envelope_typed(EventDelivery::Instance).into(),
     ]
-}
-
-fn notification(payload: &EventSessionGoalUpdated) -> Option<Notification> {
-    Some(Notification {
-        event_type: "session.goal.updated",
-        scope: NotificationScope::Session {
-            session_id: payload.properties.session_id.clone(),
-        },
-        parent_session_id: None,
-        payload: serde_json::to_value(&payload.properties).ok()?,
-    })
 }
 
 #[cfg(test)]

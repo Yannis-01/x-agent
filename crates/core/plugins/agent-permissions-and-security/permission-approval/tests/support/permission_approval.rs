@@ -4,7 +4,7 @@ use codeagent_plugin_permission_approval::{
     ApprovalConfig, ApprovalLimits, PermissionApprovalPlugin,
 };
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin, ServiceRef};
-use core_contracts::{AgentId, InheritanceTree};
+use core_contracts::AgentIdentity;
 use serde_json::json;
 use std::{
     future::{Future, poll_fn},
@@ -36,6 +36,7 @@ pub fn scope() -> AskScope {
         subject: "alice".into(),
         workspace: Some("w".into()),
         session: Some("s".into()),
+        directory: None,
     }
 }
 pub fn request(key: &str) -> CreateAskRequest {
@@ -54,20 +55,22 @@ pub fn request(key: &str) -> CreateAskRequest {
         },
         timeout: None,
         always_plan: None,
-        inheritance_tree: None,
+        identity: None,
+        extras: Default::default(),
     }
 }
 
+/// 一个子代理发起的询问：主会话与父级都指向根，自己的会话是 `child`。
 pub fn subagent_request(key: &str) -> CreateAskRequest {
     let mut request = request(key);
-    request.inheritance_tree = Some(InheritanceTree {
-        agent_id: AgentId::from("root"),
-        children: vec![InheritanceTree {
-            agent_id: AgentId::from("child"),
-            children: Vec::new(),
-            is_current: true,
-        }],
-        is_current: false,
+    request.identity = Some(AgentIdentity {
+        agent_id: "child".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "s".into(),
+        session_id: "child".into(),
+        parent_agent_id: Some("root".into()),
+        parent_session_id: Some("s".into()),
+        ..AgentIdentity::default()
     });
     request
 }
@@ -167,6 +170,7 @@ pub async fn mount(
     clock: Arc<TestClock>,
     limits: ApprovalLimits,
 ) -> (FiberHandle, TestManager) {
+    super::session::mount(root).await;
     let owner = root
         .spawn(
             PreparedPlugin::prepare(

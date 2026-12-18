@@ -13,7 +13,7 @@
     "env_check_subtitle_en": "Verifies intranet OS compliance, disk quota, security prerequisites, and local runtime."
   },
   "env_checks": {
-    "disabled_keys": ["gpu_terminal"],
+    "disabled_keys": ["terminal"],
     "overrides": {
       "disk": { "required": true, "min_mb": 1024 },
       "memory": { "required": false, "min_gb": 8 }

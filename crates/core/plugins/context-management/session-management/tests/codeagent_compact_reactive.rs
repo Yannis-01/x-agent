@@ -1,444 +1,250 @@
-//! compact-reactive 的 Cordis 适配：超限续推询问触发响应式压缩、仅响应式模式接管手动压缩。
+//! compact-reactive 的 Cordis 适配：超限续推询问触发「裁剪 → 压缩」的恢复，以及仅响应式模式
+//! 接管手动压缩。
 //!
-// TODO(compact-reactive): 本文件直接发布续推询问来驱动响应式压缩。真实路径上 agent-runtime
-// 只在超限失败带有已知用量时才发布该询问，不带用量的超限（本地窗口校验拒绝、上游 413）
-// 不会到达响应式压缩，这一类场景没有测试覆盖。
+// 上游 413 要经模型侧归类为上下文超限（`ContextLimitExceeded`）才会到达这里；不带超限错误码的
+// 413 目前被归为 `RequestPayloadTooLarge`，不会触发响应式压缩，由模型侧补齐识别。
 
 mod support;
+
+#[path = "codeagent_compact_reactive/harness.rs"]
+mod harness;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, ErrorPhase, LoopError, LoopErrorReason, RunId, TurnSummary,
+    LoopErrorReason, LoopOutcome, Phase, PhaseResult,
 };
-use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
-use context_management_contracts::BoxFuture;
-use context_management_contracts::session::Message;
-use context_management_contracts::session::MessageRevision;
-use context_management_contracts::session_management::compact::{
-    CompactApi, CompactEngine, CompactError, CompactManualRequestedArgs,
-    CompactManualRequestedDecision, CompactRequest, CompactTrigger, CompactionCommitted,
-    CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
-};
-use context_management_contracts::session_management::service::compact::{
-    CompactManualRequestedEvent, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
-    CompactionStartedEvent,
-};
-use cordis_plugin_sdk::sdk::FunctionPlugin;
-use cordis_plugin_sdk::{
-    Context, Listener, ListenerOptions, PluginRunContext, ResourceError, Runtime,
-};
-use core_contracts::{SessionId, TurnId};
-use support::window_model::mount_window_model;
-
-use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopContinuationWaterfall, LoopStageEvent,
-};
-use agent_runtime_contracts::services::execution_and_scheduling::loop_events::LoopContinuationInput;
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageNotification,
-};
-use context_management_contracts::session::{SessionCloseReason, SessionClosedPayload};
+use agent_runtime_contracts::services::execution_and_scheduling::LoopStage;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopContinuationWaterfall;
+use codeagent_plugin_session_management::codeagent::compact_reactive::TRIMMED_RESULT_PLACEHOLDER;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use context_management_contracts::session::service::SessionClosedEvent;
+use context_management_contracts::session::{MessageId, SessionCloseReason, SessionClosedPayload};
+use context_management_contracts::session_management::compact::{
+    CompactDirection, CompactTrigger, CompactionEndReason,
+};
+use core_contracts::SessionId;
 
-const SESSION: &str = "s";
-const RETRY_SOURCE: &str = "compact-reactive";
-const RETRY_REASON: &str = "reactive_compact_retry";
-const ERROR_MARKER: &str = "SECRET-ERROR-MARKER-7f3a";
-const SUMMARY_MARKER: &str = "SECRET-SUMMARY-MARKER-91c0";
+use harness::*;
 
-fn continuation(is_continue: bool, source: &str, reason: &str) -> Continuation {
-    Continuation {
-        is_continue,
-        source: source.to_owned(),
-        reason: reason.to_owned(),
-        input: None,
-    }
-}
-
-fn downstream() -> Continuation {
-    continuation(false, "test", "chain_end")
-}
-
-fn retry() -> Continuation {
-    continuation(true, RETRY_SOURCE, RETRY_REASON)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FakeResult {
-    Success,
-    Aborted,
-    Failed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RequestRecord {
-    /// `true` 表示经 `request_compaction`（提交），`false` 表示经 `generate_summary`（只生成）。
-    committed: bool,
-    trigger: CompactTrigger,
-    model: String,
-    instructions: Option<String>,
-}
-
-#[derive(Clone)]
-struct FakeCompact {
-    requests: Arc<Mutex<Vec<RequestRecord>>>,
-    result: Arc<Mutex<FakeResult>>,
-    gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
-}
-
-impl FakeCompact {
-    fn requests(&self) -> Vec<RequestRecord> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    fn record(&self, request: &CompactRequest, committed: bool) {
-        self.requests.lock().unwrap().push(RequestRecord {
-            committed,
-            trigger: request.trigger,
-            model: request.model.model_id.clone(),
-            instructions: request.custom_instructions.clone(),
-        });
-    }
-
-    fn committed(&self, operation_id: &str) -> Result<CompactionCommitted, CompactionFailure> {
-        match *self.result.lock().unwrap() {
-            FakeResult::Success => Ok(CompactionCommitted {
-                revision: MessageRevision {
-                    revision_id: "2".to_owned(),
-                },
-                operation_id: operation_id.to_owned(),
-                summary_text: SUMMARY_MARKER.to_owned(),
-                trigger: CompactTrigger::Reactive,
-                pre_tokens: 0,
-                messages_summarized: 2,
-                preserved_segment: false,
-            }),
-            FakeResult::Aborted => Err(CompactionFailure::Aborted {
-                operation_id: operation_id.to_owned(),
-            }),
-            FakeResult::Failed => Err(CompactionFailure::Failed {
-                error: ERROR_MARKER.to_owned(),
-                operation_id: operation_id.to_owned(),
-            }),
-        }
-    }
-
-    fn summary(&self) -> Result<String, CompactError> {
-        match *self.result.lock().unwrap() {
-            FakeResult::Success => Ok(SUMMARY_MARKER.to_owned()),
-            FakeResult::Aborted => Err(CompactError::Aborted),
-            FakeResult::Failed => Err(CompactError::Engine(ERROR_MARKER.to_owned())),
-        }
-    }
-}
-
-impl CompactApi for FakeCompact {
-    fn request_compaction<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        request: CompactRequest,
-    ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
-        self.record(&request, true);
-        let outcome = self.committed(&request.operation_id);
-        let gate = self.gate.lock().unwrap().take();
-        Box::pin(async move {
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
-            outcome
-        })
-    }
-
-    fn generate_summary<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
-        self.record(&request, false);
-        let summary = self.summary();
-        Box::pin(async move { summary })
-    }
-
-    fn register_engine(&self, _engine: Box<dyn CompactEngine>) -> Result<(), CompactError> {
-        Ok(())
-    }
-}
-
-fn messages(count: usize) -> Vec<Message> {
-    let mut messages = Vec::new();
-    for index in 0..count {
-        messages.push(support::user_message(
-            &format!("m{index}"),
-            &format!("message {index}"),
-        ));
-    }
-    messages
-}
-
-struct Harness {
-    _runtime: Runtime,
-    root: Context,
-    compact: FakeCompact,
-    started: Arc<Mutex<Vec<CompactionStarted>>>,
-    deltas: Arc<Mutex<Vec<CompactionDelta>>>,
-    ended: Arc<Mutex<Vec<CompactionEnded>>>,
-}
-
-async fn harness(message_count: usize, result: FakeResult, with_model: bool) -> Harness {
-    let (runtime, root) = support::runtime();
-    let session = support::FakeSession::new();
-    let session_id = SessionId::from(SESSION);
-    session.register(&session_id);
-    session.set_messages(messages(message_count));
-    root.plugin(support::FakeSessionPlugin, Arc::new(session))
-        .await
-        .unwrap();
-    if with_model {
-        mount_window_model(&root, 200_000).await;
-    }
-    let compact = mount_compact(&root, result).await;
-    let started = mount_started_listener(&root).await;
-    let deltas = mount_delta_listener(&root).await;
-    let ended = mount_ended_listener(&root).await;
-    root.plugin(CompactReactivePlugin, ()).await.unwrap();
-    Harness {
-        _runtime: runtime,
-        root,
-        compact,
-        started,
-        deltas,
-        ended,
-    }
-}
-
-async fn mount_compact(root: &Context, result: FakeResult) -> FakeCompact {
-    let compact = FakeCompact {
-        requests: Arc::default(),
-        result: Arc::new(Mutex::new(result)),
-        gate: Arc::default(),
-    };
-    let captured = Arc::new(compact.clone());
-    root.plugin(
-        FunctionPlugin::new("test.compact", move |run: PluginRunContext, _: Arc<()>| {
-            let captured = (*captured).clone();
-            async move {
-                run.provide(Arc::new(CompactService {
-                    api: Box::new(captured),
-                }))?;
-                Ok::<_, ResourceError>(())
-            }
-        }),
-        (),
-    )
-    .await
-    .unwrap();
-    compact
-}
-
-async fn mount_started_listener(root: &Context) -> Arc<Mutex<Vec<CompactionStarted>>> {
-    let started = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&started);
-    root.plugin(
-        FunctionPlugin::new(
-            "test.compaction-started",
-            move |run: PluginRunContext, _: Arc<()>| {
-                let captured = Arc::clone(&captured);
-                async move {
-                    run.on(
-                        Listener::<CompactionStartedEvent>::observer(move |_, args| {
-                            captured.lock().unwrap().push(args);
-                            async { Ok(()) }
-                        })
-                        .options(ListenerOptions::global()),
-                    )?;
-                    Ok::<_, ResourceError>(())
-                }
-            },
-        ),
-        (),
-    )
-    .await
-    .unwrap();
-    started
-}
-
-async fn mount_delta_listener(root: &Context) -> Arc<Mutex<Vec<CompactionDelta>>> {
-    let deltas = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&deltas);
-    root.plugin(
-        FunctionPlugin::new(
-            "test.compaction-delta",
-            move |run: PluginRunContext, _: Arc<()>| {
-                let captured = Arc::clone(&captured);
-                async move {
-                    run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
-                        async { Ok(()) }
-                    })
-                    .options(ListenerOptions::global()))?;
-                    Ok::<_, ResourceError>(())
-                }
-            },
-        ),
-        (),
-    )
-    .await
-    .unwrap();
-    deltas
-}
-
-async fn mount_ended_listener(root: &Context) -> Arc<Mutex<Vec<CompactionEnded>>> {
-    let ended = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&ended);
-    root.plugin(
-        FunctionPlugin::new(
-            "test.compaction-ended",
-            move |run: PluginRunContext, _: Arc<()>| {
-                let captured = Arc::clone(&captured);
-                async move {
-                    run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
-                        async { Ok(()) }
-                    })
-                    .options(ListenerOptions::global()))?;
-                    Ok::<_, ResourceError>(())
-                }
-            },
-        ),
-        (),
-    )
-    .await
-    .unwrap();
-    ended
-}
-
-/// 构造一次续推询问：`reason` 为 `Some` 时本轮带该错误原因。
-fn ask(turn: &str, reason: Option<LoopErrorReason>) -> LoopContinuationInput {
-    LoopContinuationInput {
-        session_id: SessionId::from(SESSION),
-        run_id: RunId::new("r"),
-        turn: TurnSummary {
-            turn_id: TurnId::new(turn),
-            ..TurnSummary::default()
-        },
-        turn_count: 1,
-        tool_call_count: 0,
-        error: reason.map(|reason| LoopError {
-            turn_id: Some(TurnId::new(turn)),
-            phase: ErrorPhase::ModelRequest,
-            reason,
-            message: "model request failed".to_owned(),
-            retryable: false,
-        }),
-    }
-}
-
-async fn run_ask(root: &Context, downstream: Continuation) -> Continuation {
-    let input = ask("t1", Some(LoopErrorReason::ContextLimitExceeded));
-    let downstream = Arc::new(std::sync::Mutex::new(downstream));
-    root.waterfall::<LoopContinuationWaterfall, _, _>(input, move |_| {
-        let downstream = downstream.lock().unwrap().clone();
-        async move { Ok(downstream) }
-    })
-    .await
-    .unwrap()
-}
-
-/// 按运行时 `emit_stage` 的形状发布一条轮次阶段通知：`Finalized` 带当前轮次标识，`LoopEnd`
-/// 不带轮次标识。
-fn emit_stage(root: &Context, stage: LoopStage) {
-    let turn_id = matches!(stage, LoopStage::Finalized { .. }).then(|| TurnId::new("t1"));
-    let notification = LoopStageNotification {
-        session_id: SessionId::from(SESSION),
-        run_id: RunId::new("r"),
-        turn_id,
-        stage,
-    };
-    root.emit::<LoopStageEvent>(support::agent_runtime_events::stage_event(notification))
-        .unwrap();
-}
-
-/// SDV for 轮次结束清理：同一轮成功压缩后收到 `Finalized` 阶段，再次询问能重新触发压缩。
+/// SDV for 超限恢复的主路径：先裁剪一段工具结果，再压缩最后一轮之前的内容，然后重试。
 ///
 /// # Brief
-/// 以轮次 `t1` 询问并成功压缩，发布阶段为 `Finalized` 的轮次阶段事件，再以同一轮次 `t1`
-/// 询问，断言压缩请求 2 次、两次的回答都是继续本轮。
+/// 会话末尾一轮是 `t5`，压缩成功：断言回答为继续重试；压缩请求 1 次、方向为 `UpTo`、
+/// 分界是最后一轮的助手消息；请求发起时已有 1 条结果换成占位文本（`t0`）；压缩后最后
+/// 一轮的助手消息与工具结果原样保留。
 #[tokio::test]
-async fn finalized_stage_clears_the_turn_so_the_same_turn_can_compact_again() {
-    let harness = harness(2, FakeResult::Success, true).await;
-
-    let first = run_ask(&harness.root, downstream()).await;
-    emit_stage(
-        &harness.root,
-        LoopStage::Finalized {
-            finalize_complete: true,
-            succeeded: true,
-            stop_reason: None,
-        },
-    );
-    let second = run_ask(&harness.root, downstream()).await;
-
-    assert_eq!(first, retry());
-    assert_eq!(second, retry());
-    assert_eq!(harness.compact.requests().len(), 2);
-}
-
-/// SDV for 会话关闭清理：发布 `session.closed` 后，同一轮次再次询问能重新触发压缩。
-///
-/// # Brief
-/// 以轮次 `t1` 询问并成功压缩，发布该会话的 `session.closed`，再以同一轮次 `t1` 询问，
-/// 断言压缩请求 2 次、两次的回答都是继续本轮。
-#[tokio::test]
-async fn session_closed_clears_the_turn_so_the_same_turn_can_compact_again() {
-    let harness = harness(2, FakeResult::Success, true).await;
-
-    let first = run_ask(&harness.root, downstream()).await;
-    harness
-        .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: SessionId::from(SESSION),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
-        .unwrap();
-    let second = run_ask(&harness.root, downstream()).await;
-
-    assert_eq!(first, retry());
-    assert_eq!(second, retry());
-    assert_eq!(harness.compact.requests().len(), 2);
-}
-
-/// SDV for 超限续推询问：压缩成功后回答继续本轮。
-///
-/// # Brief
-/// 发布错误原因为超限的续推询问，断言压缩请求 1 次且触发来源为响应式，回答为继续。
-#[tokio::test]
-async fn context_limit_error_requests_reactive_compaction_and_continues() {
-    let harness = harness(2, FakeResult::Success, true).await;
+async fn over_limit_trims_then_compacts_before_the_last_round_and_retries() {
+    let harness = huge_harness(&[FakeResult::Success]).await;
 
     let answer = run_ask(&harness.root, downstream()).await;
 
-    assert_eq!(
-        harness.compact.requests(),
-        vec![RequestRecord {
-            committed: true,
-            trigger: CompactTrigger::Reactive,
-            model: "model-a".to_owned(),
-            instructions: None,
-        }]
-    );
     assert_eq!(answer, retry());
+    let requests = harness.compact.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].direction, Some(CompactDirection::UpTo));
+    assert_eq!(requests[0].message_id, Some(MessageId("t5".to_owned())));
+    assert_eq!(requests[0].trimmed_results, 1);
+    let ids = message_ids(&harness.session.messages_snapshot());
+    assert_eq!(ids.len(), 3);
+    assert_eq!(&ids[1..], ["t5", "t5-result"]);
+    assert_eq!(
+        trimmed_results(&harness.session.messages_snapshot()[1..]),
+        0
+    );
 }
 
-/// SDV for 非超限错误：不触发压缩，回答与下游决定相同。
+/// SDV for 压缩失败就再裁一段：第二次压缩之前又换掉一条结果，成功后重试。
 ///
 /// # Brief
-/// 发布错误原因为 `HandlerFailed` 的续推询问，断言压缩请求 0 次且回答与下游决定相同。
+/// 脚本为「摘要请求超限、成功」：断言回答为继续重试；压缩请求 2 次，都只压缩最后一轮之前
+/// 的内容；第二次请求发起时已有 2 条结果换成占位文本（`t0`、`t1`）。
+#[tokio::test]
+async fn failed_compaction_trims_another_slice_and_compacts_again() {
+    let harness = huge_harness(&[FakeResult::TooLarge, FakeResult::Success]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, retry());
+    let requests = harness.compact.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.message_id == Some(MessageId("t5".to_owned())))
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.trimmed_results)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}
+
+/// SDV for 裁剪最多三次：三次裁剪后仍压缩不了，最后把整个会话一起压缩再重试。
+///
+/// # Brief
+/// 脚本为「超限、超限、超限、成功」：断言回答为继续重试；压缩请求 4 次，前三次只压缩最后
+/// 一轮之前的内容，且发起时已换成占位文本的结果依次为 1、2、3 条；第四次不带范围（整个会话），
+/// 之后会话里只剩一条摘要。
+#[tokio::test]
+async fn three_failed_trims_lead_to_a_whole_session_compaction() {
+    let harness = huge_harness(&[
+        FakeResult::TooLarge,
+        FakeResult::TooLarge,
+        FakeResult::TooLarge,
+        FakeResult::Success,
+    ])
+    .await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, retry());
+    let requests = harness.compact.requests();
+    assert_eq!(requests.len(), MAX_TRIM_STEPS + 1);
+    assert!(
+        requests[..MAX_TRIM_STEPS]
+            .iter()
+            .all(|request| request.direction == Some(CompactDirection::UpTo))
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.trimmed_results)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 3]
+    );
+    assert_eq!(requests[MAX_TRIM_STEPS].direction, None);
+    assert_eq!(requests[MAX_TRIM_STEPS].message_id, None);
+    assert_eq!(harness.session.messages_snapshot().len(), 1);
+}
+
+/// SDV for 压缩是必要步骤：没有可裁剪的结果时仍然压缩，不会只裁剪不压缩。
+///
+/// # Brief
+/// 会话只有 4 条用户消息、没有工具结果：断言回答为继续重试，压缩请求 1 次，分界是最后的
+/// 用户提问。
+#[tokio::test]
+async fn compaction_runs_even_when_nothing_can_be_trimmed() {
+    let harness = plain_harness(4, &[FakeResult::Success]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, retry());
+    let requests = harness.compact.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].message_id, Some(MessageId("m3".to_owned())));
+}
+
+/// SDV for 没有只靠裁剪的重试：每次压缩都失败时不重试，回答与下游决定相同。
+///
+/// # Brief
+/// 脚本为四次「超限」：断言回答与下游决定相同，压缩请求 4 次（三次裁剪后的压缩与一次
+/// 整会话压缩）。
+#[tokio::test]
+async fn no_retry_when_every_compaction_fails() {
+    let harness = huge_harness(&[FakeResult::TooLarge]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, downstream());
+    assert_eq!(harness.compact.requests().len(), MAX_TRIM_STEPS + 1);
+}
+
+/// SDV for 用户中止：压缩被中止时立即停止，不再裁剪或压缩。
+///
+/// # Brief
+/// 脚本为「中止」：断言回答与下游决定相同，压缩请求 1 次。
+#[tokio::test]
+async fn aborted_compaction_stops_the_recovery() {
+    let harness = huge_harness(&[FakeResult::Aborted]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, downstream());
+    assert_eq!(harness.compact.requests().len(), 1);
+}
+
+/// SDV for 压缩没有让会话变小：当作没有成功，再裁一段后重新压缩。
+///
+/// # Brief
+/// 脚本为「提交但没有变小、成功」：断言回答为继续重试，压缩请求 2 次。
+#[tokio::test]
+async fn compaction_without_shrink_moves_on_to_the_next_slice() {
+    let harness = huge_harness(&[FakeResult::NoShrink, FakeResult::Success]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, retry());
+    assert_eq!(harness.compact.requests().len(), 2);
+}
+
+/// SDV for 整会话压缩也没有让会话变小：没有可再压缩的内容，回答与下游决定相同。
+///
+/// # Brief
+/// 会话没有工具结果，脚本为两次「提交但没有变小」：断言回答与下游决定相同，压缩请求
+/// 2 次，第二次不带范围。
+#[tokio::test]
+async fn whole_session_compaction_without_shrink_ends_the_recovery() {
+    let harness = plain_harness(4, &[FakeResult::NoShrink]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, downstream());
+    let requests = harness.compact.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].direction, None);
+}
+
+/// SDV for 图片结果也裁：最后一轮以前的图片结果整条换成占位文本，最近两组与最后一轮保持原文。
+///
+/// # Brief
+/// 历史里有一轮图片结果、三轮超大结果，再是最后一轮，压缩都不提交：断言第一次裁剪把图片
+/// 结果与它之后的一条超大结果换成占位文本（图片结果单独不足以达到预算），更近的两组结果
+/// 与最后一轮保持原文。
+#[tokio::test]
+async fn image_results_in_history_are_replaced_by_the_placeholder() {
+    let mut session = vec![support::user_message("u0", "第一问")];
+    session.extend(image_round("t0"));
+    for id in ["t1", "t2", "t3"] {
+        session.extend(round(id, HUGE_RESULT));
+    }
+    session.push(support::user_message("u1", "第二问"));
+    session.extend(round("t4", HUGE_RESULT));
+    let harness = mount(session, &[FakeResult::TooLarge], true).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(answer, downstream());
+    let messages = harness.session.messages_snapshot();
+    assert_eq!(
+        message_ids(&messages)[2..12],
+        [
+            "t0-result",
+            "t1",
+            "t1-result",
+            "t2",
+            "t2-result",
+            "t3",
+            "t3-result",
+            "u1",
+            "t4",
+            "t4-result",
+        ]
+    );
+    let placeholder = [TRIMMED_RESULT_PLACEHOLDER.to_owned()];
+    assert_eq!(tool_results(&messages[2..3]), placeholder);
+    assert_eq!(tool_results(&messages[4..5]), placeholder);
+    assert!(tool_results(&messages[6..7])[0].starts_with("xxxx"));
+    assert!(tool_results(&messages[11..12])[0].starts_with("xxxx"));
+}
+
+/// SDV for 其他错误：错误原因不是上下文超限时不压缩，回答与下游决定相同。
 #[tokio::test]
 async fn other_error_does_not_request_compaction() {
-    let harness = harness(2, FakeResult::Success, true).await;
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
     let answer = harness
         .root
         .waterfall::<LoopContinuationWaterfall, _, _>(
@@ -452,13 +258,10 @@ async fn other_error_does_not_request_compaction() {
     assert_eq!(answer, downstream());
 }
 
-/// SDV for 会话消息不足：不触发压缩，也不发布过程事件。
-///
-/// # Brief
-/// 会话只有 1 条消息时发布超限续推询问，断言压缩请求 0 次、过程事件 0 条、回答与下游决定相同。
+/// SDV for 消息太少：会话只有一条消息时没有可压缩的内容，不发布任何压缩事件。
 #[tokio::test]
 async fn too_few_messages_does_not_request_compaction() {
-    let harness = harness(1, FakeResult::Success, true).await;
+    let harness = plain_harness(1, &[FakeResult::Success]).await;
 
     let answer = run_ask(&harness.root, downstream()).await;
 
@@ -469,13 +272,10 @@ async fn too_few_messages_does_not_request_compaction() {
     assert_eq!(answer, downstream());
 }
 
-/// SDV for 解析不到模型：不触发压缩，回答与下游决定相同，不 panic。
-///
-/// # Brief
-/// 不挂载模型运行时，发布超限续推询问，断言压缩请求 0 次且回答与下游决定相同。
+/// SDV for 模型未知：解析不到模型时无法压缩，回答与下游决定相同。
 #[tokio::test]
-async fn missing_model_does_not_request_compaction() {
-    let harness = harness(2, FakeResult::Success, false).await;
+async fn missing_model_ends_the_run_without_compaction() {
+    let harness = mount(huge_session(), &[FakeResult::Success], false).await;
 
     let answer = run_ask(&harness.root, downstream()).await;
 
@@ -483,34 +283,17 @@ async fn missing_model_does_not_request_compaction() {
     assert_eq!(answer, downstream());
 }
 
-/// SDV for 防循环：同一轮内第二次超限不再触发压缩。
+/// SDV for 并发询问：同一会话同时到达的两个询问只触发一次压缩。
 ///
 /// # Brief
-/// 以轮次 `t1` 连续发布两次超限续推询问，断言压缩请求 1 次，第二次的回答与下游决定相同。
-#[tokio::test]
-async fn second_context_limit_in_same_turn_is_skipped() {
-    let harness = harness(2, FakeResult::Success, true).await;
-
-    let first = run_ask(&harness.root, downstream()).await;
-    let second = run_ask(&harness.root, downstream()).await;
-
-    assert_eq!(first, retry());
-    assert_eq!(harness.compact.requests().len(), 1);
-    assert_eq!(second, downstream());
-}
-
-/// SDV for 防循环：压缩进行中又收到一次续推询问时不重复触发。
-///
-/// # Brief
-/// 压缩服务收到请求后暂不返回，同一会话并发发布两次超限续推询问，断言压缩请求 1 次，
-/// 先返回的询问的回答与下游决定相同。
+/// 压缩服务暂挂时并发发布两个询问：断言压缩请求 1 次，一个回答继续重试，另一个原样返回
+/// 下游决定。
 #[tokio::test]
 async fn concurrent_asks_trigger_only_one_compaction() {
-    let harness = harness(2, FakeResult::Success, true).await;
+    let harness = huge_harness(&[FakeResult::Success]).await;
     let (release, gate) = tokio::sync::oneshot::channel();
     *harness.compact.gate.lock().unwrap() = Some(gate);
 
-    // 两个询问各自作为独立任务发布：先进入的在压缩返回前一直等待，后进入的应直接返回。
     let first_root = harness.root.clone();
     let second_root = harness.root.clone();
     let first = tokio::spawn(async move { run_ask(&first_root, downstream()).await });
@@ -529,7 +312,6 @@ async fn concurrent_asks_trigger_only_one_compaction() {
     let second = second.await.unwrap();
 
     assert_eq!(harness.compact.requests().len(), 1);
-    // 一个询问等压缩完成后回答继续重试，另一个直接把下游决定原样返回。
     assert_ne!(first, second);
     assert!(
         first == retry() || second == retry(),
@@ -541,51 +323,105 @@ async fn concurrent_asks_trigger_only_one_compaction() {
     );
 }
 
-/// SDV for 压缩失败：发布带错误的结束事件，回答与下游决定相同。
+/// SDV for 轮次结束不清理：单轮 `Finalized` 之后，再次超限仍走完整的恢复流程。
 ///
 /// # Brief
-/// 压缩服务返回失败，发布超限续推询问，断言 `ended` 1 条、原因为 `Auto`、`error` 非空，
-/// 回答与下游决定相同。
+/// 第一次询问成功压缩后，最后一轮之前只剩一条摘要：断言第二次询问仍以压缩重试，但
+/// 「最后一轮之前」的压缩不会让会话变小，于是把最后一轮也纳入压缩，压缩请求共 3 次。
 #[tokio::test]
-async fn failed_reactive_compaction_publishes_ended_with_error() {
-    let harness = harness(2, FakeResult::Failed, true).await;
+async fn finalized_stage_keeps_the_state_so_recovery_continues() {
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
 
-    let answer = run_ask(&harness.root, downstream()).await;
+    run_ask(&harness.root, downstream()).await;
+    emit_stage(
+        &harness.root,
+        LoopStage::Finalized {
+            finalize_complete: true,
+            succeeded: true,
+            stop_reason: None,
+        },
+    );
+    let second = run_ask(&harness.root, downstream()).await;
 
-    let ended = harness.ended.lock().unwrap();
-    assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].reason, CompactionEndReason::Auto);
-    assert!(ended[0].error.is_some());
-    assert_eq!(answer, downstream());
+    assert_eq!(second, retry());
+    let requests = harness.compact.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].direction, None);
 }
 
-/// SDV for 压缩被中止：结束事件不带错误，没有摘要增量。
-///
-/// # Brief
-/// 压缩服务返回中止，发布超限续推询问，断言 `ended` 1 条、原因为 `Aborted`、`error` 为空，
-/// `delta` 0 条，回答与下游决定相同。
+/// SDV for 运行结束清理：`LoopEnd` 之后新的运行仍能触发压缩。
 #[tokio::test]
-async fn aborted_reactive_compaction_publishes_aborted_without_error() {
-    let harness = harness(2, FakeResult::Aborted, true).await;
+async fn loop_end_clears_the_state_so_a_new_run_can_compact_again() {
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
 
-    let answer = run_ask(&harness.root, downstream()).await;
+    run_ask(&harness.root, downstream()).await;
+    emit_stage(
+        &harness.root,
+        LoopStage::LoopEnd {
+            outcome: LoopOutcome::Completed,
+            stop_reason: None,
+            turn_count: 1,
+        },
+    );
+    harness.session.set_messages(messages(2));
+    let second = run_ask(&harness.root, downstream()).await;
 
-    assert_eq!(harness.deltas.lock().unwrap().len(), 0);
-    let ended = harness.ended.lock().unwrap();
-    assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].reason, CompactionEndReason::Aborted);
-    assert_eq!(ended[0].error, None);
-    assert_eq!(answer, downstream());
+    assert_eq!(second, retry());
+    assert_eq!(harness.compact.requests().len(), 2);
 }
 
-/// SDV for 压缩成功：开始、摘要增量、结束各发布一条且操作标识相同。
-///
-/// # Brief
-/// 压缩服务返回成功，发布超限续推询问，断言 `started`、`delta`、`ended` 各 1 条、
-/// 操作标识相同，`ended` 的触发来源为响应式。
+/// SDV for 成功的模型请求：之后的超限仍会压缩。
+#[tokio::test]
+async fn successful_model_request_keeps_recovery_available() {
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
+
+    run_ask(&harness.root, downstream()).await;
+    emit_stage(
+        &harness.root,
+        LoopStage::After {
+            phase: Phase::ModelRequest,
+            result: PhaseResult::Completed,
+            skipped: None,
+            error: None,
+            tool_call_count: None,
+        },
+    );
+    harness.session.set_messages(messages(2));
+    let second = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(second, retry());
+    assert_eq!(harness.compact.requests().len(), 2);
+}
+
+/// SDV for 会话关闭清理：发布 `session.closed` 后，同一会话再次超限仍会压缩。
+#[tokio::test]
+async fn session_closed_clears_the_state_for_a_later_over_limit() {
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
+
+    run_ask(&harness.root, downstream()).await;
+    harness
+        .root
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &SessionId::from(SESSION),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
+        .unwrap();
+    harness.session.set_messages(messages(2));
+    let second = run_ask(&harness.root, downstream()).await;
+
+    assert_eq!(second, retry());
+    assert_eq!(harness.compact.requests().len(), 2);
+}
+
+/// SDV for 压缩成功的事件：开始、摘要增量、结束各发布一条且操作标识相同。
 #[tokio::test]
 async fn successful_reactive_compaction_publishes_started_delta_ended_once() {
-    let harness = harness(2, FakeResult::Success, true).await;
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
 
     run_ask(&harness.root, downstream()).await;
 
@@ -602,25 +438,39 @@ async fn successful_reactive_compaction_publishes_started_delta_ended_once() {
     assert_eq!(deltas[0].operation_id, started[0].operation_id);
 }
 
-/// 发布一次手动压缩 hook，返回决策种类：`"continue"`、`"use_result"`，或以错误结束时的
-/// `"error"`。
-async fn ask_manual(root: &Context, instructions: Option<&str>) -> &'static str {
-    let decision = root
-        .waterfall::<CompactManualRequestedEvent, _, _>(
-            CompactManualRequestedArgs {
-                session_id: SessionId::from(SESSION),
-                trigger: CompactTrigger::Manual,
-                custom_instructions: instructions.map(str::to_owned),
-                interceptable: true,
-            },
-            |_| async move { Ok(CompactManualRequestedDecision::Continue) },
-        )
-        .await;
-    match decision {
-        Ok(CompactManualRequestedDecision::Continue) => "continue",
-        Ok(CompactManualRequestedDecision::UseCompactionResult(_)) => "use_result",
-        Err(_) => "error",
-    }
+/// SDV for 压缩失败的事件：每次失败的压缩都以带错误的结束事件收尾，之后不再发布成功事件。
+///
+/// # Brief
+/// 会话没有工具结果，脚本为「失败」：断言结束事件 2 条（裁剪后的压缩与整会话压缩）且都带
+/// 错误，摘要增量为 0 条，回答与下游决定相同。
+#[tokio::test]
+async fn failed_reactive_compaction_publishes_ended_with_error() {
+    let harness = plain_harness(4, &[FakeResult::Failed]).await;
+
+    let answer = run_ask(&harness.root, downstream()).await;
+
+    let ended = harness.ended.lock().unwrap();
+    assert_eq!(ended.len(), 2);
+    assert!(
+        ended
+            .iter()
+            .all(|event| event.reason == CompactionEndReason::Auto && event.error.is_some())
+    );
+    assert!(harness.deltas.lock().unwrap().is_empty());
+    assert_eq!(answer, downstream());
+}
+
+/// SDV for 压缩中止的事件：以 `Aborted` 结束且不带错误信息。
+#[tokio::test]
+async fn aborted_reactive_compaction_publishes_aborted_without_error() {
+    let harness = plain_harness(2, &[FakeResult::Aborted]).await;
+
+    run_ask(&harness.root, downstream()).await;
+
+    let ended = harness.ended.lock().unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].reason, CompactionEndReason::Aborted);
+    assert_eq!(ended[0].error, None);
 }
 
 /// SDV for 仅响应式模式：开关开启时手动压缩被接管，自定义指令原样传给摘要生成。
@@ -631,7 +481,7 @@ async fn ask_manual(root: &Context, instructions: Option<&str>) -> &'static str 
 #[tokio::test]
 async fn manual_request_is_taken_over_in_reactive_only_mode() {
     let _env = support::env_lock::env_lock();
-    let harness = harness(2, FakeResult::Success, true).await;
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
     // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
     unsafe { std::env::set_var("CODEAGENT_FORCE_REACTIVE_ONLY", "1") };
 
@@ -647,20 +497,20 @@ async fn manual_request_is_taken_over_in_reactive_only_mode() {
             trigger: CompactTrigger::Reactive,
             model: "model-a".to_owned(),
             instructions: Some("聚焦接口".to_owned()),
+            direction: None,
+            message_id: None,
+            trimmed_results: 0,
         }]
     );
 }
 
 /// SDV for 仅响应式模式：开关关闭时手动压缩走原有路径。
-///
-/// # Brief
-/// 不设置 `CODEAGENT_FORCE_REACTIVE_ONLY`，发布手动压缩 hook，断言决策为继续、压缩请求 0 次。
 #[tokio::test]
 async fn manual_request_continues_when_reactive_only_mode_is_off() {
     let _env = support::env_lock::env_lock();
     // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
     unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };
-    let harness = harness(2, FakeResult::Success, true).await;
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
 
     let decision = ask_manual(&harness.root, None).await;
 
@@ -668,15 +518,11 @@ async fn manual_request_continues_when_reactive_only_mode_is_off() {
     assert!(harness.compact.requests().is_empty());
 }
 
-/// SDV for 仅响应式模式：响应式路径生成失败时不回退，事件以错误结束。
-///
-/// # Brief
-/// 开关开启且摘要生成返回失败，发布手动压缩 hook，断言事件以错误结束，`ended` 1 条且带
-/// 错误信息。
+/// SDV for 仅响应式模式：响应式路径生成失败时不回退，决策为「已接管但未成功」。
 #[tokio::test]
 async fn manual_request_fails_without_fallback_when_reactive_compaction_fails() {
     let _env = support::env_lock::env_lock();
-    let harness = harness(2, FakeResult::Failed, true).await;
+    let harness = plain_harness(2, &[FakeResult::Failed]).await;
     // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
     unsafe { std::env::set_var("CODEAGENT_FORCE_REACTIVE_ONLY", "1") };
 
@@ -684,21 +530,17 @@ async fn manual_request_fails_without_fallback_when_reactive_compaction_fails() 
     // SAFETY: 同上；在断言前恢复，避免影响后续用例。
     unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };
 
-    assert_eq!(decision, "error");
+    assert_eq!(decision, "takeover_failed");
     let ended = harness.ended.lock().unwrap();
     assert_eq!(ended.len(), 1);
     assert!(ended[0].error.is_some());
 }
 
-/// SDV for 仅响应式模式：响应式路径生成被中止时不回退，事件以错误结束。
-///
-/// # Brief
-/// 开关开启且摘要生成返回中止，发布手动压缩 hook，断言事件以错误结束，`ended` 1 条、
-/// 原因为 `Aborted`、不带错误信息。
+/// SDV for 仅响应式模式：响应式路径生成被中止时不回退，决策为「已接管但未成功」。
 #[tokio::test]
 async fn manual_request_errors_without_fallback_when_reactive_compaction_aborts() {
     let _env = support::env_lock::env_lock();
-    let harness = harness(2, FakeResult::Aborted, true).await;
+    let harness = plain_harness(2, &[FakeResult::Aborted]).await;
     // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
     unsafe { std::env::set_var("CODEAGENT_FORCE_REACTIVE_ONLY", "1") };
 
@@ -706,7 +548,7 @@ async fn manual_request_errors_without_fallback_when_reactive_compaction_aborts(
     // SAFETY: 同上；在断言前恢复，避免影响后续用例。
     unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };
 
-    assert_eq!(decision, "error");
+    assert_eq!(decision, "takeover_failed");
     let ended = harness.ended.lock().unwrap();
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].reason, CompactionEndReason::Aborted);
@@ -721,7 +563,7 @@ async fn manual_request_errors_without_fallback_when_reactive_compaction_aborts(
 #[tokio::test]
 async fn manual_request_publishes_no_success_events_before_commit() {
     let _env = support::env_lock::env_lock();
-    let harness = harness(2, FakeResult::Success, true).await;
+    let harness = plain_harness(2, &[FakeResult::Success]).await;
     // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
     unsafe { std::env::set_var("CODEAGENT_FORCE_REACTIVE_ONLY", "1") };
 
@@ -739,26 +581,87 @@ async fn manual_request_publishes_no_success_events_before_commit() {
     assert_eq!(harness.ended.lock().unwrap().len(), 0);
 }
 
-/// SDV for 日志脱敏：失败时的日志行不含错误正文，也不含摘要正文。
+/// SDV for 日志说明流程且不泄露正文：每一步都有一行日志，错误与摘要正文不进日志。
 ///
 /// # Brief
-/// 压缩服务返回带标记文本的失败，采集目标为响应式插件的日志行，断言都不包含该标记文本，
-/// 且至少有一行记录了错误种类。
+/// 脚本为「失败、成功」：断言日志依次出现触发、裁剪、压缩、裁剪、压缩、重试六行，裁剪
+/// 与压缩行带有第几步，触发行带有第几次超限；所有日志行都不含错误标记与摘要标记。
 #[tokio::test]
-async fn log_lines_never_contain_summary_or_error_text() {
-    let harness = harness(2, FakeResult::Failed, true).await;
+async fn logs_tell_the_flow_and_never_leak_text() {
+    let harness = mount_at(
+        LOG_SESSION,
+        huge_session(),
+        &[FakeResult::Failed, FakeResult::Success],
+        true,
+    )
+    .await;
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let subscriber = capturing_subscriber(Arc::clone(&captured));
-    // 插件的日志经 Cordis 的执行器线程发出，线程局部的默认订阅器收不到；本目录只有这一个
-    // 用例采集日志，因此装成进程级全局订阅器。全局订阅器只能设置一次，重复设置时沿用已有的。
+    // 插件的日志经 Cordis 的执行器线程发出，线程局部的默认订阅器收不到；本目录只有本用例
+    // 采集日志，因此装成进程级全局订阅器。全局订阅器只能设置一次，重复设置时沿用已有的。
     let _ = tracing::subscriber::set_global_default(subscriber);
 
-    run_ask(&harness.root, downstream()).await;
+    run_ask_at(&harness.root, LOG_SESSION, downstream()).await;
 
-    let lines = captured.lock().unwrap().clone();
+    // 多个用例共用进程级订阅器，只看本用例会话的日志行。
+    let lines: Vec<String> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains(&format!("session_id={LOG_SESSION}")))
+        .cloned()
+        .collect();
+    let flow: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| {
+            FLOW_MESSAGES
+                .iter()
+                .find(|name| line.contains(**name))
+                .copied()
+        })
+        .collect();
+    assert_eq!(
+        flow,
+        [
+            "compact_reactive_triggered",
+            "compact_reactive_trim_finished",
+            "compact_reactive_compaction_finished",
+            "compact_reactive_trim_finished",
+            "compact_reactive_compaction_finished",
+            "compact_reactive_retry",
+        ],
+        "the log must tell the flow: {lines:?}"
+    );
+    let compactions: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("compact_reactive_compaction_finished"))
+        .collect();
     assert!(
-        lines.iter().any(|line| line.contains("compact_reactive")),
-        "the reactive plugin must log its failure: {lines:?}"
+        compactions[0].contains("messages_before=14")
+            && compactions[0].contains("messages_after=14"),
+        "a failed compaction leaves the session alone: {compactions:?}"
+    );
+    assert!(
+        compactions[1].contains("messages_after=3"),
+        "the shrunken session is the summary plus the last round: {compactions:?}"
+    );
+    let first_trim = lines
+        .iter()
+        .find(|line| line.contains("compact_reactive_trim_finished"))
+        .expect("a trim line");
+    assert!(first_trim.contains("trim_step=1"), "{first_trim}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("compact_reactive_trim_finished")
+                && line.contains("trim_step=2")),
+        "the second slice must be logged: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("compact_reactive_triggered") && line.contains("attempt=1")),
+        "the first over-limit must be logged: {lines:?}"
     );
     for line in &lines {
         assert!(!line.contains(ERROR_MARKER), "error text leaked: {line}");
@@ -767,70 +670,4 @@ async fn log_lines_never_contain_summary_or_error_text() {
             "summary text leaked: {line}"
         );
     }
-}
-
-/// 只记录目标以 `codeagent_compact_reactive` 开头的日志行；正文取 `message` 字段。
-#[derive(Clone, Default)]
-struct ReactiveLogs {
-    targets: Arc<Mutex<Vec<String>>>,
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl ReactiveLogs {
-    fn new(lines: Arc<Mutex<Vec<String>>>) -> Self {
-        Self {
-            targets: Arc::default(),
-            lines,
-        }
-    }
-}
-
-impl tracing::Subscriber for ReactiveLogs {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target().starts_with("codeagent_compact_reactive")
-    }
-
-    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        if !self.enabled(event.metadata()) {
-            return;
-        }
-        let mut fields = AllFields {
-            text: format!("{} ", event.metadata().target()),
-        };
-        event.record(&mut fields);
-        let mut targets = self.targets.lock().unwrap();
-        targets.push(event.metadata().target().to_owned());
-        self.lines.lock().unwrap().push(fields.text);
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
-struct AllFields {
-    text: String,
-}
-
-impl tracing::field::Visit for AllFields {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.text.push_str(&format!("{value:?} "));
-        } else {
-            // 属性只记录字段名：值可能是会话标识等自由文本，脱敏断言只看正文与错误码。
-            self.text.push_str(&format!("{:?}=… ", field.name()));
-        }
-    }
-}
-
-fn capturing_subscriber(lines: Arc<Mutex<Vec<String>>>) -> ReactiveLogs {
-    ReactiveLogs::new(lines)
 }

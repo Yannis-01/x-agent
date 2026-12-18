@@ -88,6 +88,11 @@ pub enum LocalCoreMode {
 
 /// Connects the terminal to a shared or private local service.
 pub trait LocalTuiHost: Send + Sync {
+    /// A remote target was selected before the local service graph exists.
+    fn external_server_configured(&self) -> bool {
+        false
+    }
+
     /// Start the terminal after the selected service becomes ready.
     fn run(
         &self,
@@ -98,6 +103,7 @@ pub trait LocalTuiHost: Send + Sync {
 
 /// Prepared terminal child. Its terminal streams and arguments are inherited unchanged.
 pub struct TerminalClient {
+    worktree: Option<String>,
     command: Command,
     cancellation: GenerationCancellation,
 }
@@ -113,24 +119,86 @@ fn local_mode(args: &[OsString]) -> (LocalCoreMode, Vec<OsString>) {
     }
 }
 
+fn launcher_args(
+    args: &[OsString],
+) -> Result<(LocalCoreMode, Option<String>, Vec<OsString>), ArgumentError> {
+    let (mut mode, mut args) = local_mode(args);
+    let name = match args.first().and_then(|s| s.to_str()) {
+        Some("--worktree" | "-w") => {
+            let name = args
+                .get(1)
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| ArgumentError("--worktree requires an explicit name".into()))?
+                .to_owned();
+            args.drain(..2);
+            Some(name)
+        }
+        Some(value) if value.starts_with("--worktree=") => {
+            let name = value["--worktree=".len()..].to_owned();
+            args.remove(0);
+            Some(name)
+        }
+        _ => None,
+    };
+    if name.is_some() && mode == LocalCoreMode::Shared {
+        (mode, args) = local_mode(&args);
+    }
+    for arg in args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .filter_map(|s| s.to_str())
+    {
+        let option = arg.split('=').next().unwrap_or(arg);
+        if matches!(option, "-w" | "--worktree") {
+            return Err(ArgumentError(
+                "--worktree must be supplied once before terminal arguments".into(),
+            ));
+        }
+        if name.is_some()
+            && (option.starts_with("-C")
+                || option.starts_with("-r")
+                || matches!(
+                    option,
+                    "-c" | "--continue"
+                        | "--resume"
+                        | "--resume-session-id"
+                        | "--session-id"
+                        | "--open-session-list"
+                        | "--fork-session"
+                        | "--server-dir"
+                        | "--directory"
+                        | "--cwd"
+                        | "--dir"
+                        | "--workspace"
+                        | "--project"
+                        | "--standalone"
+                ))
+        {
+            return Err(ArgumentError(
+                "--worktree requires a new local session".into(),
+            ));
+        }
+    }
+    Ok((mode, name, args))
+}
+
 fn skips_local_service(args: &[OsString]) -> bool {
-    env::var_os("CODEAGENT_SERVER_URL").is_some()
-        || args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .filter_map(|arg| arg.to_str())
-            .any(|arg| {
-                let name = arg.split('=').next().unwrap_or(arg);
-                matches!(
-                    name,
-                    "--server-url"
-                        | "--server-token"
-                        | "--auth-token"
-                        | "--binary"
-                        | "--replay"
-                        | "--terminal-check"
-                )
-            })
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.to_str())
+        .any(|arg| {
+            let name = arg.split('=').next().unwrap_or(arg);
+            matches!(
+                name,
+                "--server-url"
+                    | "--server-token"
+                    | "--auth-token"
+                    | "--binary"
+                    | "--replay"
+                    | "--terminal-check"
+            )
+        })
 }
 
 impl CommandGroupBackend for TuiCommand {
@@ -138,6 +206,7 @@ impl CommandGroupBackend for TuiCommand {
         if intent.id != COMMAND_ID {
             return Err(ArgumentError("invalid TUI command".into()));
         }
+        launcher_args(&intent.raw_args)?;
         Ok(())
     }
 
@@ -148,8 +217,18 @@ impl CommandGroupBackend for TuiCommand {
             })?;
             let executable = tui_executable(&current, env::var_os("CODEAGENT_TUI_EXECUTABLE"))
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
-            let (mode, args) = local_mode(&intent.raw_args);
-            let external = skips_local_service(&args);
+            let (mode, worktree, args) =
+                launcher_args(&intent.raw_args).map_err(|e| CommandError(e.0))?;
+            let external = skips_local_service(&args)
+                || self
+                    .1
+                    .as_ref()
+                    .is_some_and(|host| host.external_server_configured());
+            if worktree.is_some() && (external || self.1.is_none()) {
+                return Err(CommandError(
+                    "--worktree requires a local Core connection".into(),
+                ));
+            }
             if mode == LocalCoreMode::Standalone && external {
                 return Err(CommandError(
                     "--standalone cannot be combined with an external Core connection".into(),
@@ -158,6 +237,7 @@ impl CommandGroupBackend for TuiCommand {
             let mut command = Command::new(executable);
             command.args(&args).kill_on_drop(true);
             let terminal = TerminalClient {
+                worktree,
                 command,
                 cancellation: self.0.clone(),
             };
@@ -172,6 +252,31 @@ impl CommandGroupBackend for TuiCommand {
 }
 
 impl TerminalClient {
+    /// Requested checkout name, before the local launcher resolves it through Git.
+    pub fn worktree(&self) -> Option<&str> {
+        self.worktree.as_deref()
+    }
+
+    /// Set only the child process directory and its workspace selectors.
+    pub fn bind_workspace(&mut self, workspace: &Path) {
+        self.command
+            .current_dir(workspace)
+            .env_remove("CODEAGENT_DEV_RESUME_SESSION_ID")
+            .env_remove("CODEAGENT_DEV_SESSION_ID")
+            .env_remove("CODEAGENT_DEV_FORK_SESSION")
+            .env_remove("CODEAGENT_DEV_OPEN_SESSION_LIST");
+    }
+
+    /// Only validated user entry points can lift a durable stop. Unknown
+    /// options are passed through for the TUI to diagnose without waking it.
+    pub fn opens_interactively(&self) -> bool {
+        self.command.as_std().get_args().next().is_none_or(|arg| {
+            arg.to_str().is_some_and(|s| {
+                !s.starts_with('-') || matches!(s, "-c" | "--continue" | "--shared")
+            })
+        })
+    }
+
     /// Inherit only the selected file path, including an explicit empty selection.
     pub fn set_flag_settings_path(&mut self, path: Option<&Path>) {
         self.command.env(
@@ -182,14 +287,21 @@ impl TerminalClient {
 
     /// Pass the authenticated listener to this child alone. The token never enters argv.
     pub fn connect(&mut self, address: std::net::SocketAddr, token: &str) -> io::Result<()> {
+        let checkout = self.command.as_std().get_current_dir().map(Path::to_owned);
+        let workspace = match &checkout {
+            Some(path) => path.clone(),
+            None => env::current_dir()?,
+        };
         self.command
             .env_remove("CODEAGENT_RESIDENT_DATA_DIR")
             .env_remove("CODEAGENT_RESIDENT_BINARY_PATH")
             .env("CODEAGENT_SERVER_URL", format!("http://{address}"))
-            .env("CODEAGENT_AUTH_TOKEN", token);
-        if env::var_os("CODEAGENT_SERVER_WORKSPACE").is_none() {
-            self.command
-                .env("CODEAGENT_SERVER_WORKSPACE", env::current_dir()?);
+            .env("CODEAGENT_AUTH_TOKEN", token)
+            .env("CODEAGENT_DEV_SERVER_URL", format!("http://{address}"))
+            .env("CODEAGENT_DEV_SERVER_TOKEN", token)
+            .env("CODEAGENT_DEV_SERVER_DIR", &workspace);
+        if checkout.is_some() || env::var_os("CODEAGENT_SERVER_WORKSPACE").is_none() {
+            self.command.env("CODEAGENT_SERVER_WORKSPACE", &workspace);
         }
         Ok(())
     }
@@ -204,6 +316,13 @@ impl TerminalClient {
     ) -> io::Result<()> {
         self.connect(address, token)?;
         self.command
+            .env_remove("CODEAGENT_DEV_SERVER_URL")
+            .env_remove("CODEAGENT_DEV_SERVER_TOKEN")
+            .env_remove("CODEAGENT_DEV_SERVER_DIR")
+            .env("CODEAGENT_BINARY_PATH", binary)
+            // Older bundled SDKs discover the resident via CONFIG_DIR and
+            // otherwise start a second host in the platform data directory.
+            .env("CODEAGENT3_CONFIG_DIR", data_dir)
             .env("CODEAGENT_RESIDENT_DATA_DIR", data_dir)
             .env("CODEAGENT_RESIDENT_BINARY_PATH", binary);
         Ok(())

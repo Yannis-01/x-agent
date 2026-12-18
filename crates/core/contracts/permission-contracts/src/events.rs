@@ -5,13 +5,17 @@
 //! 不使用对外格式。事件类型集中定义在这里：Cordis 按类型标识和事件名识别事件，监听方必须复用
 //! 这里的类型，不能各自定义同名事件。
 use cordis_plugin_sdk::Event;
-use core_contracts::InheritanceTree;
+use core_contracts::AgentIdentity;
 pub use core_domain_events::{EventEnvelope, EventVisibility};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-/// 事件时间戳：从 Unix 纪元（1970-01-01T00:00:00Z）起经过的微秒数。
-pub type EventTimestamp = u64;
+
+/// 权限通知事件附带扩展数据时使用的容器：键是扩展名，值不做约定。
+///
+/// 发布方不解释也不修改其中的内容，只负责原样传输；内容由其他插件通过
+/// [`super::PermissionRequestWillAsk`] waterfall 放入。
+pub type EventExtras = BTreeMap<String, Value>;
 
 /// `permission-approval/request.asked` 的属性：一条审批请求已创建，等待用户回复。
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -22,6 +26,9 @@ pub struct PermissionRequestAskedProperties {
     pub tool: String,
     /// 工具的有效入参。
     pub input: serde_json::Map<String, Value>,
+    /// 其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 导致询问的匹配模式，可以为空。
     pub patterns: Vec<String>,
     /// 选择“始终允许”时会写入的规则，可以为空。
@@ -34,10 +41,10 @@ pub struct PermissionRequestAskedProperties {
     pub message_id: Option<String>,
     /// 发起询问的代理继承树；子代理发起的请求才有。
     ///
-    /// 这是进程内事件的路由事实：宿主映射按根节点确定对外事件的会话。它不进入对外载荷，
+    /// 这是进程内事件的路由事实：发布方在构造信封时按根节点确定对外路由的会话。它不进入对外载荷，
     /// 客户端只从 `sessionID` 读取最终路由。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// `permission-approval/request.timed_out` 的属性：请求等待回复已到期。
@@ -47,11 +54,14 @@ pub struct PermissionRequestTimedOutProperties {
     pub request_id: String,
     /// 到期原因。
     pub reason: String,
+    /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 发起询问的代理继承树；子代理发起的请求才有。
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// 审批请求的终态。
@@ -90,13 +100,16 @@ pub struct PermissionRequestResolvedProperties {
     /// 用户的回复；到期和取消时没有用户回复，不输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<PermissionReply>,
+    /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 审批记录的版本号。
     pub revision: u64,
     /// 发起询问的代理继承树；子代理发起的请求才有。
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// 长期授权的处理结果。
@@ -122,6 +135,9 @@ pub struct PermissionRequestEffectResolvedProperties {
     /// 实际生效的回复；结果未知时没有生效的回复，不输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_reply: Option<PermissionReply>,
+    /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
+    #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
+    pub extras: EventExtras,
     /// 没有写入或结果未知的原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -131,12 +147,12 @@ pub struct PermissionRequestEffectResolvedProperties {
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
 }
 
 /// 子代理事件的最终路由会话；根节点自己发起时返回 `None`，调用方保持原会话。
-pub fn permission_routing_session_id(tree: Option<&InheritanceTree>) -> Option<&str> {
-    crate::inheritance_tree::subagent_root_agent_id(tree?).map(core_contracts::AgentId::as_str)
+pub fn permission_routing_session_id(identity: Option<&AgentIdentity>) -> Option<&str> {
+    identity.map(|identity| identity.main_session_id.as_str())
 }
 
 /// `permission/session.mode_changed` 的属性：会话的权限模式已切换。
@@ -174,13 +190,7 @@ pub struct WorkingDirectoryEntry {
 
 /// `working_directories.updated` 的内容：会话的额外工作目录已变化，给出更新后的完整列表。
 #[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WorkingDirectoriesUpdatedProperties {
-    /// 事件时间戳，微秒。
-    pub timestamp: EventTimestamp,
-    /// 发生变化的会话 ID。
-    #[serde(rename = "sessionID")]
-    pub session_id: String,
     /// 更新后的完整额外工作目录列表，不是增量。
     pub directories: Vec<WorkingDirectoryEntry>,
     /// 这次变更是否写入了配置文件。
@@ -289,14 +299,12 @@ public_notification!(
     "permission"
 );
 
-/// 会话的额外工作目录已变化。这个事件还没有改为统一外层，沿用原有的属性结构。
-pub struct WorkingDirectoriesUpdated;
-
-impl Event for WorkingDirectoriesUpdated {
-    const NAME: &'static str = "working_directories.updated";
-    type Args = WorkingDirectoriesUpdatedProperties;
-    type Output = ();
-}
+public_notification!(
+    /// 会话的额外工作目录已变化。
+    WorkingDirectoriesUpdated => "working_directories.updated",
+    WorkingDirectoriesUpdatedProperties,
+    "permission"
+);
 
 /// 为一条属性组装带统一外层的事件：可见性为对外，归属会话的事件不写目录。
 fn envelope<P>(
@@ -322,11 +330,4 @@ fn envelope<P>(
         (true, _) | (false, None) => envelope,
         (false, Some(workspace)) => envelope.with_workspace(workspace),
     }
-}
-/// 取得当前时间戳：从 Unix 纪元起的微秒数；系统时间早于纪元时为 0。
-pub fn event_timestamp() -> EventTimestamp {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|passed| u64::try_from(passed.as_micros()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

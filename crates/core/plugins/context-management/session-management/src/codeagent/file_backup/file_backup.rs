@@ -27,6 +27,10 @@
 //!
 //! 状态归属：文件历史只存 SQLite（每文件每次编辑一行 + 每会话每文件一条读取记录），进程内不留
 //! 内存副本；备份文件落在备份根目录下的 `<session_id>/` 子目录，跨进程可读。
+//!
+//! 旧内容还原按工具名查表（`EDIT_TOOLS`）：`Edit` 单替换、`MultiEdit` 多替换（按工具执行顺序
+//! 逆序撤销）、`Write` / `NotebookEdit` 等整文件写入取该文件最近一次备份。新增会改文件的工具
+//! 只需在表里加一行。
 
 use context_management_contracts::session::MessageExt;
 use std::path::PathBuf;
@@ -45,15 +49,18 @@ use context_management_contracts::session::{
 };
 use core_contracts::SessionId;
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
-use tool_execution_contracts::{ToolExecutionState, ToolInvocationResult, ToolOutcome};
+use tool_execution_contracts::ToolInvocationResult;
 
 use crate::codeagent::file_backup::backup_files::{
-    Changes, Hunk, backup_file_name, backup_root, changes_for, content_hash, diff_stats,
-    io_message, now_epoch_ms, now_iso8601, parse_changes, session_backup_dir,
+    Changes, Hunk, backup_file_name, changes_for, content_hash, diff_stats, io_message,
+    now_epoch_ms, now_iso8601, parse_changes, resolve_backup_root, session_backup_dir,
 };
 use crate::codeagent::file_backup::events::FileBackupEvents;
 use crate::codeagent::file_backup::store::{
     FileHistoryStore, MISSING_MESSAGE_INDEX, NewChange, StoredChange,
+};
+use crate::codeagent::file_backup::tool_edits::{
+    EditKind, PreImage, ToolCompletion, ToolEdit, apply_reverse, observed_pre_image,
 };
 
 /// 日志 target。
@@ -74,10 +81,6 @@ const ENABLE_ENV: &str = "CODEAGENT3_ENABLE_SDK_FILE_CHECKPOINTING";
 const ACP_PERMISSION_MODE_ENV: &str = "ACP_PERMISSION_MODE";
 /// bypass 权限模式：工具实际写文件，必须有文件快照才能回退。
 const BYPASS_PERMISSION_MODE: &str = "bypassPermissions";
-/// `Edit` 工具名（大小写严格按工具名）。
-const EDIT_TOOL: &str = "Edit";
-/// `Write` 工具名（大小写严格按工具名）。
-const WRITE_TOOL: &str = "Write";
 /// 轮次摘要里用户提示的截断长度（字符数）。
 const PREVIEW_CHARS: usize = 30;
 
@@ -90,6 +93,10 @@ pub struct FileBackupConfig {
     ///
     /// 备份文件存的是**编辑前文件内容**，正式运行时应与数据库一起落在数据目录下，而不是系统临时
     /// 目录（临时目录会被系统清理，多个 profile 也会互相看到同一会话目录）。
+    ///
+    /// 装配插件时先取本字段，缺席时再取 Settings 的 `fileHistoryDir`（见
+    /// [`super::settings::SETTINGS_FILE_HISTORY_DIR`]）；两者同属「显式配置」这一层，都压过
+    /// `CODEAGENT3_FILE_HISTORY_DIR` 与系统临时目录。
     pub backup_root: Option<PathBuf>,
 }
 
@@ -105,6 +112,12 @@ impl FileBackupConfig {
             _ => std::env::temp_dir().join(DEFAULT_DB_FILE),
         }
     }
+
+    /// 解析备份根目录：显式 `backup_root` 优先，其次 `CODEAGENT3_FILE_HISTORY_DIR`，否则缺省
+    /// `<文件历史数据库所在目录>/file-history`（生产上是 `<data-dir>/file-history`）。
+    pub fn resolve_backup_root(&self) -> PathBuf {
+        resolve_backup_root(self.backup_root.as_deref(), &self.resolve_db_path())
+    }
 }
 
 /// `file_history_enabled` 判定链（每次调用实时判定，即时生效）。
@@ -112,11 +125,19 @@ impl FileBackupConfig {
 /// ① `CODEAGENT3_DISABLE_FILE_CHECKPOINTING` 真值 → `false`（最高优先级，禁用）；
 /// ② `CODEAGENT3_ENABLE_SDK_FILE_CHECKPOINTING` 真值 → `true`（SDK 路径强制启用）；
 /// ③ `ACP_PERMISSION_MODE=bypassPermissions` → `true`（工具实际写文件，必须保留快照才能回退）；
-/// ④ 缺省 `true`。
+/// ④ Settings 的 `fileCheckpointingEnabled`：显式 `false` 才关闭，未配置按 `true`；
+/// ⑤ 缺省 `true`。
 ///
-/// TODO(file-backup): 判定链末端应接 GlobalConfig 的 `fileCheckpointingEnabled`（默认 true，
-/// 显式 false 才关闭）；配置模块尚未接入，当前缺省固定 `true`。
+/// 环境变量与 ACP 模式始终压过配置键：SDK 路径与 bypass 权限模式必须留快照才能回退，配置只能
+/// 关闭「没有其它理由必须开」的场景。配置在插件装配时读一次并随服务生命周期固定，用户改设置后
+/// 由插件重启生效（设置服务晚于本插件发布时框架会重启本插件）。
 pub fn file_history_enabled() -> bool {
+    file_history_enabled_with(None)
+}
+
+/// 带配置键的判定链：`configured` 是 Settings 里 `fileCheckpointingEnabled` 的取值（`None`
+/// 表示未配置或读不到）。除末端这一档外与 [`file_history_enabled`] 完全相同。
+pub fn file_history_enabled_with(configured: Option<bool>) -> bool {
     if env_truthy(DISABLE_ENV) {
         return false;
     }
@@ -129,7 +150,7 @@ pub fn file_history_enabled() -> bool {
     ) {
         return true;
     }
-    true
+    configured.unwrap_or(true)
 }
 
 /// 环境变量按真值解析：`1` / `true` / `yes` / `on`（忽略大小写与首尾空白）。
@@ -141,241 +162,6 @@ fn env_truthy(name: &str) -> bool {
         ),
         Err(_) => false,
     }
-}
-
-/// 一次「工具已完成」的归一化输入。
-///
-/// 两条事件来源都映射到这里：hook-management 的 `PostToolUse`（`ExecuteCodeAgentHookRequest.input`）
-/// 与工具运行时的 `tool.execute.result`（`ToolResultNotice.result`）。字段与 `PostToolUse` 的
-/// `tool_name` / `tool_use_id` / `tool_input` 一一对应。
-#[derive(Clone, Debug)]
-pub struct ToolCompletion {
-    /// 工具执行所属会话。
-    pub session_id: String,
-    /// 工具名（`Edit` / `Write`）。
-    pub tool_name: String,
-    /// 工具调用 ID，用于两条事件来源去重。
-    pub tool_use_id: String,
-    /// 工具参数（`file_path`、`old_string`、`new_string` 或 `content`）。
-    pub tool_input: serde_json::Value,
-    /// 工具的结构化结果（`tool.execute.result` 来源才有）。
-    ///
-    /// `Write` / `Edit` 的定义在 `structured` 里回传 `{created, truncated, diff:{before, after,
-    /// create}}`：`created` 精确表示「本次编辑创建了文件」，`diff.before` 是编辑前内容镜像（受
-    /// 预览上限截断）。这是唯一能拿到编辑前内容的来源，`PostToolUse` 来源没有它。
-    pub structured: Option<serde_json::Value>,
-    /// 工具运行时确认的文件变更，每项对应这次调用提交的一个文件。
-    ///
-    /// `Some` 表示该来源给出了确认结果：空列表即这次调用没有改文件。`None` 表示来源没有
-    /// 确认信息，只能按 `Edit` / `Write` 的参数推断。运行时只给成功的调用附加上报内容。
-    pub file_edits: Option<Vec<tool_execution_contracts::ToolFileEdit>>,
-}
-
-impl ToolCompletion {
-    /// 从 `PostToolUse` 的 hook 请求读取：`input` 由 hook-management 的 `hook_request` 构造。
-    pub fn from_hook_request(request: &ExecuteCodeAgentHookRequest) -> Self {
-        let input = &request.input;
-        Self {
-            session_id: request.session_id.clone(),
-            tool_name: input
-                .get("tool_name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            tool_use_id: input
-                .get("tool_use_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            tool_input: input
-                .get("tool_input")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-            structured: None,
-            file_edits: None,
-        }
-    }
-
-    /// 从 `tool.execute.result` 的工具调用结果读取。
-    ///
-    /// 只取「真正执行过且成功完成」的调用：未执行（`NotStarted`）、执行异常、业务错误
-    /// （`ToolResult::is_error`）与拒绝都不建立文件变更——与 hook-management 把成功完成映射为
-    /// `PostToolUse`、其余映射为失败/拒绝事件的口径一致。参数取改写后的生效参数，缺失时回退原始
-    /// 调用参数。
-    pub fn from_tool_result(result: &ToolInvocationResult) -> Option<Self> {
-        if result.execution() == ToolExecutionState::NotStarted {
-            return None;
-        }
-        match result.outcome() {
-            Ok(ToolOutcome::Completed(output)) if !output.is_error => {}
-            _ => return None,
-        }
-        let call = result.call();
-        if call.name.as_str().is_empty() {
-            return None;
-        }
-        Some(Self {
-            session_id: result.caller().session_id().as_str().to_string(),
-            tool_name: call.name.as_str().to_string(),
-            tool_use_id: call.call_id.as_str().to_string(),
-            tool_input: result
-                .effective_arguments()
-                .cloned()
-                .unwrap_or_else(|| call.arguments.clone()),
-            structured: match result.outcome() {
-                Ok(ToolOutcome::Completed(output)) => output.structured.clone(),
-                _ => None,
-            },
-            file_edits: Some(result.file_edits().to_vec()),
-        })
-    }
-}
-
-/// 工具结果里能直接用的「编辑前镜像」。
-#[derive(Clone, Debug)]
-struct PreImage {
-    /// 编辑前文件内容；`created` 为真时是空串。
-    content: String,
-    /// 本次编辑是否创建了文件（编辑前文件不存在）。
-    created: bool,
-}
-
-/// 从结构化结果解析编辑前镜像。
-///
-/// 只信任完全精确的值：结果带 `error`、或 `truncated` 为真（`before` 被预览上限截断）时返回
-/// `None`，让调用方回落到参数反推 / 历史备份。`created` 不受截断影响（它是布尔事实）。
-fn observed_pre_image(structured: Option<&serde_json::Value>) -> Option<PreImage> {
-    let value = structured?;
-    if value.get("error").is_some_and(|error| !error.is_null()) {
-        return None;
-    }
-    let diff = value.get("diff")?;
-    let truncated = value
-        .get("truncated")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let created = value
-        .get("created")
-        .and_then(serde_json::Value::as_bool)
-        .or_else(|| diff.get("create").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false);
-    if created {
-        return Some(PreImage {
-            content: String::new(),
-            created: true,
-        });
-    }
-    if truncated {
-        return None;
-    }
-    let before = diff.get("before").and_then(serde_json::Value::as_str)?;
-    Some(PreImage {
-        content: before.to_string(),
-        created: false,
-    })
-}
-
-/// 一次工具编辑解析出来的参数：一次调用改了几个文件，就有几个 `ToolEdit`。
-#[derive(Clone, Debug)]
-struct ToolEdit {
-    /// 工具名。
-    tool_name: String,
-    /// 这次工具调用的 ID：去重键，也用来在会话视图里定位所在消息。
-    tool_use_id: String,
-    /// 被编辑文件的目标路径。
-    file_path: PathBuf,
-    /// 工具参数里能还原编辑前内容的部分。
-    kind: EditKind,
-}
-
-/// 工具参数里用于还原「编辑前内容」的信息。
-#[derive(Clone, Debug)]
-enum EditKind {
-    /// `Edit`：把当前内容里的 `new_string` 反向替换成 `old_string`。
-    Edit {
-        old_string: String,
-        new_string: String,
-        replace_all: bool,
-    },
-    /// `Write` 等整文件写入：参数里没有可用于还原的内容，旧内容取该文件最近一次备份。
-    Write,
-}
-
-impl ToolEdit {
-    /// 解析这次调用改了哪些文件。没有任何文件变更时返回空列表。
-    ///
-    /// 来源给出了确认结果时以它为准，不依赖工具名和参数字段名，所以任何上报变更的工具
-    /// 都会被记录，未上报的调用不记。来源没有确认信息（`PostToolUse`）时，按 `Edit` /
-    /// `Write` 的参数推断。
-    fn parse(completion: &ToolCompletion) -> Vec<Self> {
-        if let Some(edits) = &completion.file_edits {
-            return edits
-                .iter()
-                .filter_map(|edit| {
-                    let path = edit.path();
-                    (!path.is_empty()).then(|| Self {
-                        tool_name: completion.tool_name.clone(),
-                        tool_use_id: completion.tool_use_id.clone(),
-                        file_path: PathBuf::from(path),
-                        kind: Self::kind(completion),
-                    })
-                })
-                .collect();
-        }
-        let kind = match completion.tool_name.as_str() {
-            EDIT_TOOL => EditKind::Edit {
-                old_string: text_field(&completion.tool_input, "old_string"),
-                new_string: text_field(&completion.tool_input, "new_string"),
-                replace_all: completion
-                    .tool_input
-                    .get("replace_all")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            },
-            WRITE_TOOL => EditKind::Write,
-            _ => return Vec::new(),
-        };
-        let file_path = completion
-            .tool_input
-            .get("file_path")
-            .or_else(|| completion.tool_input.get("path"))
-            .and_then(serde_json::Value::as_str);
-        let Some(file_path) = file_path.filter(|path| !path.is_empty()) else {
-            return Vec::new();
-        };
-        vec![Self {
-            tool_name: completion.tool_name.clone(),
-            tool_use_id: completion.tool_use_id.clone(),
-            file_path: PathBuf::from(file_path),
-            kind,
-        }]
-    }
-
-    /// 结构化结果可用时不需要还原；否则 `Edit` 可由参数反向替换，其余取历史备份。
-    fn kind(completion: &ToolCompletion) -> EditKind {
-        if completion.tool_name == EDIT_TOOL {
-            EditKind::Edit {
-                old_string: text_field(&completion.tool_input, "old_string"),
-                new_string: text_field(&completion.tool_input, "new_string"),
-                replace_all: completion
-                    .tool_input
-                    .get("replace_all")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            }
-        } else {
-            EditKind::Write
-        }
-    }
-}
-
-/// 取工具参数里的字符串字段，缺失或非字符串按空串处理。
-fn text_field(input: &serde_json::Value, name: &str) -> String {
-    input
-        .get(name)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// file-backup 业务实现：实现 [`FileBackupApi`]（文件视图与轮次 diff 查询）、`BackupService`
@@ -390,12 +176,16 @@ pub struct FileBackup {
     session_history: Arc<SessionHistoryService>,
     /// `file-history/updated` 发布端口。
     events: Arc<dyn FileBackupEvents>,
-    /// 备份根目录覆写（缺省按环境变量或系统临时目录解析）。
-    backup_root_override: Option<PathBuf>,
+    /// 装配时解析好的备份根目录（显式配置 > 环境变量 > 系统临时目录）。
+    backup_root: PathBuf,
+    /// Settings 的 `fileCheckpointingEnabled`；`None` 表示未配置或读不到（按开启处理）。
+    checkpointing: Option<bool>,
 }
 
 impl FileBackup {
     /// 组装业务实例。
+    ///
+    /// 备份根目录按环境变量与缺省值解析；需要显式配置时用 [`FileBackup::with_backup_root`]。
     pub fn new(
         store: FileHistoryStore,
         session: Arc<SessionService>,
@@ -407,15 +197,28 @@ impl FileBackup {
             session,
             session_history,
             events,
-            backup_root_override: None,
+            backup_root: resolve_backup_root(None, &FileBackupConfig::default().resolve_db_path()),
+            checkpointing: None,
         }
     }
 
     /// 覆写备份根目录（缺省按 `CODEAGENT3_FILE_HISTORY_DIR` 或系统临时目录解析）。
     #[must_use]
     pub fn with_backup_root(mut self, root: PathBuf) -> Self {
-        self.backup_root_override = Some(root);
+        self.backup_root = root;
         self
+    }
+
+    /// 装入 Settings 的 `fileCheckpointingEnabled`：`None` 表示未配置（判定链末端按开启）。
+    #[must_use]
+    pub fn with_checkpointing(mut self, configured: Option<bool>) -> Self {
+        self.checkpointing = configured;
+        self
+    }
+
+    /// 文件历史总开关：判定链末端叠加装配时读到的配置键。
+    fn enabled(&self) -> bool {
+        file_history_enabled_with(self.checkpointing)
     }
 
     /// 处理 `PostToolUse`：识别 `Edit` / `Write`，为编辑前内容建立 `{hash}@v{n}` 备份、写入一行
@@ -450,7 +253,7 @@ impl FileBackup {
 
     /// 两条事件来源共用的落库路径：还原编辑前内容、写备份、写一行记录、登记可逆变更。
     async fn record_completion(&self, completion: ToolCompletion) -> Result<(), FileHistoryError> {
-        if !file_history_enabled() {
+        if !self.enabled() {
             return Ok(());
         }
         let edits = ToolEdit::parse(&completion);
@@ -490,11 +293,6 @@ impl FileBackup {
             .tool_use_recorded(session_id.as_str(), &edit.tool_use_id)
             .map_err(store_file_error)?
         {
-            tracing::debug!(
-                target: LOG_TARGET,
-                tool = edit.tool_name,
-                "file_backup_duplicate_tool_use_skipped"
-            );
             return Ok(());
         }
         // 工具已完成：当前内容＝编辑后内容。
@@ -554,12 +352,6 @@ impl FileBackup {
         {
             Some(record_id) => record_id,
             None => {
-                // 另一条来源在判重与写入之间抢先落库：同一工具调用只保留一行。
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    tool = edit.tool_name,
-                    "file_backup_duplicate_tool_use_skipped"
-                );
                 return Ok(());
             }
         };
@@ -629,9 +421,10 @@ impl FileBackup {
     /// 优先用工具结构化结果里的镜像（`Write` / `Edit` 的 `structured.diff.before` 与 `created`），
     /// 它是唯一可信的编辑前状态；镜像缺失（`PostToolUse` 来源、结果被预算截断、旧版工具）时退化为：
     ///
-    /// - `Edit`：把当前内容里的 `new_string` 反向替换成 `old_string`（`replace_all` 时全部替换，
-    ///   否则只替换第一处）；
-    /// - `Write`：参数里只有新内容，旧内容取该文件最近一次未回退记录的备份。
+    /// - 替换类（`Edit` / `MultiEdit`）：把当前内容里的 `new_string` 反向替换成 `old_string`
+    ///   （`replace_all` 时全部替换，否则只替换第一处），多条替换按执行顺序逆序撤销；
+    /// - 整文件类（`Write` / `NotebookEdit`）：参数里只有新内容，旧内容取该文件最近一次未回退
+    ///   记录的备份。
     fn pre_image(
         &self,
         session_id: &SessionId,
@@ -643,27 +436,20 @@ impl FileBackup {
             return Ok(pre_image);
         }
         let content = match &edit.kind {
-            EditKind::Edit {
-                old_string,
-                new_string,
-                replace_all,
-            } => {
-                let previous = if *replace_all {
-                    current.replace(new_string.as_str(), old_string.as_str())
-                } else {
-                    current.replacen(new_string.as_str(), old_string.as_str(), 1)
-                };
-                if previous == current && new_string != old_string {
+            EditKind::Replace(ops) => {
+                let (previous, missed) = apply_reverse(current, ops);
+                if missed > 0_usize {
                     // 反向替换没命中：文件内容可能在写入后又被改动（或工具改写了空白）。
                     tracing::debug!(
                         target: LOG_TARGET,
-                        replace_all = *replace_all,
+                        replacements = ops.len(),
+                        missed,
                         "file_backup_reverse_replace_missed"
                     );
                 }
                 previous
             }
-            EditKind::Write => {
+            EditKind::WholeFile => {
                 match self
                     .store
                     .latest_backup_file(session_id.as_str(), &edit.file_path)
@@ -756,11 +542,7 @@ impl FileBackup {
 
     /// 会话备份目录：`<root>/<session_id>`。
     fn backup_dir(&self, session_id: &SessionId) -> PathBuf {
-        let root = self
-            .backup_root_override
-            .clone()
-            .unwrap_or_else(backup_root);
-        session_backup_dir(&root, session_id)
+        session_backup_dir(&self.backup_root, session_id)
     }
 
     /// 写入备份文件（内容＝编辑前内容）：目录不存在先创建，同名备份已存在则不覆盖。
@@ -798,7 +580,7 @@ impl FileBackup {
         if cwd != expected_cwd {
             return Err(FileHistoryError::OriginFileChanged);
         }
-        if !file_history_enabled() {
+        if !self.enabled() {
             return Ok(Vec::new());
         }
         let view = self
@@ -973,7 +755,7 @@ impl FileBackupApi for FileBackup {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<SessionFile>, FileHistoryError> {
-        if !file_history_enabled() {
+        if !self.enabled() {
             return Ok(Vec::new());
         }
         self.ensure_session(session_id)?;
@@ -1004,7 +786,7 @@ impl FileBackupApi for FileBackup {
     /// 变更按文件聚合，hunk 从 `changes` 列反序列化；没有任何文件变更的轮次不输出。会话不存在返回
     /// `SessionNotFound`。
     fn get_turn_diffs(&self, session_id: &SessionId) -> Result<Vec<TurnDiff>, FileHistoryError> {
-        if !file_history_enabled() {
+        if !self.enabled() {
             return Ok(Vec::new());
         }
         let Ok(view) = self.session.api.get_session_messages(session_id, None) else {
@@ -1315,3 +1097,7 @@ impl BackupService for FileBackup {
 
 // TODO(file-backup): CLI `--rewind-files <user-message-id>` 未实现——需要把工作区文件回滚到目标
 // 消息时点（按会话消息下标与 SQLite 记录批量调用 rollback），需配合 `--sessions` 入口。
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/file_backup/file_backup.rs"]
+mod tests;

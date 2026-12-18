@@ -9,14 +9,15 @@
 //! - `pre/session-meta-change` 是 waterfall：用 `Listener::mapper` 订阅（返回改写后的载荷即
 //!   `Modify`，返回 `Err(CallbackError::new(reason))` 视为拦截），或用 `Listener::around`
 //!   短路返回 `Ok(MetaChangeDecision::Reject { .. })`；
-//! - `session-meta/create`（载荷带创建会话的请求参数）/ `session/created` / `session/state-restored` /
-//!   `session/next/closed` /
-//!   `post/session-meta-change` / `session-meta/resume` 是内部通知：用 `Listener::new` 订阅；
+//! - `session-management/session-meta/create`（载荷带创建会话的请求参数）/ `session-management/session/created` / `session-management/session/state-restored` /
+//!   `session-management/session/next/closed` /
+//!   `post/session-meta-change` / `session-management/session-meta/resume` 是内部通知：用 `Listener::new` 订阅；
 //! - `post/session/get` 是 waterfall：会话对象里由元数据支撑的字段（`firstPrompt` /
 //!   `customTitle` / `gitBranch`）由本插件在此补齐，会话端点不解析任何元数据键；
 //! - 对外公共通知只有 `session/updated`（`SessionMetaUpdatedEvent`），由本插件在事件耐久
 //!   提交并刷新 projection-cache 之后发布一次；领域插件不再各自发送公共 `session/updated`。
 
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
@@ -28,16 +29,22 @@ use context_management_contracts::session::service::session_meta::{
 use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionInfoGetEvent, SessionStateRestoredEvent,
 };
+use context_management_contracts::session::session::{
+    ParentType, SessionCreatedPayload, SessionStateRestoredPayload,
+};
 use context_management_contracts::session::session_meta::{
-    MetaChangeDecision, MetaChangePayload, MetaCreatePayload, MetaResumePayload,
-    SessionMetaUpdatedPayload,
+    MetaChangeAppliedPayload, MetaChangeDecision, MetaChangePayload, MetaCreatePayload,
+    MetaResumePayload, SessionMetaUpdatedPayload,
 };
 use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
     Service,
 };
+use core_contracts::SessionId;
 
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 use crate::codeagent::session_meta::config::SessionMetaConfig;
 use crate::codeagent::session_meta::events::MetaEventPort;
 use crate::codeagent::session_meta::session_meta::SessionMeta;
@@ -91,35 +98,47 @@ impl Plugin for SessionMetaPlugin {
             .await
             .map_err(SessionMetaPluginError::Join)?
             .map_err(SessionMetaPluginError::Store)?;
+        // 会话事实索引：创建/恢复事件写入目录与父子关系，`session/updated` 信封构造前取出
+        // 写进外层标签，读侧翻译 `info` 时带出（对内只在元数据插件这一代次内使用）。
+        let facts = Arc::new(SessionFactsIndex::default());
         let meta = SessionMeta::new(
             transcript,
             Arc::new(store),
             Arc::new(CordisMetaEvents {
                 ctx: ctx.context().clone(),
+                facts: Arc::clone(&facts),
             }),
         );
 
         let created = meta.clone();
-        ctx.on(Listener::<SessionCreatedEvent>::new(move |_ctx, payload| {
-            let meta = created.clone();
-            async move {
-                meta.on_session_created(&payload.session_id, payload.params)
-                    .await;
-                Ok(())
-            }
-        })
-        .options(ListenerOptions::global()))?;
-        let restored = meta.clone();
-        ctx.on(
-            Listener::<SessionStateRestoredEvent>::new(move |_ctx, payload| {
-                let meta = restored.clone();
+        let created_facts = Arc::clone(&facts);
+        ctx.on(Listener::<SessionCreatedEvent>::new(
+            move |_ctx, envelope: EventEnvelope<SessionCreatedPayload>| {
+                let meta = created.clone();
+                let facts = Arc::clone(&created_facts);
                 async move {
-                    meta.on_state_restored(&payload.session_id).await;
+                    facts.record_created(&envelope);
+                    meta.on_session_created(&envelope.session_id(), envelope.properties.params)
+                        .await;
                     Ok(())
                 }
-            })
-            .options(ListenerOptions::global()),
-        )?;
+            },
+        )
+        .options(ListenerOptions::global()))?;
+        let restored = meta.clone();
+        let restored_facts = Arc::clone(&facts);
+        ctx.on(Listener::<SessionStateRestoredEvent>::new(
+            move |_ctx, envelope: EventEnvelope<SessionStateRestoredPayload>| {
+                let meta = restored.clone();
+                let facts = Arc::clone(&restored_facts);
+                async move {
+                    facts.record_restored(&envelope);
+                    meta.on_state_restored(&envelope.session_id()).await;
+                    Ok(())
+                }
+            },
+        )
+        .options(ListenerOptions::global()))?;
         // 会话对象的元数据支撑字段：会话端点在返回前派发 `post/session/get`，这里就地补齐
         // `firstPrompt` / `customTitle` / `gitBranch`。字段表与取值口径在
         // `codeagent::session_meta::session_info`。
@@ -140,9 +159,111 @@ impl Plugin for SessionMetaPlugin {
     }
 }
 
-/// 把 `MetaEventPort` 映射到 `session-meta/*`、`pre|post/session-meta-change` 内部 hook 与公共 `session/updated`。
+/// 把 `MetaEventPort` 映射到 `session-management/session-meta/*`、`pre|post/session-meta-change`
+/// 内部 hook 与公共 `session-management/session/updated`。
 struct CordisMetaEvents {
     ctx: Context,
+    /// 会话事实索引：`updated` 信封构造前取出目录、创建时刻与父子关系写进外层标签。
+    facts: Arc<SessionFactsIndex>,
+}
+
+/// 本代次内的会话公开事实：目录、创建时刻与父子关系。
+///
+/// 来源是会话创建/恢复事件（与旧公开投影闭包维护的登记表同源同值）；`session/updated`
+/// 增量需要这些事实补齐 `info`，发布方在构造信封前取好写进外层标签，读侧翻译时带出。
+#[derive(Default)]
+struct SessionFactsIndex(Mutex<HashMap<SessionId, SessionFactsEntry>>);
+
+/// 单个会话的事实条目。
+#[derive(Clone, Debug, Default)]
+struct SessionFactsEntry {
+    /// 会话登记的工作目录。
+    directory: String,
+    /// 创建时刻，Unix 毫秒；恢复的会话取转录记录的时间，缺失时取登记时刻。
+    created_at_ms: u64,
+    /// 父会话；`None` 是普通主会话。
+    parent_session_id: Option<String>,
+    /// 父子关系形态的序列化取值；未知时为 `None`。
+    parent_type: Option<String>,
+}
+
+impl SessionFactsIndex {
+    /// 创建事件登记事实：目录与父子关系取载荷，创建时刻取登记时刻。
+    fn record_created(&self, envelope: &EventEnvelope<SessionCreatedPayload>) {
+        let payload = &envelope.properties;
+        self.insert(
+            envelope.session_id(),
+            SessionFactsEntry {
+                directory: payload.cwd.to_string_lossy().into_owned(),
+                created_at_ms: now_ms(),
+                parent_session_id: payload
+                    .parent_session_id
+                    .as_ref()
+                    .map(|parent| parent.as_str().to_owned()),
+                parent_type: parent_type_text(Some(payload.parent_type)),
+            },
+        );
+    }
+
+    /// 恢复事件登记事实：创建时刻取转录记录，缺失时取登记时刻。
+    fn record_restored(&self, envelope: &EventEnvelope<SessionStateRestoredPayload>) {
+        let payload = &envelope.properties;
+        self.insert(
+            envelope.session_id(),
+            SessionFactsEntry {
+                directory: payload.cwd.to_string_lossy().into_owned(),
+                created_at_ms: payload
+                    .created_at
+                    .filter(|created_at| *created_at > 0)
+                    .unwrap_or_else(now_ms),
+                parent_session_id: payload
+                    .parent_session_id
+                    .as_ref()
+                    .map(|parent| parent.as_str().to_owned()),
+                parent_type: parent_type_text(payload.parent_type),
+            },
+        );
+    }
+
+    fn insert(&self, session_id: SessionId, entry: SessionFactsEntry) {
+        self.with(|sessions| sessions.insert(session_id, entry));
+    }
+
+    /// 组装会话事实标签；会话没有登记过时返回空表（信封不带目录，读侧跳过这条增量）。
+    fn tags(&self, session_id: &SessionId) -> BTreeMap<String, String> {
+        self.with(|sessions| {
+            sessions.get(session_id).map(|entry| {
+                context_management_contracts::build_session_facts_tags(
+                    Some(entry.directory.as_str()),
+                    Some(entry.created_at_ms),
+                    entry.parent_session_id.as_deref(),
+                    entry.parent_type.as_deref(),
+                )
+            })
+        })
+        .unwrap_or_default()
+    }
+
+    fn with<R>(&self, read: impl FnOnce(&mut HashMap<SessionId, SessionFactsEntry>) -> R) -> R {
+        read(&mut *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
+/// 父子关系形态的序列化取值（与载荷上 `ParentType` 的 serde 形态一致）。
+fn parent_type_text(parent_type: Option<ParentType>) -> Option<String> {
+    parent_type.and_then(|parent_type| {
+        serde_json::to_value(parent_type)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+    })
+}
+
+/// 当前时刻，Unix 毫秒。
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
 impl CordisMetaEvents {
@@ -224,27 +345,60 @@ impl MetaEventPort for CordisMetaEvents {
         })
     }
 
-    fn change_post<'a>(&'a self, payload: MetaChangePayload) -> BoxFuture<'a, ()> {
+    fn change_post<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: MetaChangePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionMetaChangePostEvent>(payload);
+            self.emit::<SessionMetaChangePostEvent>(envelope_for::<SessionMetaChangePostEvent, _>(
+                session_id,
+                MetaChangeAppliedPayload::from(payload),
+            ));
         })
     }
 
-    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, ()> {
+    fn create<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: MetaCreatePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionMetaCreateEvent>(payload);
+            self.emit::<SessionMetaCreateEvent>(envelope_for::<SessionMetaCreateEvent, _>(
+                session_id, payload,
+            ));
         })
     }
 
-    fn resume<'a>(&'a self, payload: MetaResumePayload) -> BoxFuture<'a, ()> {
+    fn resume<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: MetaResumePayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionMetaResumeEvent>(payload);
+            self.emit::<SessionMetaResumeEvent>(envelope_for::<SessionMetaResumeEvent, _>(
+                session_id, payload,
+            ));
         })
     }
 
-    fn updated<'a>(&'a self, payload: SessionMetaUpdatedPayload) -> BoxFuture<'a, ()> {
+    fn updated<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionMetaUpdatedPayload,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionMetaUpdatedEvent>(payload);
+            // 会话事实在构造信封前取好写进外层标签：目录、创建时刻与父子关系由创建/恢复
+            // 事件登记，读侧翻译 `info` 时带出；会话没登记过时标签为空，读侧跳过这条增量。
+            let tags = self.facts.tags(session_id);
+            self.emit::<SessionMetaUpdatedEvent>(
+                public_envelope_for::<SessionMetaUpdatedEvent, _>(session_id, payload)
+                    .with_tags(tags),
+            );
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/codeagent/session_meta.rs"]
+mod tests;

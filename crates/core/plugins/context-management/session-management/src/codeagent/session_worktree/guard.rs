@@ -34,6 +34,7 @@ pub fn evaluate_tool_before(
         if shell_command_escapes_worktree(cmd, &wt_root, &orig_root, inferred_repo_root.as_deref())
         {
             return PreToolDecision::Deny {
+                code: None,
                 reason: "shell command targets parent workspace outside active worktree".into(),
             };
         }
@@ -47,6 +48,7 @@ pub fn evaluate_tool_before(
             }
             if path_escapes_worktree(raw, &wt_root, &orig_root) {
                 return PreToolDecision::Deny {
+                    code: None,
                     reason: format!(
                         "tool argument '{key}' targets path outside active session worktree"
                     ),

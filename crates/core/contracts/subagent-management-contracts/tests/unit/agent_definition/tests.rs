@@ -128,7 +128,7 @@ fn the_definition_carries_its_source_location_and_prompt() {
 fn invalid_behaviour_fields_are_treated_as_undeclared() {
     let agent = definition(
         "name: reviewer\n\
-         effort: someday\nmaxTurns: 0\nmemory: everywhere\npermissionMode: bubble\n\
+         effort: someday\nmaxTurns: 0\nmemory: everywhere\npermissionMode: yolo\n\
          isolation: container\nmode: sidekick\nbackground: yes\nmodel: [a]\n\
          skills: [code-review, 7]",
         PROMPT,
@@ -137,7 +137,6 @@ fn invalid_behaviour_fields_are_treated_as_undeclared() {
     assert_eq!(config.effort, None);
     assert_eq!(config.max_turns, None);
     assert_eq!(config.memory, None);
-    // `bubble` 是内部模式，不能在定义里声明。
     assert_eq!(config.permission_mode, None);
     assert_eq!(config.isolation, None);
     // 无效的取值不会让定义被拒绝：`mode` 回落到默认值，开关回落到 `false`。
@@ -146,6 +145,21 @@ fn invalid_behaviour_fields_are_treated_as_undeclared() {
     assert_eq!(config.model, None);
     // 序列里类型不对的项被丢弃，其余保留。
     assert_eq!(config.skills, ["code-review"]);
+}
+
+#[test]
+fn bubble_is_declarable_in_a_definition() {
+    // bubble 不是第七种会话模式，只在定义面有效：派生语义是"继承父会话模式 + 询问冒泡"。
+    let agent = definition("name: reviewer\npermissionMode: bubble", PROMPT);
+    assert_eq!(
+        agent.config.permission_mode,
+        Some(AgentPermissionMode::Bubble)
+    );
+    assert_eq!(
+        AgentPermissionMode::Bubble.as_str(),
+        "bubble",
+        "the declarable name stays camelCase-free: bubble is written as-is"
+    );
 }
 
 #[test]

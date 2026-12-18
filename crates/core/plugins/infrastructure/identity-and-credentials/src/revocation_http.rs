@@ -22,6 +22,10 @@ pub struct RevocationAccess {
     pub instance_lease: Arc<File>,
 }
 
+/// Refresh discovery after a successful revocation, using only the revoked token digest.
+#[derive(Clone)]
+pub struct OnLogout(pub Arc<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>);
+
 #[derive(Clone)]
 struct RevocationState {
     credentials: Option<DeviceCredentials>,
@@ -89,6 +93,7 @@ struct RevokeDevice {
 async fn logout(
     State(state): State<RevocationState>,
     Extension(access): Extension<RevocationAccess>,
+    refresh: Option<Extension<OnLogout>>,
     headers: HeaderMap,
     WriteJson(_): WriteJson<Logout>,
 ) -> Response {
@@ -104,7 +109,17 @@ async fn logout(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "));
         match secret {
-            Some(secret) if values.next().is_none() => credentials.revoke_presented(secret),
+            Some(secret) if values.next().is_none() => {
+                let revoked = credentials.revoke_presented(secret)?;
+                // Revocation is durable even when the owning host cannot republish discovery.
+                if revoked
+                    && let Some(Extension(OnLogout(refresh))) = refresh
+                    && refresh(&crate::token_digest(secret)).is_err()
+                {
+                    tracing::warn!("could not refresh resident discovery after logout");
+                }
+                Ok::<_, CredentialError>(revoked)
+            }
             _ => Ok(false),
         }
     })

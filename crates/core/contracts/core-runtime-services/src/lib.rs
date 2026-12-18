@@ -10,9 +10,9 @@ pub mod http_server;
 pub mod inspector;
 pub mod lifecycle;
 pub mod public_events;
-pub mod runtime_public_events;
 pub use lifecycle::*;
 pub mod llm;
+pub mod recovery;
 
 pub mod maintenance;
 pub use maintenance::*;
@@ -21,3 +21,6 @@ pub mod server_lifecycle;
 pub mod worker_host;
 
 pub mod shutdown;
+
+/// Bidirectional Agent Client Protocol transport and host operations.
+pub mod acp;

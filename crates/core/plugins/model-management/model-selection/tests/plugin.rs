@@ -1,13 +1,14 @@
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
-use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
 };
+mod support;
 use model_selection_contracts::services::ModelSelector;
 use std::sync::Arc;
+use support::Preferences;
 use tokio::runtime::Handle;
 
 const OWNER: TurnAdmissionScope<'static> = TurnAdmissionScope::Owner("local-user");
@@ -73,23 +74,17 @@ fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
     }
 }
 
-fn create_session(store: &SqliteStore, session_id: &str, initial_model: &ModelRef) {
-    store
-        .create_local_session_with_model(session_id, Some(initial_model))
-        .unwrap();
-}
-
 #[tokio::test]
-async fn project_default_is_scoped_and_respects_explicit_choices() {
-    let store = SqliteStore::open_in_memory().unwrap();
+async fn available_project_selection_precedes_personal_and_deployment_defaults() {
+    let personal = model_ref("user", "personal");
     let user = model_ref("user", "main");
     let project = model_ref("project", "alternate");
     let scope = ModelRouteScope::new("local-user", Some("workspace-local".into()));
     let config = SelectionConfig::new(
-        Arc::new(store.clone()),
+        Arc::new(Preferences::default()),
         Arc::new(TestCatalog {
             default: user.clone(),
-            alternatives: vec![project.clone()],
+            alternatives: vec![project.clone(), personal.clone()],
             small_models: vec![],
         }),
     )
@@ -117,23 +112,15 @@ async fn project_default_is_scoped_and_respects_explicit_choices() {
             assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), project);
             let sibling = ModelRouteScope::new("local-user", Some("other".into()));
             assert_eq!(selector.initial_model_for(OWNER, &sibling).unwrap(), user);
-            create_session(&store, "manual", &user);
-            assert_eq!(selector.current("manual", OWNER).unwrap().model, user);
-            assert_eq!(selector.restore_default("manual", OWNER).unwrap(), project);
-            selector.set_default(OWNER, Some(&user)).unwrap();
-            assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), user);
-            assert_eq!(selector.current("manual", OWNER).unwrap().model, project);
+            selector.set_default(OWNER, Some(&personal)).unwrap();
+            assert_eq!(selector.initial_model_for(OWNER, &scope).unwrap(), project);
+            assert_eq!(selector.initial_model_for(OWNER, &sibling).unwrap(), personal);
         })
         .unwrap();
 }
 
 #[tokio::test]
-async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("storage.sqlite");
-    let store = SqliteStore::open(&database).unwrap();
-    // 验证旧版本无选模行的会话也保持部署默认。
-    store.create_legacy_local_session("legacy").unwrap();
+async fn preferences_and_role_defaults_do_not_require_session_storage() {
     let default = model_ref("first", "model-a");
     let alternative = model_ref("second", "model-b");
     let small = model_ref("first", "small-model");
@@ -144,7 +131,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
             PreparedPlugin::prepare(
                 ModelSelectionPlugin,
                 SelectionConfig::new(
-                    Arc::new(store.clone()),
+                    Arc::new(Preferences::default()),
                     Arc::new(TestCatalog {
                         default: default.clone(),
                         alternatives: vec![alternative.clone()],
@@ -170,153 +157,50 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         .unwrap()
         .unwrap();
     assert_eq!(selector.default_preference(OWNER).unwrap(), None);
-    create_session(&store, "before", &selector.initial_model(OWNER).unwrap());
-    create_session(&store, "switched", &selector.initial_model(OWNER).unwrap());
-    assert_eq!(
-        selector.select_for_session(
-            "switched",
-            TurnAdmissionScope::Owner("different-owner"),
-            &alternative,
-        ),
-        Err(ModelSelectionError::SessionNotFound)
-    );
     let model_id_only = ModelRef {
         provider_id: None,
         model_id: alternative.model_id.clone(),
     };
-    selector
-        .select_for_session("switched", OWNER, &model_id_only)
-        .unwrap();
-    selector
-        .select_for_session("switched", OWNER, &alternative)
-        .unwrap();
-    context
-        .get::<ModelSelector>()
-        .unwrap()
-        .call(|selector, _| {
-            assert_eq!(
-                selector.resolve_role_for_session("switched", ModelRole::Small),
-                Ok(alternative.clone())
-            );
-            assert_eq!(
-                selector.resolve_role(ModelRole::Small, None, None),
-                Ok(small.clone())
-            );
-            assert_eq!(
-                selector.resolve_role_for_session("legacy", ModelRole::Small),
-                Ok(small.clone())
-            );
-            assert_eq!(
-                selector.resolve_role_for_session("missing", ModelRole::Small),
-                Err(ModelSelectionError::SessionNotFound)
-            );
-            assert_eq!(
-                ModelSelectionBackend::resolve_role(
-                    selector,
-                    ModelRole::Small,
-                    Some("switched"),
-                    Some(OWNER),
-                ),
-                Ok(alternative.clone())
-            );
-            assert_eq!(
-                ModelSelectionBackend::resolve_role(
-                    selector,
-                    ModelRole::Small,
-                    Some("switched"),
-                    Some(TurnAdmissionScope::Owner("different-owner")),
-                ),
-                Err(ModelSelectionError::SessionNotFound)
-            );
-        })
-        .unwrap();
-    let switched = store.read_events("switched", 0, 20).unwrap();
-    let switches: Vec<_> = switched
-        .iter()
-        .filter(|event| event.event_type == "ModelSwitched")
-        .collect();
-    assert_eq!(switches.len(), 1);
-    assert_eq!(
-        selector.current("switched", OWNER).unwrap().revision,
-        Some(2)
-    );
-    assert_eq!(selector.default_preference(OWNER).unwrap(), None);
     selector.set_default(OWNER, Some(&model_id_only)).unwrap();
     assert_eq!(
-        selector
-            .default_preference(TurnAdmissionScope::Launcher)
-            .unwrap(),
+        selector.default_preference(OWNER).unwrap(),
         Some(alternative.clone())
     );
-    assert_eq!(selector.current("legacy", OWNER).unwrap().model, default);
-    assert_eq!(selector.current("before", OWNER).unwrap().model, default);
-    let initial = selector.initial_model(OWNER).unwrap();
-    assert_eq!(initial, alternative);
-    create_session(&store, "after", &initial);
-    create_session(&store, "restored", &default);
+    assert_eq!(selector.initial_model(OWNER).unwrap(), alternative);
     assert_eq!(
-        selector.restore_default("restored", OWNER).unwrap(),
-        alternative
+        selector.resolve_role(ModelRole::Small, None, Some(OWNER)),
+        Ok(small)
     );
     selector.set_default(OWNER, None).unwrap();
-    assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
     assert_eq!(selector.initial_model(OWNER).unwrap(), default);
+
+    // Even when the session service is absent, do not consult legacy SQL.
+    let local = TurnAdmissionScope::Launcher;
+    assert!(matches!(
+        selector.current("s", local),
+        Err(ModelSelectionError::Unavailable)
+    ));
     assert_eq!(
-        selector.restore_default("restored", OWNER).unwrap(),
-        default
+        selector.select_for_session("s", local, &alternative),
+        Err(ModelSelectionError::Unavailable)
     );
-    selector.set_default(OWNER, Some(&alternative)).unwrap();
+    assert_eq!(
+        selector.restore_default("s", local),
+        Err(ModelSelectionError::Unavailable)
+    );
+    assert_eq!(
+        selector.resolve_role_for_session("s", ModelRole::Small),
+        Err(ModelSelectionError::Unavailable)
+    );
+    assert!(matches!(
+        selector.current("s", OWNER),
+        Err(ModelSelectionError::SessionNotFound)
+    ));
     fiber.dispose().await.unwrap();
     assert_eq!(
         selector.set_default(OWNER, None),
         Err(ModelSelectionError::Unavailable)
     );
-
-    drop(selector);
-    drop(store);
-    let reopened = SqliteStore::open(&database).unwrap();
-    let fiber = context
-        .spawn(
-            PreparedPlugin::prepare(
-                ModelSelectionPlugin,
-                SelectionConfig::new(
-                    Arc::new(reopened),
-                    Arc::new(TestCatalog {
-                        default: default.clone(),
-                        alternatives: Vec::new(),
-                        small_models: Vec::new(),
-                    }),
-                ),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let selector = context.get::<ModelSelector>().unwrap();
-    selector
-        .call(|selector, _| {
-            assert_eq!(
-                selector.default_preference(OWNER).unwrap(),
-                Some(alternative.clone())
-            );
-            assert_eq!(selector.initial_model(OWNER).unwrap(), default);
-            assert_eq!(
-                selector.restore_default("before", OWNER),
-                Err(ModelSelectionError::ModelUnavailable)
-            );
-            assert_eq!(
-                selector.set_default(OWNER, Some(&alternative)),
-                Err(ModelSelectionError::ModelUnavailable)
-            );
-            assert_eq!(
-                selector.current("switched", OWNER).unwrap().model,
-                alternative
-            );
-            assert_eq!(selector.current("before", OWNER).unwrap().model, default);
-            assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
-        })
-        .unwrap();
-    fiber.dispose().await.unwrap();
 }
 
 struct PausedCatalog {
@@ -353,11 +237,11 @@ impl ModelSelectionCatalog for PausedCatalog {
 
 #[tokio::test]
 async fn write_validating_during_retirement_cannot_overwrite_the_next_generation() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(Preferences::default());
     let original = model_ref("first", "original");
     let stale = model_ref("first", "old-write");
     let next = model_ref("second", "new-write");
-    create_session(&store, "session", &original);
+
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let (entered, waiting) = tokio::sync::oneshot::channel();
@@ -385,9 +269,8 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         .get::<ModelSelector>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
-    let pending = tokio::task::spawn_blocking(move || {
-        old_selector.select_for_session("session", OWNER, &stale)
-    });
+    let pending =
+        tokio::task::spawn_blocking(move || old_selector.set_default(OWNER, Some(&stale)));
     waiting.await.unwrap();
     old.dispose().await.unwrap();
 
@@ -410,7 +293,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         .unwrap();
     let selector = context.get::<ModelSelector>().unwrap();
     selector
-        .call(|selector, _| selector.select_for_session("session", OWNER, &next))
+        .call(|selector, _| selector.set_default(OWNER, Some(&next)))
         .unwrap()
         .unwrap();
     resume.send(()).unwrap();
@@ -420,10 +303,10 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
     );
     assert_eq!(
         selector
-            .call(|selector, _| selector.current("session", OWNER))
+            .call(|selector, _| selector.default_preference(OWNER))
             .unwrap()
             .unwrap()
-            .model,
+            .unwrap(),
         next
     );
     new.dispose().await.unwrap();

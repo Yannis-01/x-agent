@@ -138,6 +138,78 @@ pub struct HookRegistration {
     pub origin: HookOrigin,
     pub settings: Value,
 }
+
+/// Installation scope of a plugin-provided hook source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginHookScope {
+    Global,
+    Project { root: std::path::PathBuf },
+    Local { root: std::path::PathBuf },
+}
+
+/// Identity of a plugin hook registration. `owner_lease` is a secret capability
+/// issued per plugin-management catalog instance; it never enters public output.
+#[derive(Clone)]
+pub struct PluginHookSource {
+    pub plugin_id: String,
+    pub version: String,
+    pub scope: PluginHookScope,
+    /// Absolute validation directory: the scope root, or the working directory
+    /// for global sources. Execution always uses the request cwd.
+    pub cwd: std::path::PathBuf,
+    pub owner_lease: String,
+}
+
+impl PluginHookSource {
+    /// Stable path-free source identity. Project roots are reduced to a digest.
+    pub fn source_id(&self) -> String {
+        let (tag, digest) = match &self.scope {
+            PluginHookScope::Global => ("global", "none".to_owned()),
+            PluginHookScope::Project { root } => ("project", path_digest(root)),
+            PluginHookScope::Local { root } => ("local", path_digest(root)),
+        };
+        format!(
+            "plugin:{}@{}:{}:{}",
+            self.plugin_id, self.version, tag, digest
+        )
+    }
+}
+
+impl std::fmt::Debug for PluginHookSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginHookSource")
+            .field("plugin_id", &self.plugin_id)
+            .field("version", &self.version)
+            .field("scope", &self.scope)
+            .field("owner_lease", &"[redacted]")
+            .finish()
+    }
+}
+
+fn path_digest(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(path.to_string_lossy().as_bytes()))[..32].to_owned()
+}
+
+/// Receipt for one plugin registration.
+#[derive(Clone, Debug)]
+pub struct PluginHookRegistration {
+    pub generation: u64,
+    pub token: u64,
+    pub content_hash: String,
+}
+
+/// Public, secret-free view of one managed plugin source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginHookIndexEntry {
+    pub source_id: String,
+    pub plugin_id: String,
+    pub version: String,
+    pub scope: PluginHookScope,
+    pub hook_count: usize,
+    pub generation: u64,
+    pub content_hash: String,
+}
 #[derive(Clone, Debug)]
 pub struct ExecuteCodeAgentHookRequest {
     pub invocation_id: Option<String>,
@@ -178,8 +250,15 @@ pub struct HookResult {
     /// PreCompact 纯文本 stdout 映射的压缩提示词覆盖（追加在用户指令之后）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
-    /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput` / `updatedMCPToolOutput`）。
+    /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput`）：对所有工具生效。
+    ///
+    /// 值按工具产物结构给出，替换后模型看到的是替换值本身。
     pub updated_tool_output: Option<Value>,
+    /// PostToolUse 钩子替换后的工具输出（`updatedMCPToolOutput`）：只对 MCP 工具生效。
+    ///
+    /// 与 `updated_tool_output` 分开保留：两个字段可以同时出现，作用域不同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_mcp_tool_output: Option<Value>,
     pub additional_context: Option<String>,
     pub system_message: Option<String>,
     pub stop_reason: Option<String>,
@@ -233,9 +312,12 @@ pub struct HookBatchResult {
     pub decision: Option<HookDecision>,
     #[serde(rename = "updatedInput", alias = "updated_input")]
     pub updated_input: Option<Value>,
-    /// PostToolUse 聚合后的工具输出替换值（`updatedToolOutput` / `updatedMCPToolOutput`）。
+    /// PostToolUse 聚合后的工具输出替换值（`updatedToolOutput`）：对所有工具生效。
     #[serde(rename = "updatedToolOutput", alias = "updated_tool_output")]
     pub updated_tool_output: Option<Value>,
+    /// PostToolUse 聚合后的工具输出替换值（`updatedMCPToolOutput`）：只对 MCP 工具生效。
+    #[serde(rename = "updatedMcpToolOutput", alias = "updated_mcp_tool_output")]
+    pub updated_mcp_tool_output: Option<Value>,
     pub stop_loop: bool,
     pub results: Vec<HookResult>,
     pub diagnostics: Vec<String>,
@@ -452,6 +534,51 @@ pub trait CodeAgentHooks: Send + Sync {
         cwd: &'a std::path::Path,
         session_id: &'a str,
     ) -> HookFuture<'a, ()>;
+    /// Registers a managed plugin source. The engine rebuilds every origin from
+    /// `source`; callers cannot forge kind/id/level/cwd/security. Same-source
+    /// registration atomically replaces the previous one and returns a fresh
+    /// owner token used for retirement-safe cleanup.
+    fn register_plugin(
+        &self,
+        source: PluginHookSource,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<PluginHookRegistration, HookError> {
+        let _ = (source, registrations);
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Removes one managed source only when `token` still matches the index.
+    fn unregister_plugin(&self, source_id: &str, token: u64) -> Result<bool, HookError> {
+        let _ = (source_id, token);
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Removes stale sources owned by `owner_lease` that are not in `keep`.
+    fn prune_plugin_sources(
+        &self,
+        owner_lease: &str,
+        keep: Vec<String>,
+    ) -> Result<usize, HookError> {
+        let _ = (owner_lease, keep);
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Retires every source owned by `owner_lease`; the lease cannot register again.
+    fn retire_plugin_owner(&self, owner_lease: &str) -> Result<usize, HookError> {
+        let _ = owner_lease;
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
+    /// Secret-free index of managed plugin sources, sorted by source id.
+    fn plugin_hooks(&self) -> Result<Vec<PluginHookIndexEntry>, HookError> {
+        Err(HookError::Unavailable(
+            "plugin hook registration is unsupported".into(),
+        ))
+    }
     fn set_disabled(&self, disabled: bool) -> Result<(), HookError>;
     fn end_session(&self, session_id: &str) -> Result<(), HookError>;
 
@@ -794,6 +921,37 @@ pub const EVENTS: &[&str] = &[
     "PostShellExecute",
     "PostRewind",
 ];
+
+/// Legacy `/hooks` catalog order, matching the old SDK `HOOK_EVENTS` list.
+pub const LEGACY_EVENTS: &[&str] = &[
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Notification",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "StopFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Setup",
+    "TeammateIdle",
+    "TaskCreated",
+    "TaskCompleted",
+    "Elicitation",
+    "ElicitationResult",
+    "ConfigChange",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "InstructionsLoaded",
+    "CwdChanged",
+    "FileChanged",
+];
 /// 22 historical aliases normalized to canonical keys.
 pub const ALIASES: &[(&str, &str)] = &[
     ("BeforeToolUse", "PreToolUse"),
@@ -877,27 +1035,66 @@ pub struct DecisionRecheck {
     pub request: ExecuteCodeAgentHookRequest,
 }
 
-/// Query metadata is an allowlist: never return handler bodies, URLs, headers or callback IDs.
+/// Query metadata is the read-only projection consumed by `/hooks`. Only the
+/// fields the typed wire contract declares for the handler type survive, and
+/// unset optionals are omitted so the strict `HookEntryConfig` still decodes.
+/// Callback handlers are filtered before list.
 pub fn hook_list_metadata(definition: &Value) -> Value {
-    const FIELDS: &[&str] = &[
-        "id",
-        "type",
-        "enabled",
-        "timeout",
-        "timeout_ms",
-        "additionalContextLimit",
-        "async",
-        "asyncRewake",
-        "once",
-        "shell",
-        "onFailure",
-    ];
+    let Some(object) = definition.as_object() else {
+        return Value::Object(Default::default());
+    };
+    let fields: &[&str] = match object.get("type").and_then(Value::as_str) {
+        Some("command") => &[
+            "id",
+            "type",
+            "command",
+            "timeout",
+            "statusMessage",
+            "shell",
+            "commandPowershell",
+            "if",
+            "async",
+            "asyncRewake",
+            "once",
+        ],
+        Some("prompt" | "agent") => &[
+            "id",
+            "type",
+            "prompt",
+            "model",
+            "timeout",
+            "statusMessage",
+            "if",
+            "once",
+        ],
+        Some("http") => &[
+            "id",
+            "type",
+            "url",
+            "timeout",
+            "statusMessage",
+            "if",
+            "once",
+            "allowedEnvVars",
+            "headers",
+        ],
+        Some("mcp_tool") => &[
+            "id",
+            "type",
+            "server",
+            "tool",
+            "input",
+            "timeout",
+            "statusMessage",
+            "if",
+            "once",
+        ],
+        _ => &["id", "type"],
+    };
     Value::Object(
-        definition
-            .as_object()
-            .into_iter()
-            .flat_map(|object| object.iter())
-            .filter(|(key, _)| FIELDS.contains(&key.as_str()))
+        object
+            .iter()
+            .filter(|(key, value)| fields.contains(&key.as_str()) && !value.is_null())
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     )

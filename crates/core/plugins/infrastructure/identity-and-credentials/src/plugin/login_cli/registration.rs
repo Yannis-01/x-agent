@@ -88,7 +88,7 @@ impl Plugin for PlatformLoginCommandGroupPlugin {
 fn command(id: &str, group: &str, name: &str, description: &str) -> CommandSpec {
     let mut command = CommandSpec::subcommand(id, &[group, name], description);
     let directory_description = if group == "auth" {
-        "Core data directory (defaults to the user's resident directory)"
+        "Core data directory (defaults to the user's .cac directory)"
     } else {
         "Core data directory (required)"
     };

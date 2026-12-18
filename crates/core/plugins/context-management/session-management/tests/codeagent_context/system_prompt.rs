@@ -1,9 +1,16 @@
 //! 会话级系统提示词替换链：`set_system_prompt` / `append_system_prompt` 对请求组装的影响。
 //!
 //! 替换链在 `context-prompt` 组装出基线之后求值：替换整体取代基线，追加段接在末尾，两项互相独立。
+//! 输入随实例配置带来的参数由 `agent.loop_start` 订阅者写进替换链，见文末用例。
 
 use super::*;
+use agent_runtime_contracts::execution_and_scheduling::{AgentContext, SubmissionId};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    AgentLoopStart, AgentLoopStartEvent,
+};
 use context_management_contracts::context::ContextContext;
+use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
+use cordis_plugin_sdk::{DispatchMode, EventRouting, sdk::PropertyContextExt};
 
 /// 主用例的会话标识。
 const SESSION: &str = "s";
@@ -180,4 +187,90 @@ async fn writing_an_override_on_an_unregistered_session_reports_session_not_foun
             .await,
         Err(ViewError::SessionNotFound)
     ));
+}
+
+/// 像运行时一样，为会话发布一次 `agent.loop_start`，实例配置里带上给定的扩展字段。
+async fn loop_starts(root: &Context, session: &str, extras: Option<serde_json::Value>) {
+    let agent_context = AgentContext {
+        extras: extras.map(|value| serde_json::from_value(value).unwrap()),
+        ..AgentContext::default()
+    };
+    let start = AgentLoopStart {
+        session_id: SessionId::from(session),
+        submission_id: SubmissionId::from("submission-1"),
+        agent_context,
+    };
+    root.with_event_routing(EventRouting::Broadcast)
+        .events()
+        .dispatch::<AgentLoopStartEvent>(
+            DispatchMode::Parallel,
+            support::agent_runtime_events::loop_start_event(start),
+        )
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+}
+
+/// 实例配置里的一次系统提示词请求：没给的项不出现在对象里。
+fn request(system: Option<&str>, append: Option<&str>) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    if let Some(system) = system {
+        fields.insert("system".into(), system.into());
+    }
+    if let Some(append) = append {
+        fields.insert("append".into(), append.into());
+    }
+    serde_json::json!({ SYSTEM_PROMPT_REQUEST_KEY: fields })
+}
+
+#[tokio::test]
+async fn loop_start_writes_the_request_carried_by_the_instance() {
+    let (_runtime, root, _context, _fake, handle) = mounted_handle().await;
+
+    loop_starts(
+        &root,
+        SESSION,
+        Some(request(Some("CUSTOM"), Some("APPEND"))),
+    )
+    .await;
+
+    // 替换取代基线，追加段接在末尾：与直接调用两个接口的结果一致。
+    assert_eq!(prompt_of(&handle, SESSION).await, ["CUSTOM", "APPEND"]);
+}
+
+#[tokio::test]
+async fn loop_start_writes_only_the_entries_that_were_given() {
+    let (_runtime, root, _context, _fake, handle) = mounted_handle().await;
+
+    loop_starts(&root, SESSION, Some(request(None, Some("APPEND")))).await;
+
+    // 只追加：基线原样保留，替换链的替换项不被触碰。
+    assert_eq!(prompt_of(&handle, SESSION).await, ["SYS", "APPEND"]);
+}
+
+#[tokio::test]
+async fn loop_start_without_a_usable_request_leaves_the_prompt_untouched() {
+    let (_runtime, root, _context, _fake, handle) = mounted_handle().await;
+
+    loop_starts(&root, SESSION, None).await;
+    loop_starts(
+        &root,
+        SESSION,
+        Some(serde_json::json!({ SYSTEM_PROMPT_REQUEST_KEY: "not-a-request" })),
+    )
+    .await;
+
+    // 没带参数、或参数格式不符：都不触碰替换链。
+    assert_eq!(prompt_of(&handle, SESSION).await, ["SYS"]);
+}
+
+#[tokio::test]
+async fn loop_start_for_an_unregistered_session_does_not_touch_other_sessions() {
+    let (_runtime, root, _context, _fake, handle) = mounted_handle().await;
+
+    loop_starts(&root, "ghost", Some(request(Some("CUSTOM"), None))).await;
+
+    // 按会话归因：未登记会话上的写入失败只留痕，不影响别的会话，分发照常完成。
+    assert_eq!(prompt_of(&handle, SESSION).await, ["SYS"]);
 }

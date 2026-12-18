@@ -5,9 +5,12 @@ use crate::integration::{
     add_to_path, create_desktop_shortcut, create_start_menu_shortcut, find_env_install_locations,
     find_registered_install_locations, hide_console_window, is_elevated, register_uninstaller,
     remove_auto_start, remove_desktop_shortcut, remove_env_var_if_matches, remove_from_path,
-    set_auto_start, set_env_var, stop_processes_in_dir, unregister_uninstaller,
+    set_env_var, stop_processes_in_dir, unregister_uninstaller,
 };
-use crate::paths::{default_paths, inspect_disk_space, MIN_REQUIRED_BYTES};
+use crate::paths::{
+    default_paths, inspect_disk_space, is_default_config_dir, is_legacy_resident_default_dir,
+    validate_config_dir, MIN_REQUIRED_BYTES,
+};
 use crate::payload::{verify_manifest_entries, PayloadManifest};
 use crate::plugin_manager::PluginManager;
 use crate::plugins::{
@@ -48,7 +51,7 @@ impl InstallerEngine {
         let include_legacy = profile
             .as_ref()
             .map(|p| p.plugins.include_legacy_builtin_extensions)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let include_sandbox = profile
             .as_ref()
             .map(|p| p.plugins.include_sandbox)
@@ -78,8 +81,8 @@ impl InstallerEngine {
         if let Some(m) = &manifest {
             if !m.version.trim().is_empty() {
                 branding.version = m.version.clone();
-                branding.build_label_zh = format!("v{} 正式版 · 64 位原生构建", m.version);
-                branding.build_label_en = format!("v{} release · 64-bit native build", m.version);
+                branding.build_label_zh = format!("v{} · Windows 64 位原生构建", m.version);
+                branding.build_label_en = format!("v{} · Windows 64-bit native build", m.version);
             }
             if let Some(core_entry) = m.entries.iter().find(|e| e.id == CORE_COMPONENT_ID) {
                 let bytes = if core_entry.unpacked_bytes > 0 {
@@ -157,6 +160,18 @@ impl InstallerEngine {
             self.default_paths(InstallScope::AllUsers).0,
             InstallScope::AllUsers,
         ));
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push((
+                PathBuf::from(local_app).join(r"Programs\CodeAgent"),
+                InstallScope::CurrentUser,
+            ));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            candidates.push((
+                PathBuf::from(program_files).join("CodeAgent"),
+                InstallScope::AllUsers,
+            ));
+        }
         self.detect_previous_install_in_dirs(&candidates)
     }
 
@@ -174,11 +189,16 @@ impl InstallerEngine {
                 if let Ok(raw) = fs::read(&receipt_path) {
                     let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
                     if let Ok(receipt) = serde_json::from_slice::<InstalledReceipt>(clean) {
+                        let data_dir = if is_legacy_resident_default_dir(&receipt.data_dir) {
+                            self.default_paths(receipt.scope).1
+                        } else {
+                            receipt.data_dir
+                        };
                         return Some(PreviousInstallInfo {
                             version: receipt.version,
                             scope: receipt.scope,
                             install_dir: receipt.install_dir,
-                            data_dir: receipt.data_dir,
+                            data_dir,
                             components: receipt.components,
                             desktop_shortcut: receipt.created_shortcut_path.is_some(),
                             add_to_path: receipt.added_to_path_dir.is_some(),
@@ -208,6 +228,7 @@ impl InstallerEngine {
                             .get("data_dir")
                             .and_then(|v| v.as_str())
                             .map(PathBuf::from)
+                            .filter(|p| !is_legacy_resident_default_dir(p))
                             .unwrap_or_else(|| self.default_paths(scope).1);
                         let version = val
                             .get("version")
@@ -259,6 +280,10 @@ impl InstallerEngine {
                     .error_en
                     .unwrap_or_else(|| "invalid install directory".to_string()),
             ));
+        }
+
+        if let Err((_, err_en)) = validate_config_dir(&options.data_dir) {
+            return Err(InstallerError::InvalidPath(err_en));
         }
 
         if (options.scope == InstallScope::AllUsers || disk_info.requires_elevation)
@@ -321,6 +346,7 @@ impl InstallerEngine {
     ) -> Result<InstalledReceipt> {
         let install_dir = &options.install_dir;
         let data_dir = &options.data_dir;
+        let previous_receipt = self.read_installed_receipt(install_dir);
 
         // Stage 1: Verify payload manifest & SHA-256 digests (6% -> 12%)
         emit(
@@ -366,8 +392,8 @@ impl InstallerEngine {
         emit(
             sink,
             18,
-            "正在创建目标程序目录...",
-            "Creating the program folder...",
+            "正在创建目标安装目录...",
+            "Creating the install folder...",
             format!("初始化目录 {}", install_dir.display()),
             format!("Initialized folder {}", install_dir.display()),
             LogLevel::Info,
@@ -504,14 +530,14 @@ impl InstallerEngine {
             );
         }
 
-        // Stage 5: Initialize data & cache directory (70% -> 80%)
+        // Stage 5: Initialize user configuration directory (70% -> 80%)
         emit(
             sink,
             72,
-            "正在初始化数据与缓存目录...",
-            "Preparing the data and cache folders...",
-            format!("绑定本地数据与缓存路径 {}", data_dir.display()),
-            format!("Set local data and cache path to {}", data_dir.display()),
+            "正在初始化配置目录...",
+            "Preparing the configuration folder...",
+            format!("绑定用户配置路径 {}", data_dir.display()),
+            format!("Set user configuration path to {}", data_dir.display()),
             LogLevel::Info,
         );
         fs::create_dir_all(data_dir)?;
@@ -548,10 +574,12 @@ impl InstallerEngine {
             tx.added_path = Some((bin_dir.clone(), options.scope));
         }
 
-        // Persist install_dir env var (`CLI_INSTALL_DIR`) and `CODEAGENT3_CONFIG_DIR`
-        // in user (`HKCU\Environment`) or system (`HKLM\...\Environment`) registry based on scope.
+        // Persist install_dir env var (`CLI_INSTALL_DIR`) based on scope.
+        // Only persist `CODEAGENT3_CONFIG_DIR` when the user chose a non-default config directory;
+        // when keeping `%USERPROFILE%\.cac`, Core and TUI resolve it natively as the user home.
         let mut configured_env_vars = Vec::new();
         let install_env_var = self.branding.install_dir_env_var.trim();
+        let uses_default_config_dir = is_default_config_dir(data_dir, &self.branding);
         if options.register_uninstaller {
             if !install_env_var.is_empty() {
                 let install_dir_str = install_dir.to_string_lossy().to_string();
@@ -563,21 +591,30 @@ impl InstallerEngine {
                     options.scope,
                 ));
             }
-            let data_dir_str = data_dir.to_string_lossy().to_string();
-            set_env_var("CODEAGENT3_CONFIG_DIR", &data_dir_str, options.scope)?;
-            configured_env_vars.push(("CODEAGENT3_CONFIG_DIR".to_string(), data_dir_str.clone()));
-            tx.env_vars.push((
-                "CODEAGENT3_CONFIG_DIR".to_string(),
-                data_dir_str,
-                options.scope,
-            ));
+            if !uses_default_config_dir {
+                let data_dir_str = data_dir.to_string_lossy().to_string();
+                set_env_var("CODEAGENT3_CONFIG_DIR", &data_dir_str, options.scope)?;
+                configured_env_vars
+                    .push(("CODEAGENT3_CONFIG_DIR".to_string(), data_dir_str.clone()));
+                tx.env_vars.push((
+                    "CODEAGENT3_CONFIG_DIR".to_string(),
+                    data_dir_str,
+                    options.scope,
+                ));
+            } else if let Some(prev) = &previous_receipt {
+                for (name, val) in &prev.configured_env_vars {
+                    if name.eq_ignore_ascii_case("CODEAGENT3_CONFIG_DIR") {
+                        let _ = remove_env_var_if_matches(name, val, prev.scope);
+                    }
+                }
+            }
         }
 
         let mut created_shortcut_path = None;
         if options.desktop_shortcut && core_exe.is_file() {
             let lnk = create_desktop_shortcut(
                 &core_exe,
-                install_dir,
+                Path::new("%USERPROFILE%"),
                 &self.branding.app_name,
                 &self.branding.tagline_en,
                 shortcut_icon,
@@ -591,7 +628,7 @@ impl InstallerEngine {
         if options.register_uninstaller && core_exe.is_file() {
             let sm_lnk = create_start_menu_shortcut(
                 &core_exe,
-                install_dir,
+                Path::new("%USERPROFILE%"),
                 &self.branding.app_name,
                 &self.branding.app_name,
                 &self.branding.tagline_en,
@@ -602,18 +639,7 @@ impl InstallerEngine {
             tx.shortcuts.push(sm_lnk);
         }
 
-        let mut auto_start_name = None;
-        if options.auto_start && core_exe.is_file() {
-            let val_name = self.branding.product_id.clone();
-            let cmd = format!(
-                "\"{}\" serve --config-dir \"{}\"",
-                core_exe.display(),
-                data_dir.display()
-            );
-            set_auto_start(&val_name, &cmd, options.scope)?;
-            auto_start_name = Some(val_name.clone());
-            tx.auto_start = Some((val_name, options.scope));
-        }
+        let auto_start_name = None;
 
         let mut uninstall_reg_key = None;
         if options.register_uninstaller {
@@ -694,6 +720,19 @@ impl InstallerEngine {
         let mut installed_comp_ids = vec![CORE_COMPONENT_ID.to_string()];
         installed_comp_ids.extend(optional_selected.iter().map(|c| c.id.clone()));
 
+        if let Some(prev) = &previous_receipt {
+            if let Some(old_auto) = &prev.auto_start_name {
+                let _ = remove_auto_start(old_auto, prev.scope);
+            }
+            for old_comp in &prev.components {
+                if old_comp != CORE_COMPONENT_ID
+                    && !installed_comp_ids.iter().any(|id| id == old_comp)
+                {
+                    let _ = self.plugin_manager.run_uninstall_component(old_comp, prev);
+                }
+            }
+        }
+
         let receipt = InstalledReceipt {
             product_id: self.branding.product_id.clone(),
             version: self.branding.version.clone(),
@@ -735,7 +774,7 @@ impl InstallerEngine {
             "安装已完成，即将进入结果页...",
             "Installation complete. Opening results...",
             format!(
-                "{} v{} 正式版部署成功",
+                "{} v{} 部署成功",
                 self.branding.app_name, self.branding.version
             ),
             format!(
@@ -870,7 +909,7 @@ impl InstallerEngine {
             76,
             "正在删除程序文件...",
             "Removing application files...",
-            format!("清理程序目录 {}", install_dir.display()),
+            format!("清理安装目录 {}", install_dir.display()),
             format!("Deleting application files in {}", install_dir.display()),
             LogLevel::Info,
         );
@@ -902,10 +941,10 @@ impl InstallerEngine {
                 emit(
                     sink,
                     90,
-                    "正在清理本地数据与缓存目录...",
-                    "Removing local data and cache folder...",
-                    format!("删除本地数据目录 {}", receipt.data_dir.display()),
-                    format!("Deleting local data directory {}", receipt.data_dir.display()),
+                    "正在清理用户配置目录...",
+                    "Removing user configuration folder...",
+                    format!("删除用户配置目录 {}", receipt.data_dir.display()),
+                    format!("Deleting user configuration directory {}", receipt.data_dir.display()),
                     LogLevel::Info,
                 );
                 let _ = fs::remove_dir_all(&receipt.data_dir);
@@ -914,10 +953,10 @@ impl InstallerEngine {
             emit(
                 sink,
                 90,
-                "保留本地数据与缓存目录...",
-                "Preserving local data and cache folder...",
-                format!("已保留本地数据目录 {}", receipt.data_dir.display()),
-                format!("Preserved local data directory {}", receipt.data_dir.display()),
+                "保留用户配置目录...",
+                "Preserving user configuration folder...",
+                format!("已保留用户配置目录 {}", receipt.data_dir.display()),
+                format!("Preserved user configuration directory {}", receipt.data_dir.display()),
                 LogLevel::Info,
             );
         }
@@ -964,8 +1003,13 @@ impl InstallerEngine {
 
         let mut cmd = Command::new(&core_exe);
         cmd.current_dir(&work_dir);
-        if let Some(dd) = &resolved_data_dir {
-            cmd.env("CODEAGENT3_CONFIG_DIR", dd);
+        match &resolved_data_dir {
+            Some(dd) if !is_default_config_dir(dd, &self.branding) => {
+                cmd.env("CODEAGENT3_CONFIG_DIR", dd);
+            }
+            _ => {
+                cmd.env_remove("CODEAGENT3_CONFIG_DIR");
+            }
         }
         #[cfg(windows)]
         {
@@ -1097,7 +1141,6 @@ struct RollbackTracker {
     added_path: Option<(PathBuf, InstallScope)>,
     env_vars: Vec<(String, String, InstallScope)>,
     shortcuts: Vec<PathBuf>,
-    auto_start: Option<(String, InstallScope)>,
     uninstall_key: Option<(String, InstallScope)>,
 }
 
@@ -1110,7 +1153,6 @@ impl RollbackTracker {
             added_path: None,
             env_vars: Vec::new(),
             shortcuts: Vec::new(),
-            auto_start: None,
             uninstall_key: None,
         }
     }
@@ -1122,9 +1164,6 @@ impl RollbackTracker {
     fn rollback(&self) {
         if let Some((reg_key, scope)) = &self.uninstall_key {
             let _ = unregister_uninstaller(reg_key, *scope);
-        }
-        if let Some((name, scope)) = &self.auto_start {
-            let _ = remove_auto_start(name, *scope);
         }
         for lnk in &self.shortcuts {
             let _ = remove_desktop_shortcut(lnk);

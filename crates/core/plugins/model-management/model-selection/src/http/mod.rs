@@ -1,5 +1,4 @@
-//! HTTP boundary for the deployment model catalog, session selection and the
-//! personal default model.
+//! HTTP boundary for the model catalog and the personal default model.
 //!
 //! The host access middleware authenticates every request and inserts
 //! [`RequestPrincipal`] plus, for native desktop connections,
@@ -9,7 +8,7 @@
 use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method};
 use axum::{
     body::Bytes,
-    extract::{Extension, Path, Query, rejection::QueryRejection},
+    extract::{Extension, Query, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -17,8 +16,7 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::{
-    DefaultModelPreferenceResponse, ErrorResponse, ModelReference, SelectSessionModelRequest,
-    SessionModelSelection, SessionModelSelectionResponse, SetDefaultModelRequest,
+    DefaultModelPreferenceResponse, ErrorResponse, ModelReference, SetDefaultModelRequest,
     responses::config::{
         ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
         ProviderInfoStatus,
@@ -29,7 +27,6 @@ use model_access_contracts::{
     services::CatalogContribution, services::CatalogContributorService,
 };
 use model_selection_contracts::services::ModelSelector;
-use model_selection_contracts::{SessionModelRequest, TranscriptModelSelector};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc};
@@ -38,7 +35,6 @@ use agent_runtime_contracts::TurnAdmissionScope;
 
 const CATALOG: &str = "/api/v2/config/providers";
 const MODELS: &str = "/api/v1/models";
-const SESSION_MODEL: &str = "/api/v1/sessions/{session_id}/model";
 const DEFAULT_MODEL: &str = "/api/v1/preferences/default-model";
 
 const CATALOG_UNAVAILABLE: &str = "model catalog is unavailable";
@@ -58,18 +54,6 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
         path: MODELS,
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: CATALOG_UNAVAILABLE,
-    },
-    DeclaredRoute {
-        method: Method::GET,
-        path: SESSION_MODEL,
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: SELECTION_UNAVAILABLE,
-    },
-    DeclaredRoute {
-        method: Method::PUT,
-        path: SESSION_MODEL,
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: SELECTION_UNAVAILABLE,
     },
     DeclaredRoute {
         method: Method::GET,
@@ -109,8 +93,9 @@ pub struct CatalogAuthorization {
     pub scope: Option<ModelRouteScope>,
     /// Whether the desktop "default" pointer may be projected.
     pub desktop_default: bool,
-    /// Whether the request was authorized through the desktop install directory.
-    pub desktop_bin: bool,
+    /// Host verified a desktop catalog read for the resolved user or project scope.
+    /// This never authorizes provider management or writes.
+    pub desktop_read: bool,
 }
 
 /// Failure to resolve a catalog scope.
@@ -178,13 +163,6 @@ pub type TranscriptScopeResolver = Arc<
         + Sync,
 >;
 
-/// Resolves and loads the model scope of a session before selection.
-pub type SessionScopeResolver = Arc<
-    dyn Fn(&str, TurnAdmissionScope<'_>) -> Result<Option<ModelRouteScope>, ModelSelectionError>
-        + Send
-        + Sync,
->;
-
 pub type RefreshFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// Publishes the `providers.refreshed` event after a forced catalog refresh.
 pub type RefreshPublisher = Arc<dyn Fn() -> RefreshFuture + Send + Sync>;
@@ -192,19 +170,27 @@ pub type RefreshPublisher = Arc<dyn Fn() -> RefreshFuture + Send + Sync>;
 /// Reports whether the request's token also grants `providers:read`.
 pub type ProvidersReadCheck = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
+/// Coordinates HTTP preference writes with the host's global configuration stream.
+pub type DefaultModelUpdater = Arc<
+    dyn Fn(
+            &ModelSelector,
+            TurnAdmissionScope<'_>,
+            Option<&ModelRef>,
+        ) -> Result<Option<ModelRef>, ModelSelectionError>
+        + Send
+        + Sync,
+>;
+
 /// Host-owned state and callbacks needed by the HTTP boundary.
 pub(crate) struct HttpState {
-    pub(crate) transcript_scope: Option<TranscriptScopeResolver>,
     pub(crate) selector: Arc<ModelSelector>,
-    pub(crate) transcript: Option<Arc<TranscriptModelSelector>>,
-    pub(crate) store: Arc<dyn model_access_contracts::ModelSelectionStore>,
     pub(crate) catalog: Arc<dyn ModelSelectionCatalog>,
     pub(crate) context: Context,
-    pub(crate) session_scope: Option<SessionScopeResolver>,
     pub(crate) catalog_reader: Option<CatalogReader>,
     pub(crate) scope_resolver: Option<CatalogScopeResolver>,
     pub(crate) refresh: Option<RefreshPublisher>,
     pub(crate) providers_read: Option<ProvidersReadCheck>,
+    pub(crate) default_model_updater: Option<DefaultModelUpdater>,
 }
 
 /// Registers every route owned by this plugin for the current activation.
@@ -261,61 +247,6 @@ pub(crate) fn register(
         },
     )?;
 
-    let reading = state.clone();
-    registrar.register(
-        ctx,
-        Method::GET,
-        SESSION_MODEL,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              native: Option<Extension<NativeResidentClient>>,
-              Path(session_id): Path<String>| {
-            let state = reading.clone();
-            async move {
-                session_model(
-                    state,
-                    session_id,
-                    principal.map(|Extension(principal)| principal),
-                    native.is_some(),
-                    SessionModelRequest::Read,
-                )
-                .await
-            }
-        },
-    )?;
-
-    let selecting = state.clone();
-    registrar.register(
-        ctx,
-        Method::PUT,
-        SESSION_MODEL,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              native: Option<Extension<NativeResidentClient>>,
-              Path(session_id): Path<String>,
-              headers: HeaderMap,
-              body: Bytes| {
-            let state = selecting.clone();
-            async move {
-                let Ok(request) = parse_body::<SelectSessionModelRequest>(&headers, &body) else {
-                    return invalid_body();
-                };
-                let command = match request.selection {
-                    SessionModelSelection::Fixed { model } => {
-                        SessionModelRequest::Set(model_ref(model))
-                    }
-                    SessionModelSelection::Default => SessionModelRequest::RestoreDefault,
-                };
-                session_model(
-                    state,
-                    session_id,
-                    principal.map(|Extension(principal)| principal),
-                    native.is_some(),
-                    command,
-                )
-                .await
-            }
-        },
-    )?;
-
     let defaulting = state.clone();
     registrar.register(
         ctx,
@@ -337,7 +268,7 @@ pub(crate) fn register(
         move |principal: Option<Extension<RequestPrincipal>>, headers: HeaderMap, body: Bytes| {
             let state = setting.clone();
             async move {
-                let Ok(request) = parse_body::<SetDefaultModelRequest>(&headers, &body) else {
+                let Some(request) = parse_body::<SetDefaultModelRequest>(&headers, &body) else {
                     return invalid_body();
                 };
                 set_default_model(
@@ -409,10 +340,10 @@ async fn catalog_response(
         None => CatalogAuthorization {
             scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
             desktop_default: false,
-            desktop_bin: false,
+            desktop_read: false,
         },
     };
-    if !providers_read && !authorization.desktop_bin {
+    if !providers_read && !authorization.desktop_read {
         return missing_catalog_scope();
     }
 
@@ -631,96 +562,6 @@ fn merge_catalog_contribution(
     }
 }
 
-async fn session_model(
-    state: Arc<HttpState>,
-    session_id: String,
-    principal: Option<RequestPrincipal>,
-    native_resident: bool,
-    request: SessionModelRequest,
-) -> Response {
-    let Some(principal) = principal else {
-        return unauthorized();
-    };
-    let (owner, launcher, _) = principal_parts(&principal);
-    let owner = owner.map(str::to_owned);
-    if launcher || native_resident {
-        let transcript_owner = owner.clone();
-        let routes = if let Some(resolve) = state.transcript_scope.clone() {
-            let id = SessionId::from(session_id.as_str());
-            match tokio::task::spawn_blocking(move || resolve(&id, transcript_owner.as_deref()))
-                .await
-            {
-                Ok(Ok(routes)) => routes,
-                Ok(Err(error)) => return model_response(Err(error.into())),
-                Err(_) => return model_response(Err(ModelError::Unavailable)),
-            }
-        } else {
-            transcript_owner.map(|owner| ModelRouteScope::new(owner, None))
-        };
-        match transcript_session_model(&state, &session_id, routes, request.clone()).await {
-            Err(ModelError::SessionNotFound) => {}
-            result => return model_response(result),
-        }
-    }
-    let result = tokio::task::spawn_blocking(move || {
-        let scope = owner
-            .as_deref()
-            .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-        if let Some(resolve) = &state.session_scope {
-            resolve(&session_id, scope)?;
-        } else {
-            state.store.session_scope(&session_id, scope)?;
-        }
-        match request {
-            SessionModelRequest::Read => Ok(state.selector.current(&session_id, scope)?.model),
-            SessionModelRequest::Set(model) => {
-                state
-                    .selector
-                    .select_for_session(&session_id, scope, &model)?;
-                Ok(model)
-            }
-            SessionModelRequest::RestoreDefault => {
-                Ok(state.selector.restore_default(&session_id, scope)?)
-            }
-        }
-    })
-    .await;
-    match result {
-        Ok(result) => model_response(result),
-        Err(_) => unavailable(),
-    }
-}
-
-async fn transcript_session_model(
-    state: &HttpState,
-    session_id: &str,
-    routes: Option<ModelRouteScope>,
-    request: SessionModelRequest,
-) -> Result<ModelRef, ModelError> {
-    let Some(transcript) = &state.transcript else {
-        return Err(ModelError::SessionNotFound);
-    };
-    let session_id = SessionId::from(session_id);
-    transcript
-        .0
-        .select(&session_id, routes, request)
-        .await
-        .map_err(ModelError::from)
-}
-
-fn model_response(result: Result<ModelRef, ModelError>) -> Response {
-    match result {
-        Ok(model) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(SessionModelSelectionResponse {
-                model_selection: model_reference(model),
-            }),
-        )
-            .into_response(),
-        Err(error) => error.into_response(),
-    }
-}
-
 async fn get_default_model(state: Arc<HttpState>, principal: Option<RequestPrincipal>) -> Response {
     let Some(principal) = principal else {
         return unauthorized();
@@ -758,9 +599,11 @@ async fn set_default_model(
         let scope = owner
             .as_deref()
             .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner);
-        let model = state
-            .selector
-            .update_default(scope, request.model.map(model_ref).as_ref())?;
+        let requested = request.model.map(model_ref);
+        let model = match &state.default_model_updater {
+            Some(update) => update(&state.selector, scope, requested.as_ref())?,
+            None => state.selector.update_default(scope, requested.as_ref())?,
+        };
         let deployment_default = providers_read
             .then(|| state.catalog.deployment_default_snapshot())
             .flatten();
@@ -807,14 +650,11 @@ fn model_result(result: Result<Result<Response, ModelError>, tokio::task::JoinEr
     }
 }
 
-fn parse_body<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
-    if body.len() > BODY_LIMIT {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+fn parse_body<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Option<T> {
+    if body.len() > BODY_LIMIT || !is_json(headers) {
+        return None;
     }
-    if !is_json(headers) {
-        return Err(body_error(StatusCode::UNSUPPORTED_MEDIA_TYPE));
-    }
-    serde_json::from_slice(body).map_err(|_| body_error(StatusCode::BAD_REQUEST))
+    serde_json::from_slice(body).ok()
 }
 
 fn is_json(headers: &HeaderMap) -> bool {

@@ -37,13 +37,14 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
-    CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-    MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, RequestContextOption,
-    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem, ContextApi,
+    ContextCommandArgs, ContextContext, ContextContextApi, ContextData, MessageBreakdown,
+    NormalizedTokenUsage, PostContextDecision, PostContextPayload, PreContextDecision,
+    PreContextPayload, PromptOpts, RequestContext, RequestContextOption, SystemMessageEdit,
+    TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use context_management_contracts::QuerySource;
 use context_management_contracts::ToolCatalogService;
 #[allow(deprecated)]
@@ -82,6 +83,45 @@ fn prompt_text(text: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// 会话的公开事实：随 `session.updated` 用量增量信封外层标签带出的目录与父子关系。
+///
+/// 与旧公开投影闭包维护的登记事实同源（创建/恢复事件载荷），读侧翻译 `info` 时取用；
+/// 父子关系形态存序列化取值（与载荷上 `ParentType` 的 serde 形态一致）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionPublicFacts {
+    /// 会话登记的工作目录。
+    pub(crate) directory: String,
+    /// 父会话；`None` 是普通主会话。
+    pub(crate) parent_session_id: Option<String>,
+    /// 父子关系形态的序列化取值；未知时为 `None`。
+    pub(crate) parent_type: Option<String>,
+}
+
+/// 会话公开事实的登记表：创建/恢复事件登记、会话关闭清除；同一会话以最近一次为准。
+#[derive(Default)]
+struct SessionPublicFactsIndex(Mutex<HashMap<SessionId, SessionPublicFacts>>);
+
+impl SessionPublicFactsIndex {
+    fn register(&self, session_id: &SessionId, facts: SessionPublicFacts) {
+        self.with(|table| table.insert(session_id.clone(), facts));
+    }
+
+    fn get(&self, session_id: &SessionId) -> Option<SessionPublicFacts> {
+        self.with(|table| table.get(session_id).cloned())
+    }
+
+    fn remove(&self, session_id: &SessionId) {
+        self.with(|table| table.remove(session_id));
+    }
+
+    fn with<R>(&self, read: impl FnOnce(&mut HashMap<SessionId, SessionPublicFacts>) -> R) -> R {
+        read(&mut *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
 /// 工具目录缺席只记一次：每个请求都会查目录，逐次记录只会刷屏。
 static TOOL_CATALOG_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -100,6 +140,9 @@ pub struct Context {
 struct Inner {
     /// 已创建上下文访问句柄的会话。
     sessions: Mutex<HashSet<SessionId>>,
+    /// 会话公开事实（目录、父子关系）：创建/恢复事件登记，会话关闭清除。
+    /// 发布 `session.updated` 用量增量时随信封外层标签带出，读侧翻译 `info` 时取用。
+    public_facts: SessionPublicFactsIndex,
     /// 会话级系统提示词替换链；登记表与会话登记表同生命周期，释放上下文时一并清除。
     system_prompts: Mutex<HashMap<SessionId, SystemPromptOverride>>,
     /// 模型侧消息适配器：会话消息转成模型消息之后求值，登记方由其他插件负责。
@@ -122,6 +165,7 @@ impl Context {
         Self {
             inner: Arc::new(Inner {
                 sessions: Mutex::new(HashSet::new()),
+                public_facts: SessionPublicFactsIndex::default(),
                 system_prompts: Mutex::new(HashMap::new()),
                 message_adapters,
                 tool_phase,
@@ -172,10 +216,26 @@ impl Context {
         self.inner.registered().insert(session_id.clone());
     }
 
+    /// 登记会话公开事实（目录与父子关系）：发布 `session.updated` 用量增量时随信封带出。
+    /// 创建/恢复事件的载荷给出这些事实；同一会话重复登记以最近一次为准。
+    pub(crate) fn register_public_facts(
+        &self,
+        session_id: &SessionId,
+        facts: SessionPublicFacts,
+    ) {
+        self.inner.public_facts.register(session_id, facts);
+    }
+
+    /// 会话的公开事实；没有登记过时为 `None`（用量增量的 `info` 不带目录）。
+    pub(crate) fn public_facts(&self, session_id: &SessionId) -> Option<SessionPublicFacts> {
+        self.inner.public_facts.get(session_id)
+    }
+
     /// 撤销会话的上下文登记：会话关闭后它不再可读，下次使用时经
     /// [`ContextApi::create_session_context`] 恢复。
     pub fn unregister_session(&self, session_id: &SessionId) {
         self.inner.registered().remove(session_id);
+        self.inner.public_facts.remove(session_id);
     }
 
     /// 当前代次的上下文访问句柄：`Context` 的无状态克隆。
@@ -190,6 +250,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
 
     fn system_prompt_overrides(&self) -> MutexGuard<'_, HashMap<SessionId, SystemPromptOverride>> {
         self.system_prompts
@@ -290,7 +351,7 @@ impl Inner {
         match service_snapshot::<ContextTokenMeterService>(&self.run) {
             Ok(meter) => Some(meter),
             Err(error) => {
-                // TODO(design): meter provider not implemented——计量服务缺席时相关分类按 0 记录。
+                // 计量服务缺席（未挂本 crate 的 context_token_meter 适配器）：分类按 0 记录并留痕。
                 if !METER_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -320,11 +381,19 @@ impl Inner {
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
-    fn tools(&self, session_id: &SessionId, model: &ModelRef) -> Vec<ToolSchema> {
+    ///
+    /// 目录读取是异步的（工具定义变换在派发后返回清单），因此本函数也异步：调用方都已在
+    /// 异步装配路径上。
+    async fn tools(
+        &self,
+        session_id: &SessionId,
+        agent: Option<&AgentIdentity>,
+        model: &ModelRef,
+    ) -> Vec<ToolSchema> {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
-                // TODO(design): tool plugin provider not implemented——工具域未挂载时按空清单组装。
+                // 工具目录缺席（未挂 tool-runtime）：按空清单组装并记一次 debug。
                 if !TOOL_CATALOG_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -336,7 +405,7 @@ impl Inner {
                 return Vec::new();
             }
         };
-        match catalog.api.list_tools(session_id, model) {
+        match catalog.api.list_tools(session_id, agent, model).await {
             Ok(tools) => tools,
             Err(error) => {
                 tracing::warn!(
@@ -366,24 +435,11 @@ impl Inner {
         }
     }
 
-    /// 组装选项：工具清单与模型来自调用方，cwd 取自会话。
-    /// 附加工作目录与 MCP 连接清单尚无提供方，先保持空表。
-    fn prompt_opts(
-        &self,
-        session_id: &SessionId,
-        model: &ModelRef,
-        tools: &[ToolSchema],
-    ) -> PromptOpts {
-        // TODO(design): additional_working_directories provider not implemented——工作目录
-        // 扩展清单的设备/配置来源尚未接入，先按空表组装。
-        // TODO(design): mcp_clients provider not implemented——MCP 连接清单由 extensions-mcp
-        // 提供，两侧接口未落地，先按空表组装。
+    /// 组装选项：只给会话与模型；提示词内容由各业务域注册的段落自行取数。
+    fn prompt_opts(&self, session_id: &SessionId, model: &ModelRef) -> PromptOpts {
         PromptOpts {
-            tools: tools.to_vec(),
+            session_id: session_id.clone(),
             model: model.clone(),
-            additional_working_directories: Vec::new(),
-            mcp_clients: Vec::new(),
-            cwd: self.cwd(session_id),
         }
     }
 }
@@ -673,3 +729,7 @@ fn log_meter_error(event: &'static str, session_id: &SessionId, error: impl std:
         "context_meter_failed"
     );
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/context/public_facts.rs"]
+mod public_facts_tests;

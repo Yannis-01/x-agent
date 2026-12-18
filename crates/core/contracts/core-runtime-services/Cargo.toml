@@ -33,6 +33,9 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."core-domain-events" ]
+"workspace" = true
+
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
@@ -52,6 +55,10 @@
 "version" = "0.14.3"
 
 [ "dev-dependencies" ]
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["macros", "rt-multi-thread"]
 
 [dev-dependencies.agent-event-journal]
 path = "../../../common/event-journal"

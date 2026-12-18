@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::context::context_token_meter::NormalizedTokenUsage;
-use crate::session::ParentType;
+use crate::session::{MessageBlock, MessageId, ParentType};
 use crate::transcript::transcript::{
-    ChainEntryInput, ConversationEntryInput, EntryType, MessageFlags, MessagePayload,
-    OperationEntryInput, OperationKind, PartKind, ProviderEntryInput, SessionInitEntryInput,
-    SystemEntryInput, UsagePayload,
+    AssistantEntryInput, AssistantMessage, ChainEntryInput, EntryType, MessageFlags, MessagePart,
+    OperationEntryInput, OperationKind, PartKind, ProviderEntryInput, ProviderMessage,
+    SessionInitEntryInput, SystemEntryInput, SystemMessage, UsagePayload, UserContent,
+    UserEntryInput, UserMessage,
 };
 
 // 普通条目只在这里声明一次磁盘标签；读写两侧使用同一份映射。
@@ -25,7 +26,7 @@ macro_rules! entry_disk_tags {
                     ("system", Some("compact_boundary")) => Some(Self::CompactBoundary),
                     ("system", Some("metadata_changed")) => Some(Self::MetadataChanged),
                     ("system", Some("init")) => Some(Self::SessionInit),
-                    ("user" | "assistant" | "system" | "tool" | "attachment" | "extension", _) => {
+                    ("user" | "assistant" | "system" | "attachment" | "extension", _) => {
                         Some(Self::TranscriptMessage)
                     }
                     ("operation", _) => Some(Self::Operation),
@@ -85,17 +86,88 @@ pub trait EntryTypeExt: Sized + Copy {
     fn disk_tag(self) -> Option<(&'static str, Option<&'static str>)>;
 }
 
-/// 构造消息条目的 `message`。
-pub trait MessagePayloadExt: Sized {
-    /// 用内容块构造消息内容，其余字段取默认值。
-    fn new(content: Vec<crate::session::MessageBlock>) -> Self;
+/// 会话内容块 → 转录内容块。
+pub trait MessagePartExt {
+    /// 转成转录里的内容块（`type` 判别）。
+    fn to_part(&self) -> MessagePart;
 }
 
-impl MessagePayloadExt for MessagePayload {
-    fn new(content: Vec<crate::session::MessageBlock>) -> Self {
+impl MessagePartExt for MessageBlock {
+    fn to_part(&self) -> MessagePart {
+        match self {
+            MessageBlock::Text { text } => MessagePart::Text { text: text.clone() },
+            MessageBlock::Thinking { thinking } => MessagePart::Thinking {
+                thinking: thinking.clone(),
+            },
+            MessageBlock::ToolUse { id, name, input } => MessagePart::ToolUse {
+                id: id.as_str().to_owned(),
+                name: name.clone(),
+                input: input.clone(),
+            },
+            MessageBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => MessagePart::ToolResult {
+                tool_use_id: tool_use_id.as_str().to_owned(),
+                content: content.clone(),
+                is_error: *is_error,
+            },
+            MessageBlock::Image { value } => MessagePart::Image {
+                value: value.clone(),
+            },
+            MessageBlock::Document { value } => MessagePart::Document {
+                value: value.clone(),
+            },
+        }
+    }
+}
+
+/// 用户消息内容：只有一个文本块时写成字符串，其余写成内容块数组。
+pub trait UserContentExt: Sized {
+    /// 由会话内容块构造用户消息内容。
+    fn from_blocks(blocks: &[MessageBlock]) -> Self;
+}
+
+impl UserContentExt for UserContent {
+    fn from_blocks(blocks: &[MessageBlock]) -> Self {
+        match blocks {
+            [MessageBlock::Text { text }] => Self::Text(text.clone()),
+            other => Self::Parts(other.iter().map(MessagePartExt::to_part).collect()),
+        }
+    }
+}
+
+/// 由会话内容块构造用户消息。
+pub trait UserMessageExt: Sized {
+    /// 用消息标识、内容块和合成标记构造用户消息。
+    fn from_blocks(id: MessageId, blocks: &[MessageBlock], synthesized: bool) -> Self;
+}
+
+impl UserMessageExt for UserMessage {
+    fn from_blocks(id: MessageId, blocks: &[MessageBlock], synthesized: bool) -> Self {
         Self {
-            content,
-            ..Self::default()
+            id,
+            role: "user".to_owned(),
+            content: UserContent::from_blocks(blocks),
+            synthesized,
+            metadata: None,
+        }
+    }
+}
+
+/// 由会话内容块构造 system 消息。
+pub trait SystemMessageExt: Sized {
+    /// 用消息标识与内容块构造 system 消息。
+    fn from_blocks(id: MessageId, blocks: &[MessageBlock], synthesized: bool) -> Self;
+}
+
+impl SystemMessageExt for SystemMessage {
+    fn from_blocks(id: MessageId, blocks: &[MessageBlock], synthesized: bool) -> Self {
+        Self {
+            id,
+            content: blocks.iter().map(MessagePartExt::to_part).collect(),
+            synthesized,
         }
     }
 }
@@ -154,21 +226,43 @@ impl PartKindExt for PartKind {
     }
 }
 
-/// 构造调用方提供的 user、assistant、tool 消息条目。
-pub trait ConversationEntryInputExt: Sized {
-    /// 用链信息、扩展元数据和消息内容构造条目，其余字段取默认值。
-    fn new(chain: ChainEntryInput, meta: BTreeMap<String, Value>, message: MessagePayload) -> Self;
+/// 构造调用方提供的 user 消息条目。
+pub trait UserEntryInputExt: Sized {
+    /// 用链信息、扩展元数据、消息与用户提示标记构造条目。
+    fn new(
+        chain: ChainEntryInput,
+        meta: BTreeMap<String, Value>,
+        message: UserMessage,
+        is_user_prompt: bool,
+    ) -> Self;
 }
 
-impl ConversationEntryInputExt for ConversationEntryInput {
-    fn new(chain: ChainEntryInput, meta: BTreeMap<String, Value>, message: MessagePayload) -> Self {
+impl UserEntryInputExt for UserEntryInput {
+    fn new(
+        chain: ChainEntryInput,
+        meta: BTreeMap<String, Value>,
+        message: UserMessage,
+        is_user_prompt: bool,
+    ) -> Self {
         Self {
             chain,
             meta,
             flags: MessageFlags::default(),
             message,
-            source_tool_assistant_uuid: None,
+            is_user_prompt,
         }
+    }
+}
+
+/// 构造调用方提供的 assistant 消息条目。
+pub trait AssistantEntryInputExt: Sized {
+    /// 用链信息与助手消息构造条目。
+    fn new(chain: ChainEntryInput, message: AssistantMessage) -> Self;
+}
+
+impl AssistantEntryInputExt for AssistantEntryInput {
+    fn new(chain: ChainEntryInput, message: AssistantMessage) -> Self {
+        Self { chain, message }
     }
 }
 
@@ -211,7 +305,7 @@ pub trait SystemEntryInputExt: Sized {
     fn new(
         chain: ChainEntryInput,
         meta: BTreeMap<String, Value>,
-        message: Option<MessagePayload>,
+        message: Option<SystemMessage>,
     ) -> Self;
 }
 
@@ -219,42 +313,34 @@ impl SystemEntryInputExt for SystemEntryInput {
     fn new(
         chain: ChainEntryInput,
         meta: BTreeMap<String, Value>,
-        message: Option<MessagePayload>,
+        message: Option<SystemMessage>,
     ) -> Self {
         Self {
             chain,
             meta,
             flags: MessageFlags::default(),
             message,
-            source_tool_assistant_uuid: None,
         }
     }
 }
 
 /// 构造调用方提供的 attachment 和 extension 消息条目。
 pub trait ProviderEntryInputExt: Sized {
-    /// 用链信息、扩展元数据、提供方类型和元数据构造条目；条目不出现在界面上。
-    fn new(
-        chain: ChainEntryInput,
-        meta: BTreeMap<String, Value>,
-        subtype: String,
-        content: Value,
-    ) -> Self;
+    /// 用链信息、扩展元数据与内层消息构造条目；条目不出现在界面上。
+    fn new(chain: ChainEntryInput, meta: BTreeMap<String, Value>, message: ProviderMessage)
+    -> Self;
 }
 
 impl ProviderEntryInputExt for ProviderEntryInput {
     fn new(
         chain: ChainEntryInput,
         meta: BTreeMap<String, Value>,
-        subtype: String,
-        content: Value,
+        message: ProviderMessage,
     ) -> Self {
         Self {
             chain,
             meta,
-            subtype,
-            content,
-            part_kind: None,
+            message,
         }
     }
 }

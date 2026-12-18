@@ -10,8 +10,8 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use codeagent_plugin_tool_shell::{
-    ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundConfig,
-    ShellForegroundOptions, ShellForegroundPlugin,
+    PowerShellEdition, ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig,
+    ShellForegroundConfig, ShellForegroundOptions, ShellForegroundPlugin,
 };
 use cordis_plugin_sdk::*;
 use core_contracts::{CallContext, CancellationToken};
@@ -77,7 +77,7 @@ pub fn result(invocation: &ToolInvocationResult) -> &ToolResult {
 pub struct Fixture {
     pub kind: ShellKind,
     pub context: Context,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub host: Arc<ToolRuntimeHost>,
     pub runtime_owner: FiberHandle,
     pub service: Arc<ToolRuntimeService>,
@@ -162,7 +162,7 @@ impl Fixture {
     ) -> Self {
         let root = ShellTestDirectory::create();
         let policy_id = ToolPolicyId::new();
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host_required = if declare_policy {
             vec![policy_id.clone()]
         } else {
@@ -170,7 +170,7 @@ impl Fixture {
         };
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits(),
                 tokio::runtime::Handle::current(),
                 recorder(),
@@ -216,6 +216,10 @@ impl Fixture {
             cwd: root.path().to_owned(),
             env: Default::default(),
             output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
+            powershell_edition: PowerShellEdition::Unknown,
+            powershell_available: false,
+            entrypoint: None,
+            embedded_search_tools: None,
         };
         adjust(&mut options, &mut shell_config);
         let shell_owner = context

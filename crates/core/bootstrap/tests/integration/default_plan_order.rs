@@ -1,9 +1,10 @@
 //! 默认装配声明与真实启动顺序的交叉验证。
 //!
-//! 声明文件通过 `#[path]` 直接编入测试 crate：`plan()` 目前是 `pub(crate)`，
-//! 而 `service` 模块尚未对外导出；这样测试与生产代码共享同一份声明源码。
+//! 声明文件通过 `#[path]` 直接编入测试 crate：测试 crate 不直接依赖
+//! `core-bootstrap-plan`，这样测试与生产代码共享同一份声明源码。
+//! 声明源码随 S30 迁入 `core-bootstrap-plan`，组合层不再持有该文件。
 
-#[path = "../../src/service/default_plan.rs"]
+#[path = "../../../bootstrap-plan/src/default_plan.rs"]
 mod default_plan;
 
 use codeagent_plugin_configuration_and_feature_flags::Profile;
@@ -114,7 +115,8 @@ async fn health(address: std::net::SocketAddr) -> io::Result<bool> {
     let mut stream = TcpStream::connect(address).await?;
     stream
         .write_all(
-            format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
         )
         .await?;
     let mut response = Vec::new();
@@ -200,7 +202,11 @@ fn declaration_order_satisfies_declared_dependencies() {
         let consumer = ordered_index[entry.plugin_id.as_str()];
         for service in &entry.requires {
             for candidate in entries {
-                if candidate.provides.iter().any(|provided| provided == service) {
+                if candidate
+                    .provides
+                    .iter()
+                    .any(|provided| provided == service)
+                {
                     let provider = ordered_index[candidate.plugin_id.as_str()];
                     assert!(
                         provider < consumer,

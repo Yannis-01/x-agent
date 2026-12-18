@@ -13,7 +13,7 @@
 //! - `agent-runtime/loop-lifecycle`（[`LoopLifecycleWaterfall`]）：`BeforeTurnStart` 登记 Agent
 //!   归属、为中止轮补齐合成 tool_result 并注入纠偏反馈；`AfterTurnEnd` 消费中止登记并驱动自愈；
 //!   `BeforeLoopStart` 清理本轮检测中间态。
-//! - `session/next/closed`（[`SessionClosedEvent`]）：释放会话状态与 Agent 归属。
+//! - `session-management/session/next/closed`（[`SessionClosedEvent`]）：释放会话状态与 Agent 归属。
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -30,8 +30,8 @@ use cac_llm_contracts::{
     ModelRequestBeforeArgs, ModelRequestBeforeEvent,
 };
 use context_management_contracts::context::context_loopdetect::{
-    ContentDeltaKind, ContextLoopdetectApi, LoopDetectedEvent, LoopLevel, LoopRecoveryAction,
-    LoopType, ModelOutputSignal,
+    ContentDeltaKind, ContextLoopdetectApi, LoopDetectedEvent, LoopLevel,
+    LoopRecoveryAction, LoopType, ModelOutputSignal,
 };
 use context_management_contracts::context::service::ContextLoopdetectService;
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
@@ -40,12 +40,13 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::ErrorCategory;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingService,
+    ErasedMapping, EventDelivery, EventMapping, PublicEventMappingService,
 };
 use model_access_contracts::inference::{ContentBlock, ReasoningDelta};
 
 use crate::codeagent::context_loopdetect::ContextLoopdetect;
+use crate::codeagent::event_envelope::public_envelope_for;
+use crate::codeagent::event_envelope::unpack;
 
 /// 命中复读时写入模型调用失败的错误码。
 pub const LOOP_DETECTED_CODE: &str = "LOOP_DETECTED";
@@ -153,14 +154,19 @@ impl Plugin for ContextLoopdetectPlugin {
                         args.cancellation.cancel();
                         // 立即注入纠偏反馈：本轮可能不会再开新轮（L2 后引擎停止重试），
                         // 等到下一次 `BeforeTurnStart` 就来不及送达模型。
-                        if let Some(session_id) = detector
-                            .resolve_session(args.session_id.as_deref(), args.agent_id.as_deref())
-                        {
-                            detector.flush_feedback(&session_id).await;
-                            detector.reset_after_abort(&session_id);
+                        // 命中信号只在能解析出会话时产生（见 `on_model_output`），外层会话按同一规则解析。
+                        let session = detector
+                            .resolve_session(args.session_id.as_deref(), args.agent_id.as_deref());
+                        if let Some(session_id) = session.as_ref() {
+                            detector.flush_feedback(session_id).await;
+                            detector.reset_after_abort(session_id);
                         }
-                        if let Some(signal) = outcome.signal {
-                            let _ = root.emit::<LoopDetectedEvent>(signal);
+                        if let (Some(session_id), Some(signal)) = (session.as_ref(), outcome.signal)
+                        {
+                            let _ =
+                                root.emit::<LoopDetectedEvent>(
+                                    public_envelope_for::<LoopDetectedEvent, _>(session_id, signal),
+                                );
                         }
                         return Ok(loop_detected_output(level, loop_type));
                     }
@@ -236,8 +242,9 @@ impl Plugin for ContextLoopdetectPlugin {
         // 会话关闭：释放该会话的检测状态与 Agent 归属。
         context.on(Listener::<SessionClosedEvent>::observer({
             let detector = detector.clone();
-            move |_, payload| {
-                detector.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                detector.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })
@@ -288,32 +295,11 @@ fn is_idle_conflict(reason: LoopErrorReason, message: &str) -> bool {
     lowered.contains("idle") || lowered.contains("timeout")
 }
 
-/// `loop.detected` 的公开事件投影：宿主按会话路由，载荷只带命中摘要与重试次数。
+/// `loop.detected` 的公开事件登记：注册器形态，实例级发送；载荷（命中摘要与重试次数）
+/// 原样落账，对外字段整形（驼峰键与会话注入）在读侧的 conversions 表完成。
 fn loop_detected_mappings() -> Vec<ErasedMapping> {
     vec![
-        EventMapping::<LoopDetectedEvent>::new(
-            "loop_detected",
-            &["loop.detected"],
-            EventVisibility::Workspace,
-            |signal| {
-                Some(Notification {
-                    event_type: "loop.detected",
-                    scope: NotificationScope::Session {
-                        session_id: signal.session_id.as_str().to_owned(),
-                    },
-                    parent_session_id: None,
-                    payload: serde_json::json!({
-                        "sessionID": signal.session_id.as_str(),
-                        "message": signal.message,
-                        "level": signal.level.as_str(),
-                        "retryCount": signal.retry_count,
-                        "detail": signal.detail,
-                        "count": signal.count,
-                    }),
-                })
-            },
-        )
-        .into(),
+        EventMapping::<LoopDetectedEvent>::envelope_typed(EventDelivery::Instance).into(),
     ]
 }
 

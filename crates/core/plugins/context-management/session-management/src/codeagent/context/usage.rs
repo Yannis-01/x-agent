@@ -1,4 +1,4 @@
-//! 轮尾用量：本轮出现新的 API usage 时，把它与包含新消息的上下文估算发布成 `context/usage`。
+//! 轮尾用量：本轮出现新的 API usage 时，把它与包含新消息的上下文估算发布成 `session-management/context/usage`。
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
@@ -9,6 +9,7 @@ use model_selection_contracts::services::ModelSelector;
 
 use super::*;
 use crate::codeagent::context_token_meter::ContextTokenMeter;
+use crate::codeagent::event_envelope::public_envelope_for;
 
 impl Context {
     /// 当前上下文里最新的 usage 锚点，口径与计量服务的回溯一致：压缩边界之前的历史不属于
@@ -19,7 +20,7 @@ impl Context {
     }
 
     /// 轮次结束处理器：读取会话消息、最近一次 API usage、上下文估算与模型窗口后发布
-    /// `context/usage`。
+    /// `session-management/context/usage`。
     ///
     /// `anchor_at_start` 是本轮开始时的用量锚点（开始时没有锚点就是 `None`）。只发布本轮新
     /// 出现的锚点：最新锚点与开始时相同，说明本轮没有新的模型用量，不把上一轮的用量再发
@@ -70,16 +71,18 @@ impl Context {
             .saturating_add(usage.output_tokens)
             .saturating_add(usage.cache_creation_input_tokens)
             .saturating_add(usage.cache_read_input_tokens);
-        let estimate_total_usage = model
-            .as_ref()
-            .and_then(|model| {
-                let tools = inner.tools(session_id, model);
+        // 目录读取是异步的：先解析出模型再取清单，闭包里不能等待。
+        let estimate_total_usage = match model.as_ref() {
+            Some(model) => {
+                let tools = inner.tools(session_id, None, model).await;
                 meter
                     .api
                     .get_token(session_id, &view.messages, &tools, model, false)
                     .ok()
-            })
-            .unwrap_or(total_usage);
+            }
+            None => None,
+        }
+        .unwrap_or(total_usage);
         // 窗口上限与会话当前模型绑定：模型没解析出来时交给窗口查询自己按会话解析。
         let window_model = model.clone().unwrap_or(ModelRef {
             provider_id: None,
@@ -90,7 +93,6 @@ impl Context {
                 .await
                 .context_window;
         let payload = ContextUsage {
-            session_id: session_id.clone(),
             input_usage: usage.input_tokens,
             output_usage: usage.output_tokens,
             cache_usage: usage
@@ -99,7 +101,23 @@ impl Context {
             estimate_total_usage,
             context_window,
         };
-        if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(payload) {
+        // 会话的目录与父子关系在构造信封前取好写进外层标签：客户端把用量测量绑定到工作区
+        // 需要目录，父会话事实让合并这条 `session.updated` 的客户端不把父子关系覆盖成未知。
+        // 会话没登记过事实时标签为空，读侧按无目录输出（客户端丢弃这条测量，与旧投影一致）。
+        let tags = self
+            .public_facts(session_id)
+            .map(|facts| {
+                context_management_contracts::build_session_facts_tags(
+                    Some(facts.directory.as_str()),
+                    None,
+                    facts.parent_session_id.as_deref(),
+                    facts.parent_type.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+        if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(
+            public_envelope_for::<ContextUsageEvent, _>(session_id, payload).with_tags(tags),
+        ) {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

@@ -12,6 +12,7 @@ pub mod ledger;
 pub mod model;
 mod plugin;
 pub mod policy;
+mod prompt_section;
 pub mod tools;
 
 pub use ledger::DiscoveryLedger;

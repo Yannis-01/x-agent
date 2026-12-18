@@ -65,8 +65,8 @@ async fn mount_range(process: &mut Process) {
 }
 
 /// 挂上真实工具运行时，再挂区间压缩：工具注册到同一个根作用域。
-async fn mount_range_with_tool(process: &mut Process) -> ToolAuthority {
-    let authority = ToolAuthority::new();
+async fn mount_range_with_tool(process: &mut Process) -> Arc<ToolAuthority> {
+    let authority = Arc::new(ToolAuthority::new());
     let limits = {
         let n = |value| NonZeroUsize::new(value).unwrap();
         ToolRuntimeLimits {
@@ -90,7 +90,7 @@ async fn mount_range_with_tool(process: &mut Process) -> ToolAuthority {
     };
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits,
             tokio::runtime::Handle::current(),
             recorder,
@@ -235,7 +235,8 @@ async fn a_real_request_carries_message_ids_and_reassigns_them_after_a_restart()
             "assistant:second\n<message-id>msg-2</message-id>",
             "user:third\n<message-id>msg-3</message-id>",
             "user:hello\n<message-id>msg-4</message-id>",
-            "user:again\n<message-id>msg-5</message-id>",
+            "assistant:ok\n<message-id>msg-5</message-id>",
+            "user:again\n<message-id>msg-6</message-id>",
         ],
         "after the restart the stored conversation keeps its order and is renumbered from msg-1"
     );
@@ -326,7 +327,8 @@ async fn message_ids_stay_correct_after_compaction_and_restart() {
         [
             "user:Compact summary\ncondensed history\n<message-id>msg-1</message-id>",
             "user:after\n<message-id>msg-2</message-id>",
-            "user:again\n<message-id>msg-3</message-id>",
+            "assistant:ok\n<message-id>msg-3</message-id>",
+            "user:again\n<message-id>msg-4</message-id>",
         ],
         "the restored model view starts at the summary and is renumbered from msg-1"
     );
@@ -382,7 +384,8 @@ async fn message_ids_follow_a_rewind_before_and_after_a_restart() {
         [
             "user:a\n<message-id>msg-1</message-id>",
             "user:after\n<message-id>msg-2</message-id>",
-            "user:again\n<message-id>msg-3</message-id>",
+            "assistant:ok\n<message-id>msg-3</message-id>",
+            "user:again\n<message-id>msg-4</message-id>",
         ],
         "the restored rewound conversation is renumbered in view order"
     );

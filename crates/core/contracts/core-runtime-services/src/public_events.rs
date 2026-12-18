@@ -5,6 +5,7 @@
 
 use cordis_rs::{CallbackError, Event, Listener, ListenerOptions, PluginRunContext};
 use core_contracts::sse_event::EventAppendError;
+use core_domain_events::{EventEnvelope, EventVisibility as EnvelopeVisibility};
 use std::{
     future::Future,
     marker::PhantomData,
@@ -36,6 +37,25 @@ impl EventVisibility {
     }
 }
 
+/// 注册时声明的发送范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventDelivery {
+    /// 实例级：只按信封外层路由（会话或工作区）。
+    Instance,
+    /// 全局发：全局客户端收一份，每个实例（工作区）客户端也各收一份。
+    Global,
+}
+
+impl EventDelivery {
+    /// 按发送范围推导目录可见性：全局发对工作区与进程级客户端都可见。
+    fn catalog_visibility(self) -> EventVisibility {
+        match self {
+            Self::Instance => EventVisibility::Workspace,
+            Self::Global => EventVisibility::WorkspaceOrProcess,
+        }
+    }
+}
+
 /// 公开通知的发送范围。
 pub enum NotificationScope {
     /// 进程级事实。
@@ -43,14 +63,10 @@ pub enum NotificationScope {
     /// 已由业务方建立的作用域绑定。
     Binding(EventScopeBinding),
     /// 会话级事实，按会话标识路由。
-    Session {
-        session_id: String,
-    },
+    Session { session_id: String },
     /// 工作区级事实：发给这个工作区下当前已绑定的每个会话，各带自己的会话标识。
     /// 没有任何会话时不发。
-    Workspace {
-        workspace: String,
-    },
+    Workspace { workspace: String },
 }
 
 /// 一条待发布的公开通知。
@@ -68,9 +84,29 @@ pub trait PublicEventPublisher: Send + Sync + 'static {
         notification: Notification,
         visibility: EventVisibility,
     ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>>;
+
+    /// 注册器形态的发布口：统一信封连同登记的发送范围原样交给适配器。
+    ///
+    /// 默认实现返回不可用：尚未实现信封路径的发布器（如各插件的测试桩）保持原行为。
+    fn publish_envelope<'a>(
+        &'a self,
+        envelope: EventEnvelope<serde_json::Value>,
+        delivery: EventDelivery,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
+        let _ = (envelope, delivery);
+        Box::pin(std::future::ready(Err(EventAppendError::Unavailable)))
+    }
 }
 
-type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
+type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Vec<Notification> + Send + Sync>;
+
+/// 映射的形态：旧的通知投影，或注册器形态的信封直通。
+enum MappingForm<E: Event<Output = ()>> {
+    /// 旧形态：闭包把领域事件投影成一批通知。
+    Notifications(Projection<E>),
+    /// 注册器形态：登记时已装好的订阅闭包（信封原样发布）。
+    Envelope(Subscribe),
+}
 type Subscribe = Arc<
     dyn Fn(&PluginRunContext, &Arc<dyn PublicEventPublisher>) -> std::io::Result<()> + Send + Sync,
 >;
@@ -108,7 +144,7 @@ pub struct EventMapping<E: Event<Output = ()>> {
     name: &'static str,
     outputs: &'static [&'static str],
     visibility: EventVisibility,
-    project: Projection<E>,
+    form: MappingForm<E>,
     event: PhantomData<fn() -> E>,
 }
 
@@ -119,11 +155,23 @@ impl<E: Event<Output = ()>> EventMapping<E> {
         visibility: EventVisibility,
         project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
     ) -> Self {
+        Self::many(name, outputs, visibility, move |args| {
+            project(args).into_iter().collect()
+        })
+    }
+
+    /// 在同一次回调内按顺序发布一批通知，先检查整批的事件名。
+    pub fn many(
+        name: &'static str,
+        outputs: &'static [&'static str],
+        visibility: EventVisibility,
+        project: impl Fn(&E::Args) -> Vec<Notification> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             name,
             outputs,
             visibility,
-            project: Arc::new(project),
+            form: MappingForm::Notifications(Arc::new(project)),
             event: PhantomData,
         }
     }
@@ -133,37 +181,168 @@ impl<E: Event<Output = ()>> EventMapping<E> {
         context: &PluginRunContext,
         publisher: &Arc<dyn PublicEventPublisher>,
     ) -> Result<(), std::io::Error> {
-        let publisher = publisher.clone();
-        let project = self.project.clone();
-        let name = self.name;
-        let outputs = self.outputs;
-        let visibility = self.visibility;
-        context
-            .on(Listener::<E>::observer(move |_, args| {
+        match &self.form {
+            MappingForm::Envelope(subscribe) => subscribe(context, publisher),
+            MappingForm::Notifications(project) => {
                 let publisher = publisher.clone();
                 let project = project.clone();
-                async move {
-                    let notification = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
-                        Ok(Some(notification)) => notification,
-                        Ok(None) => return Ok(()),
-                        Err(_) => return Err(CallbackError::new("public event projection failed")),
-                    };
-                    if !outputs.contains(&notification.event_type) {
-                        return Err(CallbackError::new(
-                            "event mapping emitted an undeclared type",
-                        ));
-                    }
-                    let result = publisher.publish(notification, visibility).await;
-                    if result.is_err() {
-                        tracing::warn!(adapter = name, "public_event_adapter_failed");
-                    }
-                    result.map_err(CallbackError::with_source)
-                }
-            })
-            .options(ListenerOptions::global()))
-            .map_err(std::io::Error::other)?;
-        Ok(())
+                let name = self.name;
+                let outputs = self.outputs;
+                let visibility = self.visibility;
+                context
+                    .on(
+                        Listener::<E>::observer(move |_, args| {
+                            let publisher = publisher.clone();
+                            let project = project.clone();
+                            async move {
+                                let notifications =
+                                    match catch_unwind(AssertUnwindSafe(|| project(&args))) {
+                                        Ok(batch) => batch,
+                                        Err(_) => {
+                                            return Err(CallbackError::new(
+                                                "public event projection failed",
+                                            ))
+                                        }
+                                    };
+                                if notifications
+                                    .iter()
+                                    .any(|n| !outputs.contains(&n.event_type))
+                                {
+                                    return Err(CallbackError::new(
+                                        "event mapping emitted an undeclared type",
+                                    ));
+                                }
+                                for notification in notifications {
+                                    if let Err(error) =
+                                        publisher.publish(notification, visibility).await
+                                    {
+                                        tracing::warn!(adapter = name, "public_event_adapter_failed");
+                                        return Err(CallbackError::with_source(error));
+                                    }
+                                }
+                                Ok(())
+                            }
+                        })
+                        .options(ListenerOptions::global()),
+                    )
+                    .map_err(std::io::Error::other)?;
+                Ok(())
+            }
+        }
     }
+}
+
+impl<E: Event<Args = EventEnvelope<serde_json::Value>, Output = ()>> EventMapping<E> {
+    /// 注册器形态：登记即声明这个事件要发 SSE，发送范围一并声明。
+    ///
+    /// `Args` 必须是统一信封；路由完全由信封外层推导，插件不再提供投影或路由闭包。
+    pub fn envelope(delivery: EventDelivery) -> Self {
+        let subscribe: Subscribe = Arc::new(move |context: &PluginRunContext,
+                                                  publisher: &Arc<dyn PublicEventPublisher>|
+              -> std::io::Result<()> {
+            let publisher = publisher.clone();
+            let name = E::NAME;
+            context
+                .on(
+                    Listener::<E>::observer(move |_, args| {
+                        let publisher = publisher.clone();
+                        async move {
+                            // 对内可见的信封不是公开事件：静默跳过，不报错。
+                            if args.visibility != EnvelopeVisibility::Public {
+                                return Ok(());
+                            }
+                            if let Err(error) = publisher.publish_envelope(args, delivery).await {
+                                tracing::warn!(adapter = name, "public_event_adapter_failed");
+                                return Err(CallbackError::with_source(error));
+                            }
+                            Ok(())
+                        }
+                    })
+                    .options(ListenerOptions::global()),
+                )
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        });
+        Self {
+            name: E::NAME,
+            outputs: &[E::NAME],
+            visibility: delivery.catalog_visibility(),
+            form: MappingForm::Envelope(subscribe),
+            event: PhantomData,
+        }
+    }
+}
+
+impl<E, P> EventMapping<E>
+where
+    E: Event<Args = EventEnvelope<P>, Output = ()>,
+    P: serde::Serialize + Send + Sync + 'static,
+{
+    /// 注册器形态（typed 信封）：映射内把载荷擦除为 JSON，外层原样透传。
+    ///
+    /// 与 [`EventMapping::envelope`] 语义一致：登记即声明，路由由信封外层推导，
+    /// 插件不再提供投影或路由闭包。
+    pub fn envelope_typed(delivery: EventDelivery) -> Self {
+        let subscribe: Subscribe = Arc::new(move |context: &PluginRunContext,
+                                                  publisher: &Arc<dyn PublicEventPublisher>|
+              -> std::io::Result<()> {
+            let publisher = publisher.clone();
+            let name = E::NAME;
+            context
+                .on(
+                    Listener::<E>::observer(move |_, args| {
+                        let publisher = publisher.clone();
+                        async move {
+                            // 对内可见的信封不是公开事件：静默跳过，不报错。
+                            if args.visibility != EnvelopeVisibility::Public {
+                                return Ok(());
+                            }
+                            // 载荷擦除为 JSON：序列化失败按不可发布处理，静默跳过。
+                            let Some(envelope) = erase_envelope(&args) else {
+                                tracing::warn!(adapter = name, "envelope_payload_not_serializable");
+                                return Ok(());
+                            };
+                            if let Err(error) = publisher.publish_envelope(envelope, delivery).await
+                            {
+                                tracing::warn!(adapter = name, "public_event_adapter_failed");
+                                return Err(CallbackError::with_source(error));
+                            }
+                            Ok(())
+                        }
+                    })
+                    .options(ListenerOptions::global()),
+                )
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        });
+        Self {
+            name: E::NAME,
+            outputs: &[E::NAME],
+            visibility: delivery.catalog_visibility(),
+            form: MappingForm::Envelope(subscribe),
+            event: PhantomData,
+        }
+    }
+}
+
+/// typed 信封擦除为通用信封：外层逐项复制，载荷序列化为 JSON。
+fn erase_envelope<P: serde::Serialize>(
+    envelope: &EventEnvelope<P>,
+) -> Option<EventEnvelope<serde_json::Value>> {
+    let properties = serde_json::to_value(&envelope.properties).ok()?;
+    let mut erased = EventEnvelope::new(
+        envelope.uuid.clone(),
+        envelope.r#type.clone(),
+        envelope.timestamp.clone(),
+        properties,
+    );
+    erased.visibility = envelope.visibility;
+    erased.source = envelope.source.clone();
+    erased.session_id = envelope.session_id.clone();
+    erased.workspace = envelope.workspace.clone();
+    erased.meta = envelope.meta.clone();
+    erased.version = envelope.version.clone();
+    Some(erased)
 }
 
 impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
@@ -171,9 +350,7 @@ impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
         Self {
             outputs: mapping.outputs,
             visibility: mapping.visibility,
-            subscribe: Arc::new(move |context, publisher| {
-                mapping.subscribe(context, publisher)
-            }),
+            subscribe: Arc::new(move |context, publisher| mapping.subscribe(context, publisher)),
         }
     }
 }
@@ -184,6 +361,10 @@ pub struct PublicEventMappingService(pub Arc<dyn PublicEventMappingRegistrar>);
 impl cordis_rs::Service for PublicEventMappingService {
     const NAME: &'static str = "codeagent.public-event-mappings";
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/public_events.rs"]
+mod tests;
 
 impl PublicEventMappingService {
     /// 登记一组映射；映射随调用方上下文退役。

@@ -1,5 +1,5 @@
 //! `file-backup` 的 Cordis 适配入口：把 [`FileBackup`] 绑定进 `FileBackupService`、订阅工具完成
-//! 事件建立文件变更记录、把 `file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
+//! 事件建立文件变更记录、把 `session-management/file-history/updated` 映射到事件总线，并注册文件视图查询的 HTTP
 //! 端点。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：`prepare` 透传配置 → `inject` 声明
@@ -21,7 +21,9 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use crate::codeagent::event_envelope::public_envelope_for;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::file_backup::{
     FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
 };
@@ -46,6 +48,7 @@ use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResu
 
 use crate::codeagent::file_backup::{
     FileBackup, FileBackupConfig, FileBackupEvents, FileHistoryStore, epoch_ms_to_iso8601,
+    read_settings, resolve_backup_root_with_settings,
 };
 
 /// 日志 target。
@@ -90,11 +93,15 @@ impl Plugin for FileBackupPlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // 文件历史要按会话消息定位编辑、按 user 消息分轮，并把「回滚文件」登记进 session-history。
+        // 设置服务可选：它在场时读取 `fileCheckpointingEnabled` 与 `fileHistoryDir`（键目录由
+        // configuration-and-feature-flags 插件维护，本插件只读）；发布晚于本插件时框架会重启本
+        // 插件，因此配置改动经重启生效。
         InjectSpec::none()
             .require::<SessionHistoryService>()
             .require::<SessionService>()
             .optional::<GitService>()
             .optional::<HttpServerService>()
+            .optional::<SettingsProvider>()
     }
 
     async fn apply(
@@ -104,22 +111,43 @@ impl Plugin for FileBackupPlugin {
     ) -> Result<(), Self::ApplyError> {
         let history = ctx.service_snapshot::<SessionHistoryService>()?;
         let session = ctx.service_snapshot::<SessionService>()?;
-        let store = FileHistoryStore::open(&config.resolve_db_path()).map_err(|_| {
+        // 设置服务在场时读用户级配置；缺席或读取失败按「未配置」处理（检查点开启、备份根目录
+        // 回落到插件输入与环境变量）。
+        let settings = match ctx.service_snapshot::<SettingsProvider>() {
+            Ok(provider) => read_settings(&provider).await,
+            Err(cordis_plugin_sdk::ServiceLookupError::Missing { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let db_path = config.resolve_db_path();
+        let (backup_root, backup_root_source) = resolve_backup_root_with_settings(
+            config.backup_root.as_deref(),
+            settings.as_ref(),
+            &db_path,
+        );
+        // 只记来源，不记路径（本机绝对路径不进日志）。
+        tracing::debug!(
+            target: LOG_TARGET,
+            source = backup_root_source.as_str(),
+            "file_backup_backup_root_resolved"
+        );
+        let store = FileHistoryStore::open(&db_path).map_err(|_| {
             // 诊断只记「打不开」，不带路径与存储层细节（本机绝对路径不进日志）。
             tracing::warn!(target: LOG_TARGET, "file_backup_database_open_failed");
             FileBackupPluginError::Database
         })?;
-        let mut backup = FileBackup::new(
+        let checkpointing = settings
+            .as_ref()
+            .and_then(|settings| settings.checkpointing_enabled);
+        let backup = FileBackup::new(
             store,
             session,
             Arc::clone(&history),
             Arc::new(CordisFileBackupEvents {
                 ctx: ctx.context().clone(),
             }),
-        );
-        if let Some(root) = &config.backup_root {
-            backup = backup.with_backup_root(root.clone());
-        }
+        )
+        .with_checkpointing(checkpointing)
+        .with_backup_root(backup_root);
         // 注册到 session-history 的变更服务注册表，回退编排按 service_key="file" 分发到本服务。
         history
             .api
@@ -195,19 +223,20 @@ fn mount_tool_result(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), R
     Ok(())
 }
 
-/// 把 `file-history/updated` 端口映射到 Cordis 事件总线。
+/// 把 `session-management/file-history/updated` 端口映射到 Cordis 事件总线。
 struct CordisFileBackupEvents {
     ctx: Context,
 }
 
 impl FileBackupEvents for CordisFileBackupEvents {
     fn history_updated(&self, session_id: &SessionId) {
-        // 只带会话 ID：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
-        if let Err(error) = self
-            .ctx
-            .emit::<FileHistoryUpdatedEvent>(FileHistoryUpdatedPayload {
-                session_id: session_id.clone(),
-            })
+        // 业务属性为空、会话 ID 写在外层：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
+        if let Err(error) =
+            self.ctx
+                .emit::<FileHistoryUpdatedEvent>(public_envelope_for::<FileHistoryUpdatedEvent, _>(
+                    session_id,
+                    FileHistoryUpdatedPayload {},
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,

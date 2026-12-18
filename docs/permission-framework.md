@@ -51,7 +51,14 @@ evaluate_permission(request)
   → 路径安全检查（目录范围 → 点文件 → cd+git）→ 最终结果
 ```
 
-路径安全检查在 bypassPermissions 和 auto 模式下不限定目录：路径在允许目录之外时，只有显式配置的 `External_directory_read` / `External_directory_write` 拒绝规则生效，未配置或配置为询问都不改写模式的结论，cd+git 组合检查也不执行。bypassPermissions 因此放行，auto 模式保留分类器的结论。其余四种模式的结果不变。
+路径安全检查分两类，与权限模式的关系不同：
+
+- **拒绝类**在所有模式下生效：显式配置的 `External_directory_read` / `External_directory_write` / `Dotfile` 拒绝规则，以及内置的 cd+git 组合检查（先 cd 到允许目录之外、再执行 git）。
+- **询问类**在 bypassPermissions 和 auto 模式下跳过：路径在允许目录之外、且未配置或配置为询问时，不改写模式的结论；`Dotfile` 配置为询问时同理。bypassPermissions 因此放行，auto 模式保留分类器的结论。其余四种模式按原结果询问。
+
+cd+git 组合检查位于路径安全层，在模式判断之后执行：auto 模式下分类器仍会被调用，结论随后被改写为拒绝。
+
+点文件检查只看显式配置的 `Dotfile` 规则：未配置或配置为允许时不改写模式的结论，配置为拒绝或询问时直接返回对应结果。它在所有模式下都生效，bypassPermissions 下写入点文件默认放行，配置了 `Dotfile` 询问规则时仍然询问。
 
 规则是接入编排的一个可选检查项，编排不直接引用规则模块。一期只有规则这一个检查项，它的结果就是结果 A，不做合并；一个检查项都没有时结果 A 为 Ask。以后接入多个检查项时，多个结果如何处理需要另行设计。`merge_permission_results.rs` 已删除。
 
@@ -65,7 +72,7 @@ evaluate_permission(request)
 
 | 模式 | 结果 A 为 Ask 时 |
 |---|---|
-| default | Ask |
+| default | 只读且路径在允许目录内 → Allow；其余 Ask |
 | plan | 只读 → Allow；写 → Deny |
 | acceptEdits | 写且路径在允许目录内 → Allow；其余 Ask |
 | bypassPermissions | Allow |
@@ -197,6 +204,28 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 判断为“询问”时，权限插件只告诉工具运行时需要询问；随后工具运行时发出 `tool.execute.ask`，由审批插件等待用户。两个插件之间不直接调用。
 
 工具调用里的调用 ID、会话 ID、调用主体、工具名和工具入参来自工具运行时的事件。工具版本在事件里没有，暂记为未知。测试见 [permission_tool_events.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_tool_events.rs)。
+
+### 改写权限结论
+
+其他插件可以基于权限插件的原始结论生成新结论：监听 permission.evaluate.decision 事件，参数是本次调用资料和当前结论，返回改写后的结论。权限插件在得出原始结论后、把它返回给工具运行时之前派发这个事件；	ool.execute.before 和 	ool.execute.ask 审批复核两条路径使用同一套改写。
+
+事件类型是 [PermissionDecisionRewriteEvent](../crates/core/contracts/permission-contracts/src/decision_rewrite.rs)，参数里的结论是三态的 DecisionRewriteValue，字段与权限插件内部的 PermissionDecision 一致。它是 waterfall：多个监听器按顺序处理，每个监听器看到的是上游给出的结论；没有监听器或监听器原样返回时，结论不变。
+
+这个事件不限制改写方向，可以把允许改成拒绝，也可以把拒绝改成允许。只应让受信插件监听它。改写失败时本次权限判断按失败处理，不会退回原始结论。测试见 [permission_decision_rewrite.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_decision_rewrite.rs)。
+
+#### 子代理：无人值守运行把询问改成拒绝
+
+后台子代理、继承型 fork 与静默 fork 在派发返回之后继续运行，父回合已经收场，没有可以实时答复审批的调用方。子代理插件因此是这个事件的监听方之一：当它在自己的在途运行表里记着某个会话无人值守时，把该会话里工具调用的**最终** `Ask` 改成 `Deny`。实现在 [permission.rs](../crates/core/plugins/execution-and-scheduling/subagent/src/permission.rs)，判定数据在 [progress.rs](../crates/core/plugins/execution-and-scheduling/subagent/src/subagent/execution/task/progress.rs)。
+
+- **按会话判定**：看这次调用来自哪个子会话，以及那次运行是同步（在父回合里等待）还是后台/fork；调用方本身无人值守时，它派发的同步子代理继承同一结论。未登记在表里的会话（主会话、团队成员、已收场的运行）不改写。
+- **`permissionMode: bubble` 例外**：定义文件声明了 `bubble` 的子代理保留 `Ask`，它沿用调用方会话的权限模式运行、询问照常冒泡到父会话。`bubble` 只在 `agent.md` 定义里有效，不是第七种会话模式，也不作为派发覆盖；运行时的呈现快照与会话创建参数都不会出现它。
+- **只改询问**：`Allow` 与已有的 `Deny` 原样返回；该监听注册在 waterfall 最外层（`prepend`），看到的是所有监听器处理后的结论，因此其他受信插件明确允许的调用不会被覆盖。
+- **只覆盖权限结论**：这条改写作用于权限插件给出的结论。钩子等其他 `tool.execute.before` 策略产生的 `Ask` 在合并时仍可能留下（它们不经过这个事件）；权限插件自己的拒绝在合并时优先于钩子询问。
+- **拒绝载荷**：保留原 `Ask` 的原因，追加一句固定说明，`code` 为 `subagent_unattended_denied`。这个码由子代理插件写入，不属于权限插件的 `denial_code` 列表（那组码描述权限插件自己按来源给出的拒绝）。
+- **续命不改写**：恢复候选与 `SendMessage` 唤醒由宿主同步等待终态，视为有答复方。
+- **收场即失效**：子代理运行收场时删除表项，同一会话之后的调用恢复按普通 `Ask` 处理。团队（Agent Team）不在这一策略范围内。
+
+测试：改写规则在子代理插件的 `tests/unit/permission/tests.rs`，事件级行为在 [tests/plugin.rs](../crates/core/plugins/execution-and-scheduling/subagent/tests/plugin.rs)。
 
 ## 配置模块怎么接入
 
@@ -336,23 +365,26 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 | 进程内事件 | 发布方 | 何时发出 | 属性 |
 |---|---|---|---|
-| `permission-approval/request.asked` | 审批插件 | 审批请求创建后 | 请求 ID（格式 `perm-<毫秒时间戳>-<随机数>`）、工具名、工具入参、匹配模式、“始终允许”规则，以及可选的调用 ID 和消息 ID |
-| `permission-approval/request.timed_out` | 审批插件 | 请求等待回复到期时 | 请求 ID、到期原因 |
-| `permission-approval/request.resolved` | 审批插件 | 请求第一次进入终态时 | 请求 ID、终态（approved / rejected / expired / cancelled）、用户的回复（到期和取消时没有）、记录版本号 |
-| `permission-approval/request.effect_resolved` | 审批插件 | 用户选择“始终允许”后，长期授权有了结果 | 请求 ID、结果（applied / not_applied / outcome_unknown）、实际生效的回复（结果未知时没有）、原因、记录版本号 |
+| `permission-approval/request.will_ask` | 审批插件 | 审批请求创建之前 | 发起询问的主体、工作区、会话、调用 ID、工具名，以及当前的扩展数据。这是 waterfall，监听器修改扩展数据后交给下游 |
+| `permission-approval/request.asked` | 审批插件 | 审批请求创建后 | 请求 ID（格式 `perm-<毫秒时间戳>-<随机数>`）、工具名、工具入参、匹配模式、“始终允许”规则、扩展数据，以及可选的调用 ID 和消息 ID |
+| `permission-approval/request.timed_out` | 审批插件 | 请求等待回复到期时 | 请求 ID、到期原因、扩展数据 |
+| `permission-approval/request.resolved` | 审批插件 | 请求第一次进入终态时 | 请求 ID、终态（approved / rejected / expired / cancelled）、用户的回复（到期和取消时没有）、扩展数据、记录版本号 |
+| `permission-approval/request.effect_resolved` | 审批插件 | 用户选择“始终允许”后，长期授权有了结果 | 请求 ID、结果（applied / not_applied / outcome_unknown）、实际生效的回复（结果未知时没有）、原因、扩展数据、记录版本号 |
 | `permission/session.mode_changed` | 权限插件 | 会话的权限模式切换后 | 切换后的模式、记录版本号 |
 | `permission/rules.updated` | 权限插件 | 规则集每次提交后 | 按来源分组的允许、拒绝、询问规则，规则集版本号 |
+| `working_directories.updated` | 权限插件 | 会话的额外工作目录增删成功后 | 更新后的完整目录列表（每项含路径和来源）、是否写入配置 |
 
 - **外层与命名**：每个事件都用契约仓的统一外层 `EventEnvelope` 包装，可见性为 `public`，来源是发布插件。会话归属写在外层的 `session_id` 上，属性使用下划线命名，可选字段没有取值时不输出。事件类型自带可见性和来源常量，发布方通过类型上的 `envelope` 方法组装外层，不自行决定可见性；事件标识和时间由权限插件生成（`event_envelope` 模块），审批插件共用，契约里不读取进程信息。
 - **对外事件**：`request.asked`、`request.timed_out` 转换成 `permission.asked`、`permission.timeout`；`request.resolved` 和 `request.effect_resolved` 都转换成 `permission.replied`；`session.mode_changed`、`rules.updated` 转换成 `permission.mode_changed`、`permission.rules_updated`。字段转换集中在发送插件的输出适配器里，宿主映射只确定会话路由。
 - **子代理的询问路由**：子代理或团队成员发起询问时，Agent Runtime 在准备工具调用时把该代理的继承树写进 `CallContext.inheritance_tree`（`core-contracts`）；工具运行时把它复制到 `ToolCallOrigin`，审批插件处理 `tool.execute.ask` 时读取并冻结进请求，随 `permission-approval/request.asked` 的 `inheritance_tree` 属性带出。宿主映射发现当前节点不是根节点时，按根节点标识路由对外的 `permission.asked`，而不是子代理自己的会话；客户端因此能在父会话事件流里收到并渲染审批卡片。调用上下文没有继承树（根代理、旧调用或未登记的代理）时保持原会话路由。继承树只存在于进程内事件，序列化时被跳过。
 - **以 SDK 为准**：对外只输出 SDK 契约里声明的字段。回复事件的实际生效字段名是 `effective_reply`；用户选择“始终允许”时先收到一条不带它的 `permission.replied`，长期授权结果确定后再收到一条带它的。载荷里没有微秒时间戳，也不带 `permissionSuggestions` 和 `agent_*` 字段。
 - **到期与取消**：请求到期时先发 `request.timed_out`，再发结果为到期的 `request.resolved`；对外对应 `permission.timeout` 和 `permission.replied(reject)`。被取消的请求（会话中止、级联拒绝）发结果为取消的 `request.resolved`。两者由审批插件在提交审批事实的同一个发布点先后发出（`publish_permission_events.rs` 负责转换）。
+- **扩展数据 `extras`**：标准权限事件只描述权限本身；子代理等场景需要随事件带出的其他业务信息放在 `extras` 里，键和值由放入它的插件约定，审批插件不解释、不修改，只负责原样传输。数据由其他插件通过 `permission-approval/request.will_ask` waterfall 补充：审批插件在创建请求之前派发它，用最终返回的 `extras` 冻结进请求，后续 `asked`、`timed_out`、`resolved`、`effect_resolved` 都带同一份。没有监听器时 `extras` 为空，序列化时省略。重试命中已有请求时沿用第一次的 `extras`，它不参与幂等比较。对外 SDK 事件的五个权限事件（`permission.asked`、`permission.replied`、`permission.timeout`、`permission.mode_changed`、`permission.rules_updated`）都带可选的 `extras` 字段，输出适配器原样搬运，为空时不输出；SDK 类型里的字段由契约仓 `core-wire` 定义。
 - **Agent Runtime 的消费**：Agent Runtime 监听 `permission-approval/request.asked` 和 `permission-approval/request.resolved`。前者发布 `agent-runtime/agent.asked` 与 `agent-runtime/agent.status_changed(requires_action)`；后者在查询到该会话待审批数量归零时发布 `agent-runtime/agent.replied` 与 `agent-runtime/agent.status_changed(running)`。授权结果事件不改变待审批数量，Agent Runtime 不订阅。
 - **模式切换**：`session.mode_changed` 由权限插件在会话模式变化后发出。会话还没有权限记录时，第一次设置模式仍然只是建立记录（版本号从 0 开始）；如果会话此前被明确指定过模式（保存在会话元数据，或创建会话时指定），而这次设置的模式与它不同，建立记录后会发出事件。创建会话时的权限模式随 `session/created` 的请求参数（`permission_mode`，与接口契约的字段名一致）转交，权限插件监听这个事件并把它记为该会话的初始模式。`-p --permission-mode` 和 HTTP `session.create` 的 `permission_mode` 走同一条路径；早期接口和命令行使用的小驼峰键名 `permissionMode` 仍然识别，但不再使用；已经保存过的模式不会被它覆盖。
 - **规则变更**：`rules.updated` 由规则存储在提交变更后发出；内置规则不在分组里单独区分，按来源 `builtin` 分组。
 - **没有会话的事件**：没有会话归属的请求没有路由范围，不会推送给客户端。通过规则接口按目录增删的是工作区级规则，它的 `rules.updated` 事件没有会话：宿主把这个事件发给该工作区下当前已绑定的每个会话，各带自己的会话标识；工作区下还没有会话时不发。进程内仍然只有一条不带会话的事件。
-- **额外工作目录**：`working_directories.updated` 由权限插件在额外工作目录的增删接口成功后发出，定义与权限事件放在同一个共享契约文件，目前还没有改为统一外层。它给出更新后的完整列表（每项含路径和来源），请求带了持久化标记时 `persist` 为真；操作失败（例如删除不存在的目录）或只是查询时不发事件。这个事件总是属于某个会话。
+- **额外工作目录**：`working_directories.updated` 由权限插件在额外工作目录的增删接口成功后发出，定义与权限事件放在同一个共享契约文件，同样带统一外层，会话归属写在外层的 `session_id` 上。它给出更新后的完整列表（每项含路径和来源），请求带了持久化标记时 `persist` 为真；操作失败（例如删除不存在的目录）或只是查询时不发事件。这个事件总是属于某个会话。对外 SSE 事件的名称不变，会话标识仍写在载荷的 `sessionID` 里；时间戳只出现在事件外层，载荷里不再带 `timestamp`。
 - **历史记录**：事件日志里升级前写入的权限记录已经是 SDK 格式，输出适配器按原格式输出，不做转换。
 - SDK 里另有 `permission.requested`，按约定不实现。
 

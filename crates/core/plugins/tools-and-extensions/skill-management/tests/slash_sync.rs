@@ -34,8 +34,19 @@ fn write_skill(root: &Path, name: &str, body: &str) {
     .unwrap();
 }
 
+/// 磁盘上的技能贡献的斜杠命令；随程序发布的内置技能不在这里。
+/// 斜杠命令的名单。注册表自带内置的 `/reload` 和 `/statusline`；随程序发布的
+/// 内置技能也登记为斜杠命令，这里不计入。
 fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    let mut names: Vec<_> = registry.list().into_iter().map(|c| c.name).collect();
+    let mut names: Vec<_> = registry
+        .list()
+        .into_iter()
+        .map(|c| c.name)
+        .filter(|name| name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME)
+        .filter(|name| {
+            !codeagent_plugin_skill_management::BUNDLED_SKILL_NAMES.contains(&name.as_str())
+        })
+        .collect();
     names.sort();
     names
 }

@@ -8,9 +8,37 @@ use core_contracts::{AgentId, SessionId};
 use std::{collections::BTreeSet, num::NonZeroUsize, time::Duration};
 use tool_execution_contracts::{ToolAccessPolicy, ToolAuthority, ToolSchemaQuery, ToolSourceId};
 
+#[test]
+fn extension_tool_result_keeps_metadata() {
+    let body = produced(ToolExecuteResponse {
+        output: "done".to_owned(),
+        is_error: false,
+        metadata: Some(
+            [
+                ("rows".to_owned(), serde_json::json!(2)),
+                ("truncated".to_owned(), serde_json::json!(false)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    });
+    let ToolBodyOutput::Produced(raw) = body else {
+        panic!("extension tool must produce a raw output");
+    };
+    assert_eq!(raw.value()["metadata"]["rows"], serde_json::json!(2));
+
+    let result = output_descriptor()(&raw).unwrap();
+    assert_eq!(result.content, "done");
+    assert!(!result.is_error);
+    assert_eq!(
+        result.structured,
+        Some(serde_json::json!({"rows": 2, "truncated": false}))
+    );
+}
+
 #[tokio::test]
 async fn retire_tools_removes_registered_custom_tools() {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let recorder = OperationRecordsHost::new(OperationRecordLimits {
         max_operations: NonZeroUsize::new(16).unwrap(),
         max_active: NonZeroUsize::new(8).unwrap(),
@@ -22,7 +50,7 @@ async fn retire_tools_removes_registered_custom_tools() {
     .recorder();
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             ToolRuntimeLimits {
                 max_json_depth: NonZeroUsize::new(32).unwrap(),
                 cancellation_poll: Duration::from_millis(2),

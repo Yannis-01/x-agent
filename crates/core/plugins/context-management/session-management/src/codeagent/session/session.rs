@@ -25,7 +25,7 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
     ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
-    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
+    MessageWriteError, ParentType, ReplaceMessageError, ResetMessagesError, RewindMessageError,
     SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
@@ -70,6 +70,7 @@ pub(crate) struct SessionInner {
     /// 随机源。
     pub(crate) random: Random,
     /// 进程级会话注册表。
+    pub(crate) archive_gate: crate::codeagent::session_gate::ArchiveGate,
     pub(crate) registry: RwLock<Registry>,
     /// 代理式检索的排序器，经 [`Session::with_ranker`] 注入；全部克隆共享，未注入时为空。
     pub(crate) ranker: Arc<OnceLock<Arc<dyn SearchRanker>>>,
@@ -87,6 +88,9 @@ pub(crate) struct DisposeTicket {
     pub(super) disable_persistence: bool,
     pub(super) newly_marked: bool,
     pub(super) generation: Option<u64>,
+    /// 会话的父会话与形态：条目在发 `closed` 前已从注册表移除，事实随标记一起带走。
+    pub(super) parent_session_id: Option<SessionId>,
+    pub(super) parent_type: Option<ParentType>,
 }
 
 impl Session {
@@ -111,6 +115,7 @@ impl Session {
                 config,
                 clock: Arc::new(|| (ids::now_epoch_ms(), ids::now_iso8601())),
                 random: Arc::new(ids::new_random),
+                archive_gate: Default::default(),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
             }),
@@ -183,6 +188,8 @@ impl Session {
             disable_persistence,
             newly_marked,
             generation,
+            parent_session_id,
+            parent_type,
         } = ticket;
         // ② 取会话写锁。首次销毁等待在途写入完成（之后到达的写入看到 `disposed` 或已移除的条目
         //    而被拒绝）；上一次销毁被取消后的重试只在锁空闲时继续收尾，不与进行中的销毁互相等待，
@@ -226,11 +233,15 @@ impl Session {
             .get_workspace(session_id)
             .ok()
             .and_then(|workspace| workspace.cwd);
-        self.inner.events.closed(SessionClosedPayload {
-            session_id: session_id.clone(),
-            cwd,
-            reason,
-        });
+        self.inner.events.closed(
+            session_id,
+            SessionClosedPayload {
+                cwd,
+                reason,
+                parent_session_id,
+                parent_type,
+            },
+        );
         true
     }
 
@@ -332,6 +343,8 @@ impl Session {
             disable_persistence: entry.disable_persistence,
             newly_marked,
             generation,
+            parent_session_id: entry.context.parent_session_id.clone(),
+            parent_type: entry.parent_type,
         })
     }
 

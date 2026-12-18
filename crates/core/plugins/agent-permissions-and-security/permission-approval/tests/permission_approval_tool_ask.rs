@@ -124,7 +124,8 @@ fn ask_request(call_id: &str) -> ToolExecuteAskRequest {
         call_id: call_id.into(),
         reasons: vec!["规则没有匹配，需要确认".into()],
         agent: None,
-        inheritance_tree: None,
+        identity: None,
+        directory: None,
     }
 }
 
@@ -150,9 +151,12 @@ async fn sdv_tool_ask_allow() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let page = m
@@ -184,9 +188,12 @@ async fn sdv_tool_ask_rejected() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let id = m
@@ -221,9 +228,12 @@ async fn sdv_tool_ask_cancelled() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let id = m
@@ -255,9 +265,12 @@ async fn sdv_tool_ask_cascade() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut first = start(&handler, ask_request("call-1"));
     let mut second = start(&handler, ask_request("call-2"));
     still_pending(&mut first).await;
@@ -299,9 +312,12 @@ async fn sdv_tool_ask_repeated_call() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut a = start(&handler, ask_request("call-1"));
     let mut b = start(&handler, ask_request("call-1"));
     still_pending(&mut a).await;
@@ -332,9 +348,12 @@ async fn sdv_tool_ask_route() {
         ApprovalLimits::default(),
     )
     .await;
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut no_session = ask_request("call-1");
     no_session.session = None;
     assert!(matches!(
@@ -363,6 +382,7 @@ async fn sdv_tool_ask_route() {
 #[tokio::test]
 async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     let rt = support::permission_evaluate::runtime();
+    support::session::mount(&rt.context()).await;
     // 这个测试需要插件内置的“始终允许”授权处理器。
     let owner = rt
         .context()
@@ -378,9 +398,12 @@ async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     let m = support::permission_approval::TestManager(
         rt.context().get::<PermissionApprovalService>().unwrap(),
     );
-    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
-        rt.context().get::<PermissionApprovalService>().unwrap(),
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
     let mut pending = start(&handler, ask_request("call-always"));
     still_pending(&mut pending).await;
     let page = m
@@ -403,4 +426,171 @@ async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     assert_eq!(stored.state, AskState::Approved);
     assert!(stored.was_downgraded);
     owner.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_tool_waiter_withdraws_only_its_own_pending_request() {
+    let rt = support::permission_evaluate::runtime();
+    let (owner, m) = support::permission_approval::mount(
+        &rt.context(),
+        Arc::new(TestClock::default()),
+        ApprovalLimits::default(),
+    )
+    .await;
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
+    let mut pending = start(&handler, ask_request("interrupted"));
+    still_pending(&mut pending).await;
+    let id = m
+        .get_pending_permission_asks(pending_query())
+        .await
+        .unwrap()
+        .requests[0]
+        .id
+        .clone();
+    let mut duplicate = start(&handler, ask_request("interrupted"));
+    still_pending(&mut duplicate).await;
+    drop(duplicate);
+    let mut other = start(&handler, ask_request("unrelated"));
+    still_pending(&mut other).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        2
+    );
+    drop(pending);
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        m.wait_permission_approval(id.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.state, AskState::Cancelled);
+    assert!(matches!(
+        m.reply_permission_approval(reply(&id, "late", ReplyChoice::Once))
+            .await,
+        Err(ApprovalError::AlreadyFinalized(AskState::Cancelled))
+    ));
+    let rows = m
+        .get_pending_permission_asks(pending_query())
+        .await
+        .unwrap()
+        .requests;
+    assert_eq!(rows.len(), 1);
+    m.reply_permission_approval(reply(&rows[0].id, "other", ReplyChoice::Once))
+        .await
+        .unwrap();
+    assert_eq!(other.await, ToolExecuteAskResolution::Allow);
+    owner.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawn_bridge_closes_pending_even_while_the_listener_is_alive() {
+    use core_runtime_services::recovery::{ApprovalBridge, ApprovalStatus, with_approval_bridge};
+    let rt = support::permission_evaluate::runtime();
+    let (owner, m) = support::permission_approval::mount(
+        &rt.context(),
+        Arc::new(TestClock::default()),
+        ApprovalLimits::default(),
+    )
+    .await;
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(ServiceApproval(
+            rt.context().get::<PermissionApprovalService>().unwrap(),
+        )),
+        None,
+    );
+    let bridge = ApprovalBridge::new(None, |proof| {
+        if proof.is_some() {
+            ApprovalStatus::Pending
+        } else {
+            ApprovalStatus::Resolved
+        }
+    });
+    assert!(bridge.bind_ask(
+        json!({"session":"s", "workspace":"w", "subject":"alice", "id":"abort"}),
+        std::time::Instant::now() + std::time::Duration::from_secs(30)
+    ));
+    let mut pending = start(&handler, ask_request("abort"));
+    with_approval_bridge(Some(bridge.clone()), still_pending(&mut pending)).await;
+    let id = m
+        .get_pending_permission_asks(pending_query())
+        .await
+        .unwrap()
+        .requests[0]
+        .id
+        .clone();
+    assert!(bridge.status() == ApprovalStatus::Pending);
+    // Do not poll or drop the original listener until a separate observer
+    // has seen the request close.
+    assert!(bridge.disarm());
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        m.wait_permission_approval(id.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.state, AskState::Cancelled);
+    assert_eq!(pending.await, ToolExecuteAskResolution::Cancelled);
+    assert!(matches!(
+        m.reply_permission_approval(reply(&id, "late", ReplyChoice::Once))
+            .await,
+        Err(ApprovalError::AlreadyFinalized(AskState::Cancelled))
+    ));
+    assert!(!bridge.admitted());
+    owner.dispose().await.unwrap();
+}
+
+#[test]
+fn withdrawal_before_or_after_binding_releases_only_once_outside_bridge_locks() {
+    use core_runtime_services::recovery::{ApprovalBridge, ApprovalStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for early in [false, true] {
+        for invalid in [false, true] {
+            let bridge = ApprovalBridge::new(None, |proof| {
+                if proof.is_some() {
+                    ApprovalStatus::Pending
+                } else {
+                    ApprovalStatus::Resolved
+                }
+            });
+            assert!(bridge.arm(json!({})));
+            let seen = Arc::new(AtomicUsize::new(0));
+            let count = seen.clone();
+            let current = bridge.clone();
+            let withdraw = || {
+                if invalid {
+                    bridge.invalidate();
+                } else {
+                    assert!(bridge.disarm());
+                }
+            };
+            if early {
+                withdraw();
+            }
+            bridge.on_withdrawal(move || {
+                // A callback may immediately query the journal state again.
+                assert!(
+                    current.status()
+                        == if invalid {
+                            ApprovalStatus::Invalid
+                        } else {
+                            ApprovalStatus::Resolved
+                        }
+                );
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            withdraw();
+            withdraw();
+            assert_eq!(seen.load(Ordering::SeqCst), 1);
+            assert!(!bridge.settle_approval(true));
+            assert!(!bridge.admitted());
+        }
+    }
 }

@@ -7,10 +7,12 @@
 use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, VisibilityStatus};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::MessageCreatedEvent;
+use context_management_contracts::session::session::events::MessageCreatedPayload;
 use context_management_contracts::session::{Message, MessageExt};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
+    ErasedMapping, EventDelivery, EventMapping, EventVisibility, Notification, NotificationScope,
     PublicEventMappingService,
 };
 use core_wire::events::session::{
@@ -67,10 +69,11 @@ pub fn mappings() -> Vec<ErasedMapping> {
             "agent_reply_parent",
             &[],
             EventVisibility::Workspace,
-            move |payload| {
+            move |envelope: &EventEnvelope<MessageCreatedPayload>| {
+                let payload = &envelope.properties;
                 // 工具结果是模型下一轮回复的输入：与用户消息一样作为助手回复的父消息。
                 if matches!(payload.message, Message::User(_) | Message::Tool(_)) {
-                    parents.note(payload.session_id.as_str(), &payload.message.head().id.0);
+                    parents.note(envelope.session_id().as_str(), &payload.message.head().id.0);
                 }
                 None
             },
@@ -239,7 +242,7 @@ pub fn mappings() -> Vec<ErasedMapping> {
         },
     )
     .into();
-    vec![
+    let mut mappings = vec![
         reply_parent,
         reply_started,
         reply_completed,
@@ -249,7 +252,34 @@ pub fn mappings() -> Vec<ErasedMapping> {
         failed,
         queue_snapshot,
         queue_consumed,
-    ]
+    ];
+    // 8 条信封事件走注册器形态（双轨期与总线自挂监听并存，同编号自动去重）。
+    mappings.push(
+        EventMapping::<ev::LlmChunkReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::LlmBlockReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallProgressEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallFileEditedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::ToolCallFileWatcherUpdatedEvent>::envelope_typed(EventDelivery::Instance)
+            .into(),
+    );
+    mappings.push(
+        EventMapping::<ev::LiveTokenEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings.push(
+        EventMapping::<ev::LiveToolPhaseEvent>::envelope_typed(EventDelivery::Instance).into(),
+    );
+    mappings
 }
 
 /// 对外状态：忙碌对应 wire 里的 `running`。
@@ -296,8 +326,16 @@ fn session_completed(payload: &ev::AgentCompleted) -> EventSessionCompletedPrope
     }
 }
 
-/// 显式中止按用户取消报告，其余情况取最后一个 Loop 错误或实例级故障。
+/// 运行没有成功结束才发 `session.error`：显式中止按用户取消报告，其余情况取最后一个 Loop
+/// 错误或实例级故障。
+///
+/// 成功结束的运行不发。运行记录保留途中出过的错误，例如已被响应式压缩恢复的上下文
+/// 超限；这类错误在恢复成功时即被丢弃，再作为终态错误发出会让客户端把成功的运行
+/// 显示成失败。
 fn session_error(payload: &ev::AgentCompleted) -> Option<EventSessionErrorProperties> {
+    if payload.outcome == LoopOutcome::Completed {
+        return None;
+    }
     let (error, result, field_final) = if payload.abort_requested {
         (
             EventSessionErrorPropertiesError::MessageAbortedError(MessageAbortedError {

@@ -24,10 +24,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt", "sync"]
-
-[ "dev-dependencies"."codeagent-plugin-session-management" ]
-"path" = "../../context-management/session-management"
+"features" = ["rt-multi-thread", "sync"]
 
 [ "dev-dependencies"."codeagent-plugin-http-server" ]
 "path" = "../../interfaces-and-services/http-server"
@@ -35,9 +32,6 @@
 [ "dev-dependencies"."tower" ]
 "version" = "0.5"
 "features" = ["util"]
-
-[ "dev-dependencies"."tempfile" ]
-"version" = "3"
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
@@ -70,8 +64,8 @@
 [ "dependencies"."context-management-contracts" ]
 "workspace" = true
 
-[ "dependencies"."storage-contracts" ]
-"workspace" = true
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dependencies"."serde_json" ]
 "version" = "1"

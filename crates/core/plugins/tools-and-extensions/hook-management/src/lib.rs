@@ -14,6 +14,6 @@ mod merge;
 mod plugin;
 pub mod source;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, CodeAgentHooksConfig, CodeAgentHooksPlugin, Factory};
+pub use plugin::{Activation, CodeAgentHooksConfig, CodeAgentHooksPlugin, Factory, HTTP_ROUTES};
 
 mod env_access;

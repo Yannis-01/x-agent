@@ -54,8 +54,56 @@ pub enum ProviderManagementError {
 }
 
 pub struct ProviderManagement {
+    layers: StartupLayers,
     policy: ProviderManagementPolicy,
     published: Mutex<PublishedSettings>,
+}
+
+#[derive(Default)]
+struct StartupLayers {
+    additional: Document,
+    flag: Document,
+    ids: std::collections::BTreeSet<String>,
+}
+
+fn selectors(target: &mut Document, source: &Document) {
+    for key in ["model", "provider"] {
+        if let Some(value) = source
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+        {
+            target.insert(key.into(), value.into());
+        }
+    }
+}
+
+impl StartupLayers {
+    fn apply_selectors(&self, document: &mut Document) {
+        selectors(document, &self.additional);
+        selectors(document, &self.flag);
+    }
+
+    // Never pass the result to commit. The physical draft must contain only user settings.
+    fn deployment(&self, mut user: Document) -> io::Result<Document> {
+        self.apply_selectors(&mut user);
+        provider_store::remove_providers(&mut user, &self.ids);
+        provider_store::overlay_providers(&mut user, &self.flag)
+            .map_err(|_| io::Error::other("invalid startup provider settings"))?;
+        Ok(user)
+    }
+
+    fn declarations(
+        &self,
+        document: &Document,
+        policy: &ProviderManagementPolicy,
+    ) -> io::Result<DeclaredCandidates> {
+        let mut declared = declarations(document, true, policy)?;
+        for (id, provider) in &mut declared.providers {
+            provider.read_only = self.ids.contains(id);
+        }
+        Ok(declared)
+    }
 }
 
 struct PublishedSettings {
@@ -67,8 +115,28 @@ struct PublishedSettings {
 
 impl ProviderManagement {
     pub fn new(document: Document, policy: ProviderManagementPolicy) -> io::Result<Self> {
-        let declared = declarations(&document, true, &policy)?;
+        Self::with_startup_layers(document, policy, Document::new(), Document::new())
+    }
+
+    /// Apply additional selectors and read-only startup overrides without changing
+    /// the user document used for subsequent provider edits.
+    pub fn with_startup_layers(
+        user: Document,
+        policy: ProviderManagementPolicy,
+        additional: Document,
+        flag: Document,
+    ) -> io::Result<Self> {
+        let ids = provider_store::provider_ids(&flag)
+            .map_err(|_| io::Error::other("invalid startup provider settings"))?;
+        let layers = StartupLayers {
+            additional,
+            flag,
+            ids,
+        };
+        let document = layers.deployment(user)?;
+        let declared = layers.declarations(&document, &policy)?;
         Ok(Self {
+            layers,
             policy,
             published: Mutex::new(PublishedSettings {
                 document,
@@ -77,6 +145,112 @@ impl ProviderManagement {
                 publication_pending: false,
             }),
         })
+    }
+
+    /// Reapply startup precedence without changing the provider registry.
+    pub(crate) fn refresh_selection(&self, mut effective: Document) -> io::Result<()> {
+        self.layers.apply_selectors(&mut effective);
+        let mut published = self
+            .published
+            .lock()
+            .map_err(|_| io::Error::other("model settings unavailable"))?;
+        selectors(&mut published.document, &effective);
+        Ok(())
+    }
+
+    /// Resolve the configured ID against the live, authorized directory on each
+    /// initialization. A late registration can satisfy it without rewriting settings.
+    pub fn settings_default(
+        &self,
+        catalog: &LlmRuntime,
+        scope: Option<&ModelRouteScope>,
+    ) -> Result<Option<ModelRef>, ProviderManagementError> {
+        let (model, hint) = {
+            let published = self
+                .published
+                .lock()
+                .map_err(|_| ProviderManagementError::Unavailable)?;
+            let doc = &published.document;
+            let field = |key: &str| {
+                doc.get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let Some(model_id) = field("model") else {
+                return Ok(None);
+            };
+            let hint = doc
+                .get("enterprise")
+                .and_then(|v| v.as_object())
+                .and_then(|v| v.get("activeProvider"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            (
+                ModelRef {
+                    provider_id: field("provider"),
+                    model_id,
+                },
+                hint,
+            )
+        };
+        Ok(crate::settings::resolve_published_choice(
+            catalog,
+            scope,
+            model,
+            hint.as_deref(),
+        ))
+    }
+
+    /// Prepare the default model and provider routes from one published snapshot.
+    pub fn prepare_deployment(
+        &self,
+        connections: SettingsModelConnections,
+    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
+        let published = self
+            .published
+            .lock()
+            .map_err(|_| io::Error::other("model settings unavailable"))?;
+        connections.prepare_user(Some(&published.document))
+    }
+
+    /// The scoped registration contains only local providers. A selector can
+    /// refer to a deployment route without copying any of its credentials.
+    pub fn project_inputs(
+        &self,
+        shared: Document,
+        local: Option<Document>,
+    ) -> io::Result<Option<Document>> {
+        let mut project = local.unwrap_or_default();
+        // Reject malformed local selectors before falling back to a lower layer.
+        // Keep the last published snapshot intact on a failed reload.
+        for key in ["model", "provider"] {
+            if project
+                .get(key)
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid local model selector",
+                ));
+            }
+        }
+        provider_store::remove_providers(&mut project, &self.layers.ids);
+        let mut overrides = Document::new();
+        selectors(&mut overrides, &shared);
+        selectors(&mut overrides, &project);
+        project.remove("model");
+        project.remove("provider");
+        if !overrides.is_empty() {
+            let published = self
+                .published
+                .lock()
+                .map_err(|_| io::Error::other("model settings unavailable"))?;
+            selectors(&mut project, &published.document);
+            selectors(&mut project, &overrides);
+            selectors(&mut project, &self.layers.flag);
+        }
+        Ok((!project.is_empty()).then_some(project))
     }
 
     /// Commit diagnostics only when the corresponding scoped routes publish.
@@ -193,13 +367,20 @@ impl ProviderManagement {
         use ProviderManagementError::{Mutation, Unavailable};
 
         let published = self.published.lock().map_err(|_| Unavailable)?;
-        let project = project_document().map_err(|_| Unavailable)?;
-        provider_store::summaries(
+        let mut project = project_document().map_err(|_| Unavailable)?;
+        if let Some(project) = &mut project {
+            provider_store::remove_providers(project, &self.layers.ids);
+        }
+        let mut summaries = provider_store::summaries(
             &published.document,
             project.as_ref(),
             self.policy.valid_base_url,
         )
-        .map_err(Mutation)
+        .map_err(Mutation)?;
+        for summary in &mut summaries {
+            summary.mark_flag(&self.layers.ids);
+        }
+        Ok(summaries)
     }
 
     /// Commits user Settings, publishes the resulting routes, and restores discovery.
@@ -255,6 +436,9 @@ impl ProviderManagement {
         let mut file = lock_user_settings().map_err(|_| Unavailable)?;
         let project = project_document().map_err(|_| Unavailable)?;
         let current = file.document().cloned().unwrap_or_default();
+        if self.layers.ids.contains(change.0) {
+            return Err(Mutation(StoreError::FlagOverride));
+        }
         let mut draft = current.clone();
         let (provider_id, mutation) = change;
         provider_store::apply(
@@ -275,22 +459,29 @@ impl ProviderManagement {
         .map_err(Mutation)?;
         // An externally approved edit can already match the request on disk
         // while the deployed routes still reflect the previous snapshot.
-        if draft == current && published.document == current && !published.publication_pending {
+        let effective = self
+            .layers
+            .deployment(draft.clone())
+            .map_err(|_| InvalidSettings)?;
+        if draft == current && published.document == effective && !published.publication_pending {
             return Ok(());
         }
-        let declared = declarations(&draft, true, &self.policy).map_err(|_| Unavailable)?;
-        let (default, registrations) = prepare(&draft).map_err(|_| InvalidSettings)?;
+        let declared = self
+            .layers
+            .declarations(&effective, &self.policy)
+            .map_err(|_| Unavailable)?;
+        let (default, registrations) = prepare(&effective).map_err(|_| InvalidSettings)?;
         if project != project_document().map_err(|_| Unavailable)? {
             return Err(ProjectChanged);
         }
-        if let Err(error) = file.commit(draft.clone()) {
+        if let Err(error) = file.commit(draft) {
             if matches!(error, SettingsError::CommitUnconfirmed { .. }) {
                 published.publication_pending = true;
             }
             return Err(Unavailable);
         }
         if publish(default, registrations).is_ok() {
-            published.document = draft;
+            published.document = effective;
             published.declared = declared;
             published.publication_pending = false;
             return Ok(());
@@ -299,8 +490,9 @@ impl ProviderManagement {
         // Rebuild from the committed file, since the failed publication kept the old routes.
         published.publication_pending = true;
         if let Ok(Some(committed)) = file.read_committed()
+            && let Ok(committed) = self.layers.deployment(committed)
             && let Ok((default, registrations)) = prepare(&committed)
-            && let Ok(declared) = declarations(&committed, true, &self.policy)
+            && let Ok(declared) = self.layers.declarations(&committed, &self.policy)
             && publish(default, registrations).is_ok()
         {
             published.document = committed;

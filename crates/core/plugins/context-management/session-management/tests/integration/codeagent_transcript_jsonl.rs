@@ -11,7 +11,8 @@
 use context_management_contracts::session::AttachmentMessageExt;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::transcript::{
-    ConversationEntryInputExt, MessagePayloadExt, SystemEntryInputExt,
+    AssistantEntryInputExt, SystemEntryInputExt, SystemMessageExt, UserEntryInputExt,
+    UserMessageExt,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -20,16 +21,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::codec::message_entry;
+use codeagent_plugin_session_management::codeagent::transcript::entry_value;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig,
 };
 use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, ConversationEntryInput, EntryInput, EntryRecord, EntryType,
-    EntryValue, KvFilter, MessagePayload, MessageType, ReadDirection, ReadOptions, ReadParams,
-    ReadRange, RevertAnchor, RevertBoundaryInput, SystemEntryInput, TranscriptError,
-    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, AssistantEntryInput, AssistantMessage, ChainEntryInput, EntryInput, EntryRecord,
+    EntryType, EntryValue, KvFilter, MessagePart, MessageType, ReadDirection, ReadOptions,
+    ReadParams, ReadRange, RevertAnchor, RevertBoundaryInput, SystemEntryInput, SystemMessage,
+    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget, UserEntryInput, UserMessage,
 };
 use core_contracts::SessionId;
 use serde_json::{Value, json};
@@ -99,7 +102,7 @@ fn project_dir(home: &Path, working_directory: &Path) -> PathBuf {
 }
 
 fn session_file(home: &Path, working_directory: &Path, session_id: &str) -> PathBuf {
-    project_dir(home, working_directory).join(format!("{session_id}.jsonl"))
+    project_dir(home, working_directory).join(format!("{session_id}.v2.jsonl"))
 }
 
 fn session_dir(home: &Path, working_directory: &Path, session_id: &str) -> PathBuf {
@@ -109,23 +112,15 @@ fn session_dir(home: &Path, working_directory: &Path, session_id: &str) -> PathB
 fn agent_file(home: &Path, working_directory: &Path, session_id: &str, agent_id: &str) -> PathBuf {
     session_dir(home, working_directory, session_id)
         .join("subagents")
-        .join(format!("agent-{agent_id}.jsonl"))
+        .join(format!("agent-{agent_id}.v2.jsonl"))
 }
 
 /// 文件里的全部行，逐行解析为 JSON。
 fn lines(path: &Path) -> Vec<Value> {
     let text = String::from_utf8(fs::read(path).unwrap()).unwrap();
-    let mut values: Vec<Value> = text
-        .lines()
+    text.lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    if values
-        .first()
-        .is_some_and(|value| value["type"] == "format")
-    {
-        values.remove(0);
-    }
-    values
+        .collect()
 }
 
 fn uuids(records: &[EntryRecord]) -> Vec<&str> {
@@ -146,9 +141,13 @@ fn revisions(records: &[EntryRecord]) -> Vec<u64> {
     records.iter().map(|record| record.revision).collect()
 }
 
-/// 版本头行（v2 的格式标记），直接写盘时放在文件最前。
-fn version_header() -> &'static str {
-    "{\"type\":\"format\",\"version\":2}"
+/// 文件第一条条目声明格式版本：把 `format` 并进这条条目（夹具专用，结构化插入）。
+fn with_format(line: &str) -> String {
+    let mut value: Value = serde_json::from_str(line).expect("fixture line is JSON");
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("format".to_owned(), json!(2));
+    }
+    value.to_string()
 }
 
 /// 文件里 `\n` 的个数 = 以换行结尾的行数。
@@ -179,9 +178,8 @@ fn write_session_with_partial_tail(home: &Path, session: &SessionId) -> PathBuf 
     fs::write(
         &file,
         format!(
-            "{}\n{}\n{}\n{{\"type\":\"use",
-            version_header(),
-            disk_line("u-1", None),
+            "{}\n{}\n{{\"type\":\"use",
+            with_format(&disk_line("u-1", None)),
             disk_line("u-2", Some("u-1"))
         ),
     )
@@ -196,8 +194,8 @@ fn assert_lines(path: &Path, expected: [&str; 3]) {
     assert!(text.ends_with('\n'), "file must end with a newline");
     assert_eq!(
         newline_count(path),
-        4,
-        "version header plus exactly three newline-terminated lines"
+        3,
+        "exactly three newline-terminated entries"
     );
     assert_eq!(uuids_of_lines(&lines(path)), expected);
 }
@@ -310,30 +308,56 @@ fn message_input(
     text: &str,
 ) -> EntryInput {
     let chain = chain_input(cwd, uuid, second);
-    let payload = MessagePayload::new(vec![MessageBlock::Text {
-        text: text.to_owned(),
-    }]);
+    let payload = UserMessage::from_blocks(
+        MessageId::default(),
+        &[MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+        false,
+    );
     let message = match kind {
-        MessageType::User => TranscriptMessageInput::User(conversation_entry(chain, payload)),
-        MessageType::Assistant => {
-            TranscriptMessageInput::Assistant(conversation_entry(chain, payload))
-        }
+        MessageType::User => TranscriptMessageInput::User(UserEntryInput::new(
+            chain,
+            Default::default(),
+            payload,
+            false,
+        )),
+        MessageType::Assistant => TranscriptMessageInput::Assistant(AssistantEntryInput::new(
+            chain,
+            AssistantMessage {
+                id: MessageId::default(),
+                kind: "message".to_owned(),
+                role: "assistant".to_owned(),
+                content: vec![MessagePart::Text {
+                    text: text.to_owned(),
+                }],
+                provider_id: None,
+                model_id: None,
+                metadata: None,
+                usage: None,
+                is_api_error: false,
+                stop_reason: None,
+                model_response_id: None,
+                synthesized: false,
+            },
+        )),
         MessageType::System => TranscriptMessageInput::System(SystemEntryInput::new(
             chain,
             Default::default(),
-            Some(payload),
+            Some(SystemMessage::from_blocks(
+                MessageId::default(),
+                &[MessageBlock::Text {
+                    text: text.to_owned(),
+                }],
+                false,
+            )),
         )),
-        MessageType::Tool | MessageType::Attachment | MessageType::Extension => {
+        MessageType::Attachment | MessageType::Extension => {
             unreachable!("测试条目只覆盖 user、assistant 与 system 消息")
         }
         MessageType::Operation => unreachable!("测试条目只覆盖 user、assistant 与 system 消息"),
     };
     EntryInput::TranscriptMessage(Box::new(message))
-}
-
-/// 一条会话消息条目：链信息加消息内容，其余可选字段取默认值。
-fn conversation_entry(chain: ChainEntryInput, payload: MessagePayload) -> ConversationEntryInput {
-    ConversationEntryInput::new(chain, Default::default(), payload)
 }
 
 /// brief 指定的用户消息辅助（时间戳固定在 `:00`）。
@@ -401,35 +425,9 @@ fn summary_value(leaf_uuid: &str, text: &str) -> EntryValue {
     json!({ "type": "summary", "leafUuid": leaf_uuid, "summary": text, "sessionId": "s" })
 }
 
-/// 镜像契约层 `transcript.rs` 私有的 `entry_value`：扁平 camelCase + `type` / `subtype` 判别。
-/// `TranscriptMessageInput` 自带 `type`；两类边界由契约层补 `type = system` 与 `subtype`。
+/// 与产品写入路径一致：条目输入经同一条编码得到落盘 JSON。
 fn input_value(input: &EntryInput) -> EntryValue {
-    let (value, kind, subtype) = match input {
-        EntryInput::TranscriptMessage(message) => {
-            (serde_json::to_value(&**message).unwrap(), "", None)
-        }
-        EntryInput::RevertBoundary(boundary) => (
-            serde_json::to_value(boundary).unwrap(),
-            "system",
-            Some("revert_boundary"),
-        ),
-        EntryInput::CompactBoundary(chain) => (
-            serde_json::to_value(chain).unwrap(),
-            "system",
-            Some("compact_boundary"),
-        ),
-        _ => unreachable!("测试条目只覆盖消息与两类边界"),
-    };
-    let Value::Object(mut fields) = value else {
-        unreachable!("条目序列化为 JSON 对象")
-    };
-    if !kind.is_empty() {
-        fields.insert("type".into(), kind.into());
-    }
-    if let Some(subtype) = subtype {
-        fields.insert("subtype".into(), subtype.into());
-    }
-    Value::Object(fields)
+    entry_value(input.clone())
 }
 
 // ---- 配置 ----
@@ -544,8 +542,8 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
     let file = session_file(home.path(), working_dir(), session.as_str());
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
-        format!("{}\n", version_header()),
-        "create 只落 v2 版本头"
+        "",
+        "create 只建空文件，不写条目"
     );
 
     let receipt = store
@@ -566,12 +564,14 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
     assert!(bytes.ends_with(b"\n"), "行以换行结尾");
     assert_eq!(
         bytes.iter().filter(|&&byte| byte == b'\n').count(),
-        2,
-        "版本头 + 恰好一条内容行"
+        1,
+        "恰好一条内容行"
     );
     let line = lines(&file).pop().unwrap();
     assert_eq!(line["type"], "user");
     assert_eq!(line["uuid"], "u-1");
+    assert_eq!(line["message"]["role"], "user", "{line}");
+    assert_eq!(line["message"]["content"], "hi", "{line}");
     assert!(
         line.get("parentUuid").is_none(),
         "首条 parentUuid=null 由 normalize_entry 剥离"
@@ -581,15 +581,6 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
     assert_eq!(line["userType"], "external");
     assert_eq!(line["version"], "1");
     assert_eq!(line["timestamp"], "2026-12-01T12:00:00.000Z");
-    // 消息信封只带消息标识与内容块；内容块以 part_type 判别，不再写 role。
-    assert!(
-        line["message"].get("role").is_none(),
-        "message envelope carries no role: {line}"
-    );
-    assert_eq!(
-        line["message"]["content"],
-        json!([{ "part_type": "text", "text": "hi" }])
-    );
     assert!(line.get("chain").is_none(), "chain 必须扁平");
     for key in [
         "isMeta",
@@ -627,14 +618,13 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
     let text =
         fs::read_to_string(session_file(home.path(), working_dir(), session.as_str())).unwrap();
     let mut raw = text.lines();
-    // 首行是 v2 版本头。
-    assert_eq!(raw.next().unwrap(), version_header(), "{text}");
-    // 没有 subtype 的条目：type → uuid → timestamp；其余键按键名排序，内部修订号排第一。
+    // 第一条条目声明格式版本，键序仍是 type → uuid → timestamp → 内部修订号。
+    let first = raw.next().unwrap();
     assert!(
-        raw.next().unwrap().starts_with(concat!(
+        first.starts_with(concat!(
             r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-01T12:00:00.000Z","#,
             r#""_codeagentRevision":0,"#
-        )),
+        )) && first.contains(r#""format":2"#),
         "{text}"
     );
     // 带 subtype 的条目：subtype 紧跟 type。
@@ -686,18 +676,26 @@ async fn attachment_entries_land_as_type_attachment_with_a_top_level_payload() {
     let lines = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(lines.len(), 1);
     let line = &lines[0];
-    // 附件条目：type=attachment、提供方类型在顶层 subtype、载荷在顶层 content，没有 message 信封。
+    // 附件条目：type=attachment，提供方类型与载荷都收在内层 `message` 里。
     assert_eq!(line["type"], "attachment");
     assert_eq!(line["uuid"], "att-1");
-    assert_eq!(line["subtype"], "date_change");
-    assert_eq!(line["content"], content);
-    assert!(line.get("message").is_none(), "no envelope: {line}");
+    assert_eq!(line["message"]["type"], "date_change");
+    assert_eq!(line["message"]["content"], content);
+    assert_eq!(line["message"]["messageId"], "msg-attachment");
+    assert!(
+        line.get("subtype").is_none(),
+        "no top-level subtype: {line}"
+    );
+    assert!(
+        line.get("content").is_none(),
+        "no top-level content: {line}"
+    );
 
     // 读回：附件条目属于消息类，按修订序返回。
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["att-1"]);
-    assert_eq!(records[0].entry["subtype"], "date_change");
-    assert_eq!(records[0].entry["content"], content);
+    assert_eq!(records[0].entry["message"]["type"], "date_change");
+    assert_eq!(records[0].entry["message"]["content"], content);
 }
 
 #[tokio::test]
@@ -1008,10 +1006,7 @@ async fn duplicate_uuid_skips_write_and_returns_original_receipt() {
     let file = session_file(home.path(), working_dir(), session.as_str());
     let on_disk = lines(&file);
     assert_eq!(on_disk.len(), 1);
-    assert_eq!(
-        on_disk[0]["message"]["content"],
-        json!([{ "part_type": "text", "text": "a" }])
-    );
+    assert_eq!(on_disk[0]["message"]["content"], json!("a"));
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["u-1"]);
 
@@ -1098,11 +1093,7 @@ async fn non_object_entry_is_rejected_with_backend_error() {
         );
     }
     let file = session_file(home.path(), working_dir(), session.as_str());
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        format!("{}\n", version_header()),
-        "被拒条目不留内容"
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "", "被拒条目不留内容");
 
     // 被拒条目不占号。
     let next = store
@@ -1229,10 +1220,10 @@ async fn create_transcripts_reuses_a_transcript_found_under_another_project_dir(
         uuids_of_lines(&lines(&original)),
         ["u-1", "u-2", "u-3", "u-4"]
     );
-    // 整个 projects 下只有一份 {sid}.jsonl，列表里也只有这一个会话。
+    // 整个 projects 下只有一份 {sid}.v2.jsonl，列表里也只有这一个会话。
     let copies = collect_paths(&home.path().join("projects"))
         .into_iter()
-        .filter(|path| path.ends_with(format!("{session}.jsonl")))
+        .filter(|path| path.ends_with(format!("{session}.v2.jsonl")))
         .count();
     assert_eq!(copies, 1, "no second copy of the transcript");
     assert_eq!(store_b.list_transcripts(None).await.unwrap().len(), 1);
@@ -1332,9 +1323,8 @@ async fn legacy_revert_boundary_with_parent_uuid_rewinds() {
     fs::write(
         &file,
         format!(
-            "{}\n{}\n{}\n{boundary}\n{}\n",
-            version_header(),
-            disk_line("u-1", None),
+            "{}\n{}\n{boundary}\n{}\n",
+            with_format(&disk_line("u-1", None)),
             disk_line("u-2", Some("u-1")),
             disk_line("u-4", Some("u-3")),
         ),
@@ -1726,7 +1716,7 @@ async fn read_events_on_missing_or_agent_without_file_returns_empty() {
             &agent_target(
                 &known,
                 "a1b2",
-                Some(home.path().join("nowhere").join("agent.jsonl"))
+                Some(home.path().join("nowhere").join("agent.v2.jsonl"))
             ),
             &ReadParams::default()
         )
@@ -1812,7 +1802,7 @@ async fn invalid_ids_are_rejected_before_any_path_scan() {
     assert_unavailable(
         store
             .read_events(
-                &agent_target(&bad, "a1b2", Some(home.path().join("x.jsonl"))),
+                &agent_target(&bad, "a1b2", Some(home.path().join("x.v2.jsonl"))),
                 &ReadParams::default(),
             )
             .await,
@@ -1882,7 +1872,7 @@ async fn invalid_ids_are_rejected_before_any_path_scan() {
     assert_eq!(uuids(&adopted), ["u-1", "u-2"]);
     assert_eq!(
         newline_count(&file),
-        3,
+        2,
         "随后的 read 仍走全新采纳并修复半行"
     );
 }
@@ -2044,10 +2034,7 @@ async fn delete_counts_queued_entries_as_unflushed_and_fences_their_appends() {
     };
     // 慢定时器下条目只入队不写出；等它入队完成。
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        fs::metadata(&file).unwrap().len(),
-        version_header().len() as u64 + 1
-    );
+    assert_eq!(fs::metadata(&file).unwrap().len(), 0);
 
     let report = store.delete_transcript(&session, true).await.unwrap();
     assert_eq!(
@@ -2433,7 +2420,7 @@ async fn sidechain_message_routes_to_agent_file_and_reads_via_agent_target() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     listed.sort();
-    assert_eq!(listed, ["agent-a1.jsonl", "agent-a2.jsonl"]);
+    assert_eq!(listed, ["agent-a1.v2.jsonl", "agent-a2.v2.jsonl"]);
 }
 
 #[tokio::test]
@@ -2604,7 +2591,7 @@ async fn adopted_session_derives_its_session_dir_from_the_main_file() {
     // 子代理文件落在会话目录之下，而不是项目目录之下。
     assert!(
         agent_file(home.path(), working_dir(), session.as_str(), "a1").is_file(),
-        "agent file must be {{project_dir}}/{{sid}}/subagents/agent-a1.jsonl"
+        "agent file must be {{project_dir}}/{{sid}}/subagents/agent-a1.v2.jsonl"
     );
     assert!(
         !project_dir(home.path(), working_dir())
@@ -2673,7 +2660,7 @@ async fn adoption_repairs_a_trailing_partial_line() {
         uuids(&read(&reading, &session_target(&via_read), &ReadParams::default()).await),
         ["u-1", "u-2"]
     );
-    assert_eq!(newline_count(&file), 3, "读路径的采纳同样修复半行");
+    assert_eq!(newline_count(&file), 2, "读路径的采纳同样修复半行");
     let receipt = reading
         .append_entry(
             &via_read,
@@ -2691,7 +2678,7 @@ async fn adoption_repairs_a_trailing_partial_line() {
     let file = write_session_with_partial_tail(home.path(), &via_flush);
     let flushing = store(home.path());
     flushing.flush(&via_flush).await.unwrap();
-    assert_eq!(newline_count(&file), 3, "flush 路径的采纳同样修复半行");
+    assert_eq!(newline_count(&file), 2, "flush 路径的采纳同样修复半行");
     let receipt = flushing
         .append_entry(
             &via_flush,
@@ -2720,11 +2707,7 @@ async fn sidechain_append_repairs_a_trailing_partial_line_in_the_agent_file() {
     fs::create_dir_all(agent.parent().unwrap()).unwrap();
     fs::write(
         &agent,
-        format!(
-            "{}\n{}\n{{\"type\":\"use",
-            version_header(),
-            disk_line("s-1", None)
-        ),
+        format!("{}\n{{\"type\":\"use", with_format(&disk_line("s-1", None))),
     )
     .unwrap();
 
@@ -2738,7 +2721,7 @@ async fn sidechain_append_repairs_a_trailing_partial_line_in_the_agent_file() {
         .await
         .unwrap();
     assert_eq!(receipt.revision, 1, "子代理链从盘上那 1 条续接");
-    assert_eq!(newline_count(&agent), 3);
+    assert_eq!(newline_count(&agent), 2);
     let records = read(
         &store,
         &agent_target(&session, "a1", None),
@@ -2773,10 +2756,10 @@ async fn flush_covers_the_sessions_sidechain_files() {
             bytes.iter().filter(|&&byte| byte == b'\n').count()
         })
     };
-    assert_eq!(written_lines(), 1, "慢定时器下条目只入队不写出");
+    assert_eq!(written_lines(), 0, "慢定时器下条目只入队不写出");
 
     store.flush(&session).await.unwrap();
-    assert_eq!(written_lines(), 2, "flush 排空了子代理文件的写队列");
+    assert_eq!(written_lines(), 1, "flush 排空了子代理文件的写队列");
     assert_eq!(uuids_of_lines(&lines(&agent)), ["s-1"]);
     let receipt = tokio::time::timeout(Duration::from_secs(5), pending)
         .await
@@ -2865,34 +2848,22 @@ async fn create_repairs_trailing_partial_line() {
     fs::create_dir_all(file_a.parent().unwrap()).unwrap();
     fs::write(
         &file_a,
-        format!(
-            "{}\n{}\n{{\"type\":\"use",
-            version_header(),
-            complete("a-1", "one")
-        ),
+        format!("{}\n{{\"type\":\"use", with_format(&complete("a-1", "one"))),
     )
     .unwrap();
     // (b) 以换行结尾 → 原样。
     let b = sid();
     let file_b = session_file(home.path(), dir, b.as_str());
     let intact = format!(
-        "{}\n{}\n{}\n",
-        version_header(),
-        complete("b-1", "one"),
+        "{}\n{}\n",
+        with_format(&complete("b-1", "one")),
         complete("b-2", "two")
     );
     fs::write(&file_b, &intact).unwrap();
     // (c) 全文件无换行且非空 → 清空。
     let c = sid();
     let file_c = session_file(home.path(), dir, c.as_str());
-    fs::write(
-        &file_c,
-        format!(
-            "{}\n{{\"type\":\"user\",\"uuid\":\"c-1\"}}",
-            version_header()
-        ),
-    )
-    .unwrap();
+    fs::write(&file_c, with_format("{\"type\":\"user\",\"uuid\":\"c-1\"}")).unwrap();
     // (d) 空文件 → 原样。
     let d = sid();
     let file_d = session_file(home.path(), dir, d.as_str());
@@ -2902,35 +2873,24 @@ async fn create_repairs_trailing_partial_line() {
     let file_e = session_file(home.path(), dir, e.as_str());
     let mut big = String::new();
     for index in 0..1000 {
-        big.push_str(&complete(&format!("big-{index}"), &"x".repeat(200)));
+        let line = complete(&format!("big-{index}"), &"x".repeat(200));
+        // 第一条条目声明格式版本。
+        big.push_str(&if index == 0 { with_format(&line) } else { line });
         big.push('\n');
     }
-    fs::write(
-        &file_e,
-        format!("{}\n{big}{}", version_header(), "x".repeat(100 * 1024)),
-    )
-    .unwrap();
+    fs::write(&file_e, format!("{big}{}", "x".repeat(100 * 1024))).unwrap();
 
     for session in [&a, &b, &c, &d, &e] {
         store.create_transcripts(session, dir, None).await.unwrap();
     }
     assert_eq!(
         fs::read_to_string(&file_a).unwrap(),
-        format!("{}\n{}\n", version_header(), complete("a-1", "one"))
+        format!("{}\n", with_format(&complete("a-1", "one")))
     );
     assert_eq!(fs::read_to_string(&file_b).unwrap(), intact);
-    assert_eq!(
-        &fs::read(&file_c).unwrap(),
-        format!("{}\n", version_header()).as_bytes()
-    );
-    assert_eq!(
-        &fs::read(&file_d).unwrap(),
-        format!("{}\n", version_header()).as_bytes()
-    );
-    assert_eq!(
-        fs::read_to_string(&file_e).unwrap(),
-        format!("{}\n{big}", version_header())
-    );
+    assert_eq!(&fs::read(&file_c).unwrap(), b"");
+    assert_eq!(&fs::read(&file_d).unwrap(), b"");
+    assert_eq!(fs::read_to_string(&file_e).unwrap(), big);
 
     // 修复后读取与追加都从实际条数续接。
     let everything = ReadParams {
@@ -3121,7 +3081,7 @@ async fn flush_returns_io_error_when_target_directory_is_a_file() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         fs::metadata(&file).unwrap().len(),
-        version_header().len() as u64 + 1,
+        0,
         "慢定时器下条目只入队不写出"
     );
 
@@ -3253,7 +3213,7 @@ async fn create_transcripts_waits_for_an_in_flight_drain_before_repairing_a_regi
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         fs::metadata(&file).unwrap().len(),
-        version_header().len() as u64 + 1,
+        0,
         "前提：全部条目都已入队、尚未写出"
     );
 
@@ -3268,9 +3228,7 @@ async fn create_transcripts_waits_for_an_in_flight_drain_before_repairing_a_regi
     // 让出到第一块落地为止（不睡眠：Windows 定时器粒度约 15 ms，一次 sleep 就可能错过整个窗口）：
     // 此刻 flush 正持着单写者锁，后面还有近百块要写。
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while fs::metadata(&file).map_or(0, |metadata| metadata.len())
-        <= version_header().len() as u64 + 1
-    {
+    while fs::metadata(&file).map_or(0, |metadata| metadata.len()) == 0 {
         assert!(
             std::time::Instant::now() < deadline,
             "the flush never started writing"
@@ -3412,7 +3370,7 @@ fn concurrent_appends_from_four_threads_land_each_entry_once_in_revision_order()
 /// 子代理文件要一并移除——删除方可能在它建出来之前就已经扫过会话目录，之后再没有人清理它。
 /// 这是竞态：两个操作系统线程对齐起跑（追加线程 vs 删除线程），重复 1000 轮，每轮结束后会话目录
 /// 不得存在。修复后任何交错都不留文件；修复前"删除先扫过目录、追加随后才建出文件"的轮次会留下
-/// `subagents/agent-a1.jsonl`（本机实测约每轮 1%，1000 轮足以稳定复现）。
+/// `subagents/agent-a1.v2.jsonl`（本机实测约每轮 1%，1000 轮足以稳定复现）。
 #[test]
 fn a_delete_racing_the_first_agent_append_leaves_no_ghost_agent_file() {
     const ROUNDS: usize = 1000;
@@ -3473,7 +3431,7 @@ fn a_delete_racing_the_first_agent_append_leaves_no_ghost_agent_file() {
 
 // ---- 子代理会话的落点与定位 ----
 
-/// 子代理会话的主转录落在**父会话目录**的 `subagents/agent-{子会话}.jsonl`，
+/// 子代理会话的主转录落在**父会话目录**的 `subagents/agent-{子会话}.v2.jsonl`，
 /// 父会话主文件里看不到它的消息。
 #[tokio::test]
 async fn subagent_session_transcript_lives_under_the_parent_directory() {
@@ -3538,7 +3496,7 @@ async fn root_session_transcript_stays_in_the_project_directory() {
     );
 }
 
-/// 重启后按会话 ID 两级反查：只有 `{parent}/subagents/agent-{child}.jsonl` 时也能恢复。
+/// 重启后按会话 ID 两级反查：只有 `{parent}/subagents/agent-{child}.v2.jsonl` 时也能恢复。
 #[tokio::test]
 async fn subagent_session_recovers_from_its_parent_directory() {
     let home = tempdir();
@@ -3694,4 +3652,60 @@ async fn deleting_the_parent_removes_its_subagent_transcripts() {
     store.delete_transcript(&parent, true).await.unwrap();
     assert!(!child_file.exists(), "父会话删除带走子代理转录");
     assert!(!session_dir(home.path(), working_dir(), parent.as_str()).exists());
+}
+
+/// `get_transcript_path` 端到端（契约层 + JSONL 后端）：待落盘时给出将要落盘的路径且不建文件，
+/// 首次写入后文件正好落在同一个路径上。
+#[tokio::test]
+async fn transcript_path_points_at_the_file_before_and_after_it_lands() {
+    use codeagent_plugin_session_management::codeagent::transcript::Transcript;
+    use codeagent_plugin_session_management::codeagent::transcript_jsonl::SharedJsonlStore;
+    use context_management_contracts::transcript::SessionInitEntryInputExt;
+    use context_management_contracts::transcript::transcript::{
+        ChainEntryInput, SessionInitEntryInput, TranscriptApi,
+    };
+
+    let home = tempdir();
+    let store = Arc::new(store(home.path()));
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(SharedJsonlStore::new(Arc::clone(&store))))
+        .unwrap();
+    let session = sid();
+    transcript.pending_inits().defer(
+        &session,
+        working_dir().to_path_buf(),
+        None,
+        EntryInput::SessionInit(SessionInitEntryInput::new(
+            ChainEntryInput {
+                uuid: None,
+                timestamp: "2026-12-01T12:00:00.000Z".to_owned(),
+                is_sidechain: false,
+                cwd: entry_cwd(home.path()),
+                user_type: "external".to_owned(),
+                version: "1".to_owned(),
+            },
+            Some("default".to_owned()),
+            None,
+            None,
+            None,
+        )),
+    );
+    let expected = session_file(home.path(), working_dir(), session.as_str());
+
+    let before = transcript.get_transcript_path(&session).await.unwrap();
+    assert_eq!(before, Some(expected.clone()));
+    assert!(!expected.exists(), "locating must not create the file");
+
+    transcript
+        .append_entry(&session, user_input(".", None, "hello"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        transcript.get_transcript_path(&session).await.unwrap(),
+        Some(expected.clone())
+    );
+    assert!(expected.is_file());
+    // 从未登记、盘上也没有的会话：没有文件，不是错误。
+    assert_eq!(transcript.get_transcript_path(&sid()).await.unwrap(), None);
 }

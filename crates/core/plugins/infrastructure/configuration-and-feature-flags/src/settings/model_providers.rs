@@ -27,9 +27,10 @@ fn model_view(document: &Document) -> Document {
     let mut view = select(document, &["model", "provider", "providers"]);
     if let Some(enterprise) = document.get("enterprise") {
         let value = match enterprise {
-            SettingsValue::Object(fields) => {
-                SettingsValue::Object(select(fields, &["providers", "modelCapabilities"]))
-            }
+            SettingsValue::Object(fields) => SettingsValue::Object(select(
+                fields,
+                &["providers", "modelCapabilities", "activeProvider"],
+            )),
             invalid => invalid.clone(),
         };
         view.insert("enterprise".into(), value);
@@ -42,11 +43,17 @@ fn unavailable() -> SettingsError {
 }
 
 /// Pin the authorized file identity across the two project reads of one mutation.
-pub struct ProjectModelSettings(FileTarget);
+pub struct ProjectModelSettings {
+    local: FileTarget,
+    root: std::path::PathBuf,
+}
 
 impl ProjectModelSettings {
     pub fn resolve(root: &Path) -> Result<Self, SettingsError> {
-        FileTarget::resolve(root, Path::new(".cac/settings.local.json")).map(Self)
+        FileTarget::resolve(root, Path::new(".cac/settings.local.json")).map(|file| Self {
+            local: file,
+            root: root.to_owned(),
+        })
     }
 }
 
@@ -59,6 +66,69 @@ fn snapshot(disk: &Disk) -> Result<Option<Document>, SettingsError> {
 }
 
 impl SettingsEngine {
+    pub(crate) fn model_flags(&self) -> Document {
+        self.inner
+            .startup
+            .flag_document
+            .as_ref()
+            .map(model_view)
+            .unwrap_or_default()
+    }
+
+    // Only selectors are allowed from shared settings. Provider definitions and
+    // credentials stay confined to the trusted user, local and flag layers.
+    pub(crate) fn model_selectors(
+        &self,
+        project: Option<&ProjectModelSettings>,
+    ) -> Result<Document, SettingsError> {
+        use super::{Input, Workspace};
+        use configuration_and_feature_flags_contracts::settings::WorkspaceBinding;
+        let target = if let Some(project) = project {
+            if !self.inner.startup.allows(ConfigSource::Project) {
+                return Ok(Document::new());
+            }
+            let workspace = Workspace::resolve(
+                self,
+                WorkspaceBinding {
+                    root: project.root.clone(),
+                    directory: project.root.clone(),
+                    enabled_sources: Some(vec![ConfigSource::Project]),
+                    flag_document: None,
+                },
+            )?;
+            match workspace.input(ConfigSource::Project) {
+                Input::Files { settings, .. } => Some(settings.target.clone()),
+                _ => None,
+            }
+        } else if self.inner.startup.allows(ConfigSource::Additional) {
+            self.inner
+                .paths
+                .additional_dir
+                .as_ref()
+                .map(|dir| FileTarget::resolve(dir, Path::new("settings.json")))
+                .transpose()?
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            return Ok(Document::new());
+        };
+        let selectors = |document: &Document| select(document, &["model", "provider"]);
+        if let Some(record) = self.state().records.get(target.path()) {
+            return Ok(match &record.disk {
+                Disk::Present(document, _) => selectors(document),
+                Disk::Missing | Disk::Invalid(_) => Document::new(),
+            });
+        }
+        // Match an invalid layer already known to the engine. A malformed
+        // optional shared file must not disable otherwise valid model routes.
+        match target.read() {
+            Ok(Some(document)) => Ok(selectors(&document)),
+            Ok(None) | Err(SettingsError::SourceSyntax(_)) => Ok(Document::new()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn user_model_settings(&self) -> Result<Option<Document>, SettingsError> {
         if !self.inner.startup.allows(ConfigSource::User) {
             return Ok(None);
@@ -82,7 +152,7 @@ impl SettingsEngine {
         }
         // Discovery may precede workspace loading. Once a baseline exists,
         // keep using it while a new project edit is pending or was rejected.
-        let target = &project.0;
+        let target = &project.local;
         if let Some(record) = self.state().records.get(target.path()) {
             return snapshot(&record.disk);
         }
@@ -164,6 +234,7 @@ impl ModelProviderWrite {
                 Record::layer_baseline(disk),
                 Some(ChangeOrigin::InternalWrite),
             );
+            self.engine.state().global_committed();
         }
         self.document = Some(draft);
         Ok(())

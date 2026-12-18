@@ -19,7 +19,7 @@ use tool_execution_contracts::*;
 
 /// One mounted stack: the tool runtime, the task tools and a registry port.
 pub struct Mounted {
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub service: Arc<ToolRuntimeService>,
     plugin: cordis_plugin_sdk::FiberHandle,
     _runtime: Runtime,
@@ -50,10 +50,10 @@ fn recorder() -> observability_service_contracts::OperationRecorder {
 
 /// Mounts the tool runtime and the task tools; the registry is supplied by the test.
 pub async fn mount(jobs: Arc<dyn TaskJobs>) -> Result<Mounted, Box<dyn std::error::Error>> {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),

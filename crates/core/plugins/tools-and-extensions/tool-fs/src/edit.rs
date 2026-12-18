@@ -9,6 +9,18 @@ use std::{path::Path, sync::Arc};
 use tool_execution_contracts::*;
 
 pub const EDIT_TOOL_NAME: &str = "Edit";
+const EDIT_DESCRIPTION: &str = "Perform exact string replacements in an existing file.\n\
+The Read tool must have been used on this file in the current session before \
+editing. This tool fails otherwise.\n\
+- file_path, old_string and new_string are required; replace_all defaults to false\n\
+- When editing text from Read output, preserve the exact indentation (tabs/spaces) \
+as it appears AFTER the line number prefix (line number, then a tab). No part of \
+the line number prefix should ever appear in old_string or new_string\n\
+- The edit will FAIL if old_string is not unique in the file. Make it unique by \
+providing more surrounding context, or set replace_all to replace every occurrence \
+of old_string\n\
+- LF line endings are used. The file is re-read and version-checked at \
+publication; a concurrent change is rejected rather than merged";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +102,7 @@ pub(crate) async fn preflight(
     );
     if !control.kia(kia, &options.main_cwd, path).await? {
         return Ok(PreToolDecision::Deny {
+            code: None,
             reason: KIA_FILE_DENY_MESSAGE.into(),
         });
     }
@@ -143,9 +156,10 @@ fn denied() -> ToolBodyOutput {
 }
 pub(crate) fn definition(
     options: Arc<WriteOptions>,
-    fs: Arc<FileSystemService>,
+    fs: crate::file_workflow::FileAccess,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    require_read: bool,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
     policy: ToolPolicyId,
@@ -153,7 +167,7 @@ pub(crate) fn definition(
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
     Ok(ToolDefinition::new(
         ToolName::new(EDIT_TOOL_NAME)?,
-        "Replace exact text in an existing UTF-8 file. file_path, old_string and new_string are required; replace_all defaults to false. old_string must match exactly once unless replace_all is true. LF line endings are used. The file is re-read and version-checked at publication; a concurrent change is rejected rather than merged.",
+        EDIT_DESCRIPTION,
         json!({"type":"object","additionalProperties":false,"required":["file_path","old_string","new_string"],"properties":{
             "file_path":{"type":"string","minLength":1},
             "old_string":{"type":"string","minLength":1},
@@ -163,7 +177,7 @@ pub(crate) fn definition(
         None,
         Arc::new(move |execution| {
             let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
-            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+            Box::pin(async move { execute(&options, &fs, &kia, owner, require_read, execution).await })
         }),
         Arc::new(describe),
     )?
@@ -181,7 +195,11 @@ pub(crate) fn definition(
         let (options, kia, owner) = (guard_options.clone(), guard_kia.clone(), guard_owner.clone());
         Box::pin(async move {
             Ok(match preflight(&options, &kia, owner, input).await? {
-                PreToolDecision::Deny { reason } => ToolGuardDecision::Deny { reason },
+                PreToolDecision::Deny { reason, .. } => ToolGuardDecision::Deny { reason },
+                // Guard 不能表达推迟；此时按拒绝处理，避免审批后继续执行。
+                PreToolDecision::Deferred { reason } => ToolGuardDecision::Deny {
+                    reason: format!("tool deferred: {reason}"),
+                },
                 PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
             })
         })
@@ -190,13 +208,15 @@ pub(crate) fn definition(
 
 async fn execute(
     options: &WriteOptions,
-    fs: &FileSystemService,
+    access: &crate::file_workflow::FileAccess,
     kia: &Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    require_read: bool,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let input = parse(execution.prepared().effective_arguments())?;
     let path = Path::new(&input.file_path);
+    let fs = &access.storage;
     let request = execution.prepared().context().request();
     let control = FileControl::new(
         ToolCallOrigin::from_context(request),
@@ -220,7 +240,13 @@ async fn execute(
         return Ok(denied());
     }
     let reported_path = target.display_path().to_string_lossy().into_owned();
-    let guard = match control.run(fs.stat(&target, control.signal())).await? {
+    // 修改已有文件前，同一会话必须读过它。
+    if require_read && !access.retained(&control, &target) {
+        return known(
+            "File has not been read in this session; use the Read tool on it before editing it",
+        );
+    }
+    let guard = match control.run(access.expected(&target, &control)).await? {
         Ok(Some(stat)) => FsMutationGuard::IfVersion(stat.version),
         Ok(None) => return known("File does not exist; Edit requires an existing file"),
         Err(error) => return fs_error(error),
@@ -240,6 +266,12 @@ async fn execute(
     // Edit only replaces content of an existing file, so the operation is
     // always a change. The file is already committed; a report the Runtime
     // cannot accept must not fail a call the model would then retry.
+    access.observe(
+        &control,
+        &target,
+        outcome.version.clone(),
+        Some(&outcome.after),
+    );
     let _ = execution.report_file_edit(ToolFileEdit::Changed {
         path: reported_path,
     });

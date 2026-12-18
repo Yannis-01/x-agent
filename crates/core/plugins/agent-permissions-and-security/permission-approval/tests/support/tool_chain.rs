@@ -436,6 +436,10 @@ async fn mount_shells(
                     cwd: directory.to_path_buf(),
                     env: Default::default(),
                     output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
+                    powershell_edition: codeagent_plugin_tool_shell::PowerShellEdition::Unknown,
+                    powershell_available: false,
+                    entrypoint: None,
+                    embedded_search_tools: None,
                 },
                 jobs: None,
                 required_rewrite: rewrite,
@@ -460,11 +464,12 @@ pub struct Chain {
     pub runtime: Runtime,
     pub root: Context,
     pub service: Arc<ToolRuntimeService>,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub workspace: PathBuf,
     pub settings_root: PathBuf,
     // 宿主拥有本机子进程资源，必须活到所有测试调用结束。
     _native: Option<LocalSubprocessHost>,
+    _environment: cordis_plugin_sdk::FiberHandle,
     _workspace: TempDir,
     _settings: TempDir,
 }
@@ -495,10 +500,10 @@ impl Chain {
         let directory = workspace.path().to_path_buf();
         let settings_root = settings.path().to_path_buf();
 
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits(),
                 tokio::runtime::Handle::current(),
                 recorder(),
@@ -507,6 +512,7 @@ impl Chain {
         );
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let root = runtime.context();
+        let environment = super::permission_evaluate::mount_environment(&root).await;
         root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
             .await
             .unwrap();
@@ -557,6 +563,7 @@ impl Chain {
 
         // 真实的配置插件：“始终允许”写入的规则落在这里的配置文件里。
         let paths = super::settings::write_user_settings(&settings_root, r#"{"permissions":{}}"#);
+        super::session::mount_at(&root, directory.clone()).await;
         root.spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
             .await
             .unwrap();
@@ -582,6 +589,7 @@ impl Chain {
             workspace: directory,
             settings_root,
             _native: native,
+            _environment: environment,
             _workspace: workspace,
             _settings: settings,
         }
@@ -764,6 +772,10 @@ pub fn verdict(result: &ToolInvocationResult) -> Verdict {
     match result.outcome() {
         Ok(ToolOutcome::Completed(output)) => Verdict::Completed(output.clone()),
         Ok(ToolOutcome::Denied { reason, .. }) => Verdict::Denied {
+            reason: reason.clone(),
+        },
+        // 测试链路不产生 defer；仅保持枚举穷尽，避免把它误当成执行异常。
+        Ok(ToolOutcome::Deferred { reason }) => Verdict::Denied {
             reason: reason.clone(),
         },
         Err(error) => panic!("tool call failed outside the permission chain: {error:?}"),

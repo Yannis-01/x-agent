@@ -29,15 +29,21 @@ impl Plugin for SlashCommandPlugin {
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), Self::ApplyError> {
-        let registry = SlashCommandRegistry::new();
+        let registry = SlashCommandRegistry::with_context(context.context().clone());
         // 内置的 `/reload`：与 `POST /server/reload` 做同样的事，见 `reload` 模块。
         // 它由注册表自己提供，登记在注册表的代次里，随注册表一起退役。
         if let Err(error) = crate::reload::register(
             &registry,
             Arc::new(crate::reload::ReloadCommand::new(context.context().clone())),
         ) {
-            // 全新的注册表里只有这一条登记，失败只可能是名称不合法或被占用。
+            // 全新的注册表里只有内置命令，失败只可能是名称不合法或被占用。
             tracing::warn!(error = %error, "the built-in /reload command cannot be registered");
+        }
+        // 内置的 `/statusline`：把用户的请求提交给模型，见 `statusline` 模块。
+        if let Err(error) =
+            crate::statusline::register(&registry, Arc::new(crate::statusline::StatuslineCommand))
+        {
+            tracing::warn!(error = %error, "the built-in /statusline command cannot be registered");
         }
         let registry = Arc::new(skill_command_contracts::SlashCommandRegistryService::new(
             registry,

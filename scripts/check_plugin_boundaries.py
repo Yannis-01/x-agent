@@ -208,33 +208,89 @@ PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
 BOOTSTRAP = Path("crates/core/bootstrap")
 BOOTSTRAP_SOURCE = BOOTSTRAP / "src"
 BOOTSTRAP_MANIFEST = BOOTSTRAP / "Cargo.toml"
+BOOTSTRAP_RUNTIME = Path("crates/core/bootstrap-runtime")
+BOOTSTRAP_RUNTIME_SOURCE = BOOTSTRAP_RUNTIME / "src"
+BOOTSTRAP_RUNTIME_MANIFEST = BOOTSTRAP_RUNTIME / "Cargo.toml"
 # Ratchet baselines: lower them when bootstrap code is removed. Raising a
 # baseline requires a design review of the composition-root boundary.
 BOOTSTRAP_API_LITERAL_BASELINE = 55
 BOOTSTRAP_ROUTE_CALL_BASELINE = 14
 BOOTSTRAP_STATE_FIELD_BASELINES = {
-    "ServerState": (BOOTSTRAP_SOURCE / "models.rs", 25),
-    "LocalService": (BOOTSTRAP_SOURCE / "service.rs", 37),
+    "ServerState": (BOOTSTRAP_RUNTIME_SOURCE / "models.rs", 25),
+    "LocalService": (BOOTSTRAP_RUNTIME_SOURCE / "service.rs", 37),
 }
 BOOTSTRAP_PATH_DEPENDENCY_PREFIXES = (
+    Path("crates/core/bootstrap-agent-kernel"),
     Path("crates/core/plugins"),
     Path("crates/core/contracts"),
     Path("crates/common"),
     Path("crates/compatibility"),
+    Path("crates/core/bootstrap-plan"),
+    Path("crates/core/bootstrap-backup"),
+    Path("crates/core/bootstrap-recovery"),
+    Path("crates/core/bootstrap-transport"),
 )
+# Root-level names of the core-bootstrap facade. Keep this list in sync with the
+# explicit re-exports in crates/core/bootstrap/src/lib.rs.
+BOOTSTRAP_PUBLIC_NAMES = frozenset({
+    # Composition-owned items.
+    "AssembleError", "RunningCore", "assemble",
+    # Signature closure and host embedding.
+    "AssemblyContext", "AssemblyPlanError", "AssemblyRequest", "HostAssembly", "HostMount",
+    "LocalService", "LocalServiceProfile", "ShutdownError", "ShutdownReason",
+    # Default plan compatibility.
+    "assembly_plan",
+    # Runtime status and agent-kernel modules.
+    "AgentKernelStartup", "ReasonCode", "RegisteredRoute", "ServiceState", "ServiceStatus",
+    "StatusFile", "cutover", "dual_read", "host_adapter", "migration",
+    "mount_sse_event_bus", "platform_login", "runtime_facade",
+    # Builtin persistence and plugin operations.
+    "BuiltinPersistenceAction", "BuiltinPersistencePhase", "BuiltinPersistencePreview",
+    "BuiltinPersistenceStatus", "BuiltinPluginStatus", "BuiltinPluginTarget",
+    "builtin_persistence_receipt", "builtin_persistence_status", "builtin_plugin_receipt",
+    "builtin_plugin_status", "confirm_builtin_persistence", "confirm_builtin_plugin",
+    "preview_builtin_persistence", "preview_builtin_plugin", "install_local_plugin",
+    "revoke_local_plugin",
+    # Worker, plugin inventory, and WASI bindings.
+    "InstalledPluginInventory", "InstalledWorkerRuntime", "WorkerBinding",
+    "initialize_local_worker_state", "confirm_local_session_recovery", "WasiMemoryBinding",
+    "WasiTextBinding", "WasiTextCatalog", "WasiTextGateway", "VerifiedWorkerProvider",
+    "VerifiedWorkerTextTool", "WorkerTextGateway",
+    # Status observation.
+    "ActivityObservation", "CordisObservation", "RuntimeObservations", "SqliteObservation",
+    # Model catalog and persistence errors.
+    "AuthorizedModelCatalogQuery", "ModelCatalogQuery", "TurnPersistenceError",
+    # Side effects and tool fingerprints.
+    "ArtifactGateway", "compose_fingerprints",
+    # Wire and host models.
+    "ApprovalRespondRequest", "BackupRecoveryReadiness", "BackupRecoveryTiming",
+    "CancelTurnRequest", "CapabilitiesResponse", "CapabilityHttpRequest",
+    "CreateSessionRequest", "ErrorResponse", "EventBatchResponse", "EventQuery", "EventView",
+    "HealthResponse", "PolicyDecisionResponse", "RecoveryResponse", "ResumeTurnRequest",
+    "SessionResponse", "SubmitTurnRequest", "TurnResponse", "ServiceStatusResponse",
+    "SessionSnapshotResponse", "ServerState", "SharedState",
+    # Public modules.
+    "cli", "desktop_notifications", "device_credentials", "mock_runtime", "observability",
+    "scheduler", "turn_runner",
+    # Root functions.
+    "router", "system_time",
+})
 # Use the same GitCode SSH URLs as the workspace so Cargo resolves one
 # source for each repository, including transitive Cordis dependencies.
 CORDIS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {
+    "agent-core-spec",
     "core-contracts", "core-domain-events", "core-wire", "boundary-wire", "core-proto",
     "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
     "model-access-contracts", "configuration-and-feature-flags-contracts",
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
-    "task-jobs-contracts", "environment-management-contracts", "boundary-wire",
+    "task-jobs-contracts", "environment-management-contracts",
+    "lightweight-memory-monitor-contracts",
+    "session-controller-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 FLAGHUB_REPOSITORY = re.compile(
@@ -262,6 +318,7 @@ LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
 TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
+SDK_INTEGRATION = Path("crates/core/plugins/interfaces-and-services/sdk-integration")
 MODEL_SELECTION_STORAGE = Path("crates/core/model-management/model-selection-storage")
 
 
@@ -277,7 +334,7 @@ def layer_of(location):
         return "contract"
     if parts[:3] == ("crates", "core", "wire"):
         return "wire"
-    if location.is_relative_to(BOOTSTRAP):
+    if location.is_relative_to(BOOTSTRAP) or location.is_relative_to(BOOTSTRAP_RUNTIME):
         return "runtime"
     # The model domain owns the SQLite adapter; session storage calls it inside its transaction.
     if parts[:2] == ("crates", "common") or location == MODEL_SELECTION_STORAGE:
@@ -379,11 +436,20 @@ def dependency_problems(root, location, name, dependency, base):
         # depend on it to call the Workspace service.
         workspace_management_dependency = (name == "codeagent-plugin-workspace-management"
                                            and destination == WORKSPACE_MANAGEMENT)
+        # ecosystem-compatibility consumes the platform-owned SSE event-bus service.
+        # The port currently lives in the sdk-integration plugin crate; until it moves
+        # to a shared contract crate, this edge is the one allowed consumer.
+        sdk_integration_dependency = (
+            location == Path("crates/core/plugins/tools-and-extensions/ecosystem-compatibility")
+            and name == "codeagent-plugin-sdk-integration"
+            and destination == SDK_INTEGRATION
+        )
         allowed_plugin_dependency = (
             allowed_plugin_dependency
             or tool_suite_dependency
             or task_notification_dependency
             or workspace_management_dependency
+            or sdk_integration_dependency
         )
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
@@ -563,7 +629,7 @@ def references_namespace(code, namespace, allowed_paths=(), root_names=()):
 
 # 宿主删除 agent-runtime v1 后用于顶替其 Cordis 适配器的临时 mock 目录；
 # V2 宿主接入后随 mock 一起删除。
-MOCK_ADAPTER_ROOT = Path("crates/core/bootstrap/src/mock_runtime")
+MOCK_ADAPTER_ROOT = Path("crates/core/bootstrap-runtime/src/mock_runtime")
 
 
 def adapter_problems(member, location, namespaces, sources):
@@ -1130,13 +1196,121 @@ def assembly_context_problems(path):
     ]
 
 
+def bootstrap_public_surface_problems(root):
+    """Keep the composition crate's root surface explicit and allowlisted."""
+    source = root / BOOTSTRAP_SOURCE / "lib.rs"
+    if not source.is_file():
+        return []
+    problems = []
+    for path in sorted((root / BOOTSTRAP_SOURCE).rglob("*.rs")):
+        code = rust_code(path.read_text(encoding="utf-8-sig"))
+        for match in re.finditer(r"\bpub\s+use\s+[^;]*::\s*\*", code):
+            problems.append(
+                f"{path.relative_to(root)}:{code.count(chr(10), 0, match.start()) + 1}: "
+                "glob re-export is forbidden in the composition crate; list every name explicitly"
+            )
+
+    code = rust_code(source.read_text(encoding="utf-8-sig"))
+    names = set()
+    depth = 0
+    position = 0
+    while position < len(code):
+        character = code[position]
+        if character in "{([":
+            depth += 1
+            position += 1
+            continue
+        if character in ")}]":
+            depth -= 1
+            position += 1
+            continue
+        if depth or not re.match(r"pub\b", code[position:]):
+            position += 1
+            continue
+        if position and (code[position - 1].isalnum() or code[position - 1] == "_"):
+            position += 1
+            continue
+        if re.match(r"pub\s*\(", code[position:]):
+            position += 3
+            continue
+        use = re.match(r"pub\s+use\s+([^;]+);", code[position:])
+        if use:
+            for item in use_paths(use.group(1)):
+                path, _, alias = item.partition(" as ")
+                name = alias.strip() or path.rsplit("::", 1)[-1]
+                if name != "*":
+                    names.add(name)
+            position += use.end()
+            continue
+        item = re.match(
+            r"pub\s+(?:async\s+)?(?:unsafe\s+)?"
+            r"(?:mod|fn|struct|enum|trait|type|const|static|union)\s+(r#)?([A-Za-z_]\w*)",
+            code[position:],
+        )
+        if item:
+            names.add(item.group(2))
+            position += item.end()
+            continue
+        position += 3
+
+    problems.extend(
+        f"{BOOTSTRAP_SOURCE / 'lib.rs'}: root public name {name} "
+        "is not part of the bootstrap public surface"
+        for name in sorted(names - BOOTSTRAP_PUBLIC_NAMES)
+    )
+    problems.extend(
+        f"{BOOTSTRAP_SOURCE / 'lib.rs'}: bootstrap public surface name {name} is missing"
+        for name in sorted(BOOTSTRAP_PUBLIC_NAMES - names)
+    )
+    return problems
+
+
 def bootstrap_scope_problems(root):
     """Ratchet the composition root's route surface, state size and dependencies."""
     root = root.resolve()
     if not (root / BOOTSTRAP_MANIFEST).is_file():
         return []
-    source_root = root / BOOTSTRAP_SOURCE
     problems = []
+    problems.extend(bootstrap_public_surface_problems(root))
+
+    composition_source = root / BOOTSTRAP_SOURCE
+    composition_api = sum(
+        sum(1 for literal in rust_string_literals(source.read_text(encoding="utf-8-sig"))
+            if literal.startswith("/api/"))
+        for source in sorted(composition_source.rglob("*.rs"))
+    )
+    if composition_api:
+        problems.append(
+            f"{BOOTSTRAP}: thin composition crate must not contain \"/api/\" literals "
+            f"(found {composition_api})"
+        )
+    composition_routes = len(re.findall(
+        r"\.route\s*\(",
+        rust_code((composition_source / "lib.rs").read_text(encoding="utf-8-sig")),
+    ))
+    if composition_routes:
+        problems.append(
+            f"{BOOTSTRAP_SOURCE / 'lib.rs'}: thin composition crate must not register routes "
+            f"(found {composition_routes} .route( calls)"
+        )
+    composition_manifest = tomllib.loads(
+        (root / BOOTSTRAP_MANIFEST).read_text(encoding="utf-8-sig")
+    )
+    allowed_composition_dependencies = {
+        "core-bootstrap-cli", "core-bootstrap-runtime", "core-runtime-services",
+        "tokio", "tracing", "thiserror",
+    }
+    for table, production in dependency_tables(composition_manifest):
+        if not production:
+            continue
+        for name in table:
+            if name not in allowed_composition_dependencies:
+                problems.append(
+                    f"{BOOTSTRAP}: thin composition crate production dependency {name} "
+                    "is not allowed"
+                )
+
+    source_root = root / BOOTSTRAP_RUNTIME_SOURCE
     host_assembly = source_root / "service" / "host_assembly.rs"
     if host_assembly.is_file():
         problems.extend(assembly_context_problems(host_assembly))
@@ -1147,7 +1321,7 @@ def bootstrap_scope_problems(root):
     )
     if api_literals > BOOTSTRAP_API_LITERAL_BASELINE:
         problems.append(
-            f"{BOOTSTRAP}: \"/api/\" string literals increased to {api_literals} "
+            f"{BOOTSTRAP_RUNTIME}: \"/api/\" string literals increased to {api_literals} "
             f"(baseline {BOOTSTRAP_API_LITERAL_BASELINE}); HTTP routes belong in their plugins"
         )
     route_calls = len(re.findall(
@@ -1156,7 +1330,7 @@ def bootstrap_scope_problems(root):
     ))
     if route_calls > BOOTSTRAP_ROUTE_CALL_BASELINE:
         problems.append(
-            f"{BOOTSTRAP_SOURCE / 'lib.rs'}: .route( calls increased to {route_calls} "
+            f"{BOOTSTRAP_RUNTIME_SOURCE / 'lib.rs'}: .route( calls increased to {route_calls} "
             f"(baseline {BOOTSTRAP_ROUTE_CALL_BASELINE}); HTTP routes belong in their plugins"
         )
     for struct_name, (relative, baseline) in BOOTSTRAP_STATE_FIELD_BASELINES.items():
@@ -1169,14 +1343,16 @@ def bootstrap_scope_problems(root):
                 f"(baseline {baseline}); business state belongs in its plugin"
             )
 
-    manifest = tomllib.loads((root / BOOTSTRAP_MANIFEST).read_text(encoding="utf-8-sig"))
+    manifest = tomllib.loads(
+        (root / BOOTSTRAP_RUNTIME_MANIFEST).read_text(encoding="utf-8-sig")
+    )
     workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
     inherited = workspace.get("workspace", {}).get("dependencies", {})
     for table, production in dependency_tables(manifest):
         if not production:
             continue
         for name, dependency in table.items():
-            base = root / BOOTSTRAP
+            base = root / BOOTSTRAP_RUNTIME
             if isinstance(dependency, dict) and dependency.get("workspace"):
                 dependency, base = inherited[name], root
             if not isinstance(dependency, dict):
@@ -1184,12 +1360,14 @@ def bootstrap_scope_problems(root):
             if "path" in dependency:
                 target = (base / dependency["path"]).resolve()
                 if not target.is_relative_to(root):
-                    problems.append(f"{BOOTSTRAP}: production path dependency {name} leaves the workspace")
+                    problems.append(
+                        f"{BOOTSTRAP_RUNTIME}: production path dependency {name} leaves the workspace"
+                    )
                     continue
                 relative = target.relative_to(root)
                 if relative.parts[:1] == ("clients",):
                     problems.append(
-                        f"{BOOTSTRAP}: production path dependency {name} must not use clients/ "
+                        f"{BOOTSTRAP_RUNTIME}: production path dependency {name} must not use clients/ "
                         f"({relative.as_posix()})"
                     )
                 elif not any(relative.is_relative_to(prefix) for prefix in BOOTSTRAP_PATH_DEPENDENCY_PREFIXES):
@@ -1197,16 +1375,18 @@ def bootstrap_scope_problems(root):
                         prefix.as_posix() + "/" for prefix in BOOTSTRAP_PATH_DEPENDENCY_PREFIXES
                     )
                     problems.append(
-                        f"{BOOTSTRAP}: production path dependency {name} must stay within {allowed} "
+                        f"{BOOTSTRAP_RUNTIME}: production path dependency {name} must stay within {allowed} "
                         f"(found {relative.as_posix()})"
                     )
             elif "git" in dependency:
-                problems.extend(dependency_problems(root, BOOTSTRAP, name, dependency, base))
+                problems.extend(
+                    dependency_problems(root, BOOTSTRAP_RUNTIME, name, dependency, base)
+                )
 
     sources = sorted(source_root.rglob("*.rs"))
     total_lines = sum(len(source.read_text(encoding="utf-8-sig").splitlines()) for source in sources)
     print(
-        f"bootstrap source: {len(sources)} files, {total_lines} lines "
+        f"bootstrap-runtime source: {len(sources)} files, {total_lines} lines "
         "(informational only; migration refactors move code, structural metrics are the contract)"
     )
     return problems
@@ -1282,7 +1462,7 @@ def check_boundaries(root):
         if service_namespaces:
             problems.extend(removed_cordis_service_calls(root, member, service_namespaces))
         sources = production_sources(member, targets)
-        if location == BOOTSTRAP:
+        if location in {BOOTSTRAP, BOOTSTRAP_RUNTIME}:
             problems.extend(model_runtime_problems(member, location, model_namespaces, sources))
         lifecycle_sources = production_sources(
             member,

@@ -1,18 +1,18 @@
-//! 服务端启动后，Agent 协同插件的四个工具已经登记到真实工具运行时：真实会话的工具阶段
-//! 才能派发子代理与派生团队成员。
+//! 服务端启动后，两个协同插件（subagent 与 agent_team）的六个工具已经登记到真实工具运行时：
+//! 真实会话的工具阶段才能派发子代理与派生团队成员。
 
 use core_bootstrap::LocalService;
 use std::sync::Arc;
 use std::time::Duration;
 use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolName};
 
-/// SDV for the Agent coordination tools registered at server startup.
+/// SDV for the coordination tools registered at server startup.
 /// # Brief
-/// `runtime_plugins` mounts the coordination plugin right after the agent runtime, so the four
-/// tools must be discoverable in the real tool catalog that the model-facing loop queries once
-/// the server is serving.
+/// `runtime_plugins` mounts the subagent plugin right after the agent runtime and the agent team
+/// plugin right after it, so the six tools must be discoverable in the real tool catalog that the
+/// model-facing loop queries once the server is serving.
 #[tokio::test]
-async fn startup_registers_the_agent_coordination_tools() {
+async fn startup_registers_the_coordination_tools() {
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(
         &directory.path().canonicalize().unwrap(),
@@ -45,7 +45,14 @@ async fn startup_registers_the_agent_coordination_tools() {
         Default::default(),
     )
     .unwrap();
-    let names = ["Agent", "TeamCreate", "TeamDelete", "SendMessage"];
+    let names = [
+        "Agent",
+        "SendMessage",
+        "TeamCreate",
+        "Teammate",
+        "TeamMessage",
+        "TeamDelete",
+    ];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut missing = names.to_vec();
     while !missing.is_empty() {

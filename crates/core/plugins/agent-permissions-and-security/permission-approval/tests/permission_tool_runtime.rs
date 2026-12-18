@@ -51,11 +51,11 @@ fn recorder() -> OperationRecorder {
 }
 
 /// 挂载真实的工具运行时，再挂载权限插件和审批插件；返回根上下文、工具运行时服务和调用方身份。
-async fn mount() -> (Runtime, Arc<ToolRuntimeService>, ToolAuthority) {
-    let authority = ToolAuthority::new();
+async fn mount() -> (Runtime, Arc<ToolRuntimeService>, Arc<ToolAuthority>) {
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),
@@ -64,6 +64,7 @@ async fn mount() -> (Runtime, Arc<ToolRuntimeService>, ToolAuthority) {
     );
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
+    support::session::mount(&root).await;
     root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
         .await
         .unwrap();
@@ -423,6 +424,7 @@ async fn sdv_before_waterfall_keeps_the_stricter_result() {
         &runtime.context(),
         "test.deny-later",
         || tool_execution_contracts::PreToolDecision::Deny {
+            code: None,
             reason: "another listener denied".into(),
         },
     )
@@ -511,7 +513,7 @@ async fn sdv_untaken_ask_is_passed_on() {
         ToolPolicyInput, ToolRegistration, ToolSourceId,
     };
     fn ask_request(call_id: &str) -> ToolAskRequest {
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let caller = authority
             .caller(
                 AgentId::from("agent".to_owned()),
@@ -553,9 +555,10 @@ async fn sdv_untaken_ask_is_passed_on() {
         .context()
         .get::<PermissionApprovalService>()
         .unwrap();
-    let handler = HandleToolExecuteAsk::new(Arc::new(support::permission_approval::TestManager(
-        approval,
-    )));
+    let handler = HandleToolExecuteAsk::new(
+        Arc::new(support::permission_approval::TestManager(approval)),
+        None,
+    );
     let untaken = codeagent_plugin_permission_approval::permission_approval::handle_tool_execute_ask::handle_tool_ask(
         &handler,
         &ask_request(""),

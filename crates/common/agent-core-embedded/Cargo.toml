@@ -1,0 +1,11 @@
+[package]
+name = "agent-core-embedded"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Rust host assembly for AgentKernel without product context"
+
+[dependencies]
+agent-core-spec.workspace = true
+agent-core-kernel = { path = "../agent-core-kernel" }
+run-store-sqlite = { path = "../run-store-sqlite" }

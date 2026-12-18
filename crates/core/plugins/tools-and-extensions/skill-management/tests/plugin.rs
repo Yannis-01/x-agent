@@ -78,10 +78,12 @@ async fn skill_catalog_lists_loads_and_persists_enable_state() {
         .get::<SkillCatalogService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
+    // 随程序发布的内置技能也在清单里，这里只比较磁盘上的技能。
     let names: Vec<_> = catalog
         .list()
         .unwrap()
         .into_iter()
+        .filter(|skill| skill.scope != skill_command_contracts::ExtensionScope::Builtin)
         .map(|skill| skill.name)
         .collect();
     assert_eq!(names, ["review", "safe-edit"]);
@@ -279,12 +281,19 @@ async fn mount_with_registry(user: &Path, project: &Path, state: &Path) -> Mount
 }
 
 fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    // 注册表自带内置的 `/reload`，这里只关心技能贡献的命令。
+    // 注册表自带内置的 `/reload` 和 `/statusline`，随程序发布的内置技能也登记为斜杠命令；
+    // 这里只关心磁盘上的技能贡献的命令。
     let mut names: Vec<_> = registry
         .list()
         .into_iter()
-        .filter(|command| command.name != "reload")
+        .filter(|command| {
+            command.name != "reload"
+                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
+        })
         .map(|command| command.name)
+        .filter(|name| {
+            !codeagent_plugin_skill_management::BUNDLED_SKILL_NAMES.contains(&name.as_str())
+        })
         .collect();
     names.sort();
     names
@@ -318,7 +327,7 @@ async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
         Err(SlashCommandError::NotInvocable(name)) if name == "review"
     ));
 
-    // 释放 skill 插件会注销所有技能命令，注册表里只剩内置的 `/reload`。
+    // 释放 skill 插件会注销所有技能命令，注册表里只剩内置的 `/reload` 和 `/statusline`。
     mounted.skill_fiber.dispose().await.unwrap();
     assert!(sorted_names(&mounted.registry).is_empty());
     assert_eq!(
@@ -328,7 +337,10 @@ async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
             .iter()
             .map(|command| command.name.as_str())
             .collect::<Vec<_>>(),
-        ["reload"]
+        [
+            "reload",
+            codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME,
+        ]
     );
     mounted.registry_fiber.dispose().await.unwrap();
 }

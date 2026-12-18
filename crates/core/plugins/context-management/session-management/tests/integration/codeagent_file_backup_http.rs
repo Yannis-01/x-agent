@@ -25,6 +25,7 @@ use context_management_contracts::session::session_history::{
     ReversibleEffect, SessionHistoryApi,
 };
 use context_management_contracts::session::{Message, MessageBlock, MessageId};
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError,
@@ -62,27 +63,10 @@ fn route(path: &'static str) -> (Method, &'static str) {
 }
 
 /// 最小的假 session-history：只实现 `file-backup` 需要的两个方法。
+#[derive(Clone, Default)]
 struct FakeSessionHistory {
     recorded: Arc<Mutex<Vec<ReversibleEffect>>>,
     service: Arc<Mutex<Option<Box<dyn BackupService>>>>,
-}
-
-impl Clone for FakeSessionHistory {
-    fn clone(&self) -> Self {
-        Self {
-            recorded: Arc::clone(&self.recorded),
-            service: Arc::clone(&self.service),
-        }
-    }
-}
-
-impl Default for FakeSessionHistory {
-    fn default() -> Self {
-        Self {
-            recorded: Arc::default(),
-            service: Arc::default(),
-        }
-    }
 }
 
 impl SessionHistoryApi for FakeSessionHistory {
@@ -192,8 +176,22 @@ async fn mount(with_http: bool) -> Mounted {
 }
 
 async fn mount_with_messages(with_http: bool, messages: Vec<Message>) -> Mounted {
-    codeagent_plugin_environment_management::ensure_test_environment();
     let dir = tempfile::tempdir().expect("tempdir");
+    let config = FileBackupConfig {
+        db_path: Some(dir.path().join("history.db")),
+        backup_root: Some(dir.path().join("file-history")),
+    };
+    mount_with_config(with_http, messages, dir, config).await
+}
+
+/// 用指定配置挂载插件栈：`dir` 由调用方持有，便于断言落盘位置。
+async fn mount_with_config(
+    with_http: bool,
+    messages: Vec<Message>,
+    dir: tempfile::TempDir,
+    config: FileBackupConfig,
+) -> Mounted {
+    codeagent_plugin_environment_management::ensure_test_environment();
     let routes = support::http::RecordedRoutes::default();
     let fake = Arc::new(support::FakeSession::new());
     let session = SessionId::from(SESSION);
@@ -235,18 +233,9 @@ async fn mount_with_messages(with_http: bool, messages: Vec<Message>) -> Mounted
             .expect("mount fake history"),
     );
     fibers.push(
-        ctx.spawn(
-            PreparedPlugin::prepare(
-                FileBackupPlugin,
-                FileBackupConfig {
-                    db_path: Some(dir.path().join("history.db")),
-                    backup_root: Some(dir.path().join("file-history")),
-                },
-            )
-            .unwrap(),
-        )
-        .await
-        .expect("mount file-backup"),
+        ctx.spawn(PreparedPlugin::prepare(FileBackupPlugin, config).unwrap())
+            .await
+            .expect("mount file-backup"),
     );
     // 服务发布是挂载的完成条件；HTTP 路由注册在 apply 内同步完成。
     let _ = fibers;
@@ -739,6 +728,50 @@ async fn checkpoint_and_restore_are_noops_on_the_registered_service() {
 
 /// `tool.execute.result` 是真实运行时的编辑来源：发该事件即建立记录；同一 `tool_use_id` 再发
 /// `PostToolUse` 不会产生第二行。
+/// 未显式配置备份根目录时，真实插件栈把备份写到「数据库同目录的 `file-history`」，
+/// 而不是系统临时目录（生产上是 `<data-dir>/.cac/file-history`）。
+#[tokio::test]
+async fn unconfigured_backup_root_follows_the_history_database() {
+    codeagent_plugin_environment_management::ensure_test_environment();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = FileBackupConfig {
+        db_path: Some(dir.path().join("data").join("file_history.db")),
+        backup_root: None,
+    };
+    let mounted = mount_with_config(false, sample_messages(), dir, config).await;
+    let file = mounted.dir.path().join("note.txt");
+    std::fs::write(&file, "alpha\ngamma\n").expect("write edited file");
+
+    mounted
+        .runtime
+        .context()
+        .emit::<ToolResultEvent>(tool_result_notice(&mounted.session(), &file, "toolu_1"))
+        .expect("emit tool result");
+    wait_for_effects(&mounted.history, 1).await;
+
+    let default_root = mounted.dir.path().join("data").join("file-history");
+    let session_dir = default_root.join(SESSION);
+    assert!(
+        session_dir.is_dir(),
+        "缺省备份根目录应该是数据库同目录的 file-history"
+    );
+    let backups: Vec<String> = std::fs::read_dir(&session_dir)
+        .expect("session backup directory")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "一次编辑写一份备份：{backups:?}");
+    assert!(
+        backups[0].contains('@') && backups[0].ends_with("v1"),
+        "备份名是 {{hash}}@v{{n}}：{backups:?}"
+    );
+}
+
 #[tokio::test]
 async fn tool_result_event_records_once_and_dedupes_post_tool_use() {
     let mounted = mount(true).await;
@@ -862,7 +895,7 @@ fn write_tool_result_notice(
     }
 }
 
-/// 轮次内有 `Edit` / `Write` 必须发布 `file-history/updated`；没有文件变化的轮内检查点不发。
+/// 轮次内有 `Edit` / `Write` 必须发布 `session-management/file-history/updated`；没有文件变化的轮内检查点不发。
 ///
 /// 走真实事件总线：`ToolResultEvent` 是被订阅的编辑来源，`checkpoint` 是每个 `TurnEnd` 的收口回调。
 #[tokio::test]
@@ -932,7 +965,7 @@ async fn edits_publish_history_updated_and_empty_checkpoints_do_not() {
     );
 }
 
-/// 订阅 `file-history/updated`，返回已发布会话 ID 的收集器。
+/// 订阅 `session-management/file-history/updated`，返回已发布会话 ID 的收集器。
 async fn capture_history_updates(mounted: &Mounted) -> Arc<Mutex<Vec<SessionId>>> {
     let published: Arc<Mutex<Vec<SessionId>>> = Arc::default();
     let captured = Arc::clone(&published);
@@ -946,11 +979,11 @@ async fn capture_history_updates(mounted: &Mounted) -> Arc<Mutex<Vec<SessionId>>
                     let captured = Arc::clone(&captured);
                     async move {
                         run.on(Listener::<FileHistoryUpdatedEvent>::observer(
-                            move |_, payload: FileHistoryUpdatedPayload| {
+                            move |_, envelope: EventEnvelope<FileHistoryUpdatedPayload>| {
                                 captured
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .push(payload.session_id.clone());
+                                    .push(envelope.session_id());
                                 async { Ok(()) }
                             },
                         )
@@ -974,7 +1007,7 @@ fn published_sessions(published: &Arc<Mutex<Vec<SessionId>>>) -> Vec<SessionId> 
         .clone()
 }
 
-/// 等到至少 `expected` 条 `file-history/updated`（事件订阅是异步派发）。
+/// 等到至少 `expected` 条 `session-management/file-history/updated`（事件订阅是异步派发）。
 async fn wait_for_updates(published: &Arc<Mutex<Vec<SessionId>>>, expected: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while published_sessions(published).len() < expected {

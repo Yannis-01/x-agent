@@ -19,6 +19,8 @@ pub struct EvaluatePermission {
     sessions: Arc<dyn ManageSessionPermissionMode>,
     /// 编排配置。
     config: PermissionConfig,
+    /// 派发结论改写事件的上下文；没有时跳过改写。
+    rewrite_context: Option<cordis_plugin_sdk::Context>,
 }
 
 /// 一次判断最终由哪一层给出结论。只用于诊断日志，不参与判断。
@@ -44,10 +46,15 @@ impl DecisionSource {
 /// 一次判断的结论和它的来源，供事件入口写诊断日志。
 #[derive(Clone, Debug)]
 pub(crate) struct DecisionSummary {
+    /// 最终生效的结论：原始结论经 permission.evaluate.decision 改写后得到。
     pub(crate) decision: PermissionDecision,
+    /// 权限插件四层编排得出的原始结论，用于诊断日志区分改写前后的结论。
+    pub(crate) original_decision: PermissionDecision,
     pub(crate) source: DecisionSource,
     pub(crate) rule_vote: DecisionVote,
     pub(crate) mode_id: String,
+    /// 本次判断使用的调用资料；结论改写事件按它定位这次调用。
+    pub(crate) request: FrozenToolCall,
 }
 
 impl EvaluatePermission {
@@ -58,11 +65,13 @@ impl EvaluatePermission {
         sessions: Arc<dyn ManageSessionPermissionMode>,
         config: PermissionConfig,
     ) -> Self {
+        let rewrite_context = config.decision_rewrite_context.clone();
         Self {
             modes,
             policies,
             sessions,
             config,
+            rewrite_context,
         }
     }
 
@@ -78,6 +87,23 @@ impl EvaluatePermission {
 
     /// 与 [Self::evaluate_permission] 相同，另外给出结论由哪一层做出。
     pub(crate) async fn evaluate_permission_with_source(
+        &self,
+        request: FrozenToolCall,
+    ) -> Result<DecisionSummary, PermissionError> {
+        let summary = self.evaluate_permission_core(request).await?;
+        let original_decision = summary.decision.clone();
+        let decision = self
+            .rewrite_decision(summary.decision, &summary.request)
+            .await?;
+        Ok(DecisionSummary {
+            decision,
+            original_decision,
+            ..summary
+        })
+    }
+
+    /// 不含结论改写的四层编排；改写由 [Self::evaluate_permission_with_source] 统一应用。
+    async fn evaluate_permission_core(
         &self,
         mut request: FrozenToolCall,
     ) -> Result<DecisionSummary, PermissionError> {
@@ -133,13 +159,16 @@ impl EvaluatePermission {
                 &self.config.whitelist_directories,
             )
         {
+            let decision = PermissionDecision::Allow {
+                reasons: vec![format!("system whitelist matched: {}", entry.label())],
+            };
             return Ok(DecisionSummary {
-                decision: PermissionDecision::Allow {
-                    reasons: vec![format!("system whitelist matched: {}", entry.label())],
-                },
+                decision: decision.clone(),
+                original_decision: decision,
                 source: DecisionSource::SystemWhitelist,
                 rule_vote: DecisionVote::Abstain,
                 mode_id,
+                request: request.clone(),
             });
         }
         // 5. 取得本次使用的检查项。
@@ -166,11 +195,17 @@ impl EvaluatePermission {
         reasons.push(format!("rules: {}", rule_result.reason));
         // 规则已经拒绝时立即返回，不执行模式判断和路径安全检查。
         if eval.rule_outcome == DecisionVote::Deny {
+            let decision = PermissionDecision::Deny {
+                reasons,
+                code: Some(permission_contracts::denial_code::RULE.to_owned()),
+            };
             return Ok(DecisionSummary {
-                decision: PermissionDecision::Deny { reasons },
+                decision: decision.clone(),
+                original_decision: decision,
                 source: DecisionSource::Rules,
                 rule_vote: DecisionVote::Deny,
                 mode_id,
+                request: request.clone(),
             });
         }
         // 8. 第 2 步：当前权限模式根据结果 A 做出决策，得到结果 B。
@@ -198,11 +233,20 @@ impl EvaluatePermission {
         };
         let decision = match final_result.vote {
             DecisionVote::Allow => PermissionDecision::Allow { reasons },
-            DecisionVote::Deny => PermissionDecision::Deny { reasons },
+            DecisionVote::Deny => {
+                let code = denial_code(source, &reasons).to_owned();
+                PermissionDecision::Deny {
+                    reasons,
+                    code: Some(code),
+                }
+            }
             // 非交互式启动没有可以实时答复的调用方，需要确认的操作直接拒绝，不发起询问。
             DecisionVote::Ask | DecisionVote::Abstain if !self.config.interactive => {
                 reasons.push("non-interactive launch denies asks".into());
-                PermissionDecision::Deny { reasons }
+                PermissionDecision::Deny {
+                    reasons,
+                    code: Some(permission_contracts::denial_code::NON_INTERACTIVE.to_owned()),
+                }
             }
             DecisionVote::Ask | DecisionVote::Abstain => PermissionDecision::Ask(AskDetails {
                 title: "Confirm tool execution".into(),
@@ -212,11 +256,29 @@ impl EvaluatePermission {
             }),
         };
         Ok(DecisionSummary {
-            decision,
+            decision: decision.clone(),
+            original_decision: decision,
             source,
             rule_vote: eval.rule_outcome,
             mode_id,
+            request: eval.request.clone(),
         })
+    }
+
+    /// 把原始结论交给 permission.evaluate.decision 的监听器改写；没有上下文时原样返回。
+    async fn rewrite_decision(
+        &self,
+        decision: PermissionDecision,
+        call: &FrozenToolCall,
+    ) -> Result<PermissionDecision, PermissionError> {
+        let Some(context) = &self.rewrite_context else {
+            return Ok(decision);
+        };
+        super::decision_rewrite::rewrite(context, call, &decision)
+            .await
+            .map_err(|_| {
+                PermissionError::InvalidRequest("permission decision rewrite failed".into())
+            })
     }
 
     // 组装当前会话的允许目录：工作目录、原始工作目录，以及配置里该工作目录的额外目录。
@@ -266,5 +328,27 @@ impl EvaluatePermission {
             directories.extend(sessions.get(&session.session_id));
         }
         WorkingDirectories::new(directories)
+    }
+}
+
+/// 按拒绝来源映射稳定分类码。auto 模式分类器的两种拒绝在来源上仍属于模式层，
+/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中的投票原因保持一致。
+fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
+    use permission_contracts::denial_code;
+    match source {
+        DecisionSource::SystemWhitelist | DecisionSource::Rules => denial_code::RULE,
+        DecisionSource::PathSafety => denial_code::PATH_SAFETY,
+        DecisionSource::Mode => {
+            let mode_text = reasons
+                .iter()
+                .find_map(|reason| reason.strip_prefix("mode: "));
+            match mode_text {
+                Some("auto mode classifier denied the operation") => denial_code::AUTO_CLASSIFIER,
+                Some("auto mode classifier unavailable: write operation denied") => {
+                    denial_code::AUTO_CLASSIFIER_UNAVAILABLE
+                }
+                _ => denial_code::MODE,
+            }
+        }
     }
 }

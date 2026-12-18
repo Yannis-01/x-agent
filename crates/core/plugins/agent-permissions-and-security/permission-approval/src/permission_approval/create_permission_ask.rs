@@ -1,13 +1,38 @@
 //! 创建询问用户的权限请求：校验、重试判重和原子保存。
-use super::{PermissionApproval, check_permission_approval_plan::check_permission_approval_plan};
+use super::{
+    PermissionApproval, check_permission_approval_plan::check_permission_approval_plan,
+    process_permission_approval::ExtendAskInput,
+};
 use crate::contracts::permission_approval::*;
+
+/// 读取展示详情里的非空字符串字段，用于扩展步骤的定位信息。
+fn presentation_text(request: &CreateAskRequest, key: &str) -> Option<String> {
+    request
+        .presentation
+        .details
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
 
 pub(super) async fn create_permission_ask(
     permission_approval: &PermissionApproval,
-    request: CreateAskRequest,
+    mut request: CreateAskRequest,
 ) -> Result<CreateAskReceipt, ApprovalError> {
     // 1. 检查请求身份、展示大小和超时配置。
     permission_approval.validate_request(&request)?;
+    // 先让其他插件补充扩展数据，再做幂等查找：重试命中旧请求时沿用第一次的扩展数据。
+    let extend = (permission_approval.extend_ask)(ExtendAskInput {
+        subject: request.scope.subject.clone(),
+        workspace: request.scope.workspace.clone(),
+        session: request.scope.session.clone(),
+        call_id: presentation_text(&request, "call_id"),
+        tool_name: presentation_text(&request, "tool"),
+    })
+    .await;
+    permission_approval.validate_extras(&extend)?;
+    request.extras = extend;
     // 2. 先查同一语义的旧请求，重试直接复用，避免重复创建。
     if let Some(old) = permission_approval.store.lookup_creation(&request).await? {
         match permission_approval.read(old.view.id).await {

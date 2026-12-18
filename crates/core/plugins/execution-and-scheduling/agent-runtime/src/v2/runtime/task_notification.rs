@@ -15,6 +15,12 @@
 //!
 //! 投递失败不改变任务侧事实：事件已经结算过，监听器只记日志，不让分发因为一条通知失败
 //! 而中断其他订阅方。
+//!
+//! # 幂等键
+//!
+//! 每次投递带一个由 [`notification_key`] 派生的确定性标识：同一任务的**同一次结算**重复投递
+//! 得到同一个键，实例据此去重；同一任务的**不同结算**得到不同的键，各自独立投递。只按任务
+//! 编号派生会让后者全部被当成重复输入丢掉。
 
 use super::*;
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
@@ -40,8 +46,8 @@ where
     F::Handle: 'static,
 {
     ctx.on(
-        Listener::<TaskNotification>::observer_sync(move |_, properties| {
-            deliver(&directory, &properties);
+        Listener::<TaskNotification>::observer_sync(move |_, event| {
+            deliver(&directory, &event.properties);
             Ok(())
         })
         .options(ListenerOptions::global()),
@@ -76,7 +82,11 @@ fn deliver<H: LoopHandle + 'static>(
         return;
     };
     let text = notification_text(properties);
-    match instance.accept_muted_input(Prompt::text(text), QueueKind::Steer) {
+    match instance.accept_muted_input(
+        Prompt::text(text),
+        QueueKind::Steer,
+        core_runtime_services::recovery::notification_id(&notification_key(properties)).into(),
+    ) {
         Ok(receipt) => tracing::debug!(
             target: crate::LOG_TARGET,
             session_id = %session_id,
@@ -97,6 +107,20 @@ fn deliver<H: LoopHandle + 'static>(
                 "task_notification_dropped"
             );
         }
+    }
+}
+
+/// 这次投递的幂等键：任务编号加上这次结算的时刻。
+///
+/// 只取任务编号是不够的：后台子代理每被唤醒一轮都会重新登记、重新结算，同一 `task_id` 因此
+/// 会产出多条终态通知。若键里不含结算标识，第二条起就会与上一次投递算出的键相同，被实例按
+/// 「重复输入」丢掉（`CancelledBeforeStart`），调用方再也感知不到后续完成。
+///
+/// 结算时刻由任务注册表随通知一起给出；缺失时退回只取任务编号，保持与旧载荷的兼容。
+fn notification_key(properties: &TaskNotificationProperties) -> String {
+    match properties.settled_at_ms {
+        Some(settled_at) => format!("{}#{settled_at}", properties.task_id),
+        None => properties.task_id.clone(),
     }
 }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use agent_plugin_http::Method;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::session_media::path::parse_media_uri;
 use codeagent_plugin_session_management::plugin::codeagent::session_media::{
     SessionMediaConfig, SessionMediaPlugin,
@@ -50,6 +51,7 @@ impl Mounted {
                 SessionMediaConfig {
                     config_home: config_home.to_owned(),
                     enforce_interval: Some(Duration::from_millis(20_u64)),
+                    event_writer: Default::default(),
                 },
             )
             .await
@@ -174,11 +176,15 @@ async fn closing_a_session_clears_its_cache() {
     mounted
         .runtime
         .context()
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: session.clone(),
-            cwd: Some(std::path::PathBuf::from(".")),
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &session.clone(),
+            SessionClosedPayload {
+                cwd: Some(std::path::PathBuf::from(".")),
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
         .expect("emit closed");
     assert_eq!(
         media

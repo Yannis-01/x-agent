@@ -1,6 +1,7 @@
-use core_contracts::InheritanceTree;
+use core_contracts::AgentIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// 一次审批请求所属的范围：主体、工作区和会话。
@@ -12,6 +13,8 @@ pub struct AskScope {
     pub workspace: Option<String>,
     /// Session boundary.
     pub session: Option<String>,
+    /// 发起请求时会话的工作目录；查不到时为空。
+    pub directory: Option<std::path::PathBuf>,
 }
 
 /// Immutable association with the applicant's operation.
@@ -57,7 +60,12 @@ pub struct CreateAskRequest {
     ///
     /// 只承担对外事件的路由事实，不参与审批判定。同一代理的继承树在 Run 内不变，因此它不影响
     /// 幂等比较的语义。
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
+    /// 其他插件在创建请求之前通过 `permission-approval/request.will_ask` 补充的扩展数据。
+    ///
+    /// 审批插件不解释、不修改，只随通知事件原样发出。它不参与幂等比较：重试命中旧请求时沿用
+    /// 第一次创建的扩展数据。
+    pub extras: BTreeMap<String, Value>,
 }
 
 /// Request decision lifecycle.
@@ -146,7 +154,9 @@ pub struct AskRequestView {
     /// 附带的提示，例如连续超时后提示可能无人值守。
     pub notes: Vec<String>,
     /// 创建时冻结的发起代理继承树；公开事件据此把子代理询问路由到根节点。
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
+    /// 创建时冻结的扩展数据，随通知事件原样发出。
+    pub extras: BTreeMap<String, Value>,
 }
 
 /// Create response includes existing records on equivalent retries.
@@ -218,6 +228,9 @@ pub enum ApprovalError {
     /// The choice was not offered.
     #[error("approval choice was not offered")]
     InvalidChoice,
+    /// The host cannot durably implement this otherwise recognized choice.
+    #[error("approval choice is unsupported by this host")]
+    UnsupportedChoice,
     /// 请求不存在。
     #[error("approval request not found")]
     NotFound,
@@ -244,13 +257,16 @@ pub enum ApprovalError {
     StoreFailure(String),
 }
 
-/// SDK HTTP 接口 permission.list 的入参。两个参数目前只是兼容字段，列表返回全部待审批请求。
+/// SDK HTTP 接口 permission.list 的入参。三个条件都可选，同时给出时取交集；
+/// 都不给时返回全部待审批请求。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListPendingPermissionsQuery {
     /// 工作目录。
     pub directory: Option<String>,
     /// 工作空间 ID。
     pub workspace: Option<String>,
+    /// 会话标识。
+    pub session: Option<String>,
 }
 
 /// 待审批请求的状态，固定为 pending。
@@ -373,17 +389,16 @@ pub struct ReplyPermission {
 }
 
 /// SDK HTTP 接口返回的状态码：参数或选择无效 400，请求不存在 404，请求已取消或过期 410，
-/// 其余冲突和内部问题按 500 处理。
+/// 终态或幂等键冲突返回 409，内部问题返回 500。
 impl ApprovalError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::InvalidRequest(_) | Self::InvalidChoice => 400,
+            Self::InvalidRequest(_) | Self::InvalidChoice | Self::UnsupportedChoice => 400,
             Self::NotFound => 404,
             Self::Gone(_) => 410,
-            Self::AlreadyFinalized(_)
-            | Self::IdempotencyConflict
-            | Self::CapacityExceeded
+            Self::AlreadyFinalized(_) | Self::IdempotencyConflict => 409,
+            Self::CapacityExceeded
             | Self::RandomnessUnavailable
             | Self::Unavailable
             | Self::StoreFailure(_) => 500,

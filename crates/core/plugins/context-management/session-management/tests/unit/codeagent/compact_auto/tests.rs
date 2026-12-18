@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::InFlightCompaction;
+use agent_runtime_contracts::execution_and_scheduling::RunId;
 
 /// 一个带在途压缩标记的会话状态表。
 fn compacting_sessions(
@@ -22,7 +23,8 @@ fn compacting_sessions(
             .unwrap()
             .entry(session_id.clone())
             .or_default()
-            .begin_compaction()
+            .begin_compaction(RunId::new("r"))
+            .is_some(),
     );
     sessions
 }
@@ -43,7 +45,7 @@ fn dropping_the_in_flight_guard_releases_the_compacting_flag() {
     assert!(
         sessions
             .get_mut(&session_id)
-            .is_some_and(|state| state.begin_compaction()),
+            .is_some_and(|state| state.begin_compaction(RunId::new("r")).is_some()),
         "复位后可以再次触发"
     );
 }
@@ -284,9 +286,84 @@ fn a_turn_start_cannot_begin_a_second_concurrent_compaction() {
     let mut state = AutoCompactTrackingState::default();
     state.on_turn_start("t1");
 
-    assert!(state.begin_compaction());
-    assert!(!state.begin_compaction());
+    assert!(state.begin_compaction(RunId::new("r1")).is_some());
+    assert!(
+        state.begin_compaction(RunId::new("r1")).is_none(),
+        "已有在途压缩时同一轮不能再触发"
+    );
 
     state.end_compaction();
-    assert!(state.begin_compaction());
+    assert!(state.begin_compaction(RunId::new("r1")).is_some());
+}
+
+#[test]
+fn aborting_a_run_cancels_its_in_flight_compaction() {
+    let mut state = AutoCompactTrackingState::default();
+    let cancellation = state
+        .begin_compaction(RunId::new("r1"))
+        .expect("the first compaction begins");
+
+    assert!(state.abort_run(Some(RunId::new("r1"))));
+
+    assert!(cancellation.is_cancelled());
+}
+
+#[test]
+fn aborting_another_run_keeps_the_in_flight_compaction() {
+    let mut state = AutoCompactTrackingState::default();
+    let cancellation = state
+        .begin_compaction(RunId::new("r1"))
+        .expect("the first compaction begins");
+
+    assert!(!state.abort_run(Some(RunId::new("r2"))));
+
+    assert!(!cancellation.is_cancelled());
+}
+
+#[test]
+fn an_abort_without_a_run_cancels_any_in_flight_compaction() {
+    let mut state = AutoCompactTrackingState::default();
+    let cancellation = state
+        .begin_compaction(RunId::new("r1"))
+        .expect("the first compaction begins");
+
+    assert!(state.abort_run(None));
+
+    assert!(cancellation.is_cancelled());
+}
+
+#[test]
+fn a_compaction_begun_after_the_abort_starts_cancelled() {
+    let mut state = AutoCompactTrackingState::default();
+    state.abort_run(Some(RunId::new("r1")));
+
+    // 中止先于压缩登记到达：同一 Run 内更晚开始的压缩拿到已取消的令牌。
+    let late = state
+        .begin_compaction(RunId::new("r1"))
+        .expect("the aborted run still enters the compaction request");
+    assert!(late.is_cancelled());
+
+    // 中止记录按 Run 归属，新 Run 的压缩照常进行。
+    state.end_compaction();
+    let next_run = state
+        .begin_compaction(RunId::new("r2"))
+        .expect("a new run begins its compaction");
+    assert!(!next_run.is_cancelled());
+}
+
+#[test]
+fn ending_a_compaction_releases_its_token() {
+    let mut state = AutoCompactTrackingState::default();
+    state
+        .begin_compaction(RunId::new("r1"))
+        .expect("the first compaction begins");
+
+    state.end_compaction();
+
+    // 压缩已结束：之后的中止没有可取消的对象，也不能把令牌留给下一次压缩。
+    assert!(!state.abort_run(Some(RunId::new("r1"))));
+    let next = state
+        .begin_compaction(RunId::new("r2"))
+        .expect("a new run begins its compaction");
+    assert!(!next.is_cancelled());
 }

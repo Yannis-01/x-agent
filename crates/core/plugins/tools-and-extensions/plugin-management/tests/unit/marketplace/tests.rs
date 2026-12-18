@@ -51,7 +51,12 @@ fn a_directory_with_a_manifest_is_a_marketplace() {
 
     let source = resolve_marketplace_source(&root.to_string_lossy(), None).unwrap();
 
-    assert_eq!(source, LocalSource::Directory { root });
+    assert_eq!(
+        source,
+        LocalSource::Directory {
+            root: crate::config::normalize_path(&root),
+        }
+    );
     assert_eq!(read_marketplace(source.root()).unwrap().plugins.len(), 2);
 }
 
@@ -67,8 +72,11 @@ fn a_manifest_file_is_a_marketplace_rooted_above_it() {
         resolve_marketplace_source(&loose.path().join("team.json").to_string_lossy(), None)
             .unwrap();
 
-    assert_eq!(nested.root(), root);
-    assert_eq!(single.root(), loose.path());
+    assert_eq!(nested.root(), crate::config::normalize_path(&root));
+    assert_eq!(
+        single.root(),
+        crate::config::normalize_path(loose.path())
+    );
     let text = single.read().unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(text.name, "team");
 }
@@ -106,7 +114,7 @@ fn a_relative_path_is_resolved_against_the_base_directory() {
 
     let source = resolve_marketplace_source("../team", Some(&base)).unwrap();
 
-    assert_eq!(source.root(), root);
+    assert_eq!(source.root(), crate::config::normalize_path(&root));
     let error = resolve_marketplace_source("../missing", Some(&base)).unwrap_err();
     assert!(matches!(error, PluginError::NotFound(_)));
 }

@@ -104,3 +104,29 @@ fn ut_bash_candidates_order_git_bash_before_path_shim() {
     assert!(program_files < shim);
     assert_eq!(candidates.last(), candidates.get(shim));
 }
+
+/// UT for the PowerShell call-operator prefix.
+///
+/// # Brief
+/// - A quoted-leading installer command (`"node.exe" "hook.js"`) gains `& ` so
+///   PowerShell invokes it instead of parsing a string expression.
+/// - Unquoted statements and already-prefixed scripts are left untouched.
+#[test]
+fn ut_powershell_quoted_command_gains_call_operator() {
+    assert_eq!(
+        powershell_command_script("\"C:\\node.exe\" \"C:\\hook.js\"".into()),
+        "& \"C:\\node.exe\" \"C:\\hook.js\""
+    );
+    assert_eq!(
+        powershell_command_script("  'C:\\node.exe' 'C:\\hook.js'".into()),
+        "& 'C:\\node.exe' 'C:\\hook.js'"
+    );
+    assert_eq!(
+        powershell_command_script("node hook.js".into()),
+        "node hook.js"
+    );
+    assert_eq!(
+        powershell_command_script("& \"C:\\node.exe\" \"C:\\hook.js\"".into()),
+        "& \"C:\\node.exe\" \"C:\\hook.js\""
+    );
+}

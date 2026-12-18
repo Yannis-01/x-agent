@@ -193,7 +193,7 @@ impl Sse {
         assert_eq!(connected.kind, "server.connected");
         assert!(connected.id.is_none());
         assert!(
-            connected.body["epoch"]
+            connected.body["properties"]["epoch"]
                 .as_str()
                 .is_some_and(|epoch| epoch.len() == 32)
         );

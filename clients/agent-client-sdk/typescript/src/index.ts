@@ -11,3 +11,4 @@ export type {
   Message,
   MessageError,
 } from "./support.js";
+export { connect, type ConnectionOptions } from "./connection.js";

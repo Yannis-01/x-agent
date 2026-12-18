@@ -8,8 +8,8 @@ mod admission;
 mod controller;
 mod events;
 mod handle;
-mod inheritance;
 mod instance;
+mod lineage;
 mod permission_wait;
 mod registry;
 pub mod state;
@@ -28,13 +28,15 @@ use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::session::events::SessionClosedPayload;
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 pub use controller::AgentRuntimeController;
+pub(crate) mod recovery;
 use cordis_plugin_sdk::PluginRunContext;
 use cordis_plugin_sdk::{Listener, ListenerOptions};
 use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
-use inheritance::{InheritanceIndex, InheritanceIndexHandle};
 use instance::{AgentInstance, AgentInstanceAssembly};
 use registry::{AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
 use std::sync::{
@@ -112,21 +114,23 @@ where
         })?;
         steering::serializer::register(&ctx)?;
         let closed = Arc::clone(&controller);
-        ctx.on(Listener::<SessionClosedEvent>::new(move |_, payload| {
-            let closed = Arc::clone(&closed);
-            let session_id = payload.session_id.clone();
-            async move {
-                if let Err(error) = closed.dispose(&session_id).await {
-                    tracing::warn!(
-                        target: crate::LOG_TARGET,
-                        session_id = session_id.as_str(),
-                        error = ?error,
-                        "session_closed_runtime_instance_dispose_failed"
-                    );
+        ctx.on(Listener::<SessionClosedEvent>::new(
+            move |_, envelope: EventEnvelope<SessionClosedPayload>| {
+                let closed = Arc::clone(&closed);
+                let session_id = envelope.session_id();
+                async move {
+                    if let Err(error) = closed.dispose(&session_id).await {
+                        tracing::warn!(
+                            target: crate::LOG_TARGET,
+                            session_id = session_id.as_str(),
+                            error = ?error,
+                            "session_closed_runtime_instance_dispose_failed"
+                        );
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })
+            },
+        )
         .options(ListenerOptions::global()))
             .map_err(|_| AgentError::RuntimeClosed)?;
         Ok(Self { ctx, controller })
@@ -182,6 +186,25 @@ where
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
         Box::pin(self.controller.abort(session_id))
+    }
+    fn active_run(&self, session_id: &SessionId) -> Result<Option<RunId>, AgentError> {
+        self.controller
+            .get(session_id)
+            .ok_or(AgentError::NotFound)?
+            .active_run()
+    }
+    fn abort_run<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        expected: RunId,
+    ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
+        Box::pin(async move {
+            self.controller
+                .get(session_id)
+                .ok_or(AgentError::NotFound)?
+                .abort_run(expected)
+                .await
+        })
     }
     fn dispose<'a>(&'a self, session_id: &'a SessionId) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(self.controller.dispose(session_id))

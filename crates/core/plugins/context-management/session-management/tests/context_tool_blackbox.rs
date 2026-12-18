@@ -29,7 +29,7 @@ use support::real_process::{Process, append, boot, create_session, labels, mount
 
 const SESSION_ID: &str = "2f3a4b5c-6d7e-4890-a1b2-c3d4e5f6a7b8";
 
-fn tool_runtime_host(authority: &ToolAuthority) -> Arc<ToolRuntimeHost> {
+fn tool_runtime_host(authority: Arc<ToolAuthority>) -> Arc<ToolRuntimeHost> {
     let n = |value| NonZeroUsize::new(value).unwrap();
     let limits = ToolRuntimeLimits {
         max_json_depth: n(32),
@@ -48,7 +48,7 @@ fn tool_runtime_host(authority: &ToolAuthority) -> Arc<ToolRuntimeHost> {
     .recorder();
     Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            authority,
             limits,
             tokio::runtime::Handle::current(),
             recorder,
@@ -57,9 +57,9 @@ fn tool_runtime_host(authority: &ToolAuthority) -> Arc<ToolRuntimeHost> {
     )
 }
 
-async fn mount_range_tool(process: &mut Process) -> ToolAuthority {
-    let authority = ToolAuthority::new();
-    let host = tool_runtime_host(&authority);
+async fn mount_range_tool(process: &mut Process) -> Arc<ToolAuthority> {
+    let authority = Arc::new(ToolAuthority::new());
+    let host = tool_runtime_host(Arc::clone(&authority));
     mount(process, ToolRuntimeProviderPlugin, host).await;
     mount(
         process,
@@ -164,7 +164,7 @@ async fn real_tool_execution_round_trips_without_lost_results() {
         }],
     ];
     mount_scripted_model(&process.root, &calls, script).await;
-    mount(&mut process, AgentRuntimePlugin, Some(Arc::new(authority))).await;
+    mount(&mut process, AgentRuntimePlugin, Some(authority)).await;
 
     run_turn(&process, &session_id, "use the tool").await;
 

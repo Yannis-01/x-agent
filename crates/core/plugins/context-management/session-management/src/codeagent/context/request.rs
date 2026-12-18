@@ -72,7 +72,13 @@ impl Inner {
         };
         // 已解析的修订属于请求快照；pre 中的 revision 只读，不改变它。
         let resolved_revision = view.revision.clone();
-        let tools = self.tools(session_id, &model);
+        let tools = self
+            .tools(
+                session_id,
+                option.as_ref().and_then(|option| option.agent.as_ref()),
+                &model,
+            )
+            .await;
         // pre 在装配之前发布：载荷是本次装配的输入，订阅方可改写输入或直接返回上下文。
         let payload = PreContextPayload {
             session_id: session_id.clone(),
@@ -195,7 +201,7 @@ impl Inner {
             .api
             .get_system_prompt(
                 &inputs.session_id,
-                self.prompt_opts(&inputs.session_id, &inputs.model, &inputs.tools),
+                self.prompt_opts(&inputs.session_id, &inputs.model),
             )
             .await
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;

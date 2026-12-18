@@ -1,8 +1,10 @@
 //! 拉起真实的 CodeAgentPluginHost 单元（经唯一一条通道）做端到端测试。
 
+use async_trait::async_trait;
 use codeagent_compatibility_plugin_host_manager::{
-    EventNotify, HookContext, HookInvokeRequest, HookPhase, OutcomeKind, PluginLoadRequest,
-    SidecarBridge, SidecarPolicy, SidecarState, ToolContext, ToolExecuteRequest,
+    EventNotify, GrantKind, HookContext, HookGrant, HookInvokeRequest, HookPhase, OutcomeKind,
+    PluginLoadRequest, ServiceCall, ServiceErrorBody, SidecarBridge, SidecarErrorKind,
+    SidecarPolicy, SidecarServiceRouter, SidecarState, ToolContext, ToolExecuteRequest,
     UnitProcessTransport,
 };
 use serde_json::{Value, json};
@@ -79,8 +81,8 @@ fn load(plugin_id: &str, entry: PathBuf) -> PluginLoadRequest {
         plugin_id: plugin_id.to_owned(),
         ecosystem: "codeagent".to_owned(),
         entry: entry.to_string_lossy().into_owned(),
-        directory: workspace().into(),
-        worktree: workspace().into(),
+        directory: workspace(),
+        worktree: workspace(),
         scope: "test".to_owned(),
         source_digest: None,
         init: object(json!({})),
@@ -236,6 +238,275 @@ async fn sdv_node_sidecar_applies_tool_before_and_after_patches() {
     assert_eq!(
         output["output"]["output"],
         "ok --extension-after".to_owned()
+    );
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sdv_node_sidecar_skips_queued_calls_after_timeout_and_cancellation() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/queued-hook.ts");
+    let mut policy = policy();
+    policy
+        .allowed_entries
+        .push(Arc::from(fixture.to_str().unwrap()));
+    let bridge = SidecarBridge::start(policy, Arc::new(unit_transport()))
+        .await
+        .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let log_path = files.path().join("executed");
+    let release_path = files.path().join("release");
+    let mut load_request = load("queued-hook", fixture);
+    load_request.init =
+        object(json!({"settings": {"logPath": log_path, "releasePath": release_path}}));
+    bridge.load_plugin(load_request).await.unwrap();
+
+    let call = |command: &str, budget_ms| {
+        let mut request = hook(
+            "tools/call",
+            &["tool.execute.before"],
+            json!({"tool": "Bash", "args": {"command": command}}),
+        );
+        request.batch = vec!["queued-hook".to_owned()];
+        request.call_id = format!("queued-{command}");
+        request.budget_ms = budget_ms;
+        request
+    };
+    let slow = tokio::spawn({
+        let bridge = bridge.clone();
+        let request = call("slow", 10_000);
+        async move { bridge.invoke(request).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !log_path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let error = bridge.invoke(call("expired", 25)).await.unwrap_err();
+    assert_eq!(error.kind, SidecarErrorKind::RequestTimeout);
+    let mut cancelled = Box::pin(bridge.invoke(call("cancelled", 10_000)));
+    tokio::select! {
+        result = &mut cancelled => panic!("排队调用过早结束：{result:?}"),
+        _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.snapshot().await.inflight != 2 {
+                tokio::task::yield_now().await;
+            }
+        }) => assert_eq!(bridge.snapshot().await.inflight, 2),
+    }
+    drop(cancelled);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bridge.snapshot().await.inflight != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::write(&release_path, []).unwrap();
+    assert_eq!(
+        slow.await.unwrap().unwrap().plugins[0].outcome,
+        OutcomeKind::Ok
+    );
+    let probe = bridge.invoke(call("probe", 5000)).await.unwrap();
+    assert_eq!(probe.plugins[0].outcome, OutcomeKind::Ok);
+    assert_eq!(std::fs::read_to_string(log_path).unwrap(), "slow\nprobe\n");
+    let reports = bridge.capability_reports().await;
+    let wall_clock = reports
+        .iter()
+        .find(|report| report.reason == "budget.wall_clock")
+        .unwrap();
+    assert_eq!(wall_clock.count, Some(1));
+    bridge.shutdown().await.unwrap();
+}
+
+struct RecordingRouter(tokio::sync::mpsc::UnboundedSender<ServiceCall>);
+
+#[async_trait]
+impl SidecarServiceRouter for RecordingRouter {
+    async fn call(&self, call: ServiceCall) -> Result<Value, ServiceErrorBody> {
+        let answer = call.args["prompt"].clone();
+        self.0.send(call).unwrap();
+        Ok(answer)
+    }
+}
+
+fn callback_fixture() -> (SidecarPolicy, PathBuf) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/callback-sdk.ts");
+    let mut config = policy();
+    config
+        .allowed_entries
+        .push(Arc::from(fixture.to_str().unwrap()));
+    (config, fixture)
+}
+
+fn callback_tool(args: Value, budget_ms: u64) -> ToolExecuteRequest {
+    ToolExecuteRequest {
+        plugin_id: "demo".to_owned(),
+        tool: "probe".to_owned(),
+        args: object(args),
+        context: ToolContext {
+            session_id: "s-1".to_owned(),
+            call_id: "业务编号".to_owned(),
+            directory: workspace(),
+            worktree: workspace(),
+        },
+        budget_ms,
+    }
+}
+
+#[tokio::test]
+async fn sdv_callback_sdk_uses_core_request_id_and_rejects_abandoned_work() {
+    let (config, fixture) = callback_fixture();
+    let bridge = SidecarBridge::start(config, Arc::new(unit_transport()))
+        .await
+        .unwrap();
+    let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    bridge
+        .set_service_router(Arc::new(RecordingRouter(sender)))
+        .await;
+    let mut request = load("demo", fixture);
+    request.grants.push(HookGrant {
+        grant_id: "sdk".to_owned(),
+        kind: GrantKind::Sdk,
+        session_ids: vec!["s-1".to_owned()],
+        capabilities: vec!["promptAsync".to_owned()],
+    });
+    bridge.load_plugin(request).await.unwrap();
+    let replied = bridge
+        .invoke(hook(
+            "chat/message",
+            &["chat.message"],
+            json!({"message": {"content":"before"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replied.plugins[0].outcome, OutcomeKind::Ok);
+    assert_eq!(calls.try_recv().unwrap().ctx.invoke.as_deref(), Some("3"));
+
+    let files = tempfile::tempdir().unwrap();
+    let gate = files.path().join("release");
+    let result = files.path().join("stale");
+    bridge
+        .execute_tool(callback_tool(json!({"gate": gate, "result": result}), 350))
+        .await
+        .unwrap_err();
+    assert_eq!(calls.try_recv().unwrap().ctx.invoke.as_deref(), Some("4"));
+    std::fs::write(&gate, []).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if bridge
+                .capability_reports()
+                .await
+                .iter()
+                .any(|report| report.reason == "frame.stale")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(result).unwrap(),
+        "frame.stale -32004"
+    );
+    assert!(calls.try_recv().is_err());
+    bridge.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sdv_worker_rebuild_replays_events_and_unroutes_failed_reload() {
+    let (mut config, fixture) = callback_fixture();
+    config.crash_limit = 1;
+    let bridge = SidecarBridge::start(config, Arc::new(unit_transport()))
+        .await
+        .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let marker = files.path().join("blocked");
+    bridge
+        .load_plugin(load("demo", fixture.clone()))
+        .await
+        .unwrap();
+    bridge
+        .load_plugin(load("observer", fixture.clone()))
+        .await
+        .unwrap();
+    let mut second = load("other", fixture);
+    second.init = object(json!({"settings": {"failMarker": marker}}));
+    bridge.load_plugin(second).await.unwrap();
+    let blocked = tokio::spawn({
+        let bridge = bridge.clone();
+        let request = callback_tool(json!({"block": marker}), 500);
+        async move { bridge.execute_tool(request).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for sequence in 1..=300 {
+        let subscriber = if sequence % 2 == 1 {
+            "demo"
+        } else {
+            "observer"
+        };
+        bridge
+            .notify_event(EventNotify {
+                id: String::new(),
+                plugin_ids: Some(vec![subscriber.to_owned(), "other".to_owned()]),
+                r#type: "message.created".to_owned(),
+                timestamp: "2026-12-15T00:00:00Z".to_owned(),
+                replayed: false,
+                truncated: false,
+                payload: Some(object(json!({}))),
+            })
+            .await
+            .unwrap();
+    }
+    assert!(blocked.await.unwrap().is_err());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !bridge
+            .event_cursor("demo")
+            .await
+            .is_some_and(|cursor| cursor.ends_with(".299"))
+            || !bridge
+                .event_cursor("observer")
+                .await
+                .is_some_and(|cursor| cursor.ends_with(".300"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bridge.snapshot().await.state, SidecarState::Ready);
+    assert_eq!(bridge.snapshot().await.plugins, ["demo", "observer"]);
+    assert!(
+        !bridge
+            .tools()
+            .await
+            .iter()
+            .any(|tool| tool.plugin_id == "other")
+    );
+    let mut listeners = bridge.hook_listeners("chat/message", HookPhase::Before);
+    listeners.sort_unstable();
+    assert_eq!(listeners, ["demo", "observer"]);
+    let mut stale_tool = callback_tool(json!({}), 350);
+    stale_tool.plugin_id = "other".to_owned();
+    let error = bridge.execute_tool(stale_tool).await.unwrap_err();
+    assert_eq!(error.detail.as_deref(), Some("工具所属插件未加载"));
+    assert!(error.json_rpc.is_none());
+    assert!(
+        bridge
+            .capability_reports()
+            .await
+            .iter()
+            .any(|report| report.reason == "plugin.failed"
+                && report.plugin_id.as_deref() == Some("other"))
     );
     bridge.shutdown().await.unwrap();
 }

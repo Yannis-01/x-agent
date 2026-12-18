@@ -30,6 +30,7 @@ struct Fixture {
 fn config(dir: &Path) -> TaskJobsPluginConfig {
     let events: task_jobs_contracts::JobEvents = Arc::new(|_| {});
     TaskJobsPluginConfig {
+        activity: Default::default(),
         enabled: true,
         max_running_per_session: 8,
         output_limit: 1024,

@@ -216,6 +216,7 @@ async fn sdv_explanation_parsing() {
 async fn mount_approval(
     root: &cordis_plugin_sdk::Context,
 ) -> (cordis_plugin_sdk::FiberHandle, TestManager) {
+    support::session::mount(root).await;
     let owner = root
         .spawn(
             PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),

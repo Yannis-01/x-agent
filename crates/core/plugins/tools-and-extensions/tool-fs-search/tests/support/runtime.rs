@@ -38,7 +38,7 @@ pub fn lookup<S: Service>(context: &Context) -> Option<Arc<S>> {
 pub struct Fixture {
     pub runtime: Runtime,
     pub context: Context,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub host: Arc<ToolRuntimeHost>,
     pub fiber: FiberHandle,
     pub service: Arc<ToolRuntimeService>,
@@ -73,10 +73,10 @@ impl Fixture {
         required_after: Vec<ToolPolicyId>,
         recorder: OperationRecorder,
     ) -> Self {
-        let authority = ToolAuthority::new();
+        let authority = Arc::new(ToolAuthority::new());
         let host = Arc::new(
             ToolRuntimeHost::new(
-                authority.verifier(),
+                Arc::clone(&authority),
                 limits,
                 tokio::runtime::Handle::current(),
                 recorder,

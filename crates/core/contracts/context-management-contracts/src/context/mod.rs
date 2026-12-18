@@ -30,3 +30,4 @@ pub mod context_usage;
 pub mod message_adapter;
 
 pub mod service;
+pub mod system_prompt_request;

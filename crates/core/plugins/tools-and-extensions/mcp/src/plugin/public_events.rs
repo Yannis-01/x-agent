@@ -1,16 +1,16 @@
-//! MCP 问询这一组事件的公开投影。
+//! MCP 客户端发布的对外事件登记：问询的两个事件和工具列表变化的事件。
 //!
-//! 问询由本插件发起，事件直接来自 `ElicitationRegistry`，不经过会话存储；这里只按
-//! 事件外层的会话或工作区选择通知范围，属性沿用契约给出的对外字段名。
+//! 问询由本插件发起，事件直接来自 `ElicitationRegistry`，不经过会话存储；路由由
+//! 信封外层推导（会话或工作区），载荷原样透传。工具列表的变化不属于任何会话，
+//! 直接发给订阅了服务所在工作区的客户端。对外名与形状由读侧翻译表给出。
 
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingService,
+    ErasedMapping, EventDelivery, EventMapping, PublicEventMappingService,
 };
-use mcp_contracts::{ElicitationCompletedEvent, ElicitationRequestedEvent};
+use mcp_contracts::{ElicitationCompletedEvent, ElicitationRequestedEvent, ToolsChangedEvent};
 
-/// 在插件激活时登记问询的两个事件；传输适配器缺席时由调用方跳过。
+/// 在插件激活时登记 MCP 的三个对外事件；传输适配器缺席时由调用方跳过。
 pub(super) fn register(
     context: &PluginRunContext,
     registry: &PublicEventMappingService,
@@ -19,53 +19,9 @@ pub(super) fn register(
 }
 
 fn mappings() -> Vec<ErasedMapping> {
-    fn notification(
-        event_type: &'static str,
-        session_id: Option<String>,
-        workspace: Option<String>,
-        payload: serde_json::Value,
-    ) -> Option<Notification> {
-        let scope = match session_id {
-            Some(session_id) => NotificationScope::Session { session_id },
-            None => NotificationScope::Workspace {
-                workspace: workspace?,
-            },
-        };
-        Some(Notification {
-            event_type,
-            scope,
-            parent_session_id: None,
-            payload,
-        })
-    }
-    let visibility = EventVisibility::Workspace;
-    let requested = EventMapping::<ElicitationRequestedEvent>::new(
-        "mcp_elicitation_requested",
-        &["mcp.elicitation_request"],
-        visibility,
-        |event| {
-            notification(
-                "mcp.elicitation_request",
-                event.session_id.clone(),
-                event.workspace.clone(),
-                event.properties.public_payload(),
-            )
-        },
-    )
-    .into();
-    let completed = EventMapping::<ElicitationCompletedEvent>::new(
-        "mcp_elicitation_completed",
-        &["mcp.elicitation_complete"],
-        visibility,
-        |event| {
-            notification(
-                "mcp.elicitation_complete",
-                event.session_id.clone(),
-                event.workspace.clone(),
-                event.properties.public_payload(),
-            )
-        },
-    )
-    .into();
-    vec![requested, completed]
+    vec![
+        EventMapping::<ElicitationRequestedEvent>::envelope_typed(EventDelivery::Instance).into(),
+        EventMapping::<ElicitationCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
+        EventMapping::<ToolsChangedEvent>::envelope_typed(EventDelivery::Instance).into(),
+    ]
 }

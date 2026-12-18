@@ -34,31 +34,25 @@ impl Plugin for LlmRequestPlugin {
     async fn apply(&self, ctx: PluginRunContext, enabled: &Self::Input) -> io::Result<()> {
         let sessions = ctx.get::<SessionService>().map_err(io::Error::other)?;
 
-        let queue = match enabled.then(|| {
+        let queue = enabled.then(|| {
             let sessions = sessions.clone();
-            Queue::start(move |id| persistent_directory(&sessions, &id.into()))
-        }) {
-            Some(Ok((queue, thread))) => {
-                let retiring = queue.clone();
-                ctx.defer("drain llm request records", move || async move {
-                    retiring.close();
+            Queue::lazy(move |id| persistent_directory(&sessions, &id.into()))
+        });
+        if let Some(ref queue) = queue {
+            let retiring = queue.clone();
+            ctx.defer("drain llm request records", move || async move {
+                if let Some(thread) = retiring.close() {
                     if !matches!(
                         tokio::task::spawn_blocking(move || thread.join()).await,
                         Ok(Ok(()))
                     ) {
                         tracing::warn!("model request recorder stopped unexpectedly");
                     }
-                    Ok::<_, Infallible>(())
-                })
-                .map_err(io::Error::other)?;
-                Some(queue)
-            }
-            Some(Err(error)) => {
-                tracing::warn!(error.type = ?error.kind(), "model request recorder could not start");
-                None
-            }
-            None => None,
-        };
+                }
+                Ok::<_, Infallible>(())
+            })
+            .map_err(io::Error::other)?;
+        }
         ctx.provide(Arc::new(RequestLog::new(move |info| {
             let queue = queue.as_ref()?;
             let dir = persistent_directory(&sessions, info.session)?;

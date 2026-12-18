@@ -59,7 +59,7 @@ pub fn recorder() -> observability_service_contracts::OperationRecorder {
 pub struct Mounted {
     pub runtime: Runtime,
     pub service: Arc<ToolRuntimeService>,
-    pub authority: ToolAuthority,
+    pub authority: Arc<ToolAuthority>,
     pub tasks: Arc<task_list_contracts::TaskListService>,
     /// The plugin's fiber; disposing it withdraws the whole assembly.
     pub plugin: cordis_plugin_sdk::FiberHandle,
@@ -92,6 +92,7 @@ impl CodeAgentHooks for BlockingHooks {
                 decision: None,
                 updated_input: None,
                 updated_tool_output: None,
+                updated_mcp_tool_output: None,
                 stop_loop: false,
                 results: Vec::new(),
                 diagnostics: Vec::new(),
@@ -254,10 +255,10 @@ pub async fn mount_with(
     task_track_enabled: Option<bool>,
     blocked_event: Option<&'static str>,
 ) -> Result<Mounted, Box<dyn std::error::Error>> {
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
-            authority.verifier(),
+            Arc::clone(&authority),
             limits(),
             tokio::runtime::Handle::current(),
             recorder(),
@@ -342,7 +343,7 @@ impl Mounted {
                             .on(
                                 Listener::<codeagent_plugin_tool_task_list::TodoUpdated>::sync(
                                     move |_, payload| {
-                                        sink.lock().unwrap().push(payload.clone());
+                                        sink.lock().unwrap().push(payload.properties.clone());
                                         Ok(())
                                     },
                                 ),
@@ -404,6 +405,12 @@ impl Mounted {
         };
         match result.outcome() {
             Ok(ToolOutcome::Completed(result)) => Ok(result.clone()),
+            Ok(ToolOutcome::Deferred { reason }) => Ok(ToolResult {
+                content: reason.clone(),
+                structured: None,
+                truncated: false,
+                is_error: false,
+            }),
             Ok(ToolOutcome::Denied { reason, .. }) => Err(ToolRuntimeError::Execution {
                 detail: reason.clone(),
             }),

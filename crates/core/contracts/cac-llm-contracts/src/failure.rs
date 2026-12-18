@@ -1,12 +1,42 @@
 use crate::control::{ModelHookControl, ModelHookError};
 use crate::request::ModelRequestView;
 use cordis_rs::Event;
-use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelRef};
+use core_contracts::{
+    CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail, ModelRef,
+};
 use model_access_contracts::inference::{
     AdapterCall, CallFailure, CallPurpose, ContentBlock, LimitKind, ModelReply, ModelUsage,
     StopReason, TerminalRecoveryHint,
 };
 use std::time::Instant;
+
+/// 契约已公开、可由归一化错误码认出的失败细节；契约新增细节时需要同步补充。
+///
+/// 不含 [`ModelFailureDetail::Unknown`]：它的公开码 `unknown` 同时是没有细节的内核失败的
+/// 公开码，无法据此判断失败是否带有细节。
+const KNOWN_DETAILS: [ModelFailureDetail; 10] = [
+    ModelFailureDetail::AuthExpired,
+    ModelFailureDetail::ContextWindowExceeded,
+    ModelFailureDetail::Network,
+    ModelFailureDetail::OutputLimitExceedsWindow,
+    ModelFailureDetail::Overloaded,
+    ModelFailureDetail::PolicyDenied,
+    ModelFailureDetail::Protocol,
+    ModelFailureDetail::QuotaExhausted,
+    ModelFailureDetail::RequestPayloadTooLarge,
+    ModelFailureDetail::Truncated,
+];
+
+/// 视图里的归一化错误码对应的失败细节。
+///
+/// [`CallFailure`] 只在由内核失败构造时带上失败细节，且该字段对外不可见；视图按公开的
+/// 归一化错误码把它补回来，经过监听往返的失败才不会退化成只有错误类别。
+fn detail_for(error_code: &str) -> Option<ModelFailureDetail> {
+    KNOWN_DETAILS
+        .iter()
+        .copied()
+        .find(|detail| ModelFailure::from_detail(*detail).public_code() == error_code)
+}
 
 /// 成功终态的可改写视图。
 #[derive(Clone, Debug, PartialEq)]
@@ -96,8 +126,12 @@ impl ModelFailureView {
     }
 
     /// 转回结构化调用失败。
+    /// 失败细节按归一化错误码补回，其余字段取自视图。
     pub fn into_call_failure(self) -> CallFailure {
-        let mut failure = CallFailure::from(self.category);
+        let mut failure = match self.error_code.as_deref().and_then(detail_for) {
+            Some(detail) => ModelFailure::from_detail(detail).into(),
+            None => CallFailure::from(self.category),
+        };
         failure.usage = self.usage;
         failure.retry_after = self.retry_after;
         failure.limit_kind = self.limit_kind;
@@ -133,8 +167,14 @@ impl ModelFailureView {
     }
 
     /// 转回内核失败。未改写的视图应优先使用原失败对象，避免丢失细节。
+    /// 失败细节按归一化错误码补回。
     pub fn into_kernel_failure(self) -> ModelFailure {
-        let mut failure = ModelFailure::from(self.category).with_usage(self.usage);
+        let mut failure = match self.error_code.as_deref().and_then(detail_for) {
+            Some(detail) => ModelFailure::from_detail(detail),
+            None => ModelFailure::from(self.category),
+        }
+        .with_usage(self.usage);
+        failure.category = self.category;
         if let Some(status) = self.status_code {
             failure = failure.with_upstream_status(status);
         }
@@ -194,6 +234,10 @@ impl ModelHookControl for ModelRequestFinishedOutput {
         self.error.as_ref()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/failure.rs"]
+mod tests;
 
 /// 请求失败时发布的 `model-request/failed` waterfall。
 pub struct ModelRequestFailedEvent;

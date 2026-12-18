@@ -779,6 +779,104 @@ async fn a_question_reaches_the_client_as_events_and_is_answered_over_http() {
     serve.abort();
 }
 
+/// 当前目录，写成查询串里 `directory` 参数的值。
+fn directory_query() -> String {
+    std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                c.to_string()
+            } else {
+                format!("%{:02X}", u32::from(c))
+            }
+        })
+        .collect()
+}
+
+/// 断开之后的一段安静期里，事件流不再出现指定类型的事件。
+async fn assert_no_event(stream: &mut tokio::io::BufReader<TcpStream>, wanted: &str) {
+    let arrived = timeout(Duration::from_millis(1500), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 {
+                return false;
+            }
+            let Some(data) = line.trim_end().strip_prefix("data: ") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+            if event["type"] == wanted {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert!(
+        !matches!(arrived, Ok(true)),
+        "no further {wanted} event is expected"
+    );
+}
+
+/// 工具列表变化的事件到达只订阅了工作区、没有创建会话的客户端。
+///
+/// 步骤与回放用例一致：添加、连接、断开。添加时服务器自动连接，工具变得可用，发布
+/// 一次；显式连接重新握手，工具重新登记，再发布一次；断开后工具被移除，又发布一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_tool_list_reaches_a_workspace_client_without_a_session() {
+    let fixture = Fixture::enter().await;
+    let (address, serve) = start(&fixture).await;
+    let directory = directory_query();
+    // 只订阅服务所在工作区的事件流，不创建会话。
+    let mut events = open_event_stream(address, &directory).await;
+    async fn changed(stream: &mut tokio::io::BufReader<TcpStream>) {
+        let event = next_event(stream, "mcp.tools.changed").await;
+        assert_eq!(event, json!({ "server": "changer" }), "{event}");
+    }
+
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/mcp",
+        Some(LAUNCHER),
+        Some(&stdio_server("changer")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for(address, "changer", |state| state == "connected").await;
+    changed(&mut events).await;
+
+    let (status, body) = request(
+        address,
+        "POST",
+        &format!("/api/v2/mcp/changer/connect?directory={directory}"),
+        Some(LAUNCHER),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "connected", "{body}");
+    changed(&mut events).await;
+
+    let (status, body) = request(
+        address,
+        "POST",
+        &format!("/api/v2/mcp/changer/disconnect?directory={directory}"),
+        Some(LAUNCHER),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for(address, "changer", |state| state == "disabled").await;
+    changed(&mut events).await;
+
+    // 一共三次，之后不再有。
+    assert_no_event(&mut events, "mcp.tools.changed").await;
+    serve.abort();
+}
+
 /// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
 #[test]
 fn stdio_server_helper() {

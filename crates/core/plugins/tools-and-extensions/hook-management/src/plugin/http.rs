@@ -1,6 +1,8 @@
 //! HTTP projection for the public `hooks.list` endpoint.
 
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Query};
+use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Query};
+use axum::{extract::Extension, http::StatusCode};
+use core_runtime_services::http_server::RequestPrincipal;
 use hook_management_contracts::services::CodeAgentHooksService;
 use hook_management_contracts::{HookEventMetadata, HookInfo, HookSourceKind};
 use serde::Deserialize;
@@ -9,6 +11,17 @@ use std::{io, path::PathBuf, sync::Arc};
 
 /// OpenAPI `hooks.list` is exposed under the v2 API prefix.
 pub(crate) const HOOKS: &str = "/api/v2/hooks";
+
+/// Declared so an unmounted plugin still answers 503 instead of a bare 404.
+pub(crate) const GET_V2: agent_plugin_http::DeclaredRoute = agent_plugin_http::DeclaredRoute {
+    method: Method::GET,
+    path: HOOKS,
+    plugin_id: crate::PLUGIN_ID,
+    unavailable_message: "hook service is unavailable",
+};
+
+/// Routes the host must keep answering while this plugin is not mounted.
+pub const HTTP_ROUTES: &[agent_plugin_http::DeclaredRoute] = &[GET_V2];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,11 +39,39 @@ pub(crate) fn register(
         ctx,
         Method::GET,
         HOOKS,
-        move |Query(query): Query<HooksQuery>| {
+        move |principal: Option<Extension<RequestPrincipal>>, Query(query): Query<HooksQuery>| {
             let hooks = hooks.clone();
-            async move { list(&hooks, query).await }
+            async move {
+                authorize(principal.map(|Extension(principal)| principal))?;
+                list(&hooks, query).await
+            }
         },
     )
+}
+
+/// Like the other extension read routes, `hooks.list` only requires an
+/// authenticated principal; the host does not enforce per-route auth metadata.
+fn authorize(principal: Option<RequestPrincipal>) -> Result<(), ApiError> {
+    match principal {
+        Some(_) => Ok(()),
+        None => Err(auth_error(
+            StatusCode::UNAUTHORIZED,
+            ApiErrorCode::Unauthorized,
+            "auth.unauthorized",
+            "Bearer token required",
+        )),
+    }
+}
+
+fn auth_error(
+    status: StatusCode,
+    code: ApiErrorCode,
+    reason: &'static str,
+    message: &'static str,
+) -> ApiError {
+    ApiError::new(status, code, message)
+        .map(|error| error.with_error_code(reason))
+        .unwrap_or_else(|_| ApiError::internal("Invalid hook authorization error mapping"))
 }
 
 async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<Value>, ApiError> {
@@ -54,8 +95,14 @@ async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<V
         .hooks_disabled(&cwd, &session_id)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let catalog = hooks.0.event_catalog();
+    Ok(Json(list_document(&entries, disabled, &catalog)))
+}
+
+/// The exact `hooks.list` document, kept separate so conformance tests decode
+/// the same projection the route serves.
+fn list_document(entries: &[HookInfo], disabled: bool, catalog: &[HookEventMetadata]) -> Value {
     let mut events = Map::new();
-    for entry in &entries {
+    for entry in entries {
         events
             .entry(entry.event.clone())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -63,34 +110,29 @@ async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<V
             .expect("hook event group is an array")
             .push(entry_json(entry));
     }
-    let event_metadata = event_metadata_json(&catalog);
+    let event_metadata = event_metadata_json(catalog);
     let hook_events: Vec<&str> = catalog
         .iter()
         .map(|metadata| metadata.event.as_str())
         .collect();
-    Ok(Json(
-        json!({"success": true, "hooksDisabled": disabled, "events": events, "hookEvents": hook_events, "eventMetadata": event_metadata, "total": entries.len()}),
-    ))
+    json!({"success": true, "hooksDisabled": disabled, "events": events, "hookEvents": hook_events, "eventMetadata": event_metadata, "total": entries.len()})
 }
 
+/// `HookEntry` is a closed contract object: only event, config, source and the
+/// two optional identity fields survive; internal bookkeeping stays private.
 fn entry_json(entry: &HookInfo) -> Value {
     let mut value = Map::new();
     value.insert("event".into(), json!(entry.event));
     value.insert("config".into(), entry.config.clone());
-    value.insert("source".into(), json!(source_name(entry.source)));
-    value.insert("id".into(), json!(entry.id));
-    value.insert("handlerType".into(), json!(entry.handler_type));
-    value.insert("originId".into(), json!(entry.origin_id));
-    value.insert("enabled".into(), json!(entry.enabled));
-    value.insert("triggerAvailable".into(), json!(entry.trigger_available));
+    value.insert(
+        "source".into(),
+        json!(source_name(entry.source, &entry.origin_id)),
+    );
     if let Some(matcher) = &entry.matcher {
         value.insert("matcher".into(), json!(matcher));
     }
     if let Some(plugin_name) = &entry.plugin_name {
         value.insert("pluginName".into(), json!(plugin_name));
-    }
-    if let Some(reason) = &entry.unavailable_reason {
-        value.insert("unavailableReason".into(), json!(reason));
     }
     Value::Object(value)
 }
@@ -115,9 +157,19 @@ fn event_metadata_json(catalog: &[HookEventMetadata]) -> Vec<Value> {
         .collect()
 }
 
-fn source_name(source: HookSourceKind) -> &'static str {
+fn source_name(source: HookSourceKind, origin_id: &str) -> &'static str {
     match source {
-        HookSourceKind::Settings => "userSettings",
+        HookSourceKind::Settings => {
+            if origin_id.starts_with("settings:Additional:") {
+                "additionalSettings"
+            } else if origin_id.starts_with("settings:Project:") {
+                "projectSettings"
+            } else if origin_id.starts_with("settings:Local:") {
+                "localSettings"
+            } else {
+                "userSettings"
+            }
+        }
         HookSourceKind::Plugin => "pluginHook",
         HookSourceKind::Frontmatter => "sessionHook",
         HookSourceKind::Builtin => "builtinHook",

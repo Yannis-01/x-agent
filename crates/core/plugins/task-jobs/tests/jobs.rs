@@ -1,6 +1,7 @@
 //! 任务注册表的行为：登记、输出、停止、配额与会话清理。
 
 use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
+use context_management_contracts::EventEnvelope;
 use core_contracts::SessionId;
 use std::sync::{
     Arc, Mutex,
@@ -162,6 +163,119 @@ async fn start_registers_running_job_and_emits_started() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, JobEventType::Started);
     assert_eq!(events[0].task_id, id);
+}
+
+/// 指定编号的任务收场后，同一编号可以再登记：旧记录被替换，新一轮带 `is_resume`，
+/// 输出文件按登记语义重建（内容属于新一轮），会话名册不出现重复行。
+#[tokio::test]
+async fn re_registering_a_settled_explicit_task_id_replaces_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut first = spec("session-1", Termination::Unsupported);
+    first.task_id = Some(JobId::new("agent-x"));
+    let id = registry.start(first, noop_launch()).unwrap();
+    assert_eq!(id, JobId::new("agent-x"));
+    // 第一轮写过输出并结算。
+    registry.append(&id, b"READY\n").unwrap();
+    registry.finish(&id, Terminal::Completed, Some("round one".to_owned()));
+
+    let mut second = spec("session-1", Termination::Unsupported);
+    second.task_id = Some(JobId::new("agent-x"));
+    let reopened = registry.start(second, noop_launch()).unwrap();
+    assert_eq!(
+        reopened, id,
+        "the same explicit id is reused for the new round"
+    );
+
+    // 新一轮在运行中：状态回到 Running，事件带 is_resume，名册只有一行。
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
+    let jobs = registry.list(&SessionId::new("session-1"));
+    assert_eq!(jobs.len(), 1);
+    {
+        let events = events.lock().unwrap();
+        let started: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == JobEventType::Started)
+            .collect();
+        assert_eq!(started.len(), 2);
+        assert!(started[0].properties.get("is_resume").is_none());
+        assert_eq!(started[1].properties["is_resume"], true);
+        assert_eq!(started[1].task_id, id);
+    }
+
+    // 输出文件被重建：第二轮的读者只看到本轮内容，不会读到上一轮的旧值。
+    let output = jobs[0]
+        .output_file
+        .as_ref()
+        .expect("the reopened task keeps an output file")
+        .clone();
+    let content = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(
+        content, "",
+        "the output file is recreated for the new round"
+    );
+    registry.append(&id, b"received\n").unwrap();
+    let content = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(content, "received\n");
+
+    // 新一轮正常收场：终态与通知属于这一轮。
+    registry.finish(&id, Terminal::Completed, Some("round two".to_owned()));
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Completed);
+    let events = events.lock().unwrap();
+    let notifications: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == JobEventType::Notification)
+        .collect();
+    assert_eq!(notifications.len(), 2);
+    assert_eq!(notifications[1].properties["summary"], "round two");
+}
+
+/// 仍在运行（含停止中）的指定编号不能被替换：那一轮还没收场，静默替换会让两个生产方
+/// 写同一条记录。
+#[tokio::test]
+async fn re_registering_a_running_explicit_task_id_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut first = spec("session-1", Termination::Unsupported);
+    first.task_id = Some(JobId::new("agent-x"));
+    let id = registry.start(first, noop_launch()).unwrap();
+
+    let mut second = spec("session-1", Termination::Unsupported);
+    second.task_id = Some(JobId::new("agent-x"));
+    let error = registry
+        .start(second, noop_launch())
+        .expect_err("a running explicit id cannot be replaced");
+    assert!(matches!(error, JobsError::InvalidSpec));
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
+    assert_eq!(registry.list(&SessionId::new("session-1")).len(), 1);
+}
+
+/// 前台形态收场后同样可以按原编号转后台重开：同步子代理被唤醒时就是这条路径。
+#[tokio::test]
+async fn a_settled_foreground_task_id_can_reopen_as_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut first = foreground_spec("session-1");
+    first.task_id = Some(JobId::new("agent-y"));
+    let id = registry.start(first, noop_launch()).unwrap();
+    registry.finish(&id, Terminal::Completed, None);
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Completed);
+
+    let mut second = spec("session-1", Termination::Unsupported);
+    second.task_id = Some(JobId::new("agent-y"));
+    let reopened = registry.start(second, noop_launch()).unwrap();
+    assert_eq!(reopened, id);
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
+    // 前台形态登记没有输出文件，重开为后台后按新一轮创建。
+    assert!(
+        registry.list(&SessionId::new("session-1"))[0]
+            .output_file
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+    );
 }
 
 #[tokio::test]
@@ -486,6 +600,7 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
             PreparedPlugin::prepare(
                 TaskJobsPlugin,
                 TaskJobsPluginConfig {
+                    activity: Default::default(),
                     enabled: true,
                     max_running_per_session: 2,
                     output_limit: 1024,
@@ -509,11 +624,20 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
     let other = jobs
         .start(spec("session-2", Termination::Unsupported), noop_launch())
         .unwrap();
-    ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: SessionId::new("session-1"),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    ctx.emit::<SessionClosedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        )
+        .with_session_id("session-1"),
+    )
     .unwrap();
     assert!(jobs.get(&owned).is_none());
     assert!(jobs.get(&other).is_some());
@@ -821,4 +945,82 @@ async fn a_promoted_task_no_longer_notifies_as_foreground() {
         .find(|event| event.event_type == JobEventType::Notification)
         .unwrap();
     assert_eq!(notification.properties["foreground"], false);
+}
+
+#[tokio::test]
+async fn removed_process_still_holds_activity_until_actual_exit_after_stop_grace() {
+    use codeagent_plugin_task_jobs::plugin::jobs::{
+        JobActivity, TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService,
+    };
+    use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+    struct SlowExit(tokio::sync::Notify);
+    impl task_jobs_contracts::ProcessRange for SlowExit {
+        fn wait(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<Option<i32>>> {
+            Box::pin(async {
+                self.0.notified().await;
+                Ok(Some(0))
+            })
+        }
+        fn terminate(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let activity = JobActivity::default();
+    let cfg = TaskJobsPluginConfig {
+        activity: activity.clone(),
+        enabled: true,
+        max_running_per_session: 2,
+        output_limit: 1024,
+        termination_grace: std::time::Duration::ZERO,
+        output_root: dir.path().to_path_buf(),
+        events: sink,
+    };
+    let fiber = ctx
+        .spawn(PreparedPlugin::prepare(TaskJobsPlugin, cfg).unwrap())
+        .await
+        .unwrap();
+    let jobs = ctx
+        .get::<TaskJobsService>()
+        .unwrap()
+        .call(|jobs, _| jobs.registry().clone())
+        .unwrap();
+    let process = Arc::new(SlowExit(tokio::sync::Notify::new()));
+    let handle = process.clone();
+    let id = jobs
+        .start(
+            spec("late", Termination::ProcessTree),
+            Box::new(move |ctx| {
+                ctx.process.register(handle);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    jobs.cleanup_session(&SessionId::new("late"));
+    assert!(jobs.get(&id).is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == task_jobs_contracts::JobEventType::Notification)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(activity.live_count(), Some(1));
+    process.0.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while activity.live_count() != Some(0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fiber.dispose().await.unwrap();
 }

@@ -49,6 +49,7 @@ impl ApprovalEventSink for GatedSink {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sdv_waiter_resumes_after_events_are_published() {
     let runtime = runtime();
+    support::session::mount(&runtime.context()).await;
     let sink = Arc::new(GatedSink {
         open: Mutex::new(false),
         changed: Condvar::new(),

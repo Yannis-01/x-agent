@@ -1,5 +1,4 @@
 use super::*;
-
 #[tokio::test]
 async fn sections_are_sorted_by_priority_and_empty_segments_are_filtered() {
     let (_runtime, prompt) = direct_prompt().await;
@@ -100,17 +99,12 @@ async fn invalidate_sections_during_an_in_flight_build_is_not_lost() {
     let session = SessionId::from("session");
     let target = session.clone();
     prompt
-        .register_section(PromptSection {
-            name: "inflight".to_string(),
-            priority: 0,
-            cache_break: false,
-            get_prompt: Arc::new(move |_| {
-                evaluations.fetch_add(1, Ordering::SeqCst);
-                // 模拟本次组装求值期间另一线程使该会话的缓存失效。
-                invalidator.invalidate_sections(&target).unwrap();
-                "s".to_string()
-            }),
-        })
+        .register_section(PromptSection::from_fn("inflight", 0, false, move |_opts| {
+            evaluations.fetch_add(1, Ordering::SeqCst);
+            // 模拟本次组装求值期间另一线程使该会话的缓存失效。
+            invalidator.invalidate_sections(&target).unwrap();
+            Box::pin(async move { "s".to_string() })
+        }))
         .unwrap();
 
     prompt.get_system_prompt(&session, opts("m")).await.unwrap();
@@ -140,18 +134,18 @@ async fn section_closure_may_reenter_registration_during_evaluation() {
             let seen = evaluations.clone();
             let registrar = prompt.clone();
             prompt
-                .register_section(PromptSection {
-                    name: "reentrant".to_string(),
-                    priority: 0,
-                    cache_break: false,
-                    get_prompt: Arc::new(move |_| {
+                .register_section(PromptSection::from_fn(
+                    "reentrant",
+                    0,
+                    false,
+                    move |_opts| {
                         if seen.fetch_add(1, Ordering::SeqCst) == 0 {
                             // 求值期间在同一实例上登记新段落：段落锁不得跨越闭包。
                             registrar.register_section(section(10, "late")).unwrap();
                         }
-                        "first".to_string()
-                    }),
-                })
+                        Box::pin(async move { "first".to_string() })
+                    },
+                ))
                 .unwrap();
 
             let first = prompt
@@ -187,8 +181,7 @@ async fn simple_mode_returns_minimal_prompt_with_cwd() {
     prompt
         .register_section(counting_section(0, counter.clone()))
         .unwrap();
-    let mut options = opts("m");
-    options.cwd = Some("/w".to_string());
+    let options = opts("m");
 
     // SAFETY: 本文件的测试经 ENV_LOCK 串行化，且只有本测试触碰该变量。
     unsafe { std::env::set_var("CODEAGENT3_SIMPLE", "1") };
@@ -201,7 +194,8 @@ async fn simple_mode_returns_minimal_prompt_with_cwd() {
     let segments = segments.unwrap();
     assert_eq!(segments.len(), 1);
     assert!(segments[0].contains("CodeAgent"));
-    assert!(segments[0].contains("/w"));
+    // 会话工作目录在极简模式同样由会话服务解析；本用例未挂会话服务，按 unknown 渲染。
+    assert!(segments[0].contains("Working directory: unknown"));
     // 日期不写进系统提示词：极简模式的提示词只描述产品与工作目录。
     assert!(!segments[0].contains("Today's date"));
     assert_eq!(counter.load(Ordering::SeqCst), 0);

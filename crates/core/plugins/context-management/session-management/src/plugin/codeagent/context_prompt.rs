@@ -22,6 +22,7 @@ use cordis_plugin_sdk::{
 };
 
 use crate::codeagent::context_prompt::ContextPrompt;
+use crate::codeagent::event_envelope::unpack;
 
 /// 挂载系统提示词组装服务的 Cordis 插件。
 pub struct ContextPromptPlugin;
@@ -42,7 +43,10 @@ impl Plugin for ContextPromptPlugin {
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
         // 组装时才发布 transform 事件，因此提示词服务可以先发布。
+        // 环境信息段经运行上下文读会话工作目录。
+        // 会话服务声明为可选依赖，缺席时段落按 `unknown` 渲染，不影响组装。
         InjectSpec::none()
+            .optional::<context_management_contracts::session::service::SessionService>()
     }
 
     async fn apply(
@@ -77,8 +81,9 @@ impl Plugin for ContextPromptPlugin {
         // 会话关闭：丢弃该会话的分段缓存（普通段、易失段快照与轮次代次）。
         context.on(Listener::<SessionClosedEvent>::observer({
             let prompt = prompt.clone();
-            move |_, payload| {
-                prompt.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                prompt.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

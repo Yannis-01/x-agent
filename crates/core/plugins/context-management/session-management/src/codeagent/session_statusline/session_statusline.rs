@@ -128,10 +128,15 @@ impl StatuslineUsage for MeterUsage {
         messages: &[Message],
         model: &ModelRef,
     ) -> Option<u64> {
+        // 状态简报的用量读取是同步接口（调用方在填充请求体），而工具清单读取随契约改为异步。
+        // 目录实现目前同步取数，这里阻塞等待其立即就绪的 Future；TODO(contracts): 状态简报
+        // 的用量装配改成异步后去掉这个阻塞桥。
         let tools = self
             .catalog
             .as_ref()
-            .and_then(|catalog| catalog.api.list_tools(session_id, model).ok())
+            .and_then(|catalog| {
+                futures_executor::block_on(catalog.api.list_tools(session_id, None, model)).ok()
+            })
             .unwrap_or_default();
         // 阈值检查与上下文占用都必须走这个统一入口：API 用量锚点加锚点后追加消息的本地估算。
         self.meter

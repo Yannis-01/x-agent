@@ -1,9 +1,10 @@
 //! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
-//! 覆盖 `session/created` → `session-meta/create` 初值、`session/state-restored` → 逐条重放与
-//! `session-meta/resume`。
+//! 覆盖 `session-management/session/created` → `session-management/session-meta/create` 初值、`session-management/session/state-restored` → 逐条重放与
+//! `session-management/session-meta/resume`。
 
 use super::support;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -20,6 +21,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent, SessionMetaResumeEvent, SessionMetaService,
@@ -27,7 +29,7 @@ use context_management_contracts::session::service::session_meta::{
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
 use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::session::session_meta::{
-    MetaChangePayload, MetaCreatePayload, MetaResumePayload, SetSessionMetaParams,
+    MetaChangePayload, MetaCreatePayload, SetSessionMetaParams,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
@@ -41,7 +43,7 @@ use core_contracts::SessionId;
 use serde_json::json;
 use tokio::runtime::Handle;
 
-/// 业务领域插件：在 `session-meta/create` 里写初值，并记录 create / resume / closed。
+/// 业务领域插件：在 `session-management/session-meta/create` 里写初值，并记录 create / resume / closed。
 struct TitleSeeder {
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -73,17 +75,18 @@ impl Plugin for TitleSeeder {
             .service_snapshot::<SessionMetaService>()
             .map_err(std::io::Error::other)?;
         let created_seen = self.seen.clone();
-        // `session-meta/create` 是普通 emit 事件（`Output = ()`），不是 waterfall，用 `new`
+        // `session-management/session-meta/create` 是普通 emit 事件（`Output = ()`），不是 waterfall，用 `new`
         // 注册；`mapper` 只用于有决策输出的事件。
-        ctx.on(
-            Listener::<SessionMetaCreateEvent>::new(move |_ctx, payload: MetaCreatePayload| {
+        ctx.on(Listener::<SessionMetaCreateEvent>::new(
+            move |_ctx, envelope: EventEnvelope<MetaCreatePayload>| {
+                let (session_id, _) = unpack(envelope);
                 let meta = meta.clone();
                 let seen = created_seen.clone();
                 async move {
                     let _ = meta
                         .api
                         .set_session_meta(SetSessionMetaParams {
-                            session_id: payload.session_id.clone(),
+                            session_id: session_id.clone(),
                             plugin_name: "session-meta-title".to_owned(),
                             name: "custom_title".to_owned(),
                             value: json!("initial"),
@@ -95,22 +98,22 @@ impl Plugin for TitleSeeder {
                     seen.lock().unwrap().push("create".to_string());
                     Ok(())
                 }
-            })
-            .options(ListenerOptions::global()),
+            },
         )
-        .map_err(std::io::Error::other)?;
+        .options(ListenerOptions::global()))
+            .map_err(std::io::Error::other)?;
         let resume_seen = self.seen.clone();
-        ctx.on(Listener::<SessionMetaResumeEvent>::new(
-            move |_ctx, _payload: MetaResumePayload| {
+        ctx.on(
+            Listener::<SessionMetaResumeEvent>::new(move |_ctx, _envelope| {
                 let seen = resume_seen.clone();
                 async move {
                     seen.lock().unwrap().push("resume".to_string());
                     Ok(())
                 }
-            },
+            })
+            .options(ListenerOptions::global()),
         )
-        .options(ListenerOptions::global()))
-            .map_err(std::io::Error::other)?;
+        .map_err(std::io::Error::other)?;
         let closed_seen = self.seen.clone();
         ctx.on(Listener::<SessionClosedEvent>::new(move |_ctx, _payload| {
             let seen = closed_seen.clone();

@@ -85,13 +85,14 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `tools-and-extensions` | `ecosystem_compatibility` | `codeagent-plugin-ecosystem-compatibility` | MVP，把 CodeAgent 扩展脚本经 Node sidecar 接入 Core 事件，消费标准事件的 patch 与 decision；通用 sidecar 运行时在 `crates/compatibility/plugin-host-manager` |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `execution_plans` | `codeagent-plugin-execution-plans` | MVP，已交付 goal（目标闭环）能力：用户为会话设置目标后，模型被自动续推直到目标达成、暂停或预算用完；源码在 `crates/core/plugins/execution-and-scheduling/goal/`，作为该 crate 的一部分，计划功能尚未实现 |
-| `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `subagent` | `codeagent-plugin-subagent` | MVP，子代理派发插件：定义解析、门控、执行形态、结果台账与恢复；注册 `Agent`（派发）与 `SendMessage`（给既有子代理投递）两个工具（恒注册，不读特性开关）与两条子代理恢复 REST；发布 `SubagentService`（`codeagent.agent.subagent`）与 `SubagentMetadataService`（`codeagent.agent.subagent-metadata`）；任务端口适配器与 `agent_team` 共享（`crates/common/task-jobs-adapter`） |
+| `execution-and-scheduling` | `agent_team` | `codeagent-plugin-agent-team` | MVP，团队编排插件：档案、邮箱、身份、生命周期、关闭、审批、回收与事件；注册 `TeamCreate`/`Teammate`/`TeamMessage`/`TeamDelete` 四个工具（`team.enabled` 打开才注册，关闭即不注册）与五条团队 REST；发布 `AgentTeamService`（`codeagent.agent.team`）；与 `subagent` 插件之间零依赖、零运行时调用 |
 | `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | 会话调度、对话执行、Turn 检查点与恢复 |
 | `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP，进程内协作任务宿主与 Turn 调度器 |
 | `task-jobs`（根级） | `task_jobs` | `codeagent-plugin-task-jobs` | MVP，模型侧后台任务的注册表；不占业务域 |
 | `interfaces-and-services` | `http_server` | `codeagent-plugin-http-server` | MVP |
 | `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |
-| `interfaces-and-services` | `acp_integration` | `—` | 仅预留契约 |
+| `interfaces-and-services` | `acp_integration` | `codeagent-plugin-acp-integration` | ACP 协议接入 |
 | `interfaces-and-services` | `cli_integration` | `codeagent-plugin-cli-integration` | MVP |
 | `interfaces-and-services` | `cli_flag_commands` | `codeagent-plugin-cli-flag-commands` | MVP |
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
@@ -119,7 +120,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `fs` | `codeagent-plugin-fs` | MVP |
 | `infrastructure` | `git` | `codeagent-plugin-git` | MVP，封装无状态 Git 仓库解析、无头执行、状态/HEAD 监听及 Worktree 底层原语，发布 `codeagent.git` |
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
-| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
+| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建、工作目录变更与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动；工作目录信任按 Git 仓库根目录记录在 `~/.cac.json`，提供按目录的 `workspaces.trust.query`、`workspaces.trust.update`（公开）和按标识的 `workspaces.trust.get`、`workspaces.trust.set`（内部），查询返回 16 项项目级安全风险，设置信任不触发配置应用或 MCP 加载 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
 | `infrastructure` | `hypershell` | `codeagent-plugin-hypershell` | MVP，沙箱执行插件：选择本机的沙箱程序（HyperShell 或 WinRestrictedSandbox），把统一参数转换成该沙箱的格式并运行命令。它与 `sandbox_isolation` 无关：后者承载的是插件工作进程和 WASM 宿主 |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
@@ -127,8 +128,12 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
+| `observability` | `lightweight_memory_monitor` | `codeagent-plugin-lightweight-memory-monitor` | MVP，周期采集 Core 自身进程的内存、缺页次数与活跃会话数并保存为样本，发布 `codeagent.observability.lightweightmemory` 供只读查询，并经 ITF-I16 导出 7 项指标；采样默认关闭，由三个环境变量控制 |
+| `observability` | `otel_telemetry` | `codeagent-plugin-otel-telemetry` | 可选的 [Agent 链路遥测](../crates/core/plugins/observability/otel-telemetry/README.md)，负责生成 Trace、关联 Span 并通过 OTLP/HTTP 发往指定接收端。默认关闭，宿主只负责按配置挂载和卸载。 |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
-| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（agent-coordination 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
+
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（subagent 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
+
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
@@ -173,6 +178,12 @@ flowchart TD
 业务实现按职责分模块；`src/plugin.rs` 与 `src/plugin/` 集中依赖声明、Service 发布、代次接纳和清理。隔离中的遗留版本可以把该版本的适配器放在 `src/<版本>/plugin/`，业务模块通过同一路径引用。`tests/plugin.rs` 验证真实生命周期，`tests/contract.rs` 验证工厂归属。单元测试位于 `tests/unit/`，通过 cfg/path 访问私有接口。
 
 旧 Service 停止接纳后不会因重挂载而复活；已接纳事务返回实际提交结果。在途任务和 I/O 的许可保留至真实资源释放。维护许可必须来自当前控制器，不能用其他接纳器的许可替换。Edge 的 WebSocket 通过 `ManagedWebSocketUpgrade` 交付 handler 所有权；退役先关闭接纳并等待在途操作，再撤回空闲 handler、释放原始 I/O，不能只关闭 socket 副本后宣称排空。
+
+### ACP 接入
+
+IDE 宿主依赖 `AcpIntegrationService`，为每个连接调用一次 `AcpEndpoint::serve(AcpTransport)`。宿主提供输入和输出流。插件在同一连接上处理 IDE 请求、发送流式更新，也能向 IDE 请求审批并接收答复。替换插件只需实现这个端口，在同一个 Cordis 服务槽发布，并遵守连接取消和退役排空的约定。
+
+默认实现要求宿主提供 `AcpKernelService`，通过它执行会话、模型、MCP、权限和提问操作，并读取 Core 事件。宿主还可以提供斜杠命令执行和子代理消息流。插件退役时会取消连接并请求中止它持有的会话。可运行 `cargo run --locked -p codeagent-core --example acp_stdio -- <数据目录>`，让 IDE 通过标准输入输出连接本地 Core。
 
 ### Tool L0 本地 provider
 

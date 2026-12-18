@@ -33,6 +33,153 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// Once reply through the SDK endpoint produces permission.replied and the tool then completes.
 #[tokio::test]
 async fn sdv_permission_notifications_reach_the_event_stream() {
+    exercise_decision(false, false).await;
+}
+
+#[tokio::test]
+async fn opposite_clients_resolve_one_request_and_publish_only_the_winner() {
+    exercise_decision(true, false).await;
+}
+
+#[tokio::test]
+async fn an_earlier_ask_cannot_authorize_a_tool_after_the_session_switches_to_deny() {
+    exercise_decision(false, true).await;
+}
+
+/// SDV for the pending list filtered by the session directory.
+/// # Brief
+/// A pending ask records its session's working directory, so the SDK list filtered by that directory
+/// returns it. The same directory spelled with another case, with forward slashes or with the
+/// Windows verbatim prefix must match too: the TUI always recovers pending approvals with this filter.
+#[tokio::test]
+async fn sdv_pending_list_matches_the_session_directory_in_any_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let runtime = service
+        .tool_runtime()
+        .expect("the server mounts the tool runtime");
+    let scope = runtime.authority.root_scope();
+    let access = ToolAccessPolicy::new(
+        runtime
+            .authority
+            .caller("agent".into(), SESSION.into(), vec![])
+            .unwrap(),
+        scope.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    runtime
+        .service
+        .register(
+            &scope,
+            ordinary_tool(),
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/ordinary").unwrap(),
+            ),
+        )
+        .unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog("127.0.0.1:9".parse().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let (status, body) = create_session(address, directory.path()).await;
+    assert_eq!(status, 200, "{body}");
+
+    let invoking = {
+        let service = runtime.service.clone();
+        tokio::spawn(async move {
+            let mut request = CallContext::new(
+                "request".into(),
+                "trace".into(),
+                Instant::now() + Duration::from_secs(20),
+                "subject".into(),
+            );
+            request.session_id = Some(SESSION.into());
+            let context = ToolCallContext::new(request, access).unwrap();
+            let call = ToolCall {
+                call_id: ToolCallId::from("call-directory".to_owned()),
+                name: ToolName::new("Ordinary").unwrap(),
+                arguments: json!({}),
+            };
+            let prepared = match service.prepare(call, context).await.unwrap() {
+                ToolPreparation::Ready(prepared) => prepared,
+                ToolPreparation::Finished(result) => {
+                    panic!("finished early: {:?}", result.outcome())
+                }
+            };
+            service.invoke(prepared).await.unwrap()
+        })
+    };
+    wait_for_pending(address).await;
+
+    let plain = directory.path().to_string_lossy().replace('\\', "/");
+    let spellings = [
+        plain.clone(),
+        plain.to_lowercase(),
+        plain.replace('/', "\\"),
+    ];
+    for spelling in &spellings {
+        let path = format!(
+            "/api/v2/permission?directory={}",
+            spelling.replace(':', "%3A").replace(' ', "%20")
+        );
+        let (status, pending) = sdk_call(address, "GET", &path, Value::Null).await;
+        assert_eq!(status, 200, "{spelling}: {pending}");
+        let found = pending
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["sessionID"] == SESSION));
+        assert!(found, "the pending ask is hidden by filter {spelling}: {pending}");
+    }
+    let (status, other) = sdk_call(
+        address,
+        "GET",
+        "/api/v2/permission?directory=C%3A%2Fdefinitely%2Felsewhere",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{other}");
+    assert!(
+        other
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["sessionID"] != SESSION)),
+        "an unrelated directory must not match: {other}"
+    );
+
+    invoking.abort();
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+/// 等到待审批列表里出现本会话的请求。
+async fn wait_for_pending(address: SocketAddr) {
+    timeout(DEADLINE, async {
+        loop {
+            let (status, pending) = sdk_call(address, "GET", "/api/v2/permission", Value::Null).await;
+            assert_eq!(status, 200, "{pending}");
+            if pending
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["sessionID"] == SESSION))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ask never became pending");
+}
+
+async fn exercise_decision(race: bool, tighten: bool) {
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
@@ -113,18 +260,47 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
     assert!(!invoking.is_finished(), "the tool ran before the reply");
 
     let id = properties["id"].as_str().unwrap().to_owned();
-    let (status, body) = reply(address, directory.path(), &id).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body, true, "{body}");
+    if tighten {
+        let path = format!(
+            "/api/v2/session/{SESSION}?directory={}",
+            query_value(directory.path())
+        );
+        let (status, update) = sdk_call(
+            address,
+            "PATCH",
+            &path,
+            json!({"permission_mode": "dontAsk"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{update}");
+        assert_eq!(update["permission_mode"], "dontAsk", "{update}");
+        assert!(!invoking.is_finished());
+    }
+    let winner = if race {
+        let (allow, reject) = tokio::join!(
+            reply(address, directory.path(), &id, "once"),
+            reply(address, directory.path(), &id, "reject"),
+        );
+        match (allow.0, reject.0) {
+            (200, 409) => "once",
+            (409, 200) => "reject",
+            _ => panic!("unexpected results {allow:?} {reject:?}"),
+        }
+    } else {
+        let (status, body) = reply(address, directory.path(), &id, "once").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, true, "{body}");
+        "once"
+    };
 
     let replied = next_event(&mut stream, "permission.replied").await;
     assert_eq!(replied["properties"]["requestID"], id);
-    assert_eq!(replied["properties"]["reply"], "once");
-    assert_eq!(replied["properties"]["effective_reply"], "once");
+    assert_eq!(replied["properties"]["reply"], winner);
+    assert_eq!(replied["properties"]["effective_reply"], winner);
 
     let result = timeout(DEADLINE, invoking).await.unwrap().unwrap();
     assert!(
-        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))) == (winner == "once" && !tighten),
         "{:?}",
         result.outcome()
     );
@@ -265,8 +441,8 @@ async fn next_event(reader: &mut BufReader<TcpStream>, expected: &str) -> Value 
 }
 
 /// 通过 SDK 接口回复“允许一次”。
-async fn reply(address: SocketAddr, directory: &Path, id: &str) -> (u16, Value) {
-    let body = json!({"reply": "once", "message": "ok"}).to_string();
+async fn reply(address: SocketAddr, directory: &Path, id: &str, choice: &str) -> (u16, Value) {
+    let body = json!({"reply": choice, "message": "ok"}).to_string();
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
         "POST /api/v2/permission/{id}/reply?workspace={} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -359,10 +535,7 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
     let properties = &added["properties"];
     assert_eq!(properties["sessionID"], SESSION);
     assert_eq!(properties["persist"], false);
-    assert!(
-        properties["timestamp"].as_u64().unwrap() > 0,
-        "{properties}"
-    );
+    assert!(properties.get("timestamp").is_none(), "{properties}");
     assert_eq!(
         properties["directories"],
         json!([{"path": listed, "source": "session"}]),

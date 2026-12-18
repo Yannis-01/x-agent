@@ -7,8 +7,15 @@ mod tools;
 
 pub use factory::{Activation, Factory};
 
-use codeagent_compatibility_plugin_host_manager::SidecarBridge;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use codeagent_compatibility_plugin_host_manager::{
+    ActiveSession as WireActiveSession, SidecarBridge,
+};
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+use context_management_contracts::session::service::{
+    ActiveSession as CoreActiveSession, ActiveSessionChangedEvent, ActiveSessionService,
+};
+use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext};
+use std::path::Path;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
@@ -26,6 +33,10 @@ pub struct ExtensionSidecarConfig {
 
 pub struct ExtensionSidecarPlugin;
 
+#[cfg(test)]
+#[path = "../tests/unit/plugin_active_session.rs"]
+mod tests;
+
 impl Plugin for ExtensionSidecarPlugin {
     type Config = ExtensionSidecarConfig;
     type Input = ExtensionSidecarConfig;
@@ -41,7 +52,10 @@ impl Plugin for ExtensionSidecarPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<ToolRuntimeService>()
+        InjectSpec::none()
+            .require::<ToolRuntimeService>()
+            .require::<SseEventBusService>()
+            .optional::<ActiveSessionService>()
     }
 
     async fn apply(
@@ -62,10 +76,8 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_chat_message(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar chat hook setup failed");
-            return Err(error);
-        }
+        // 工具策略进程级注册，但派发按会话过滤：会话级 bridge 只把钩子发给该会话
+        // 已授权的插件，不会成为其他会话的审批处理器。
         if let Err(error) =
             hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
         {
@@ -78,30 +90,62 @@ impl Plugin for ExtensionSidecarPlugin {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
             return Err(error);
         }
-        if let Err(error) =
-            hooks::install_permission_ask(&context, &config.bridge, config.scope.clone()).await
-        {
+        if let Err(error) = hooks::install_permission_ask(&context, &config.bridge).await {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_event_notify(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar event setup failed");
+        let event_task = match hooks::install_event_notify(&context, &config.bridge) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar event setup failed");
+                return Err(error);
+            }
+        };
+        if let Err(error) = install_active_session(&context, &config.bridge, &config.workspace) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar active session setup failed");
             return Err(error);
         }
-        if let Err(error) = hooks::install_system_transform(&context, &config.bridge) {
-            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar system transform setup failed");
+        if let Err(error) = hooks::install_model_request(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
+            return Err(error);
+        }
+        let agent_index = hooks::shared_agent_index();
+        if let Err(error) =
+            hooks::install_subagent_lifecycle(&context, &config.bridge, agent_index.clone())
+        {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent lifecycle setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_model_response(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model response setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_loop_llm_request(&context, &config.bridge, agent_index) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar loop llm request setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_compacting(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact setup failed");
             return Err(error);
         }
+        if let Err(error) = hooks::install_compaction_autocontinue(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact autocontinue setup failed");
+            return Err(error);
+        }
         if let Err(error) = hooks::install_session_info(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session info setup failed");
             return Err(error);
         }
+        if let Err(error) = hooks::install_session_restore(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session restore setup failed");
+            return Err(error);
+        }
         if let Err(error) = hooks::install_command_execute(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command execute setup failed");
+            return Err(error);
+        }
+        if let Err(error) = hooks::install_command_definitions(&context, &config.bridge) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command definitions setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_shell_env(&context, &config.bridge) {
@@ -112,13 +156,66 @@ impl Plugin for ExtensionSidecarPlugin {
         let bridge = config.bridge.clone();
         context
             .defer("extension-sidecar-shutdown", move || async move {
+                if let Some(event_task) = event_task {
+                    event_task.abort();
+                }
                 activation.shutdown().await;
                 if let Err(error) = bridge.shutdown().await {
-                    tracing::warn!(target: LOG_TARGET, error = ?error, "extension sidecar shutdown failed");
+                    activation::warn_sidecar_failure(
+                        &error,
+                        "extension sidecar shutdown failed",
+                        None,
+                    );
                 }
                 Ok::<_, io::Error>(())
             })
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+fn install_active_session(
+    context: &PluginRunContext,
+    bridge: &SidecarBridge,
+    workspace: &Arc<str>,
+) -> io::Result<()> {
+    let bridge = bridge.clone();
+    let workspace = Arc::clone(workspace);
+    context
+        .on(Listener::<ActiveSessionChangedEvent>::observer(
+            move |_, changed| {
+                let bridge = bridge.clone();
+                let workspace = Arc::clone(&workspace);
+                async move {
+                    let active = active_for_workspace(changed.active.as_ref(), workspace.as_ref());
+                    if let Err(error) = bridge.set_active(active).await {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            error = ?error,
+                            "active_session_notify_failed"
+                        );
+                    }
+                    Ok(())
+                }
+            },
+        ))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn active_for_workspace(
+    active: Option<&CoreActiveSession>,
+    workspace: &str,
+) -> Option<WireActiveSession> {
+    let active = active.filter(|active| path_contains(Path::new(workspace), &active.cwd))?;
+    Some(WireActiveSession {
+        session_id: active.session_id.to_string(),
+        cwd: active.cwd.to_string_lossy().into_owned(),
+    })
+}
+
+fn path_contains(root: &Path, candidate: &Path) -> bool {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let candidate = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    candidate == root || candidate.starts_with(&root)
 }

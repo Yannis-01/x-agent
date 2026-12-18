@@ -5,13 +5,14 @@ use context_management_contracts::session::{
     AttachmentMessageExt, ConversationMessageExt, MessageHeadExt,
 };
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::codeagent::context_token_meter::estimation::estimate_token_count_local;
 use context_management_contracts::context::{
-    AnchorSource, AttachmentEstimator, ContextTokenMeterApi, CountTokensError, MeterError,
-    NormalizedTokenUsage, TextEstimator, TokenCategory, TokenEstimate,
+    AnchorSource, AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, CountTokensError,
+    MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory, TokenEstimate,
 };
 use context_management_contracts::session::{
     AttachmentMessage, BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead,
@@ -800,12 +801,115 @@ fn categories_without_providers_fail_instead_of_inventing_numbers() {
         );
     }
 
-    assert!(matches!(
-        meter.get_token_details(&session(), &model_ref("claude-sonnet")),
-        Err(MeterError::EstimateFailed(_))
-    ));
+    // 明细只给空种子：具体条目由各业务域订阅 `post/context/analyze` 回填。
+    let details = meter
+        .get_token_details(&session(), &model_ref("claude-sonnet"))
+        .expect("details seed must be available");
+    assert!(details.memory_files.is_empty());
+    assert!(details.mcp_tools.is_empty());
+    assert!(details.agents.is_empty());
+    assert!(details.skill_info.is_empty());
     assert_eq!(
         meter.count_tokens_via_api(&session(), &[], None),
         Err(CountTokensError::ApiUnavailable)
+    );
+}
+
+// —— 热路径不记日志 ——
+
+/// 最小的 tracing subscriber：按发生顺序收集事件正文，用来断言热路径没有输出。
+#[derive(Default)]
+struct EventCapture(Mutex<Vec<String>>);
+
+impl tracing::Subscriber for EventCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1_u64)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = String::new();
+        // message 字段以 `fmt::Arguments` 记录，经 `record_debug` 到达这里。
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    message = format!("{value:?}").trim_matches('"').to_owned();
+                }
+            },
+        );
+        self.0.lock().unwrap().push(message);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn per_request_queries_do_not_log() {
+    // 窗口解析、估算与未落地提供方的降级每次模型请求都会发生，属于正常流程：只返回结果，
+    // 不记日志。注册 dispatcher 时 tracing-core 会把线程最大级别提到 TRACE（默认 OFF），
+    // 无需手动放开。
+    let meter = fallback_meter();
+    let opts = CategoryOpts {
+        model: glm(),
+        tools: empty_tools(),
+        cwd: None,
+    };
+    let capture = Arc::new(EventCapture::default());
+    tracing::subscriber::with_default(Arc::clone(&capture), || {
+        meter
+            .get_effective_context_window_size(&session(), &glm())
+            .unwrap();
+        meter
+            .estimate_breakdown(&session(), &[], &empty_tools(), &glm(), false)
+            .unwrap();
+        let _ = meter.get_last_api_usage(&session(), &[]);
+        let _ = meter.get_token_category(&session(), TokenCategory::Memory, &opts);
+        let _ = meter.get_token_details(&session(), &glm());
+        let _ = meter.count_tokens_via_api(&session(), &[], None);
+    });
+
+    assert!(
+        capture.0.lock().unwrap().is_empty(),
+        "per-request queries must not log, got: {:?}",
+        capture.0.lock().unwrap()
+    );
+}
+
+/// 依赖其他业务域的分类（skill / agents）在 meter 侧不取数：一律按错误返回，
+/// 由调用方经 `post/context/analyze` 回填明细后汇总，不把「没有数据源」当成 0 token。
+#[test]
+fn cross_domain_categories_fail_and_details_are_an_empty_seed() {
+    let meter = ContextTokenMeter::without_tokenizer();
+    let opts = CategoryOpts {
+        model: glm(),
+        tools: Vec::new(),
+        cwd: None,
+    };
+
+    for category in [TokenCategory::Skill, TokenCategory::Agents] {
+        assert!(
+            matches!(
+                meter.get_token_category(&session(), category, &opts),
+                Err(MeterError::EstimateFailed(_))
+            ),
+            "{category:?} without a root view must fail rather than report zero"
+        );
+    }
+    // 明细是空种子，不依赖根视图；分类值由业务域回填明细后汇总。
+    assert!(
+        meter
+            .get_token_details(&session(), &glm())
+            .expect("details seed must be available")
+            .skill_info
+            .is_empty()
     );
 }

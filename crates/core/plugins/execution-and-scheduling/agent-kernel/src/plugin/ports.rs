@@ -5,26 +5,70 @@
 
 use std::sync::Arc;
 
+use crate::AgentKernelEventSinkService;
 use agent_runtime_contracts::agent_kernel::{
     AdmitRun, AgentKernelContextAssemblerService, AgentKernelModelPortService,
     AgentKernelPolicyService, AgentKernelRunStoreService, AgentKernelToolPortService,
-    AssembleRequest, AssembledContext, ContextAssembler, ExecuteToolCall, HistoryPage, HistoryQuery,
+    AssembleRequest, AssembledContext, BeforeSendObserver, ContextAssembler, DurableEvent,
+    EphemeralDelta, EventPublishReceipt, EventSink, ExecuteToolCall, HistoryPage, HistoryQuery,
     LoadRun, ModelCapabilities, ModelCapabilityQuery, ModelPort, PolicyDecision,
     PolicyDecisionRequest, PolicyService, PrepareModelCall, PrepareToolCall, PreparedModelCall,
     PreparedToolCall, PublishBatch, PublishScan, ReceiptQueryResult, RecoveryBatch, RecoveryScan,
     ResolveApproval, ResumeRun, RunLease, RunSnapshot, RunStore, ToolCatalogQuery,
     ToolCatalogSnapshot, ToolExecutionReport, ToolPort, ToolReceiptQuery,
-    BeforeSendObserver,
-};
-use core_contracts::agent_kernel::{
-    ApprovalResolution, BarrierReceipt, BarrierRequest, CommitFacts, CommitReceipt, ExecutionPermit,
-    KernelError, KernelErrorCode, OpenExecutionGate,
 };
 use cordis_plugin_sdk::ServiceRef;
+use core_contracts::agent_kernel::{
+    ApprovalResolution, BarrierReceipt, BarrierRequest, CommitFacts, CommitReceipt,
+    ExecutionPermit, KernelError, KernelErrorCode, OpenExecutionGate,
+};
 use futures_util::future::BoxFuture;
 
+pub(crate) struct EventSinkRef(pub ServiceRef<AgentKernelEventSinkService>);
+
+impl EventSink for EventSinkRef {
+    fn ephemeral<'a>(&'a self, delta: EphemeralDelta) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.0
+                .call_async(|lease, _| async move { lease.api.ephemeral(delta).await })
+                .await
+                .map_err(|_| not_ready("event sink"))?
+        })
+    }
+
+    fn publish_durable<'a>(
+        &'a self,
+        event: DurableEvent,
+    ) -> BoxFuture<'a, Result<EventPublishReceipt, KernelError>> {
+        Box::pin(async move {
+            self.0
+                .call_async(|lease, _| async move { lease.api.publish_durable(event).await })
+                .await
+                .map_err(|_| not_ready("event sink"))?
+        })
+    }
+
+    fn audit_before_send<'a>(
+        &'a self,
+        record: agent_runtime_contracts::agent_kernel::RequestAuditRecord,
+    ) -> BoxFuture<
+        'a,
+        Result<agent_runtime_contracts::agent_kernel::ObservationAccepted, KernelError>,
+    > {
+        Box::pin(async move {
+            self.0
+                .call_async(|lease, _| async move { lease.api.audit_before_send(record).await })
+                .await
+                .map_err(|_| not_ready("event sink"))?
+        })
+    }
+}
+
 fn not_ready(port: &str) -> KernelError {
-    KernelError::new(KernelErrorCode::NotReady, format!("{port} provider is unavailable"))
+    KernelError::new(
+        KernelErrorCode::NotReady,
+        format!("{port} provider is unavailable"),
+    )
 }
 
 /// 模型端口转发。
@@ -134,7 +178,10 @@ impl RunStore for RunStoreRef {
                 .map_err(|_| not_ready("run store"))?
         })
     }
-    fn history<'a>(&'a self, query: HistoryQuery) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
+    fn history<'a>(
+        &'a self,
+        query: HistoryQuery,
+    ) -> BoxFuture<'a, Result<HistoryPage, KernelError>> {
         Box::pin(async move {
             self.0
                 .call_async(|lease, _| async move { lease.api.history(query).await })
@@ -142,7 +189,10 @@ impl RunStore for RunStoreRef {
                 .map_err(|_| not_ready("run store"))?
         })
     }
-    fn commit<'a>(&'a self, request: CommitFacts) -> BoxFuture<'a, Result<CommitReceipt, KernelError>> {
+    fn commit<'a>(
+        &'a self,
+        request: CommitFacts,
+    ) -> BoxFuture<'a, Result<CommitReceipt, KernelError>> {
         Box::pin(async move {
             self.0
                 .call_async(|lease, _| async move { lease.api.commit(request).await })
@@ -167,7 +217,9 @@ impl RunStore for RunStoreRef {
     ) -> BoxFuture<'a, Result<BarrierReceipt, KernelError>> {
         Box::pin(async move {
             self.0
-                .call_async(|lease, _| async move { lease.api.assert_pre_send_barrier(request).await })
+                .call_async(
+                    |lease, _| async move { lease.api.assert_pre_send_barrier(request).await },
+                )
                 .await
                 .map_err(|_| not_ready("run store"))?
         })

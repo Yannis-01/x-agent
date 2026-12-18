@@ -10,6 +10,7 @@
 //! - [`wire`]：目标的对外格式，以及从目标文本推断检查点策略。
 //! - [`service`]：业务接口，负责校验、状态迁移、用量核算和写入。
 //! - [`events`]：目标更新事件 `session.goal.updated`：把业务接口的通知接到 Cordis 的事件上。
+//! - [`event_envelope`]：目标更新事件的信封编号与时间生成（统一信封的外层字段）。
 //! - [`prompt`]：续推消息的正文，以及把目标文本当作不可信数据包装。
 //! - [`continuation`]：一次 Run 结束后是否续推的判断，以及接在 Runtime 事件上的两个监听器。
 //! - [`evidence`]：把这次 Run 的会话消息渲染成评估器阅读的证据。
@@ -18,7 +19,7 @@
 //! - [`tools`]：模型可用的两个工具，查看目标和声明完成或请求暂停。
 //! - [`visibility`]：两个目标工具的可见性。子代理会话里，监听器在组装模型请求之前把它们从工具名单里
 //!   去掉。
-//! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
+//! - [`mod@format]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 //! - [`command`]：`/goal` 斜杠命令的参数解析与执行。
 //! - [`http`]：`POST /api/v2/session/{session_id}/goal` 接口的处理与错误映射。
 //!
@@ -30,6 +31,7 @@ pub mod attachments;
 pub mod clock;
 pub mod command;
 pub mod continuation;
+mod event_envelope;
 pub mod evaluation;
 pub mod events;
 pub mod evidence;

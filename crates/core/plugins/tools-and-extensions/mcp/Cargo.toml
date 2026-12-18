@@ -10,6 +10,7 @@ plugin_id = "mcp"
 logical_plugins = ["mcp"]
 
 [dependencies]
+environment-management-contracts.workspace = true
 agent-plugin-http = { path = "../../../../common/plugin-http" }
 # The inline MCP servers of an agent definition arrive through the runtime's
 # `agent.loop_start` notification.
@@ -17,6 +18,7 @@ agent-runtime-contracts = { workspace = true }
 axum = "0.8"
 codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 configuration-and-feature-flags-contracts = { workspace = true }
+context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
@@ -39,6 +41,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 agent-runtime-contracts = { workspace = true }
+codeagent-plugin-environment-management = { path = "../../infrastructure/environment-management", features = ["test-support"] }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }
 codeagent-plugin-observability-service = { path = "../../observability/observability-service" }

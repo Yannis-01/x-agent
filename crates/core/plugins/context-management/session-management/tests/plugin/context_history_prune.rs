@@ -1,4 +1,4 @@
-//! context-history-prune 的 Cordis 适配：`BeforeTurnStart` 投影写回、`compact/completed` 重置
+//! context-history-prune 的 Cordis 适配：`BeforeTurnStart` 投影写回、`session-management/compact/completed` 重置
 //! 裁剪周期、会话关闭清理周期状态，以及服务发布。
 
 use std::sync::Arc;
@@ -18,7 +18,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use codeagent_plugin_session_management::codeagent::context_history_prune::PressureThresholds;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::context_history_prune::ContextHistoryPrunePlugin;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::ToolCallId;
 use context_management_contracts::context::ContextTokenMeterApi;
 use context_management_contracts::context::context_history_prune::PruneDecision;
@@ -224,17 +226,19 @@ fn cycle_state(root: &Context, session_id: &SessionId) -> CycleState {
         .expect("cycle state lookup must succeed")
 }
 
-fn compact_completed(session_id: &SessionId) -> CompactCompletedArgs {
-    CompactCompletedArgs {
-        session_id: session_id.clone(),
-        operation_id: "operation-1".to_owned(),
-        reason: CleanupReason::CompactCompleted,
-        trigger: CompactTrigger::Manual,
-        query_source: context_management_contracts::QuerySource("compact".to_owned()),
-        revision: MessageRevision {
-            revision_id: "revision-1".to_owned(),
+fn compact_completed(session_id: &SessionId) -> EventEnvelope<CompactCompletedArgs> {
+    envelope_for::<CompactCompletedEvent, _>(
+        session_id,
+        CompactCompletedArgs {
+            operation_id: "operation-1".to_owned(),
+            reason: CleanupReason::CompactCompleted,
+            trigger: CompactTrigger::Manual,
+            query_source: context_management_contracts::QuerySource("compact".to_owned()),
+            revision: MessageRevision {
+                revision_id: "revision-1".to_owned(),
+            },
         },
-    }
+    )
 }
 
 #[tokio::test]
@@ -375,11 +379,15 @@ async fn session_close_drops_the_cycle_state() {
     let state = cycle_state(&root, &session_id);
     assert!(state.soft_applied && state.hard_applied);
 
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: session_id.clone(),
-        cwd: None,
-        reason: context_management_contracts::session::SessionCloseReason::Other,
-    })
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &session_id.clone(),
+        SessionClosedPayload {
+            cwd: None,
+            reason: context_management_contracts::session::SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
     .expect("session closed emit must succeed");
     assert_eq!(cycle_state(&root, &session_id), CycleState::default());
 }

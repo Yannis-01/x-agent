@@ -10,12 +10,12 @@ use super::{
 use agent_runtime_contracts::execution_and_scheduling::{
     ToolFailureKind, ToolResult, ToolResultData,
 };
-use core_contracts::{AgentId, CallContext, RequestId, SubjectId, ToolCallId, TraceId};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use core_contracts::{CallContext, RequestId, SubjectId, ToolCallId, TraceId};
+use std::time::Duration;
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionMode,
-    ToolExecutionState, ToolGateway, ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation,
-    ToolPreparedCall, ToolRuntimeError, ToolRuntimeService,
+    ToolCall, ToolCallContext, ToolExecutionMode, ToolExecutionState, ToolGateway,
+    ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation, ToolPreparedCall,
+    ToolRuntimeError, ToolRuntimeService,
 };
 
 /// 单个工具调用的最长等待；Run 的取消令牌仍然是更高优先级的停止信号。
@@ -24,7 +24,6 @@ const TOOL_DEADLINE: Duration = Duration::from_secs(600);
 /// 执行工具需要的运行时服务与宿主签发的权限域；任一缺失时内置工具之外全部拒绝。
 struct ToolRuntimeAccess {
     service: cordis_plugin_sdk::ServiceRef<ToolRuntimeService>,
-    authority: Arc<ToolAuthority>,
 }
 
 impl LoopEngine {
@@ -59,20 +58,40 @@ impl LoopEngine {
                 )));
             }
         };
-        let Some(policy) = self.tool_access(ctx, &access.authority) else {
+        let mut request = self.tool_request_context(ctx, message_id);
+        if let Some(bridge) = &ctx.internal.approval
+            && bridge.resume().is_some()
+        {
+            let Some(deadline) = bridge.resume_deadline() else {
+                bridge.invalidate();
+                return None;
+            };
+            request.deadline = request.deadline.min(deadline);
+        }
+        // Freeze the session's working directory before rewrite and approval. A
+        // shared process may serve several checkouts at the same time.
+        let directory = self
+            .plugin_ctx
+            .as_ref()
+            .and_then(|plugin| super::session_append_invoke::session_service(plugin).ok())
+            .and_then(|sessions| {
+                sessions
+                    .call(|service, _| service.api.get_cwd(&ctx.input.session_id))
+                    .ok()
+            })
+            .and_then(Result::ok);
+        let Some(path) = directory
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| path.to_str())
+        else {
             return Some(PreparedSlot::Settled(rejected(
-                "tool caller identity is invalid",
-                Some("invalid_caller"),
+                "The session working directory is unavailable",
+                Some("missing_workspace"),
             )));
         };
-        if !policy.permits_name(&tool_name) {
-            return Some(PreparedSlot::Settled(rejected(
-                "tool is disabled by the tool policy",
-                Some("policy_denied"),
-            )));
-        }
-        let request = self.tool_request_context(ctx, message_id);
-        let call_context = match ToolCallContext::new(request, policy) {
+        request.workspace_id = Some(core_contracts::WorkspaceId::new(path.to_owned()));
+        let call_context = match ToolCallContext::unresolved(request) {
             Ok(call_context) => call_context,
             Err(error) => {
                 return Some(PreparedSlot::Settled(rejected(
@@ -86,9 +105,16 @@ impl LoopEngine {
             name: tool_name,
             arguments: input.clone(),
         };
+        let approval = ctx.internal.approval.clone();
         let prepared = match access
             .service
-            .call_async(move |service, _| async move { service.prepare(call, call_context).await })
+            .call_async(move |service, _| async move {
+                core_runtime_services::recovery::with_approval_bridge(
+                    approval,
+                    service.prepare(call, call_context),
+                )
+                .await
+            })
             .await
         {
             Ok(Ok(preparation)) => preparation,
@@ -157,52 +183,14 @@ impl LoopEngine {
 
     /// Tool Runtime 与宿主签发的权限域必须同时存在，否则不发起任何调用。
     fn tool_runtime(&self) -> Option<ToolRuntimeAccess> {
-        let authority = self.tool_authority.clone()?;
         let plugin_ctx = self.plugin_ctx.as_ref()?;
         match plugin_ctx.get::<ToolRuntimeService>() {
-            Ok(service) => Some(ToolRuntimeAccess { service, authority }),
+            Ok(service) => Some(ToolRuntimeAccess { service }),
             Err(error) => {
                 tracing::debug!(target: super::LOG_TARGET, error = ?error, "tool_runtime_service_lookup_failed");
                 None
             }
         }
-    }
-
-    fn tool_access(
-        &self,
-        ctx: &LoopContext,
-        authority: &Arc<ToolAuthority>,
-    ) -> Option<ToolAccessPolicy> {
-        let caller = match authority.caller(
-            AgentId::new(ctx.input.agent_context.agent_id.as_str().to_owned()),
-            ctx.input.session_id.clone(),
-            Vec::new(),
-        ) {
-            Ok(caller) => caller,
-            Err(error) => {
-                tracing::warn!(target: super::LOG_TARGET, error = ?error, "tool_caller_identity_invalid");
-                return None;
-            }
-        };
-        let policy = ctx
-            .input
-            .agent_context
-            .presenter
-            .tool_policy
-            .clone()
-            .unwrap_or_default();
-        let allow = policy.allow.map(|names| {
-            names
-                .into_iter()
-                .filter_map(|name| ToolName::new(name).ok())
-                .collect::<BTreeSet<_>>()
-        });
-        let deny = policy
-            .deny
-            .into_iter()
-            .filter_map(|name| ToolName::new(name).ok())
-            .collect::<BTreeSet<_>>();
-        ToolAccessPolicy::new(caller, authority.root_scope(), allow, deny).ok()
     }
 
     /// 调用背景：会话、轮次、代理实例和消息位置。工具运行时用它为运行中的调用
@@ -220,8 +208,9 @@ impl LoopEngine {
             SubjectId::from(crate::PLUGIN_ID),
         );
         context.session_id = Some(ctx.input.session_id.clone());
-        // 继承树属于这次调用：工具运行时据此把权限询问路由回根节点会话。
-        context.inheritance_tree = ctx.inheritance_tree().cloned();
+        // 发起调用的代理身份随调用传递：工具与审批据此把权限询问路由回主会话，也据此分辨
+        // 自己是不是子代理。继承树字段保留给旧消费方，运行时不再构造它。
+        context.identity = Some(ctx.agent_context().identity.clone());
         context.turn_id = ctx
             .open_turn_context()
             .map(|turn| turn.summary.turn_id.clone());
@@ -296,6 +285,7 @@ fn tool_result(result: &ToolInvocationResult) -> ToolResult {
             reason: reason.clone(),
             code: code.clone(),
         },
+        Ok(ToolOutcome::Deferred { .. }) => ToolResult::Skipped,
         Err(error) => match (result.execution(), error) {
             (_, ToolRuntimeError::Cancelled) => ToolResult::Cancelled,
             (ToolExecutionState::NotStarted, error) => rejected(&error.to_string(), None),

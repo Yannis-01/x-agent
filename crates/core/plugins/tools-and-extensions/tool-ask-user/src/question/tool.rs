@@ -31,14 +31,6 @@ pub const TIMEOUT_REASON: &str = "Timed out waiting for the user's answers.";
 /// 提问被取消时给模型的原因。
 pub const CANCELLED_REASON: &str = "The question was cancelled.";
 
-/// 事件时间戳：从 Unix 纪元起经过的微秒数，与权限事件使用同一口径。
-fn event_timestamp() -> super::events::EventTimestamp {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_micros() as u64)
-        .unwrap_or(0)
-}
-
 /// 发起一次提问所需的上下文。
 #[derive(Clone, Debug)]
 pub struct AskRequest {
@@ -275,10 +267,8 @@ impl AskUserQuestionTool {
         if !self.store.mark_recorded(&registered.question.id) {
             return Err(ToolRuntimeError::Cancelled);
         }
-        self.events.asked(super::events::asked(
-            &registered.question,
-            event_timestamp(),
-        ));
+        self.events
+            .asked(super::events::asked(&registered.question));
 
         // 等待用户在 question.reply / question.reject 上收口。
         match registered.decision.await {
@@ -373,10 +363,8 @@ impl AskUserQuestionTool {
         if !self.store.mark_recorded(&registered.question.id) {
             return Err(QuestionToolError::Store(QuestionStoreError::SessionClosed));
         }
-        self.events.asked(super::events::asked(
-            &registered.question,
-            event_timestamp(),
-        ));
+        self.events
+            .asked(super::events::asked(&registered.question));
         Ok(AskUserQuestionOutcome::Waiting {
             request_id: registered.question.id,
             decision: registered.decision,
@@ -460,11 +448,8 @@ impl AskUserQuestionTool {
                 },
             )
             .map_err(QuestionToolError::Store)?;
-        self.events.replied(super::events::replied(
-            pending,
-            &wire_answers,
-            event_timestamp(),
-        ));
+        self.events
+            .replied(super::events::replied(pending, &wire_answers));
         Ok(result)
     }
 
@@ -482,7 +467,7 @@ impl AskUserQuestionTool {
             )
             .map_err(QuestionToolError::Store)?;
         self.events
-            .rejected(super::events::rejected(&pending, reason, event_timestamp()));
+            .rejected(super::events::rejected(&pending, reason));
         Ok(())
     }
 
@@ -492,11 +477,8 @@ impl AskUserQuestionTool {
     /// 不让一次写入失败把整个会话的中止卡住。
     pub fn reject_session(&self, session_id: &str, reason: &str) {
         for pending in self.store.reject_session(session_id, reason) {
-            self.events.rejected(super::events::rejected(
-                &pending,
-                Some(reason),
-                event_timestamp(),
-            ));
+            self.events
+                .rejected(super::events::rejected(&pending, Some(reason)));
         }
     }
 
@@ -578,13 +560,21 @@ pub fn option_labels(question: &super::model::Question) -> impl Iterator<Item = 
 /// 从工具运行时的调用上下文推导发起提问所需的身份信息。
 ///
 /// 会话取自运行时验证过的上下文，绝不取自模型参数：模型无法伪造别人的会话来
-/// 提问。工作目录与所有者来自装配方给定的 [`QuestionOrigin`]：调用上下文里的
-/// `subject_id` 是发起调用的插件，`workspace_id` 是工作区标识，都不是资源所有者
-/// 或工作目录。没有会话的调用无处展示问答卡片，按不可用处理。
+/// 提问。工作目录同样取自运行时冻结进这次调用的会话目录：客户端答复时带的就是
+/// 它，两者必须相同。调用上下文未携带目录时回退到装配方给定的
+/// [`QuestionOrigin::directory`]。调用上下文里的 `subject_id` 是发起调用的插件，
+/// 不是资源所有者。没有会话的调用无处展示问答卡片，按不可用处理。
 fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<AskRequest> {
     let request = context.request();
     let caller = context.access().caller();
     let session_id = request.session_id.as_ref()?.as_str().to_owned();
+    // 运行时把会话的当前工作目录冻结在 `workspace_id` 里，与文件、Shell 工具同源。
+    let directory = request
+        .workspace_id
+        .as_ref()
+        .map(|id| id.as_str())
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .unwrap_or(origin.directory.as_str());
     // 子代理提问时带上来源，客户端据此走非模态的横幅而不是主对话框。主代理没有
     // 来源：v2 Loop 用会话 ID 作为调用方 agent_id，与子代理 ID 无法区分，所以只有
     // 调用方 agent_id 与会话 ID 不同时才视为子代理。
@@ -597,7 +587,7 @@ fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<Ask
         });
     Some(AskRequest {
         session_id,
-        directory: origin.directory.clone(),
+        directory: directory.to_owned(),
         owner_id: origin.owner_id.clone(),
         turn_id: request.turn_id.as_ref().map(|id| id.as_str().to_owned()),
         tool: None,

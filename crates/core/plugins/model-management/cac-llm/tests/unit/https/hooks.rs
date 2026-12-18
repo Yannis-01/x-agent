@@ -189,6 +189,9 @@ async fn structured_stream_hooks_rewrite_request_chunk_block_usage_and_reply() {
         ctx.on(Listener::<ModelRequestBeforeEvent>::around(
             |_, mut args: ModelRequestBeforeArgs, next| {
                 Box::pin(async move {
+                    let metadata = &args.call.as_ref().unwrap().metadata;
+                    assert_eq!(metadata.session_id.as_deref(), Some("session-a"));
+                    assert_eq!(metadata.agent_id.as_deref(), Some("agent-a"));
                     args.request.body = b"hooked-body".to_vec();
                     args.request.headers.push(("x-hook".into(), "1".into()));
                     next.run(args).await
@@ -245,8 +248,12 @@ async fn structured_stream_hooks_rewrite_request_chunk_block_usage_and_reply() {
     .await;
 
     let provider = provider(address, bus);
+    let mut call = structured_call();
+    call.metadata.agent_id = Some("agent-a".into());
+    let mut ctx = context();
+    ctx.session_id = Some("session-a".into());
     let chunks: Vec<_> = provider
-        .stream_structured(structured_call(), context(), 64)
+        .stream_structured(call, ctx, 64)
         .unwrap()
         .collect()
         .await;
@@ -526,5 +533,64 @@ async fn kernel_path_also_runs_request_and_chunk_hooks() {
         "{chunks:?}"
     );
     assert_eq!(headers.lock().unwrap().as_slice(), [Some("1".to_owned())]);
+    server.abort();
+}
+
+/// 只透传、不改写结果的失败监听（inspector 就是这一种）不能让调用方丢失失败细节。
+#[tokio::test]
+async fn pass_through_failed_hook_keeps_the_context_window_detail() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                http::StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({
+                    "error": {
+                        "message": "too long",
+                        "type": "invalid_request_error",
+                        "param": null,
+                        "code": "context_length_exceeded"
+                    }
+                })),
+            )
+                .into_response()
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let (bus, _fiber) = mount_hooks(&root, |ctx| {
+        ctx.on(Listener::<ModelRequestFailedEvent>::around(
+            |_, args: cac_llm_contracts::ModelRequestFailedArgs, next| {
+                Box::pin(async move { next.run(args).await })
+            },
+        ))
+        .map(|_| ())
+        .map_err(io::Error::other)
+    })
+    .await;
+    let provider = provider(address, bus);
+    let messages = [KernelMessage::User("hi".into())];
+    let chunks: Vec<_> = ModelAdapter::stream(
+        &provider,
+        KernelModelRequest {
+            messages: &messages,
+            remaining_tokens: 64,
+            remaining_cost_micros: 0,
+        },
+        context(),
+    )
+    .collect()
+    .await;
+    let Some(ModelChunk::Finish(Err(failure))) = chunks.into_iter().last() else {
+        panic!("expected the upstream 413 to fail the call");
+    };
+    assert_eq!(
+        failure.detail(),
+        Some(core_contracts::ModelFailureDetail::ContextWindowExceeded)
+    );
     server.abort();
 }

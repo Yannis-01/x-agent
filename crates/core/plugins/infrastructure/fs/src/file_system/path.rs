@@ -188,6 +188,44 @@ impl ParentDir {
         Ok(Self { dir, name })
     }
 
+    /// Serialize cooperating publishers on the existing file, never the directory.
+    /// Verification after acquisition detects a rename between opening and locking.
+    #[cfg(unix)]
+    pub(crate) fn lock_for_publish(&self, target: &FsTarget) -> Result<File, FsError> {
+        let opened: io::Result<File> = rustix::fs::openat(
+            &self.dir,
+            self.name.as_os_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(io::Error::from);
+        let file = opened.map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                path_changed()
+            } else {
+                io_error("open", target.display_path(), error)
+            }
+        })?;
+        if !file
+            .metadata()
+            .map_err(|e| io_error("stat", target.display_path(), e))?
+            .is_file()
+        {
+            return Err(path_changed());
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(FsError::new(
+                FsErrorCode::StaleVersion,
+                "another process is changing this file, reread it before retrying",
+            )),
+            Err(fs::TryLockError::Error(error)) => {
+                Err(io_error("lock", target.display_path(), error))
+            }
+        }
+    }
+
     /// Stat the destination without following a link placed at its name.
     pub(crate) fn stat(&self, target: &FsTarget) -> Result<Option<FsStat>, FsError> {
         match self.stat_child() {

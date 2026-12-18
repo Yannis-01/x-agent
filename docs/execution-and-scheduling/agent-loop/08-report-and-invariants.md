@@ -43,7 +43,7 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 
 ### 15.1 诊断日志
 
-Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_agent_runtime`（由 agent-runtime 以常量 `LOG_TARGET` 导出）。Loop 不向标准输出或标准错误写入任何内容。
+Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_agent_runtime`（由 agent-runtime 以常量 `LOG_TARGET` 导出）。Loop 自身不向标准输出或标准错误写入任何内容。
 
 每个普通 Phase（Context Assembly、Model Request、Tool Execution）在开始和结束时各记录一条事件。阶段因停止或前置错误而未执行业务时，这两条事件照常记录。
 
@@ -60,7 +60,7 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 
 `model_chunk` 的字段直接记录事件类型、块索引、内容长度、token 用量或错误类别，仅保留定位模型流所需的信息。模型可见文本、推理文本、工具参数、工具结果和扩展载荷不写入诊断日志；需要查看完整模型内容时应使用会话记录或分片事件。
 
-日志的落盘由宿主负责。宿主 `core-bootstrap` 的全局 tracing subscriber 包含一个按天切分的文件层，只接收上述 target，写入工作目录下的 `logs/agent-runtime.log.<UTC 日期>`。Loop 自身不安装 subscriber：全局 subscriber 在进程内只能设置一次，且已设置后无法追加，因此由唯一安装它的宿主统一配置各层。日志写入失败时事件被丢弃，不影响 Loop 执行。
+日志的落盘由宿主负责。宿主 `core-bootstrap` 的全局 tracing subscriber 包含一个按天切分的文件层，接收上述 target 以及子代理派发与团队协作的 `codeagent_agent_coordination`，写入工作目录下的 `logs/agent-runtime.log.<UTC 日期>`。这些 target 同时登记在本机诊断层，因此同一条日志还会写进程标准错误；SDK 终端模式下写入 `core-stderr.log`，被启动器拉起且未设置 `CODEAGENT3_DEFAULT_DEBUG` 时只留 WARN 及以上。Loop 自身不安装 subscriber：全局 subscriber 在进程内只能设置一次，且已设置后无法追加，因此由唯一安装它的宿主统一配置各层。日志写入失败时事件被丢弃，不影响 Loop 执行。
 
 ## 16. 关键不变量
 

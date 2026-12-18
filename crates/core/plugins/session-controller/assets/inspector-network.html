@@ -121,9 +121,9 @@
     font: 12px/1.5 var(--mono);
   }
   .state { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 10px; }
-  .state.waiting { background: #f1f5f9; color: #475569; }
+  .state.waiting, .state.sent { background: #f1f5f9; color: #475569; }
   .state.streaming { background: #e0f2fe; color: #0369a1; }
-  .state.completed { background: #dcfce7; color: #166534; }
+  .state.completed, .state.finished { background: #dcfce7; color: #166534; }
   .state.failed { background: #fee2e2; color: #991b1b; }
   .state.abandoned { background: #fef3c7; color: #92400e; }
   .row-meta {
@@ -236,14 +236,14 @@
 </head>
 <body>
 <header>
-  <div class="title">网络 <span>Agent 运行时模型事件</span></div>
+  <div class="title">网络 <span>Agent 运行时模型事件与模型服务请求尝试</span></div>
   <div class="grow"></div>
   <input id="search" type="search" placeholder="搜索模型、会话、请求体、思考、正文、工具…">
   <label class="toggle"><input id="auto" type="checkbox" checked> 自动刷新</label>
   <button id="clear" type="button">清空记录</button>
 </header>
 <div class="banner">
-  采集方式：订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 事件；请求体是提交编码前的请求投影，请求头 / 响应头是事件字段视图，不是 TLS 报文。
+  采集方式：订阅 Agent Runtime 的模型请求前置 Waterfall 与 LLM 事件，以及模型服务的 model-request 事件。每次出站尝试单独成行，失败时给出状态码、错误码与上游错误正文；请求头 / 响应头来自事件载荷，不是 TLS 报文。
 </div>
 <div class="layout">
   <aside class="list">
@@ -252,7 +252,7 @@
     <div id="list-empty" class="list-empty">暂无模型交互。发起一次对话后这里会出现记录。</div>
   </aside>
   <main id="detail" class="detail">
-    <div id="placeholder" class="placeholder">选择左侧记录查看请求、思考、正文与工具调用。</div>
+    <div id="placeholder" class="placeholder">选择左侧记录查看请求、思考、正文与工具调用，或某次模型请求的失败详情。</div>
     <div id="content" class="content" hidden>
       <div class="detail-head">
         <span id="detail-method" class="method">POST</span>
@@ -290,7 +290,7 @@
 
       <section id="pane-request" class="pane">
         <div class="section">
-          <div class="section-head"><h3>请求头</h3><span class="hint">由事件上下文合成</span></div>
+          <div class="section-head"><h3>请求头</h3><span id="request-headers-hint" class="hint">由事件上下文合成</span></div>
           <div class="section-body"><table class="kv"><tbody id="request-headers"></tbody></table></div>
         </div>
         <div class="section">
@@ -312,7 +312,7 @@
 
       <section id="pane-response" class="pane">
         <div class="section">
-          <div class="section-head"><h3>响应头</h3><span class="hint">由事件上下文合成</span></div>
+          <div class="section-head"><h3>响应头</h3><span id="response-headers-hint" class="hint">由事件上下文合成</span></div>
           <div class="section-body"><table class="kv"><tbody id="response-headers"></tbody></table></div>
         </div>
         <div class="section">
@@ -443,11 +443,13 @@
   function updateRow(row, record) {
     const button = row.querySelector('button');
     button.dataset.id = record.id;
+    setText(row.querySelector('.method'), record.method || 'POST');
     setText(row.querySelector('.row-url'), record.url || 'model://pending');
     const status = row.querySelector('.state');
-    setText(status, record.state || 'waiting');
+    setText(status, statusText(record));
     status.className = 'state ' + (record.state || 'waiting');
-    setText(row.querySelector('.model'), record.model || record.provider || '模型待解析');
+    const attempt = record.attempt > 1 ? ' · 第 ' + record.attempt + ' 次尝试' : '';
+    setText(row.querySelector('.model'), (record.model || record.provider || '模型待解析') + attempt);
     setText(row.querySelector('.time'), formatTime(record.startedAt));
     setText(row.querySelector('.duration'), formatDuration(record.durationMs));
     row.classList.toggle('active', String(record.id) === String(state.selected));
@@ -477,27 +479,51 @@
     $('list-empty').hidden = records.length > 0;
   }
 
-  function updateChips(record) {
-    const chips = $('chips');
-    const values = [
-      ['状态', record.state || 'waiting'],
+  function statusText(record) {
+    const state = record.state || 'waiting';
+    return record.statusCode == null ? state : state + ' · ' + record.statusCode;
+  }
+
+  function chipValues(record) {
+    const status = ['状态', statusText(record)];
+    const size = ['请求体', formatBytes(record.requestBytes) + ' / 响应 ' + formatBytes(record.responseBytes)];
+    if (record.kind === 'attempt') {
+      return [
+        status,
+        ['模型', record.model || record.provider],
+        ['尝试', record.attempt],
+        ['用途', record.purpose],
+        ['会话', record.sessionId],
+        ['耗时', formatDuration(record.durationMs)],
+        ['开始', record.startedAt ? formatDate(record.startedAt) : null],
+        size,
+      ].filter(([, value]) => value != null);
+    }
+    return [
+      status,
       ['模型', record.model || 'pending'],
       ['提供方', record.provider || 'pending'],
       ['模式', record.mode || '—'],
       ['耗时', formatDuration(record.durationMs)],
       ['开始', formatDate(record.startedAt)],
       ['消息', record.messageId || '—'],
-      ['请求体', formatBytes(record.requestBytes) + ' / 响应 ' + formatBytes(record.responseBytes)],
+      size,
     ];
-    while (chips.children.length < values.length) chips.append(div('chip'));
-    values.forEach(([label, value], index) => {
-      const chip = chips.children[index];
-      const strong = chip.querySelector('b');
-      if (!strong) {
+  }
+
+  function renderChips(values) {
+    const chips = $('chips');
+    const signature = values.map(([label]) => label).join('\n');
+    if (chips.dataset.signature !== signature) {
+      chips.dataset.signature = signature;
+      chips.textContent = '';
+      for (const [label] of values) {
+        const chip = div('chip');
         chip.append(document.createTextNode(label + '：'), document.createElement('b'));
+        chips.append(chip);
       }
-      setText(chip.querySelector('b'), value);
-    });
+    }
+    values.forEach(([, value], index) => setText(chips.children[index].querySelector('b'), value));
   }
 
   function renderKv(tbody, headers) {
@@ -731,8 +757,13 @@
     state.detailRevision = Number(record.revision);
     $('placeholder').hidden = true;
     $('content').hidden = false;
+    setText($('detail-method'), record.method || 'POST');
     setText($('detail-url'), record.url);
-    updateChips(record);
+    renderChips(chipValues(record));
+    const synthetic = record.syntheticHeaders !== false;
+    setText($('request-headers-hint'), synthetic ? '由事件上下文合成' : '模型服务实际发出的请求头，不含受保护头');
+    setText($('response-headers-hint'), synthetic ? '由事件上下文合成' : '上游响应头，仅事件携带的部分');
+    if (record.kind === 'attempt' && state.tab === 'pretty') switchTab(record.state === 'failed' ? 'response' : 'request');
     renderPretty(body.pretty);
     renderKv($('request-headers'), record.requestHeaders);
     renderKv($('response-headers'), record.responseHeaders);

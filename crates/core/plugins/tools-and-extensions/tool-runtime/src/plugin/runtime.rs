@@ -3,10 +3,14 @@ use crate::{
     ToolRuntimeHost,
     runtime::{checked::CheckedToolRuntime, engine::RuntimeEngine},
 };
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    AgentLoopStart, AgentLoopStartEvent, EventEnvelope,
+};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+};
 use std::{convert::Infallible, sync::Arc};
-use tool_execution_contracts::ToolRuntimeError;
-use tool_execution_contracts::ToolRuntimeService;
+use tool_execution_contracts::{ToolRuntimeError, ToolRuntimeService};
 
 pub struct ToolRuntimeProviderPlugin;
 #[derive(Debug, thiserror::Error)]
@@ -49,13 +53,44 @@ impl Plugin for ToolRuntimeProviderPlugin {
         context.provide(Arc::new(
             crate::plugin::discovery::ToolSessionDiscoveryService::new(engine.clone()),
         ))?;
+        let policies = Arc::clone(&host.inner.agent_policies);
+        mount_loop_start(context.clone(), Arc::clone(host), policies.clone())?;
         context.provide(Arc::new(ToolRuntimeService::new(Arc::new(
             CheckedToolRuntime::new(
                 host.inner.authority.clone(),
                 engine,
                 host.inner.diagnostics.recorder.clone(),
+                policies,
             ),
         ))))?;
         Ok(())
     }
+}
+
+/// Subscribe to `agent.loop_start` so loop-originated calls can defer their
+/// access policy to the Runtime instead of translating the snapshot themselves.
+fn mount_loop_start(
+    context: PluginRunContext,
+    host: Arc<ToolRuntimeHost>,
+    policies: Arc<crate::runtime::agent_policy::AgentPolicyRegistry>,
+) -> Result<(), ResourceError> {
+    context.on(Listener::<AgentLoopStartEvent>::new(
+        move |_, envelope: EventEnvelope<AgentLoopStart>| {
+            let policies = policies.clone();
+            let host = host.clone();
+            Box::pin(async move {
+                let payload = envelope.properties;
+                // 身份由运行时按受理时的配置与会话位置冻结，这里原样使用。
+                let identity = payload.agent_context.identity.clone();
+                let _ = policies.register(
+                    &identity,
+                    &payload.agent_context,
+                    &host.inner.authority_minter,
+                );
+                Ok(())
+            })
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    Ok(())
 }

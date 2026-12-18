@@ -16,6 +16,7 @@ pub mod mount;
 pub mod prompt;
 pub mod real_process;
 mod session_helpers;
+pub mod subagent_scope_ports;
 pub mod trust;
 pub mod window_model;
 #[allow(unused_imports)]

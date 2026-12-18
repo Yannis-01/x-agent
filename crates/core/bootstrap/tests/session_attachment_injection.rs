@@ -19,13 +19,12 @@
 //! - 团队经协调器的接口建立（与 `TeamCreate`、`Agent` 两个工具走同一条路径），成员的第一轮工作
 //!   随之开始；只把档案写在磁盘上时，名册不会进入领队的请求。
 
-use agent_coordination_contracts::AgentCoordinationService;
-use agent_coordination_contracts::subagent::CallerContext;
-use agent_coordination_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentOptions, AgentPresenter, Prompt, RunAgentRequest, SubmissionOutcome, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_team_contracts::AgentTeamService;
+use agent_team_contracts::team::{AgentTeam, CreateMemberRequest, CreateTeamRequest};
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use context_management_contracts::session::CreateSessionParams;
@@ -42,6 +41,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
+use subagent_contracts::subagent::CallerContext;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -177,7 +177,7 @@ impl Plugin for ProbePlugin {
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
-            .optional::<AgentCoordinationService>()
+            .optional::<AgentTeamService>()
             .optional::<SessionService>()
             .optional::<AgentRuntimeService>()
     }
@@ -202,7 +202,7 @@ impl Probe {
     }
 
     fn team(&self) -> Arc<dyn AgentTeam> {
-        Arc::clone(&self.service::<AgentCoordinationService>().team)
+        self.service::<AgentTeamService>().team.clone()
     }
 
     fn service<S: cordis_rs::Service + 'static>(&self) -> Arc<S> {
@@ -465,7 +465,7 @@ async fn request(address: SocketAddr, method: &str, path: &str) -> (u16, Value) 
 
 /// 会话文件：数据目录下以会话标识命名的 JSONL 文件。
 fn session_file(root: &Path, session: &SessionId) -> PathBuf {
-    let name = format!("{session}.jsonl");
+    let name = format!("{session}.v2.jsonl");
     fn find(directory: &Path, name: &str, depth: usize) -> Option<PathBuf> {
         if depth > 6 {
             return None;
@@ -495,11 +495,12 @@ fn disk_entries(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// 磁盘上指定提供方类型的附件条目。
+/// 磁盘上指定提供方类型的附件条目：提供方类型与载荷都在条目内层的 `message` 里。
 fn attachments<'a>(entries: &'a [Value], subtype: &str) -> Vec<&'a Value> {
     entries
         .iter()
-        .filter(|entry| entry["type"] == "attachment" && entry["subtype"] == subtype)
+        .filter(|entry| entry["type"] == "attachment" && entry["message"]["type"] == subtype)
+        .map(|entry| &entry["message"])
         .collect()
 }
 
@@ -637,7 +638,7 @@ async fn skill_listing_and_date_notice_reach_the_model_and_the_session_surfaces(
     assert!(
         entries
             .iter()
-            .any(|entry| entry["message"]["content"][0]["text"] == PROMPT),
+            .any(|entry| entry["isUserPrompt"] == true && entry["message"]["content"] == PROMPT),
         "the prompt is on disk: {entries:?}"
     );
 
@@ -683,6 +684,7 @@ async fn team_roster_and_heartbeat_reach_the_model_and_the_session_surfaces() {
             description: Some("attachment black box".into()),
             session_id: session_id.clone(),
             leader_agent_id: leader.agent_id.clone(),
+            teammate_mode: None,
         })
         .await
         .expect("the team is created");

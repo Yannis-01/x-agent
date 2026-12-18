@@ -16,6 +16,20 @@ use tokio::sync::watch;
 fn failure(message: impl ToString) -> ApprovalError {
     ApprovalError::StoreFailure(message.to_string())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/store/memory/tests.rs"]
+mod tests;
+
+/// 比较两个目录是否指向同一个位置。
+///
+/// 与权限判断、额外工作目录共用同一个规范化：去掉 Windows 规范路径的 `\\?\` 前缀、统一分隔符、
+/// 解析 `..` 与已存在的符号链接，Windows 下不区分大小写。TUI 恢复待审批列表时按会话目录过滤，
+/// 客户端与 Core 对同一目录的写法不同（盘符大小写、`/` 与 `\`、verbatim 前缀）也必须匹配。
+fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+    codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::normalize_path(left)
+        == codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::normalize_path(right)
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum UserAction {
     Reply(ReplyChoice, Option<String>),
@@ -29,6 +43,7 @@ struct Accepted {
 }
 struct Entry {
     record: AskRecord,
+    transfer: Option<core_runtime_services::recovery::ApprovalBridge>,
     accepted: Option<Accepted>,
     claimed: bool,
     retain_mono: Option<u64>,
@@ -82,6 +97,23 @@ fn terminal(
     now: u64,
     wall: u64,
 ) -> Result<(), ApprovalError> {
+    let transferred = entry
+        .transfer
+        .take()
+        .is_some_and(|bridge| !bridge.settle_approval(state == AskState::Approved));
+    let lost_reply = transferred && entry.record.view.requested_reply.is_some();
+    let state = if transferred {
+        // The next process now owns the pending request. Never publish an
+        // approval or leave a queued Always effect behind on the old process.
+        entry.record.view.requested_reply = None;
+        entry.record.view.effective_reply = None;
+        entry.record.view.was_downgraded = false;
+        entry.record.view.effect_state = AlwaysEffectState::NotRequested;
+        entry.record.effect_deadline_mono = None;
+        AskState::Cancelled
+    } else {
+        state
+    };
     bump(entry)?;
     entry.record.view.state = state;
     entry.record.view.terminal_at = Some(wall);
@@ -115,6 +147,9 @@ fn terminal(
             events,
             ApprovalEvent::EffectResolved(entry.record.view.clone()),
         );
+    }
+    if lost_reply {
+        return Err(ApprovalError::AlreadyFinalized(state));
     }
     Ok(())
 }
@@ -347,6 +382,10 @@ impl MemoryApprovalStore {
             Some(duration) if duration.is_zero() => None,
             other => other,
         };
+        let transfer = super::handoff::Transfer::for_request(&command.request)?;
+        let timeout = transfer.as_ref().map_or(timeout, |transfer| {
+            Some(timeout.map_or(transfer.remaining, |value| value.min(transfer.remaining)))
+        });
         let (deadline_mono, deadline_at) = match timeout {
             Some(duration) => {
                 if duration > self.limits.max_timeout {
@@ -392,7 +431,8 @@ impl MemoryApprovalStore {
             effect_state: AlwaysEffectState::NotRequested,
             cancelled_by: None,
             notes: Vec::new(),
-            inheritance_tree: command.request.inheritance_tree.clone(),
+            identity: command.request.identity.clone(),
+            extras: command.request.extras.clone(),
         };
         let record = AskRecord {
             view: view.clone(),
@@ -421,12 +461,36 @@ impl MemoryApprovalStore {
             view.id.clone(),
             Entry {
                 record,
+                transfer: None,
                 accepted: None,
                 claimed: false,
                 retain_mono: None,
                 observe: sender,
             },
         );
+        if let Some(transfer) = transfer {
+            // Install only after the actual Pending entry and its deadline
+            // exist, under the same lock that serializes every terminal path.
+            let armed = transfer.arm(&view);
+            if armed {
+                if let Some(entry) = data.records.get_mut(&view.id) {
+                    entry.transfer = Some(transfer.bridge);
+                }
+            } else if transfer.bridge.resume().is_some() {
+                data.entry(&view.id, events, |entry, data, events| {
+                    terminal(
+                        entry,
+                        data,
+                        events,
+                        AskState::Cancelled,
+                        &self.limits,
+                        now,
+                        wall,
+                    )
+                })?;
+                return Err(ApprovalError::Unavailable);
+            }
+        }
         fact(events, ApprovalEvent::Asked(view.clone()));
         Ok(CreateAskReceipt {
             request: view,
@@ -640,26 +704,47 @@ impl ApprovalStore for MemoryApprovalStore {
             })
         })
     }
-    fn list_all_pending(
+    fn list_pending(
         &self,
-        limit: usize,
+        session: Option<&str>,
+        workspace: Option<&str>,
+        directory: Option<&std::path::Path>,
     ) -> ApprovalFuture<'_, StoreOutcome<Vec<AskRequestView>>> {
+        let session = session.map(str::to_owned);
+        let workspace = workspace.map(str::to_owned);
+        let directory = directory.map(std::path::Path::to_path_buf);
         Box::pin(async move {
-            self.run(|data, _, _, _| {
+            self.run(move |data, _, _, _| {
                 let mut requests = Vec::new();
                 for ids in data.pending.values() {
                     for id in ids {
-                        if requests.len() == limit {
-                            return Ok(requests);
+                        let view = &data
+                            .records
+                            .get(id)
+                            .ok_or_else(|| failure("pending index inconsistent"))?
+                            .record
+                            .view;
+                        if session
+                            .as_deref()
+                            .is_some_and(|value| view.scope.session.as_deref() != Some(value))
+                        {
+                            continue;
                         }
-                        requests.push(
-                            data.records
-                                .get(id)
-                                .ok_or_else(|| failure("pending index inconsistent"))?
-                                .record
-                                .view
-                                .clone(),
-                        );
+                        if workspace
+                            .as_deref()
+                            .is_some_and(|value| view.scope.workspace.as_deref() != Some(value))
+                        {
+                            continue;
+                        }
+                        if directory.as_deref().is_some_and(|value| {
+                            view.scope
+                                .directory
+                                .as_deref()
+                                .is_none_or(|recorded| !same_directory(recorded, value))
+                        }) {
+                            continue;
+                        }
+                        requests.push(view.clone());
                     }
                 }
                 Ok(requests)

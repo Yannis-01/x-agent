@@ -48,8 +48,18 @@ enum DomainError {
     InvalidInput,
 }
 
+/// The descriptor runs without the request context. Freeze the trusted root
+/// with the result so concurrent calls never share path presentation state.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Captured {
+    cwd: PathBuf,
+    output: Raw,
+}
+
 pub(super) fn body_result(
     result: Result<GrepEngineOutput, ToolRuntimeError>,
+    cwd: &Path,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let raw = match result {
         Ok(GrepEngineOutput::Content { lines, truncated }) => Raw::Content {
@@ -102,7 +112,11 @@ pub(super) fn body_result(
         Err(error) => return Err(error),
     };
     Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
-        serde_json::to_value(raw).map_err(|_| failure("invalid raw Grep output"))?,
+        serde_json::to_value(Captured {
+            cwd: cwd.to_owned(),
+            output: raw,
+        })
+        .map_err(|_| failure("invalid raw Grep output"))?,
     )))
 }
 
@@ -160,9 +174,13 @@ fn quote(text: &str) -> String {
     serde_json::to_string(text).expect("string serialization")
 }
 
-pub(super) fn describe(raw: &ToolRawOutput, cwd: &Path) -> Result<ToolResult, ToolRuntimeError> {
-    let mut output: Raw = serde_json::from_value(raw.value().clone())
+pub(super) fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
+    let Captured { cwd, mut output } = serde_json::from_value(raw.value().clone())
         .map_err(|_| failure("invalid raw Grep output"))?;
+    let cwd = cwd.as_path();
+    if !cwd.is_absolute() {
+        return Err(failure("invalid Grep workspace"));
+    }
     let (mut content, truncated, is_error) = match &mut output {
         Raw::Content { lines, truncated } => {
             let mut text = Vec::new();

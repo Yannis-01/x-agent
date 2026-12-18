@@ -157,6 +157,7 @@ async fn bash_before_policy_deny_blocks_native_execution() {
         ShellKind::Bash,
         |_, _| {},
         Some(PreToolDecision::Deny {
+            code: None,
             reason: "blocked".into(),
         }),
     )

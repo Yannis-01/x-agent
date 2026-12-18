@@ -9,6 +9,8 @@ use super::{LoopContext, LoopEngine};
 use crate::v2::input_origin::{
     INPUT_KIND_META_KEY, INPUT_ORIGIN_META_KEY, INPUT_ORIGIN_SYSTEM, INPUT_PLUGIN_META_KEY,
 };
+use crate::v2::runtime::recovery;
+use agent_runtime_contracts::execution_and_scheduling::RecoveryPhase;
 use agent_runtime_contracts::execution_and_scheduling::{
     ErrorPhase, InputOrigin, LoopErrorReason, ToolResult,
 };
@@ -22,8 +24,16 @@ use context_management_contracts::{
     },
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
+use core_runtime_services::recovery::{TurnBoundary, TurnPoint, with_turn_boundary};
 use model_access_contracts::inference::{ContentBlock, ModelUsage};
 use serde_json::Value;
+
+/// 助手消息扩展元数据里的提供方标识：转录落盘时搬进消息体的 `providerId`。
+pub const MODEL_PROVIDER_ID_META_KEY: &str = "providerId";
+/// 助手消息扩展元数据里的模型标识：转录落盘时搬进消息体的 `modelId`。
+pub const MODEL_ID_META_KEY: &str = "modelId";
+/// 真实用户提示的元数据键：随转录条目顶层落盘，外部据此决定展示方式。
+pub const USER_PROMPT_META_KEY: &str = "isUserPrompt";
 
 impl LoopEngine {
     /// 在轮次循环开始前把本次运行的用户输入写入会话，并记下这条消息的标识。
@@ -58,6 +68,22 @@ impl LoopEngine {
             &ctx.input.submission_id.to_string(),
         );
         message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
+        match self.resume_user_input(ctx, &sessions, &message) {
+            Ok(Some(uuid)) => {
+                ctx.internal.first_message_id = Some(uuid);
+                return;
+            }
+            Ok(None) => {}
+            Err(()) => {
+                ctx.record_error(
+                    ErrorPhase::LoopStart,
+                    LoopErrorReason::HandlerFailed,
+                    "saved transcript does not match the claimed attempt".to_owned(),
+                );
+                ctx.fail();
+                return;
+            }
+        }
         match append_message(&sessions, &session_id, message).await {
             Ok(first_message_id) => {
                 ctx.internal.first_message_id = Some(first_message_id);
@@ -75,7 +101,7 @@ impl LoopEngine {
     /// Pending 阶段被取消的运行不会进入轮次结算。
     /// 同一次运行最多写一条。会话服务缺失或写入失败记为结算阶段的错误，运行照常结束。
     pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
-        if ctx.internal.settlement.interruption_notice_written {
+        if ctx.internal.settlement.interruption_notice_written || ctx.internal.handed_off {
             return;
         }
         let interrupted = ctx.interrupted() || ctx.is_cancelled();
@@ -283,12 +309,17 @@ pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
 /// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`；
 /// `usage` 只在本次回复的最后一个内容块上给出。
 /// 该内容块不需要写入时，什么也不做。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "会话、回复标识、内容块、用量与模型标识一一对应，合成参数结构反而要跨模块传递"
+)]
 pub(super) async fn append_completed_block(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message_id: &str,
     block: &ContentBlock,
     usage: Option<ModelUsage>,
+    (provider_id, model_id): (&str, &str),
 ) -> Result<(), String> {
     let Some(message) = block_message(block, message_id) else {
         return Ok(());
@@ -297,9 +328,30 @@ pub(super) async fn append_completed_block(
         Some(usage) => with_usage(message, usage),
         None => message,
     };
+    let message = with_model_identity(message, provider_id, model_id);
     append_message(sessions, session_id, message)
         .await
         .map(|_| ())
+}
+
+/// 给助手消息挂上产出它的提供方与模型标识：转录落盘时搬进消息体的 `providerId` / `modelId`。
+///
+/// 空标识不写：没有选定模型（或没有解析结果）时不伪造模型名。
+fn with_model_identity(mut message: Message, provider_id: &str, model_id: &str) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        if !provider_id.is_empty() {
+            body.head.meta.insert(
+                MODEL_PROVIDER_ID_META_KEY.to_owned(),
+                Value::from(provider_id),
+            );
+        }
+        if !model_id.is_empty() {
+            body.head
+                .meta
+                .insert(MODEL_ID_META_KEY.to_owned(), Value::from(model_id));
+        }
+    }
+    message
 }
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
@@ -320,7 +372,24 @@ pub(super) async fn append_tool_results(
         let ContentBlock::ToolUse { id, .. } = call else {
             unreachable!("tool calls only contain ToolUse blocks");
         };
-        if let Err(error) = append_settling(ctx, sessions, tool_result_message(id, result)).await {
+        let mut message = tool_result_message(id, result);
+        if let Some(attempt) = ctx.internal.recovery_attempt
+            && matches!(result, ToolResult::Completed(data) if !data.is_error)
+        {
+            use core_runtime_services::recovery::{TOOL_RECEIPT_META, tool_receipt};
+            let tag = tool_receipt(
+                ctx.input.session_id.as_str(),
+                &ctx.input.submission_id.to_string(),
+                attempt,
+                &ctx.input.run_id.to_string(),
+                id,
+            );
+            message
+                .head_mut()
+                .meta
+                .insert(TOOL_RECEIPT_META.to_owned(), Value::String(tag));
+        }
+        if let Err(error) = append_settling(ctx, sessions, message).await {
             let message = format!("tool result {id} was not written: {error}");
             match error {
                 SettlementWriteError::TimedOut => {
@@ -372,7 +441,7 @@ pub(super) fn conversation_message(
 pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
     let message = plain_user_message(text);
     match origin {
-        InputOrigin::User => message,
+        InputOrigin::User => prompt_message(message),
         InputOrigin::System { plugin, kind } => system_origin_message(message, plugin, kind),
     }
 }
@@ -384,6 +453,18 @@ pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
 pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &str) -> Message {
     let mut message = user_message(text, origin);
     message.head_mut().id = MessageId(submission_id.to_owned());
+    message
+}
+
+/// 用户提交的输入：在消息头里标成真实用户提示，随转录落盘。
+///
+/// 是否展示、是否作为用户提示处理由外部读取方决定；运行时只记录来源事实，不从内容推断。
+fn prompt_message(mut message: Message) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        body.head
+            .meta
+            .insert(USER_PROMPT_META_KEY.to_owned(), Value::Bool(true));
+    }
     message
 }
 
@@ -461,6 +542,206 @@ pub(super) fn interruption_message() -> Message {
     );
     Message::User(body)
 }
+
+impl LoopEngine {
+    // An unstarted queued input and a continuation can both have attempt > 1.
+    // Require the journal to corroborate the transcript before skipping a write.
+    fn resume_user_input(
+        &self,
+        ctx: &mut LoopContext,
+        sessions: &ServiceRef<SessionService>,
+        expected: &Message,
+    ) -> Result<Option<String>, ()> {
+        let plugin = self.plugin_ctx.as_ref().ok_or(())?;
+        ctx.internal.recovery_attempt = recovery::attempt(plugin, &ctx.input).map_err(|_| ())?;
+        if !matches!(ctx.internal.recovery_attempt, Some(n) if n > 1) {
+            return Ok(None);
+        }
+        let view = sessions
+            .call(|svc, _| svc.api.get_session_messages(&ctx.input.session_id, None))
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let existing = view
+            .messages
+            .iter()
+            .find(|m| m.head().id == expected.head().id);
+        let (candidate, digest) = match (existing, expected) {
+            (Some(Message::User(saved)), Message::User(input)) => {
+                let (
+                    [MessageBlock::Text { text: saved_text }],
+                    [
+                        MessageBlock::Text {
+                            text: expected_text,
+                        },
+                    ],
+                ) = (saved.content.as_slice(), input.content.as_slice())
+                else {
+                    return Err(());
+                };
+                if saved_text != expected_text
+                    || saved.head.is_mute != input.head.is_mute
+                    || saved.synthesized != input.synthesized
+                {
+                    return Err(());
+                }
+                if let Some(pending) =
+                    super::approval::pending_call(&view.messages, &saved.head.uuid)
+                {
+                    self.restore_approval(ctx, pending)?;
+                    return Ok(Some(saved.head.uuid.clone()));
+                }
+                let (digest, _) = turn_receipt(&view.messages, &saved.head.uuid).ok_or(())?;
+                (Some(saved.head.uuid.clone()), Some(digest))
+            }
+            (None, _) => (None, None),
+            _ => return Err(()),
+        };
+        with_turn_boundary(TurnBoundary::Verify(digest), || {
+            recovery::checkpoint(
+                plugin,
+                &ctx.input.session_id,
+                &ctx.input.submission_id,
+                Some(&ctx.input.run_id),
+                RecoveryPhase::Running,
+            )
+        })
+        .map_err(|_| ())?;
+        Ok(candidate)
+    }
+
+    pub(super) fn stage_turn(&self, ctx: &LoopContext) {
+        let Some(plugin) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let Some(first) = ctx.internal.first_message_id.as_deref() else {
+            return;
+        };
+        if ctx.blocked()
+            || ctx.progress.usage.unknown_requests != 0
+            || !ctx.progress.errors.is_empty()
+            || ctx.internal.recovery_attempt.is_none()
+        {
+            return;
+        }
+        let Ok(service) = session_service(plugin) else {
+            return;
+        };
+        let Ok(Ok(view)) =
+            service.call(|svc, _| svc.api.get_session_messages(&ctx.input.session_id, None))
+        else {
+            return;
+        };
+        let Some((digest, completed_calls)) = turn_receipt(&view.messages, first) else {
+            return;
+        };
+        let usage = &ctx.progress.usage.known;
+        let Ok(turns) = u32::try_from(ctx.progress.turns.len()) else {
+            return;
+        };
+        let point = TurnPoint {
+            digest,
+            turns,
+            tools: usage.tool_calls,
+            tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
+            completed_calls,
+        };
+        // A missed checkpoint leaves the run non-replayable. The independent
+        // permit immediately before the model call is mandatory in either case.
+        let _ = with_turn_boundary(TurnBoundary::Prepare(point), || {
+            recovery::checkpoint(
+                plugin,
+                &ctx.input.session_id,
+                &ctx.input.submission_id,
+                Some(&ctx.input.run_id),
+                RecoveryPhase::Waiting,
+            )
+        });
+    }
+}
+
+// A persisted tool result must pair with precisely one earlier call. Reject
+// missing, ambiguous or failed results and changes of user within the run.
+pub(super) fn turn_receipt(messages: &[Message], first: &str) -> Option<(String, Vec<String>)> {
+    use std::collections::BTreeSet;
+    let start = messages.iter().position(|m| m.head().uuid == first)?;
+    if first.is_empty() || !matches!(messages[start], Message::User(_)) {
+        return None;
+    }
+    let mut pending = BTreeSet::new();
+    let mut completed = BTreeSet::new();
+    for message in &messages[start + 1..] {
+        match message {
+            Message::Assistant(a) if !a.is_api_error => {
+                for block in &a.content {
+                    if let MessageBlock::ToolUse { id, .. } = block {
+                        let id = id.as_str().to_owned();
+                        if completed.contains(&id) || !pending.insert(id) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Message::Tool(t) => {
+                for block in &t.content {
+                    let MessageBlock::ToolResult {
+                        tool_use_id,
+                        is_error: false,
+                        ..
+                    } = block
+                    else {
+                        return None;
+                    };
+                    let id = tool_use_id.as_str().to_owned();
+                    if !pending.remove(&id) || !completed.insert(id) {
+                        return None;
+                    }
+                }
+            }
+            // Context assembly writes date, environment and steer attachments.
+            // Their persisted identity and content are covered by the digest.
+            Message::Attachment(_) => {}
+            _ => return None,
+        }
+    }
+    if !pending.is_empty() {
+        return None;
+    }
+    Some((
+        transcript_digest(messages)?,
+        completed.into_iter().collect(),
+    ))
+}
+
+pub(super) fn transcript_digest(messages: &[Message]) -> Option<String> {
+    let mut rows = Vec::with_capacity(messages.len());
+    for message in messages {
+        let head = message.head();
+        if !head.is_persist || head.uuid.is_empty() {
+            return None;
+        }
+        let (role, extra) = match message {
+            Message::User(_) => ("user", None),
+            Message::Assistant(_) => ("assistant", None),
+            Message::System(_) => ("system", None),
+            Message::Tool(_) => ("tool", None),
+            Message::Attachment(a) => ("attachment", Some((&a.subtype, &a.content))),
+            Message::Extension(a) => ("extension", Some((&a.subtype, &a.content))),
+            Message::CompactBoundary(_) => ("compact", None),
+            Message::RevertBoundary(_) => ("revert", None),
+        };
+        rows.push((
+            role,
+            &head.uuid,
+            &head.id.0,
+            head.is_mute,
+            &head.meta,
+            message.blocks(),
+            extra,
+        ));
+    }
+    TurnPoint::digest(&rows)
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/v2/loop_runtime/session_messages.rs"]
 mod session_messages;

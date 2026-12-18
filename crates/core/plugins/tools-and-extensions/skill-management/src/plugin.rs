@@ -1,12 +1,15 @@
 //! 文件型技能目录的 Cordis 适配器。
 
+use crate::builtin::{BuiltinRegistry, BuiltinSkillProvider, Probes};
 use crate::usage_store::ConfigUsageStore;
 use crate::{SkillCatalog, SkillConfig};
 use configuration_and_feature_flags_contracts::services::{
     ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange,
 };
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+    ServiceVisibility,
 };
 use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
@@ -15,6 +18,25 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 
 /// 斜杠命令同步器重新读取目录的间隔。
 const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 当前已连接的 MCP 服务器的名称，供内置技能核对它们必需的服务器。
+///
+/// MCP 插件晚于本插件挂载，所以每次询问时再查找，查找方式与
+/// [`skill_command_contracts::lookup_hook_service`] 相同。
+fn connected_mcp_servers(context: &cordis_plugin_sdk::Context) -> Vec<String> {
+    context
+        .reflect()
+        .get::<mcp_contracts::McpService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .map(|mcp| {
+            mcp.connected_servers()
+                .into_iter()
+                .map(|server| server.name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// 技能管理插件：创建技能目录并发布服务，再把技能同步到斜杠命令注册表。
 pub struct SkillPlugin;
@@ -43,6 +65,8 @@ impl Plugin for SkillPlugin {
             .optional::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
             .optional::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
             .optional::<configuration_and_feature_flags_contracts::services::SettingsWriter>()
+            // `/context` 的 skill 明细由本域回填：事件订阅只读目录与计量服务，两者缺席时跳过。
+            .optional::<context_management_contracts::context::service::ContextTokenMeterService>()
     }
 
     async fn apply(
@@ -50,7 +74,17 @@ impl Plugin for SkillPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        // 随程序发布的内置技能：启动时登记，之后作为内置来源进入技能目录。
+        let lookup_context = context.context().clone();
+        let builtin = Arc::new(BuiltinRegistry::new(Probes {
+            // 本产品还没有加载策略限制的地方：没有限制时放行。
+            policy: Arc::new(crate::builtin::policies_allow_everything),
+            cron_disabled: Arc::new(crate::builtin::cron_disabled_by_environment),
+            connected_mcp: Arc::new(move || connected_mcp_servers(&lookup_context)),
+        }));
+        crate::builtin::register_all(builtin.as_ref());
         let catalogue = SkillCatalog::load(config)?;
+        catalogue.register_provider(Arc::new(BuiltinSkillProvider::new(builtin.clone())));
         // 文件头里的钩子在技能被加载时登记。钩子插件晚于本插件挂载，所以这里
         // 只留下查找钩子服务的方式，登记时再查找。
         catalogue
@@ -115,6 +149,9 @@ impl Plugin for SkillPlugin {
         // 工具限制：每次模型请求之前，从工具清单里去掉被执行的技能或命令禁用的
         // 工具，见 `tool_policy`。
         crate::tool_policy::mount(&context)?;
+        // `/context` 的 skill 明细：订阅分析的 waterfall，用本域目录补齐 skill_info。
+        crate::analyze_details::mount(&context, &catalog)
+            .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。
@@ -128,7 +165,12 @@ impl Plugin for SkillPlugin {
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
             let sync = Arc::new(
-                crate::slash::SkillSlashSync::new().with_inline(Arc::new(inline_shell(&context))),
+                crate::slash::SkillSlashSync::new()
+                    .with_builtin(builtin)
+                    .with_inline(Arc::new(inline_shell(&context)))
+                    .with_subtasks(Arc::new(skill_command_contracts::BackgroundSubtasks::new(
+                        context.context().clone(),
+                    ))),
             );
             // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
             if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {

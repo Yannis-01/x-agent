@@ -6,10 +6,12 @@
 //!
 //! 登记表被整体丢弃时，连接和工具登记随各自的守卫一起回收。
 
+pub mod receipts;
 use crate::config;
 use crate::connection::{self, ConnectFailure, Link, Linked};
 use crate::decision::{self, Verdict};
 use crate::elicitation::{ElicitationRegistry, InFlightSessions};
+use crate::events;
 use crate::store::{ConfigStore, ListKey, WritableScope};
 use crate::tools::{self, ToolSet};
 use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
@@ -19,13 +21,14 @@ use mcp_contracts::{
     McpContent, McpElicitation, McpError, McpFuture, McpReadResult, McpRemovedServer,
     McpResourceInfo, McpScope, McpServerEntry, McpServerState, McpServerStatus, McpServerSummary,
     McpService, McpStdioLauncher, McpToolHookError, McpToolHookExecutor, McpToolHookFuture,
-    McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult,
+    McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult, ToolsChanged,
+    ToolsChangedEvent,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -75,6 +78,13 @@ enum Command {
     /// 调用方在登记任务之外等待各台服务器的连接结果。
     Reload {
         scopes: ReloadScopes,
+        reply: Reply<Reloaded>,
+    },
+    /// 会话切换了工作目录：项目级的配置改从新的目录读取，让全部连接与新配置一致。
+    /// 回复这次重载的安排。
+    SwitchDirectory {
+        directory: PathBuf,
+        trusted: bool,
         reply: Reply<Reloaded>,
     },
     Tools(Reply<Vec<McpToolInfo>>),
@@ -135,6 +145,7 @@ impl Connected {
             runtime,
             discovery,
             scope,
+            &entry.scope,
             &entry.name,
             &tools,
             service,
@@ -229,6 +240,7 @@ pub(crate) struct McpReloaded {
 
 /// 启动登记表所需的依赖。
 pub(crate) struct RegistryOptions {
+    pub receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
     /// 配置的读取与写入。
     pub store: Arc<dyn ConfigStore>,
     /// MCP 工具登记到的工具运行时。
@@ -241,13 +253,14 @@ pub(crate) struct RegistryOptions {
     pub directory: Arc<Path>,
     /// 启动 stdio 服务器的端口，由宿主提供。
     pub launcher: Arc<dyn McpStdioLauncher>,
-    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点、发布问询的两个
-    /// 通知事件时使用的上下文。
+    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点、发布通知事件
+    /// （问询的两个事件和工具列表变化的事件）时使用的上下文。
     pub hooks: Context,
 }
 
 /// 进程内的入口。请求经消息交给登记任务。
 pub(crate) struct Registry {
+    receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
     tx: mpsc::Sender<Command>,
     elicitations: Arc<ElicitationRegistry>,
     /// 已连接的服务器和各自的工具数，供同步读取。
@@ -262,6 +275,10 @@ struct Actor {
     directory: Arc<Path>,
     launcher: Arc<dyn McpStdioLauncher>,
     events: mpsc::UnboundedSender<ServerEvent>,
+    /// 当前目录是否受信任。不受信任的目录里，项目级的服务器不自动连接。
+    directory_trusted: bool,
+    /// 发布工具列表变化事件时使用的上下文。
+    context: Context,
     elicitations: Arc<ElicitationRegistry>,
     /// 各台服务器上正在执行的工具调用所属的会话。
     sessions: Arc<InFlightSessions>,
@@ -280,13 +297,18 @@ pub(crate) fn launch(
     let (events, notifications) = mpsc::unbounded_channel::<ServerEvent>();
     let sessions: Arc<InFlightSessions> = Arc::default();
     let workspace = options.directory.to_string_lossy().into_owned();
+    let context = options.hooks.clone();
     let elicitations = ElicitationRegistry::new(options.hooks, Arc::clone(&sessions), workspace);
     let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
     let registry = Arc::new(Registry {
+        receipts: options.receipts,
         tx,
         elicitations: Arc::clone(&elicitations),
         overview: Arc::clone(&overview),
     });
+    if let Some(journal) = &registry.receipts {
+        journal.attach(receipts::ReceiptClient(Arc::downgrade(&registry)));
+    }
     let service = McpService::from_arc(Arc::clone(&registry) as Arc<dyn McpBackend>);
     let actor = Actor {
         store: options.store,
@@ -296,6 +318,9 @@ pub(crate) fn launch(
         directory: options.directory,
         launcher: options.launcher,
         events,
+        // 启动时按服务的工作目录读取配置，这个目录没有信任状态，按受信任处理。
+        directory_trusted: true,
+        context,
         elicitations,
         sessions,
         service: service.clone(),
@@ -321,55 +346,81 @@ impl Registry {
     /// 重新读取配置并让 `scopes` 范围内的连接与之一致，等待发起的（重新）
     /// 连接结束后返回结果。连接的握手本身有上限，这里的等待只是兜底。
     pub(crate) async fn reload(&self, scopes: ReloadScopes) -> McpReloaded {
-        let reloaded = match self
+        let requested = self
             .request(|reply| Command::Reload { scopes, reply })
-            .await
-        {
-            Ok(reloaded) => reloaded,
-            Err(error) => {
-                return McpReloaded {
-                    failed: 1,
-                    errors: vec![format!("MCP configuration could not be reloaded: {error}")],
-                    ..McpReloaded::default()
-                };
-            }
-        };
-        let mut result = McpReloaded {
-            refreshed: u64::try_from(reloaded.kept).unwrap_or(u64::MAX),
-            failed: u64::try_from(reloaded.failures.len()).unwrap_or(u64::MAX),
-            errors: reloaded
-                .failures
-                .into_iter()
-                .map(|(name, reason)| format!("{name}: {reason}"))
-                .collect(),
-        };
-        let deadline = tokio::time::Instant::now() + RELOAD_TIMEOUT;
-        for (name, result_waiter) in reloaded.pending {
-            let outcome = tokio::time::timeout_at(deadline, result_waiter).await;
-            let failure = match outcome {
-                // 连接失败不作为错误返回，而是体现在状态的 `failed` 和 `error` 里。
-                Ok(Ok(Ok(status))) if status.state == McpServerState::Connected => None,
-                Ok(Ok(Ok(status))) => Some(
-                    status
-                        .error
-                        .unwrap_or_else(|| "the server could not be connected".to_owned()),
-                ),
-                Ok(Ok(Err(error))) => Some(error.to_string()),
-                // 登记任务已经不在运行，没有人会送回结果。
-                Ok(Err(_dropped)) => {
-                    Some("the MCP registry stopped handling the connection".to_owned())
-                }
-                Err(_elapsed) => Some("the connection attempt did not finish in time".to_owned()),
-            };
-            if let Some(reason) = failure {
-                result.failed = result.failed.saturating_add(1);
-                result.errors.push(format!("{name}: {reason}"));
-            } else {
-                result.refreshed = result.refreshed.saturating_add(1);
-            }
-        }
-        result
+            .await;
+        settle_reload(requested, "reloaded").await
     }
+
+    /// 会话切换工作目录之后调用：项目级的配置改从 `directory` 读取，让全部连接与新
+    /// 目录下的配置一致，并等待发起的（重新）连接结束。
+    ///
+    /// `directory` 受信任时，新目录里项目级的服务器按审批设置自动连接；不受信任时
+    /// 不自动连接，要等用户显式连接。
+    pub(crate) async fn switch_directory(&self, directory: PathBuf, trusted: bool) -> McpReloaded {
+        let requested = self
+            .request(|reply| Command::SwitchDirectory {
+                directory,
+                trusted,
+                reply,
+            })
+            .await;
+        settle_reload(requested, "switched").await
+    }
+}
+
+/// 等待一次重载（或目录切换）发起的连接结束，整理成对外的结果。
+async fn settle_reload(requested: Result<Reloaded, McpError>, action: &str) -> McpReloaded {
+    let reloaded = match requested {
+        Ok(reloaded) => reloaded,
+        Err(error) => {
+            return McpReloaded {
+                failed: 1,
+                errors: vec![format!("MCP configuration could not be {action}: {error}")],
+                ..McpReloaded::default()
+            };
+        }
+    };
+    let mut result = McpReloaded {
+        refreshed: u64::try_from(reloaded.kept).unwrap_or(u64::MAX),
+        failed: u64::try_from(reloaded.failures.len()).unwrap_or(u64::MAX),
+        errors: reloaded
+            .failures
+            .into_iter()
+            .map(|(name, reason)| format!("{name}: {reason}"))
+            .collect(),
+    };
+    let deadline = tokio::time::Instant::now() + RELOAD_TIMEOUT;
+    for (name, result_waiter) in reloaded.pending {
+        let outcome = tokio::time::timeout_at(deadline, result_waiter).await;
+        let failure = match outcome {
+            // 连接失败不作为错误返回，而是体现在状态的 `failed` 和 `error` 里。
+            Ok(Ok(Ok(status))) if status.state == McpServerState::Connected => None,
+            Ok(Ok(Ok(status))) => Some(
+                status
+                    .error
+                    .unwrap_or_else(|| "the server could not be connected".to_owned()),
+            ),
+            Ok(Ok(Err(error))) => Some(error.to_string()),
+            // 登记任务已经不在运行，没有人会送回结果。
+            Ok(Err(_dropped)) => {
+                Some("the MCP registry stopped handling the connection".to_owned())
+            }
+            Err(_elapsed) => Some("the connection attempt did not finish in time".to_owned()),
+        };
+        if let Some(reason) = failure {
+            result.failed = result.failed.saturating_add(1);
+            result.errors.push(format!("{name}: {reason}"));
+        } else {
+            result.refreshed = result.refreshed.saturating_add(1);
+        }
+    }
+    result
+}
+
+/// 两个路径是否指向同一个目录：只比较路径的各个部分，不访问文件系统。
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left.components().eq(right.components())
 }
 
 impl Actor {
@@ -471,12 +522,22 @@ impl Actor {
                     .map(|(name, _)| name.clone())
                     .collect();
                 for name in &names {
-                    self.tear_down(name);
+                    if self.tear_down(name) {
+                        self.tools_changed(name, 0);
+                    }
                 }
                 self.reply(reply, Ok(names.len()));
             }
             Command::Reload { scopes, reply } => {
                 let reloaded = self.reload(scopes).await;
+                self.reply(reply, reloaded);
+            }
+            Command::SwitchDirectory {
+                directory,
+                trusted,
+                reply,
+            } => {
+                let reloaded = self.switch_directory(directory, trusted).await;
                 self.reply(reply, reloaded);
             }
             Command::Tools(reply) => {
@@ -596,8 +657,11 @@ impl Actor {
                 }
                 match result {
                     Ok(connected) => {
+                        // 握手完成，工具已经登记：这台服务器提供的工具列表有了变化。
+                        let tool_count = connected.tools().len();
                         self.slots
                             .insert(server.clone(), Slot::Connected(connected));
+                        self.tools_changed(&server, tool_count);
                     }
                     Err(failure) => {
                         // 原因里可能带有服务器标准错误的片段，只保存在状态里，不写进日志。
@@ -615,9 +679,15 @@ impl Actor {
                     return;
                 }
                 self.elicitations.cancel_server(&server);
-                self.slots.remove(&server);
-                self.slots
-                    .insert(server, Slot::Failed("the connection was closed".to_owned()));
+                // 连接意外中断：已经登记的工具随之注销。
+                let was_connected = matches!(self.slots.remove(&server), Some(Slot::Connected(_)));
+                self.slots.insert(
+                    server.clone(),
+                    Slot::Failed("the connection was closed".to_owned()),
+                );
+                if was_connected {
+                    self.tools_changed(&server, 0);
+                }
             }
             ServerEvent::ToolsChanged { server } => {
                 let Some(Slot::Connected(connected)) = self.slots.get(&server) else {
@@ -663,6 +733,7 @@ impl Actor {
                     Arc::clone(&self.runtime),
                     Arc::clone(&self.discovery),
                     &self.scope,
+                    &connected.entry.scope,
                     &server,
                     &tools,
                     self.service.clone(),
@@ -670,10 +741,16 @@ impl Actor {
                 );
                 match registered {
                     Ok(tool_set) => {
-                        if let Ok(mut current) = connected.registered.lock() {
-                            // 先放上新登记再撤下旧登记，模型一侧不会看到工具消失的空档。
+                        let tool_count = tools.len();
+                        // 先放上新登记再撤下旧登记，模型一侧不会看到工具消失的空档。
+                        let changed = connected.registered.lock().ok().map(|mut current| {
+                            let changed = !same_tools(&current.tools, &tools);
                             current.tool_set = Some(tool_set);
                             current.tools = tools;
+                            changed
+                        });
+                        if changed == Some(true) {
+                            self.tools_changed(&server, tool_count);
                         }
                     }
                     Err(error) => {
@@ -906,13 +983,54 @@ impl Actor {
         });
     }
 
-    /// 停止使用一台服务器的连接：注销它的工具并断开连接。
-    fn tear_down(&mut self, name: &str) {
-        if let Some(slot) = self.slots.remove(name)
-            && let Slot::Connected(connected) = slot
-        {
-            connected.retire();
+    /// 停止使用一台服务器的连接：注销它的工具并断开连接。返回断开之前它是否已经
+    /// 连接，也就是是否注销了工具。
+    fn tear_down(&mut self, name: &str) -> bool {
+        match self.slots.remove(name) {
+            Some(Slot::Connected(connected)) => {
+                connected.retire();
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// 停止使用一台已经不再应当提供工具的服务器：断开、移除或者重新加载后不再启用。
+    /// 断开之前它已经连接时，工具随之注销，为此发布工具列表变化的事件。
+    fn drop_server(&mut self, name: &str) {
+        if self.tear_down(name) {
+            self.tools_changed(name, 0);
+        }
+    }
+
+    /// 发布工具列表变化的事件：一台服务器提供的工具列表变了，客户端据此刷新可用的
+    /// 工具。连接是整个进程共用的，事件不属于某个会话，归属服务的工作目录。
+    fn tools_changed(&self, server: &str, tool_count: usize) {
+        let workspace = self.directory.to_string_lossy().into_owned();
+        events::publish::<ToolsChangedEvent>(
+            &self.context,
+            None,
+            Some(&workspace),
+            ToolsChanged {
+                server_name: server.to_owned(),
+                tool_count,
+            },
+        );
+    }
+
+    /// 会话切换工作目录：项目级的配置改从 `directory` 读取，然后按新目录下的配置重载
+    /// 全部作用域的连接。新目录与当前目录相同时只更新信任状态，不更换来源目录。
+    async fn switch_directory(
+        &mut self,
+        directory: PathBuf,
+        trusted: bool,
+    ) -> Result<Reloaded, McpError> {
+        self.directory_trusted = trusted;
+        if !same_directory(&directory, &self.directory) {
+            self.store.set_directory(directory.clone());
+            self.directory = Arc::from(directory);
+        }
+        self.reload(ReloadScopes::All).await
     }
 
     /// 重新读取配置，让 `scopes` 范围内的连接与当前的配置和策略一致：
@@ -937,7 +1055,7 @@ impl Actor {
         // 的配置建立的，一并撤下，避免继续按已经不成立的配置运行。
         for (name, invalid) in &merged.invalid {
             if scopes.includes(invalid.scope) {
-                self.tear_down(name);
+                self.drop_server(name);
                 reloaded.failures.push((
                     name.clone(),
                     format!("invalid configuration: {}", invalid.reason),
@@ -955,7 +1073,7 @@ impl Actor {
             .cloned()
             .collect();
         for name in stale {
-            self.tear_down(&name);
+            self.drop_server(&name);
         }
 
         for entry in merged.servers.values() {
@@ -964,13 +1082,20 @@ impl Actor {
             }
             match decision::decide(entry, &loaded.policy) {
                 Verdict::Connect if entry.needs_auth => {
-                    self.tear_down(&entry.name);
+                    self.drop_server(&entry.name);
                     reloaded.failures.push((
                         entry.name.clone(),
                         "the server requires authentication that is not configured".to_owned(),
                     ));
                 }
                 Verdict::Connect => {
+                    // 当前目录不受信任时，不自动连接这个目录里配置的服务器：它们会
+                    // 启动本机的进程。已经连接的保持不动，用户可以显式连接。
+                    if !self.directory_trusted
+                        && matches!(entry.scope, McpScope::Project | McpScope::Local)
+                    {
+                        continue;
+                    }
                     let unchanged = matches!(
                         self.slots.get(&entry.name),
                         Some(Slot::Connected(connected)) if connected.entry == *entry
@@ -984,7 +1109,7 @@ impl Actor {
                     reloaded.pending.push((entry.name.clone(), result));
                 }
                 Verdict::Disabled(_) | Verdict::Denied(_) | Verdict::Pending => {
-                    self.tear_down(&entry.name);
+                    self.drop_server(&entry.name);
                 }
             }
         }
@@ -1090,7 +1215,7 @@ impl Actor {
                 self.store.set_server(writable, name, None).await?;
             }
         }
-        self.tear_down(name);
+        self.drop_server(name);
         Ok(removed)
     }
 
@@ -1104,7 +1229,7 @@ impl Actor {
             .get(name)
             .ok_or_else(|| McpError::NotFound(name.to_owned()))?;
         let verdict = decision::decide(entry, &loaded.policy);
-        self.tear_down(name);
+        self.drop_server(name);
         let list = match verdict {
             Verdict::Pending => {
                 let mut rejected = loaded.policy.rejected_project.clone();
@@ -1130,6 +1255,16 @@ impl Actor {
         }
         self.status_of(name).await
     }
+}
+
+/// 两份工具清单是否提供同一组工具：只比较工具名，不比较顺序和说明。
+fn same_tools(left: &[McpToolInfo], right: &[McpToolInfo]) -> bool {
+    fn names(tools: &[McpToolInfo]) -> Vec<&str> {
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+    names(left) == names(right)
 }
 
 /// 远端服务器是否带有凭据；本地子进程没有这个概念。
@@ -1302,7 +1437,7 @@ impl McpBackend for Registry {
                 .await?;
             // 配置里的 `timeout` 是单次工具调用的上限。
             let limit = call_limit(&connected, None);
-            call_connected(connected, &tool, arguments, limit).await
+            call_connected(connected, &tool, arguments, limit, self.receipts.as_deref()).await
         })
     }
 
@@ -1364,7 +1499,7 @@ impl McpToolHookExecutor for Registry {
                 .sessions()
                 .enter(&request.server, request.session_id.clone());
             let limit = call_limit(&connected, Some(request.deadline));
-            let call = call_connected(connected, &request.tool, request.arguments, limit);
+            let call = call_connected(connected, &request.tool, request.arguments, limit, None);
             tokio::select! {
                 biased;
                 _ = request.cancellation.cancelled() => Err(McpToolHookError::Cancelled),
@@ -1401,7 +1536,12 @@ async fn call_connected(
     tool: &str,
     arguments: serde_json::Value,
     limit: tokio::time::Instant,
+    journal: Option<&dyn receipts::ReceiptJournal>,
 ) -> Result<McpToolResult, McpError> {
+    let meta = journal
+        .map(|j| receipts::metadata(j, &connected, tool, &arguments))
+        .transpose()?
+        .flatten();
     let Some(arguments) = arguments.as_object().cloned() else {
         return Err(McpError::Invalid(
             "tool arguments must be an object".to_owned(),
@@ -1410,6 +1550,7 @@ async fn call_connected(
     let mut params = CallToolRequestParams::default();
     params.name = tool.to_owned().into();
     params.arguments = Some(arguments);
+    params.meta = meta;
     let outcome =
         tokio::time::timeout_at(limit, connected.linked.connection.peer.call_tool(params)).await;
     match outcome {

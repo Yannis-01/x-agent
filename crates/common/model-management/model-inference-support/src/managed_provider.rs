@@ -5,7 +5,7 @@ use core_contracts::{
     CallContext, ErrorCategory, KernelModelProvider, KernelModelRequest, ModelChunk,
     ModelChunkStream, TextProviderIdentity,
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use model_access_contracts::services::{ModelBackend, ModelFuture, ModelProviderService};
 use std::sync::Arc;
 
@@ -64,9 +64,19 @@ impl<P: KernelModelProvider + 'static> ModelBackend for ManagedModelProvider<P> 
         request: KernelModelRequest<'a>,
         context: CallContext,
     ) -> ModelChunkStream<'a> {
-        Box::pin(stream::once(async move {
-            ModelChunk::Finish(self.complete(request, context).await)
-        }))
+        Box::pin(
+            stream::once(async move {
+                let result = self.complete(request, context).await;
+                let mut chunks = Vec::with_capacity(2);
+                // A non-streaming provider still supplies a complete block for persistence and views.
+                if let Ok(reply) = &result {
+                    chunks.push(crate::completed_block(reply));
+                }
+                chunks.push(ModelChunk::Finish(result));
+                chunks
+            })
+            .flat_map(stream::iter),
+        )
     }
 
     fn complete<'a>(

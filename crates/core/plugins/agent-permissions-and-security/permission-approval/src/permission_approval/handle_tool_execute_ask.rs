@@ -3,7 +3,7 @@
 //! 插件装配监听 tool.execute.ask，把事件里的调用资料转换成这里使用的请求，再交给本处理器。
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
-use core_contracts::InheritanceTree;
+use core_contracts::AgentIdentity;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -34,7 +34,9 @@ pub struct ToolExecuteAskRequest {
     /// 发起请求的 Agent，子代理或团队成员发起时提供。
     pub agent: Option<ToolExecuteAskAgent>,
     /// 发起请求的代理继承树；由工具运行时随询问带入（Agent Runtime 在准备调用时写入 `CallContext`）。
-    pub inheritance_tree: Option<InheritanceTree>,
+    pub identity: Option<AgentIdentity>,
+    /// 发起请求时会话的工作目录；由处理器在接管询问前查询并填入。
+    pub directory: Option<std::path::PathBuf>,
 }
 
 /// 发起询问的 Agent 信息。
@@ -84,11 +86,22 @@ impl std::fmt::Debug for ToolExecuteAskRoute {
 /// 工具运行时询问的处理方：把询问转成审批插件的权限请求。
 pub struct HandleToolExecuteAsk {
     approval: Arc<dyn ManagePermissionApproval>,
+    directories: Option<
+        Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>,
+    >,
 }
 impl HandleToolExecuteAsk {
-    /// 使用审批插件的业务接口创建处理器。
-    pub fn new(approval: Arc<dyn ManagePermissionApproval>) -> Self {
-        Self { approval }
+    /// 使用审批插件的业务接口创建处理器；目录读取器缺席时请求不记录目录。
+    pub fn new(
+        approval: Arc<dyn ManagePermissionApproval>,
+        directories: Option<
+            Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>,
+        >,
+    ) -> Self {
+        Self {
+            approval,
+            directories,
+        }
     }
 
     /// 同步判断是否接管。路由阶段不产生任何交互；没有会话标识时无法确定审批范围，交给后面的处理方。
@@ -104,7 +117,10 @@ impl HandleToolExecuteAsk {
             return ToolExecuteAskRoute::Next;
         }
         let approval = self.approval.clone();
+        let directories = self.directories.clone();
         ToolExecuteAskRoute::Handle(Box::pin(async move {
+            let mut request = request;
+            resolve_directory(&mut request, directories.as_ref()).await;
             approval.handle_tool_execute_ask(request).await
         }))
     }
@@ -208,7 +224,50 @@ trait ResolveToolExecuteAsk: Send + Sync {
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution;
 }
-impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
+/// Only the invocation that created a pending request can withdraw it.
+/// A listener may remain alive on the Cordis executor after the caller aborts.
+struct PendingToolAsk(Option<Box<dyn FnOnce() + Send>>);
+
+impl PendingToolAsk {
+    fn new(owner: &Arc<dyn ManagePermissionApproval>, request_id: String) -> Self {
+        use core_runtime_services::recovery::{ApprovalStatus, approval_bridge};
+        let service = Arc::downgrade(owner);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let cancel = move || {
+            let (Some(runtime), Some(owner)) = (runtime, service.upgrade()) else {
+                return;
+            };
+            runtime.spawn(async move {
+                let result = owner.cancel_permission_ask(CancelAsk {
+                    request_id,
+                    command_id: "tool-withdrawn".into(),
+                }).await;
+                if !matches!(result, Ok(_) | Err(ApprovalError::AlreadyFinalized(_))) {
+                    tracing::warn!(target: crate::LOG_TARGET, "withdrawn tool approval could not be closed");
+                }
+            });
+        };
+        match approval_bridge() {
+            Some(bridge) if bridge.status() != ApprovalStatus::Initial => {
+                bridge.on_withdrawal(cancel);
+                Self(Some(Box::new(move || {
+                    bridge.disarm();
+                })))
+            }
+            _ => Self(Some(Box::new(cancel))),
+        }
+    }
+}
+
+impl Drop for PendingToolAsk {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel();
+        }
+    }
+}
+
+impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
     // 创建审批请求并等待用户回复，再把审批结果映射为工具运行时的询问结果。
     async fn handle_tool_execute_ask(
         &self,
@@ -228,6 +287,7 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             subject: request.subject.clone(),
             workspace: request.workspace.clone(),
             session: request.session.clone(),
+            directory: request.directory.clone(),
         };
         let create = CreateAskRequest {
             scope,
@@ -241,7 +301,8 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             presentation: presentation(&request),
             timeout: None,
             always_plan: Some(always_allow_plan(&request)),
-            inheritance_tree: request.inheritance_tree.clone(),
+            identity: request.identity.clone(),
+            extras: Default::default(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
             tracing::error!(
@@ -254,6 +315,11 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             return ToolExecuteAskResolution::Unavailable;
         };
         let request_id = receipt.request.id;
+        let mut pending = if receipt.created {
+            PendingToolAsk::new(self, request_id.clone())
+        } else {
+            PendingToolAsk(None)
+        };
         let Ok(view) = self.wait_permission_approval(request_id.clone()).await else {
             tracing::error!(
                 target: crate::LOG_TARGET,
@@ -265,6 +331,7 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             );
             return ToolExecuteAskResolution::Unavailable;
         };
+        pending.0 = None;
         match view.state {
             AskState::Approved => ToolExecuteAskResolution::Allow,
             AskState::Rejected => ToolExecuteAskResolution::Rejected {
@@ -297,8 +364,34 @@ pub(crate) fn tool_request(
         call_id: call.call_id.as_str().to_owned(),
         reasons: input.reasons().to_vec(),
         agent: None,
-        inheritance_tree: execution.origin().inheritance_tree().cloned(),
+        identity: execution.origin().identity().cloned(),
+        directory: None,
     }
+}
+
+/// 接管询问前解析会话的工作目录；没有会话或读取器缺席时保持为空。
+pub(crate) async fn resolve_directory(
+    request: &mut ToolExecuteAskRequest,
+    directories: Option<
+        &Arc<dyn codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirectory>,
+    >,
+) {
+    let Some(reader) = directories else {
+        return;
+    };
+    let Some(session) = request.session.as_deref() else {
+        return;
+    };
+    request.directory = reader.read_session_directory(session).await.ok().flatten();
+    // 会话目录按存储时的统一写法记录，列表过滤时才能与客户端传来的目录比较。
+    request.directory = request
+        .directory
+        .take()
+        .map(|directory| {
+            codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::normalize_path(
+                &directory,
+            )
+        });
 }
 
 /// 把处理器的结论转成工具运行时的询问结论。

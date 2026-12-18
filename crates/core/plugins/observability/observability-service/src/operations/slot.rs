@@ -1,5 +1,4 @@
 use super::{Health, increment, lock_error};
-use core_contracts::*;
 use observability_service_contracts::{
     ObservationError, OperationCompletion, OperationEnd, OperationEndReceipt, OperationEndRecord,
     OperationFact, OperationMarkRecord, OperationReference, OperationSnapshot,

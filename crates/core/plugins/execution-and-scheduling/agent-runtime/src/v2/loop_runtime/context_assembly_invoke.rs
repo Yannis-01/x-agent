@@ -1,17 +1,22 @@
-use super::{LoopContext, LoopEngine, llm::{LlmOptions, LlmRequest, LlmRequestState}, llm_request_invoke::configured_model};
+use super::{
+    LoopContext, LoopEngine,
+    llm::{LlmOptions, LlmRequest, LlmRequestState},
+    llm_request_invoke::configured_model,
+};
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::{
     QuerySource, SessionId,
-    context::{ContextApi, RequestContext, ViewError, service::ContextService},
+    context::{
+        ContextApi, RequestContext, RequestContextOption, ViewError, service::ContextService,
+    },
 };
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::{ModelRef, RequestId};
-use model_access_contracts::inference::{
-    AdapterMessage, ContentBlock, MessageContent, Role,
-};
+use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
 
 impl LoopEngine {
     /// 上下文组装的业务调用：前后各发布一条通知，结束通知带组装结果或失败原因。
@@ -96,7 +101,10 @@ impl LoopEngine {
             biased;
             () = signal.cancelled() => return Err((LoopErrorReason::Cancelled, "cancelled".into())),
             snapshot = self.lookup_request_context(
-                session_id, model, QuerySource(query_source.into()),
+                session_id,
+                agent.identity.clone(),
+                model,
+                QuerySource(query_source.into()),
             ) => snapshot?,
         };
         // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
@@ -140,6 +148,7 @@ impl LoopEngine {
     async fn lookup_request_context(
         &self,
         session_id: &SessionId,
+        agent: AgentIdentity,
         model: ModelRef,
         query_source: QuerySource,
     ) -> Result<RequestContext, (LoopErrorReason, String)> {
@@ -160,7 +169,7 @@ impl LoopEngine {
                 error => (LoopErrorReason::HandlerFailed, error.to_string()),
             })?
             .call_async(|service, _| async move {
-                request_context(service.api.as_ref(), session_id, model, query_source).await
+                request_context(service.api.as_ref(), session_id, agent, model, query_source).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -171,12 +180,22 @@ impl LoopEngine {
 async fn request_context(
     api: &dyn ContextApi,
     session_id: &SessionId,
+    agent: AgentIdentity,
     model: ModelRef,
     query_source: QuerySource,
 ) -> Result<RequestContext, ViewError> {
     session_context(api, session_id)
         .await?
-        .get_request_context(session_id, None, model, query_source, None)
+        .get_request_context(
+            session_id,
+            None,
+            model,
+            query_source,
+            Some(RequestContextOption {
+                agent: Some(agent),
+                ..Default::default()
+            }),
+        )
         .await
 }
 
@@ -197,24 +216,32 @@ const CONTEXT_SERVICE_REQUIRED: &str = "context service is required";
 fn close_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
     let mut complete = std::collections::HashSet::new();
     let mut valid_results = std::collections::HashSet::new();
-    let mut pending = Vec::new();
+    // 同一条回复可能分多次写入工具调用、正文和推理块。在用户继续输入前，
+    // 用调用 ID 和位置匹配实际结果，避免后续轮次复用 ID 时覆盖前一轮。
+    let mut pending = std::collections::HashMap::new();
     for (message_index, message) in messages.iter().enumerate() {
-        match &message.content {
-            MessageContent::Blocks(blocks) => {
-                for (block_index, block) in blocks.iter().enumerate() {
-                    match block {
-                        ContentBlock::ToolUse { id, .. } => pending.push(id),
-                        ContentBlock::ToolResult { tool_use_id, .. }
-                            if pending.contains(&tool_use_id) =>
-                        {
-                            complete.insert(tool_use_id.clone());
-                            valid_results.insert((message_index, block_index));
-                        }
-                        _ => pending.clear(),
+        let assistant = matches!(message.role, Role::Assistant);
+        let MessageContent::Blocks(blocks) = &message.content else {
+            if !assistant {
+                pending.clear();
+            }
+            continue;
+        };
+        for (block_index, block) in blocks.iter().enumerate() {
+            let position = (message_index, block_index);
+            match block {
+                ContentBlock::ToolUse { id, .. } => {
+                    pending.insert(id.as_str(), position);
+                }
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    if let Some(call) = pending.remove(tool_use_id.as_str()) {
+                        complete.insert(call);
+                        valid_results.insert(position);
                     }
                 }
+                _ if !assistant => pending.clear(),
+                _ => {}
             }
-            MessageContent::Text(_) => pending.clear(),
         }
     }
     let mut synthesized = std::collections::HashSet::new();
@@ -228,7 +255,7 @@ fn close_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
                 block_index += 1;
                 match block {
                     ContentBlock::ToolUse { id, .. } => {
-                        if !complete.contains(id) && synthesized.insert(id.clone()) {
+                        if !complete.contains(&position) && synthesized.insert(id.clone()) {
                             missing.push(id.clone());
                         }
                         true

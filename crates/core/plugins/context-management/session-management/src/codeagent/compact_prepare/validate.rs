@@ -5,7 +5,7 @@ use std::time::Instant;
 use context_management_contracts::session::{Message, MessageExt, MessageId};
 use context_management_contracts::session_management::compact::compact::CompactionResult;
 use context_management_contracts::session_management::compact::{
-    CompactTrigger, PrefixFingerprint,
+    CompactResultOrigin, CompactTrigger, PrefixFingerprint,
 };
 use core_contracts::ModelRef;
 use sha2::{Digest, Sha256};
@@ -70,12 +70,34 @@ pub(crate) enum MissReason {
     InCooldown,
 }
 
+impl MissReason {
+    /// 这一未命中原因是否说明预备作用域已不能再用：是则丢弃作用域并进入冷却。
+    ///
+    /// 等待在途生成、拦截资格与冷却本身不说明作用域失效，作用域保持原样。
+    pub(crate) fn discards_scope(self) -> bool {
+        matches!(
+            self,
+            Self::ModelChanged
+                | Self::AnchorMissing
+                | Self::AnchorMoved
+                | Self::BoundaryChanged
+                | Self::PrefixChanged
+                | Self::PromptChanged
+                | Self::Expired
+                | Self::TokensUnavailable
+                | Self::InsufficientSavings
+        )
+    }
+}
+
 /// 校验链通过：预备摘要与以新生成的操作标识构造的边界、摘要消息。
 pub(crate) struct PreparedHit {
     pub summary_text: String,
     /// 以操作标识构造的边界消息与摘要消息。
     pub boundary_marker: Message,
     pub summary_messages: Vec<Message>,
+    /// 预备摘要覆盖到的最后一条消息：提交时只替换到它为止的消息，其后的消息原样保留。
+    pub replace_until: MessageId,
 }
 
 /// 校验链：逐项核对入参与作用域，全部通过时返回可交付的预备摘要。
@@ -90,34 +112,13 @@ pub(crate) fn validate(
     if input.trigger != CompactTrigger::Auto || input.custom_instructions.is_some() {
         return Err(MissReason::NotInterceptable);
     }
-    if scope.model != input.model {
-        return Err(MissReason::ModelChanged);
-    }
-    let anchor_index = input
-        .messages
-        .iter()
-        .position(|message| message.head().id == scope.anchor)
-        .ok_or(MissReason::AnchorMissing)?;
-    if anchor_index != scope.anchor_index {
-        return Err(MissReason::AnchorMoved);
-    }
-    let boundary_id = last_boundary_id(input.messages);
-    if boundary_id != scope.boundary_id {
-        return Err(MissReason::BoundaryChanged);
-    }
-    // 比对范围与预备时相同：锚点之前（不含锚点）、最后一个压缩边界之后；边界之后、锚点之前
-    // 出现新消息同样算前缀变化。
-    let boundary_start = input
-        .messages
-        .iter()
-        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
-        .map_or(0, |index| index + 1);
-    if prefix_fingerprint(&input.messages[boundary_start..anchor_index]) != scope.prefix_fingerprint
-    {
-        return Err(MissReason::PrefixChanged);
-    }
-    if scope.policy_fingerprint != input.policy_fingerprint {
-        return Err(MissReason::PromptChanged);
+    if let Some(reason) = scope_mismatch(
+        scope,
+        &input.model,
+        input.messages,
+        &input.policy_fingerprint,
+    ) {
+        return Err(reason);
     }
     let ScopeState::Ready {
         summary_text,
@@ -145,6 +146,7 @@ pub(crate) fn validate(
         summary_text: summary_text.clone(),
         boundary_marker: boundary_message(&operation_id),
         summary_messages: vec![summary_message(&operation_id, summary_text)],
+        replace_until: scope.anchor.clone(),
     })
 }
 
@@ -167,6 +169,24 @@ pub(crate) fn messages_after_compaction(
     ];
     after.extend_from_slice(&messages[anchor_index + 1..]);
     Some(after)
+}
+
+/// 去掉消息里 usage 记录后的副本。
+///
+/// 计量服务以消息列表里最近一条带 usage 的助手消息为基准估算 token。压缩后的消息列表保留锚点
+/// 之后的回复，这些回复的 usage 记录的是压缩前的上下文用量，不能再作为压缩后的基准。收益性
+/// 校验的两侧都去掉 usage，让计量服务按消息内容估算，两侧才是同一口径。
+pub(crate) fn without_usage(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            if let Some(body) = message.conversation_mut() {
+                body.usage = None;
+            }
+            message
+        })
+        .collect()
 }
 
 /// 字节数组的十六进制小写编码：提示词指纹与消息指纹共用。
@@ -200,31 +220,75 @@ pub(crate) fn prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
     }
     PrefixFingerprint(hex(&hasher.finalize()))
 }
-/// 锚点之前（不含锚点）、最后一个压缩边界之后的消息标识序列的指纹。
+/// 作用域覆盖范围的消息标识序列的指纹：最后一个压缩边界之后、`anchor_index` 之前（不含锚点）。
 ///
-/// 预备时与校验时使用同一个函数，两边对同一份消息算出的值才相等：预备时锚点是最后一条
-/// 消息，校验时锚点之后追加的消息不参与比对。
-pub(crate) fn scope_prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
-    let boundary_start = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
-        .map_or(0, |index| index + 1);
-    // 没有锚点（消息为空）时序列为空。
-    let anchor_end = messages.len().saturating_sub(1);
-    let end = anchor_end.max(boundary_start);
-    prefix_fingerprint(&messages[boundary_start..end])
+/// 预备时以最后一条消息为锚点，之后以作用域记录的锚点位置为准，两边对同一份消息算出的值
+/// 才相等：锚点之后追加的消息不在范围里。
+pub(crate) fn scope_prefix_fingerprint(
+    messages: &[Message],
+    anchor_index: usize,
+) -> PrefixFingerprint {
+    let boundary_start = boundary_start(messages);
+    // 锚点不在最后一个压缩边界之后时范围为空。
+    prefix_fingerprint(&messages[boundary_start..anchor_index.max(boundary_start)])
 }
 
-/// 构造交付给压缩主流程的压缩结果：边界与摘要消息以新生成的操作标识构造。
+/// 最后一个压缩边界之后第一条消息的下标；没有边界时为 0。
+fn boundary_start(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
+        .map_or(0, |index| index + 1)
+}
+
+/// 作用域与当前上下文是否仍然匹配：模型、锚点、压缩边界、锚点之前的消息标识序列、压缩提示词
+/// 指纹逐项核对，第一项不符的原因即为返回值。
 ///
-/// `messages_summarized` 固定为 0：提交时由压缩主流程按实际被压缩的消息条数填写。
+/// 轮次开始判定已有作用域是否沿用、交付前的校验链共用这一组检查。锚点之后追加的消息不在
+/// 比对范围里：已有摘要覆盖的消息没有变，它仍然适用，追加的消息交付时原样保留。
+pub(crate) fn scope_mismatch(
+    scope: &PrepareScope,
+    model: &ModelRef,
+    messages: &[Message],
+    policy_fingerprint: &PrefixFingerprint,
+) -> Option<MissReason> {
+    if scope.model != *model {
+        return Some(MissReason::ModelChanged);
+    }
+    let anchor_index = match messages
+        .iter()
+        .position(|message| message.head().id == scope.anchor)
+    {
+        Some(index) if index == scope.anchor_index => index,
+        Some(_) => return Some(MissReason::AnchorMoved),
+        None => return Some(MissReason::AnchorMissing),
+    };
+    if last_boundary_id(messages) != scope.boundary_id {
+        return Some(MissReason::BoundaryChanged);
+    }
+    // 比对范围与预备时相同：锚点之前（不含锚点）、最后一个压缩边界之后；边界之后、锚点之前
+    // 出现新消息同样算前缀变化。
+    if scope_prefix_fingerprint(messages, anchor_index) != scope.prefix_fingerprint {
+        return Some(MissReason::PrefixChanged);
+    }
+    if scope.policy_fingerprint != *policy_fingerprint {
+        return Some(MissReason::PromptChanged);
+    }
+    None
+}
+
+/// 构造交付给压缩主流程的压缩结果：边界与摘要消息以新生成的操作标识构造，提交区间收窄到锚点。
+///
+/// `messages_summarized` 固定为 0：提交时由压缩主流程按提交区间实际被压缩的消息条数填写。
+/// 来源固定为 `Prepared`：主流程据此知道这次结果是预备摘要在事件链中途交付的，下游订阅方
+/// 没有机会撤销。票据留空：预备摘要生成时没有登记会话修订，接线租约后由租约票据补齐。
 pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> CompactionResult {
     CompactionResult {
         boundary_marker: hit.boundary_marker,
         summary_messages: hit.summary_messages,
         attachments: Vec::new(),
         hook_results: Vec::new(),
-        messages_to_keep: None,
+        replace_until: Some(hit.replace_until),
         pre_compact_token_count: 0,
         post_compact_token_count: 0,
         true_post_compact_token_count: 0,
@@ -232,6 +296,8 @@ pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> Comp
         messages_summarized: 0,
         direction: None,
         raw_summary: hit.summary_text,
+        commit_ticket: None,
+        origin: CompactResultOrigin::Prepared,
     }
 }
 

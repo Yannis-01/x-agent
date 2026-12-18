@@ -60,7 +60,6 @@
     "env::var_os(\"NODE_EXTRA_CA_CERTS\")"
   ],
   "interfaces-and-services/cli-tui-commands/src/plugin.rs": [
-    "env::var_os(\"CODEAGENT_SERVER_URL\")",
     "env::var_os(\"CODEAGENT_TUI_EXECUTABLE\")",
     "env::var_os(\"CODEAGENT_SERVER_WORKSPACE\")",
     "env::var_os(\"CODEAGENT_TUI_EXECUTABLE\")"

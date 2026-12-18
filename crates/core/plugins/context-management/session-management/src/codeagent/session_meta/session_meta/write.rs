@@ -270,12 +270,7 @@ impl SessionMeta {
         }
         if !written.applied {
             // operation_id 重放，或并发中更晚的提交已经越过本次修订：事实已提交，但不再重复
-            // 通知。订阅方按 transcript 修订读事实。
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                "session_meta_notification_skipped_not_applied"
-            );
+            // 通知，属于正常流程，不记日志。订阅方按 transcript 修订读事实。
             return Ok(receipt_of(
                 session_id,
                 fact.receipt.revision,
@@ -319,25 +314,30 @@ impl SessionMeta {
     ) {
         self.inner
             .events
-            .change_post(MetaChangePayload {
-                session_id: session_id.clone(),
-                name: changed.name.clone(),
-                plugin_name: changed.plugin_name.clone(),
-                old_value,
-                value: changed.value.clone().unwrap_or(MetaValue::Null),
-                source: hook_source,
-            })
+            .change_post(
+                session_id,
+                MetaChangePayload {
+                    session_id: session_id.clone(),
+                    name: changed.name.clone(),
+                    plugin_name: changed.plugin_name.clone(),
+                    old_value,
+                    value: changed.value.clone().unwrap_or(MetaValue::Null),
+                    source: hook_source,
+                },
+            )
             .await;
         self.inner
             .events
-            .updated(SessionMetaUpdatedPayload {
-                session_id: session_id.clone(),
-                transcript_revision,
-                metadata_projection_revision,
-                projection_version: META_PROJECTION_VERSION,
-                changed_entries: vec![changed.clone()],
-                title: Self::display_title(projection),
-            })
+            .updated(
+                session_id,
+                SessionMetaUpdatedPayload {
+                    transcript_revision,
+                    metadata_projection_revision,
+                    projection_version: META_PROJECTION_VERSION,
+                    changed_entries: vec![changed.clone()],
+                    title: Self::display_title(projection),
+                },
+            )
             .await;
     }
 

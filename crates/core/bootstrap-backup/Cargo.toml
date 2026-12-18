@@ -1,0 +1,24 @@
+[package]
+name = "core-bootstrap-backup"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+codeagent-plugin-configuration-and-feature-flags = { path = "../plugins/infrastructure/configuration-and-feature-flags" }
+codeagent-plugin-session-management = { path = "../plugins/context-management/session-management" }
+codeagent-plugin-updates-and-operations = { path = "../plugins/infrastructure/updates-and-operations" }
+context-management-contracts = { workspace = true }
+core-wire = { workspace = true }
+rusqlite = "0.32"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+agent-runtime-activity = { path = "../../common/runtime-activity" }
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }

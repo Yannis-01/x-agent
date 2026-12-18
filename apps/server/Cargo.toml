@@ -7,7 +7,13 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."codeagent-acp-sdk" ]
+"path" = "acp-sdk"
+"optional" = true
+
 [ "dependencies"."core-bootstrap" ]
+"default-features" = false
+"features" = ["default-tool-lsp"]
 "path" = "../../crates/core/bootstrap"
 
 [ "dependencies"."core-openapi" ]
@@ -27,6 +33,10 @@
 [[ "bin" ]]
 "name" = "codeagent"
 "path" = "src/main.rs"
+
+[[ "example" ]]
+"name" = "acp_stdio"
+"required-features" = ["acp"]
 
 [[ "example" ]]
 "name" = "native-service-probe"
@@ -204,6 +214,9 @@
 [ "dev-dependencies"."codeagent-plugin-model-access" ]
 "path" = "../../crates/core/plugins/model-management/model-access"
 
+[dev-dependencies.codeagent-plugin-cac-llm]
+path = "../../crates/core/plugins/model-management/cac-llm"
+
 [ "dev-dependencies"."codeagent-plugin-runtime-diagnostics" ]
 "path" = "../../crates/core/plugins/infrastructure/runtime-diagnostics"
 
@@ -265,6 +278,8 @@
 "features" = ["fs", "process"]
 
 [ "features" ]
+"default" = ["acp"]
+"acp" = ["core-bootstrap/acp", "dep:codeagent-acp-sdk"]
 "openapi-export" = ["dep:core-openapi"]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]
 
@@ -292,8 +307,16 @@
 [ "dev-dependencies"."tool-execution-contracts" ]
 "workspace" = true
 
+[ "dev-dependencies"."codeagent-plugin-acp-integration" ]
+"path" = "../../crates/core/plugins/interfaces-and-services/acp-integration"
+
 [ "dev-dependencies"."permission-contracts" ]
 "workspace" = true
 
 [dev-dependencies.schemars]
 version = "1.2.3"
+
+[dev-dependencies.tokio-rustls]
+version = "0.26"
+default-features = false
+features = ["ring"]

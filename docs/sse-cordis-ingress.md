@@ -22,8 +22,9 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
 | 模型分片 `loop.llm_chunk_received` | 广播 + 投影二次发布 | **已迁**：一次发布，总线 ingress 落盘 |
 | 内容块 `loop.llm_block_received` | 广播 + 投影二次发布 | **已迁**：同上 |
 | 工具调用结束 `loop.tool_call_completed` | 广播 + 投影二次发布 | **已迁**：同上 |
-| 工具进度 | 投影直写（无类型化事件） | 阻塞：需契约仓新增类型化事件 |
-| 文件变更 `file.edited` / `file.watcher.updated` | 投影直写（无类型化事件） | 阻塞：需契约仓新增类型化事件 |
+| 工具进度 `loop.tool_call_progress` | 投影直写 | **已迁**：tool-runtime 纯发布，ingress 落盘并驱动实时预览 |
+| 文件变更 `loop.tool_file_edited` / `loop.tool_file_watcher_updated` | 投影直写 | **已迁**：同上，一次变更两个视角各一条 |
+| 模型实时流 `loop.live_token` / `loop.live_tool_phase` | transient 挂在 scope 上的 publish_sync | **已迁**：宿主只 emit，接收边界投影成原 wire 形态，客户端零感知 |
 | 全局 / 配置事件 | Scope 直发 | 待迁（宿主统一发布口） |
 
 ## 已落地（增量 2：内容块、工具调用结束与 Scope 穿线拆除）
@@ -47,8 +48,7 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
     会话目录（`EventScopesService.session`）解析归属、`part_delta` 投影、
     `accept_sync` 落盘；失败只记日志（`public_chunk_rejected` /
     `public_chunk_append_rejected`），不回传发布方。
-  - 宿主投影从 bootstrap 移入 `sdk_event_adapter/runtime_projection.rs`
-    （`project_public_event`），总线与适配器共用同一份投影。
+  - 宿主通过 `sdk_event_adapter::project_public_event` 将 hook 通知映射为账本输入。
   - 单元测试：落盘正确性、三种拒绝路径（非公开 / 会话未绑定 / 无会话）、
     发布键（事件 uuid）去重。
   - 端到端测试（bootstrap）：挂完整服务 → 发一个类型化分片事件 →
@@ -58,12 +58,48 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
 - **契约**：`RuntimePublicEvent` 删除 `Chunk` 变体。
 - 测试改造：agent-runtime `scoped.rs` 分片断言改为「类型化事件已发布」。
 
+## 已落地（增量 5：实时流脱离 Scope 直写）
+
+- **模型实时流不再挂在 Scope 上**：transient 的持久腿从 `binding.publish_sync`
+  改为发布两个类型化事件（契约仓 `loop.live_token` / `loop.live_tool_phase`），
+  接收边界投影回与原 wire 逐字段一致的属性（turnID/attemptID/streamSequence/
+  occurredAt），发布键沿用 `{attempt}:{id}` 保留去重语义。
+- **发布失败语义**：从「取消执行」改为记日志（与分片同决策）。
+- **实时预览**：`live_progress` 的工具进度摄入从旧投影的 `record()` 搬进
+  `AcceptedProgress::ToolProgress`，投影闭包只负责落盘投影。
+- 依赖契约提交 `248defb`（在 `f68e98c` 之上），合入后锁文件指向新提交。
+
+## 已落地（增量 6：账本存信封，翻译归出口）
+
+- **写入侧不再投影**（本次架构纠正）：总线 8 个领域监听（分片、内容块、
+  工具结束 / 进度、文件变更双视角、实时流）收到的 `EventEnvelope<P>`
+  原样落盘——journal 记录的事件名是领域事件名（`agent-runtime/loop.*`），
+  载荷是业务载荷，wire 格式不再固化进账本。总线对业务零知识：入口只做
+  信封门禁（可见性、会话归属、目录解析），不看载荷内容。
+- **读侧 SDK 转换**（sdk-integration `conversions/runtime.rs`）：按记录的
+  事件名分发，8 个领域名各配一个转换函数——反序列化业务载荷、复用 wire
+  投影、产出 SDK 帧。投影无输出的事实（被跳过、结果未知的工具调用）
+  在这里跳过（入账但不外发）；旧 wire 名记录没有对应转换，保持原样直通，
+  历史数据回放输出不变。
+- **时间确定性**：wire 帧的时间字段（`time` / `timestamp` / `occurredAt`）
+  一律取信封时间戳。投影挪到读侧后不再取当前时间，同一条记录每次回放
+  输出一致。
+- **大输出外置适配**（bootstrap `media_content.rs`）：会话媒体提取在写侧
+  最后一次改写载荷（这是存储关注点，不是翻译），新增领域载荷路径——
+  工具进度 `output`/`full_output`、工具结束 `result` 输出与错误详情；
+  旧 wire 路径保留（内核投影与 session 映射仍是 wire 写入方）。
+- **目录登记换血**：准入目录不再登记无写入方的 wire 名
+  （`message.part.delta`、`session.next.tool.progress`、`file.edited`、
+  `file.watcher.updated`），改为 8 个领域事件名；`message.part.updated`
+  与 hook 两名保留（仍有 wire 写入方）。
+- **验收**：`typed_model_chunks_reach_the_workspace_stream` e2e——业务只
+  emit 领域信封，账本记领域名，SSE 出口输出逐字段与迁移前一致的 SDK 帧。
+
 ## 未落地（按优先级）
 
-1. **工具进度 / 文件变更**：契约仓（CodeAgentContracts）缺类型化事件，
-   需要先在契约仓登记公开事件类型，再按同款迁移；生产者是 tool-runtime
-   的 `progress_publication.rs` / `file_edit_publication.rs`。完成后删除
-   `RuntimePublicEvents` 投影整条路径。
+1. **hook 审计事实**：`RuntimePublicEvent` 只剩 `HookExecution` /
+   `HookOutput` 两个变体走旧投影（hook-management 生产）；契约仓登记
+   类型化事件后按同款迁移，迁完删除 `RuntimePublicEvents` 投影整条路径。
 2. **全局 / 配置事件**：宿主统一走一个极小的发布口（也是 emit 一个信封
    事件），随后删除生产者直写 journal 的 API。
 3. **清理**：`event_scopes.rs` 的 publish 家族与它自己的 1024 单写通道
@@ -122,8 +158,9 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
   校验」。会话未绑定的分片直接丢弃，不降级为全局。
 - **可靠性语义已变**：落盘失败不再停止执行（已拍板，报警器保留）。重开
   后的去重靠发布键（事件 uuid）。
-- **兼容**：journal 里新旧格式并存（分片是新写入路径，其余事件仍是投影
-  路径），读取和回放两条路径输出保持一致（由现有测试覆盖）。
+- **兼容**：journal 里新旧格式并存（8 个领域事件存信封；内核投影、session
+  映射、hook 与 permission 旧路径仍写 wire 名），读侧按事件名分流：领域名
+  走翻译、wire 名直通，混合历史回放输出一致（由现有测试覆盖）。
 
 ## 验收要点（全量迁移完成时）
 

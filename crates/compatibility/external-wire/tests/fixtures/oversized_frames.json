@@ -1,0 +1,15 @@
+[
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7e0,\"method\":\"tool/execute\",\"params\":{", "kind": "request", "id": 7 },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7.0,\"result\":[", "kind": "reply", "id": 7 },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7e0,\"error\":{", "kind": "reply", "id": 7 },
+  { "line": "{\"jsonrpc\":\"2.0\",\"method\":\"signal/abort\",\"params\":{\"id\":9,", "kind": "notification", "id": null },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{", "kind": "reply", "id": null },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":9007199254740992,\"result\":{", "kind": "reply", "id": null },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7.5,\"method\":\"tool/execute\",\"params\":{", "kind": "request", "id": null },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7,\"id\":8,\"result\":{", "kind": "unknown", "id": null },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tool/execute\",\"result\":{", "kind": "unknown", "id": null },
+  { "line": "{\"jsonrpc\":\"2.0\",\"params\":{\"id\":7,\"method\":\"tool/execute\",", "kind": "unknown", "id": null, "overflowBody": "\"padding\":\"", "overflowSuffix": "\"},\"method\":\"tool/execute\",\"id\":7}" },
+  { "line": "{\"jsonrpc\":\"2.0\",\"id\":7e", "kind": "unknown", "id": null },
+  { "line": "[\"2.0\",7]", "kind": "unknown", "id": null },
+  { "hex": "7b226a736f6e727063223a22322e30222c226964223a372c22726573756c74223a22e4b8", "kind": "reply", "id": 7 }
+]

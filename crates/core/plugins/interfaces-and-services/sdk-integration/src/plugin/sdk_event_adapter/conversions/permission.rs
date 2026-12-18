@@ -2,52 +2,73 @@
 //!
 //! 新格式的请求事件带 `request_id`，模式和规则事件带 `revision`；没有这些键的载荷是升级前写入的
 //! SDK 格式记录，由调用方原样输出。带适配器的事件只输出 SDK 契约里声明的字段。
-
 use super::AdaptedEvent;
 use core_contracts::sse_event::PublicEventEnvelope;
+use core_wire::events::permission::{
+    EventPermissionAskedProperties, EventPermissionAskedPropertiesTool,
+    EventPermissionModeChangedProperties, EventPermissionRepliedProperties,
+    EventPermissionRulesUpdatedProperties, EventPermissionTimeoutProperties,
+};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
-use serde_json::{Map, Value, json};
-
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 fn source(event: &PublicEventEnvelope) -> Result<&Map<String, Value>, SseOutputError> {
     event
         .properties
         .as_object()
         .ok_or(SseOutputError::InvalidEnvelope)
 }
-
 /// SDK 要求带会话字段的权限事件：会话标识取自事件外层。
-fn session(event: &PublicEventEnvelope) -> Result<Value, SseOutputError> {
+fn session(event: &PublicEventEnvelope) -> Result<String, SseOutputError> {
     event
         .session_id
         .clone()
-        .map(|session_id| json!(session_id))
         .ok_or(SseOutputError::InvalidEnvelope)
 }
-
 fn text<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a str, SseOutputError> {
     source
         .get(key)
         .and_then(Value::as_str)
         .ok_or(SseOutputError::ConversionFailed)
 }
-
-fn array<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, SseOutputError> {
+fn strings(source: &Map<String, Value>, key: &str) -> Result<Vec<String>, SseOutputError> {
     source
         .get(key)
         .and_then(Value::as_array)
-        .ok_or(SseOutputError::ConversionFailed)
+        .ok_or(SseOutputError::ConversionFailed)?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(SseOutputError::ConversionFailed)
+        })
+        .collect()
 }
-
-fn object<'a>(
-    source: &'a Map<String, Value>,
+fn object(
+    source: &Map<String, Value>,
     key: &str,
-) -> Result<&'a Map<String, Value>, SseOutputError> {
+) -> Result<BTreeMap<String, Value>, SseOutputError> {
     source
         .get(key)
         .and_then(Value::as_object)
+        .cloned()
+        .map(|map| map.into_iter().collect())
         .ok_or(SseOutputError::ConversionFailed)
 }
 
+/// 可选对象：字段缺省或为 Null 时返回 None，存在但不是对象则视为转换失败。
+
+fn optional_object(
+    source: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<BTreeMap<String, Value>>, SseOutputError> {
+    match source.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())),
+        Some(_) => Err(SseOutputError::ConversionFailed),
+    }
+}
 /// SDK 的 `permission.timeout`：请求标识和原因。请求标识兼容新格式的 `request_id` 和两种历史写法。
 pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
@@ -60,41 +81,39 @@ pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
         .get("reason")
         .and_then(Value::as_str)
         .ok_or(SseOutputError::InvalidEnvelope)?;
-    Ok(Some(AdaptedEvent {
-        sdk_type: "permission.timeout",
-        properties: json!({"requestId": request_id, "reason": reason}),
-    }))
+    AdaptedEvent::new(EventPermissionTimeoutProperties {
+        request_id: request_id.to_owned(),
+        reason: reason.to_owned(),
+        extras: optional_object(source, "extras")?,
+    })
+    .map(Some)
 }
-
 /// SDK 的 `permission.asked`：请求标识、工具名、匹配模式、“始终允许”规则、工具参数和工具定位。
 pub(super) fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     if !source.contains_key("request_id") {
         return Ok(None);
     }
-    let mut properties = Map::new();
-    properties.insert("id".into(), text(source, "request_id")?.into());
-    properties.insert("permission".into(), text(source, "tool")?.to_owned().into());
-    properties.insert("patterns".into(), array(source, "patterns")?.clone().into());
-    properties.insert("always".into(), array(source, "always")?.clone().into());
-    properties.insert("metadata".into(), object(source, "input")?.clone().into());
-    // SDK 要求工具定位同时带消息标识和调用标识，缺任何一个都不输出。
-    if let (Some(message_id), Some(call_id)) = (
-        source.get("message_id").and_then(Value::as_str),
-        source.get("call_id").and_then(Value::as_str),
-    ) {
-        properties.insert(
-            "tool".into(),
-            json!({"messageID": message_id, "callID": call_id}),
-        );
-    }
-    properties.insert("sessionID".into(), session(event)?);
-    Ok(Some(AdaptedEvent {
-        sdk_type: "permission.asked",
-        properties: Value::Object(properties),
-    }))
+    let tool = source
+        .get("message_id")
+        .and_then(Value::as_str)
+        .zip(source.get("call_id").and_then(Value::as_str))
+        .map(|(message_id, call_id)| EventPermissionAskedPropertiesTool {
+            message_id: message_id.to_owned(),
+            call_id: call_id.to_owned(),
+        });
+    AdaptedEvent::new(EventPermissionAskedProperties {
+        id: text(source, "request_id")?.to_owned(),
+        session_id: session(event)?,
+        permission: text(source, "tool")?.to_owned(),
+        patterns: strings(source, "patterns")?,
+        always: strings(source, "always")?,
+        metadata: object(source, "input")?,
+        tool,
+        extras: optional_object(source, "extras")?,
+    })
+    .map(Some)
 }
-
 /// SDK 的 `permission.replied`：请求标识、回复，以及实际生效的回复。
 ///
 /// 来源有两种：请求结束事件，以及其后的长期授权结果事件。用户选择“始终允许”时，结束事件不带实际
@@ -124,22 +143,19 @@ pub(super) fn replied(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
             "reject" => Some("reject".to_owned()),
             _ => None,
         });
-    let mut properties = Map::new();
-    properties.insert("sessionID".into(), session(event)?);
-    properties.insert(
-        "requestID".into(),
-        text(source, "request_id")?.to_owned().into(),
-    );
-    properties.insert("reply".into(), reply.to_owned().into());
-    if let Some(effective) = effective {
-        properties.insert("effective_reply".into(), effective.into());
-    }
-    Ok(Some(AdaptedEvent {
-        sdk_type: "permission.replied",
-        properties: Value::Object(properties),
-    }))
+    AdaptedEvent::new(EventPermissionRepliedProperties {
+        session_id: session(event)?,
+        request_id: text(source, "request_id")?.to_owned(),
+        reply: serde_json::from_value(reply.into())
+            .map_err(|_| SseOutputError::ConversionFailed)?,
+        effective_reply: effective
+            .map(|s| serde_json::from_value(s.into()))
+            .transpose()
+            .map_err(|_| SseOutputError::ConversionFailed)?,
+        extras: optional_object(source, "extras")?,
+    })
+    .map(Some)
 }
-
 /// SDK 的 `permission.mode_changed`：切换后的模式。事件只在切换成功后发出，模式一定可用。
 pub(super) fn mode_changed(
     event: &PublicEventEnvelope,
@@ -148,16 +164,15 @@ pub(super) fn mode_changed(
     if !source.contains_key("revision") {
         return Ok(None);
     }
-    Ok(Some(AdaptedEvent {
-        sdk_type: "permission.mode_changed",
-        properties: json!({
-            "sessionID": session(event)?,
-            "mode": text(source, "mode")?,
-            "available": true,
-        }),
-    }))
+    AdaptedEvent::new(EventPermissionModeChangedProperties {
+        session_id: session(event)?,
+        mode: text(source, "mode")?.to_owned(),
+        available: Some(true),
+        unavailable_reason: None,
+        extras: optional_object(source, "extras")?,
+    })
+    .map(Some)
 }
-
 /// SDK 的 `permission.rules_updated`：按来源分组的允许、拒绝和询问规则。
 pub(super) fn rules_updated(
     event: &PublicEventEnvelope,
@@ -166,21 +181,15 @@ pub(super) fn rules_updated(
     if !source.contains_key("revision") {
         return Ok(None);
     }
-    let mut properties = Map::new();
-    properties.insert("sessionID".into(), session(event)?);
-    for (key, wire) in [
-        ("allow_rules", "allowRules"),
-        ("deny_rules", "denyRules"),
-        ("ask_rules", "askRules"),
-    ] {
-        properties.insert(wire.into(), object(source, key)?.clone().into());
-    }
-    Ok(Some(AdaptedEvent {
-        sdk_type: "permission.rules_updated",
-        properties: Value::Object(properties),
-    }))
+    AdaptedEvent::new(EventPermissionRulesUpdatedProperties {
+        session_id: session(event)?,
+        allow_rules: object(source, "allow_rules")?,
+        deny_rules: object(source, "deny_rules")?,
+        ask_rules: Some(object(source, "ask_rules")?),
+        extras: optional_object(source, "extras")?,
+    })
+    .map(Some)
 }
-
 #[cfg(test)]
 #[path = "../../../../tests/unit/plugin/sdk_event_adapter/conversions/permission.rs"]
 mod tests;

@@ -20,8 +20,8 @@ use mcp_contracts::{McpError, McpFuture, McpScope};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// 区分同一进程内并发写入的临时文件。
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(1);
@@ -120,6 +120,12 @@ pub(crate) trait ConfigStore: Send + Sync + 'static {
     ) -> McpFuture<'_, ()>;
     /// 把一个启停列表整体写入指定位置。
     fn set_list(&self, scope: WritableScope, key: ListKey, values: &[String]) -> McpFuture<'_, ()>;
+    /// 把项目级配置的来源目录换成 `directory`：此后读取 `.mcp.json` 和项目本地的设置、
+    /// 写入项目级的配置，都以这个目录为准。会话切换工作目录时由登记表调用。
+    /// 只提供固定配置的实现可以不改变来源目录。
+    fn set_directory(&self, directory: PathBuf) {
+        let _ = directory;
+    }
     /// 登记一台只在内存里的服务器。
     fn add_dynamic(&self, name: &str, raw: Value);
     /// 移除一台只在内存里的服务器。
@@ -152,10 +158,30 @@ pub(crate) struct SettingsRead {
 pub(crate) struct ProviderSettings {
     provider: SettingsProvider,
     writer: SettingsWriter,
-    /// 服务的工作目录，也是项目本地的服务器所对应的目录。
-    directory: PathBuf,
+    /// 项目级设置的来源目录，也是项目本地的服务器所对应的目录。与使用这份设置的
+    /// 配置存储共用，会话切换工作目录时一起更换。
+    directory: Directory,
     /// 全局状态文件的位置。只用于向接口报告配置文件的位置，读写由配置插件完成。
     global_store: PathBuf,
+}
+
+/// 项目级配置的来源目录。会话切换工作目录时由登记表更换，每次读写都取当时的值。
+pub(crate) type Directory = Arc<RwLock<PathBuf>>;
+
+/// 读取来源目录的当前值；锁被破坏时沿用里面的值。
+fn current(directory: &Directory) -> PathBuf {
+    directory
+        .read()
+        .map(|directory| directory.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+}
+
+/// 更换来源目录；锁被破坏时也写入里面。
+fn replace(directory: &Directory, value: PathBuf) {
+    match directory.write() {
+        Ok(mut directory) => *directory = value,
+        Err(mut poisoned) => **poisoned.get_mut() = value,
+    }
 }
 
 impl ProviderSettings {
@@ -170,9 +196,14 @@ impl ProviderSettings {
         Self {
             provider,
             writer,
-            directory: directory.as_ref().to_path_buf(),
+            directory: Arc::new(RwLock::new(directory.as_ref().to_path_buf())),
             global_store: global_store.unwrap_or_else(|| home_dir().join(GLOBAL_STORE_FILE)),
         }
+    }
+
+    /// 项目级设置的来源目录，供配置存储共用。
+    pub fn directory(&self) -> Directory {
+        Arc::clone(&self.directory)
     }
 
     /// 向配置注册表登记 MCP 的字段。登记是幂等的，插件重新激活时可以再次调用。
@@ -210,19 +241,20 @@ impl ProviderSettings {
 
     /// 项目本地的服务器在全局状态文件里的目录键：工作目录，分隔符统一成正斜杠。
     fn project_key(&self) -> String {
-        display_path(&self.directory)
+        display_path(&current(&self.directory))
     }
 
     /// 项目本地设置文件的位置。
     fn local_settings_file(&self) -> PathBuf {
-        self.directory.join(LOCAL_SETTINGS_FILE)
+        current(&self.directory).join(LOCAL_SETTINGS_FILE)
     }
 
     async fn bind(&self) -> Result<BoundWorkspace, McpError> {
+        let directory = current(&self.directory);
         self.provider
             .bind_workspace(WorkspaceBinding {
-                root: self.directory.clone(),
-                directory: self.directory.clone(),
+                root: directory.clone(),
+                directory,
                 enabled_sources: None,
                 flag_document: None,
             })
@@ -494,7 +526,9 @@ impl ProviderSettings {
 
 /// 使用配置插件、项目文件和内存登记的存取实现。
 pub(crate) struct LocalConfigStore {
-    directory: PathBuf,
+    pub(super) locked_servers: std::collections::BTreeSet<String>,
+    /// 项目级配置的来源目录；有配置插件时与项目级设置共用同一个值。
+    directory: Directory,
     /// 配置插件的读写入口。为空时没有用户级和项目本地的服务器，启停列表也保存不了。
     settings: Option<ProviderSettings>,
     dynamic: Mutex<BTreeMap<String, DynamicEntry>>,
@@ -503,8 +537,13 @@ pub(crate) struct LocalConfigStore {
 impl LocalConfigStore {
     /// `directory` 是服务工作目录。
     pub fn new(directory: impl AsRef<Path>, settings: Option<ProviderSettings>) -> Self {
+        let directory = settings
+            .as_ref()
+            .map(ProviderSettings::directory)
+            .unwrap_or_else(|| Arc::new(RwLock::new(directory.as_ref().to_path_buf())));
         Self {
-            directory: directory.as_ref().to_path_buf(),
+            locked_servers: Default::default(),
+            directory,
             settings,
             dynamic: Mutex::new(BTreeMap::new()),
         }
@@ -604,6 +643,10 @@ fn blocking<T: Send + 'static>(
 }
 
 impl ConfigStore for LocalConfigStore {
+    fn set_directory(&self, directory: PathBuf) {
+        replace(&self.directory, directory);
+    }
+
     fn load(&self) -> McpFuture<'_, LoadedConfig> {
         Box::pin(async move {
             let (layers, local_servers) = match &self.settings {
@@ -613,9 +656,12 @@ impl ConfigStore for LocalConfigStore {
                 }
                 None => (Vec::new(), BTreeMap::new()),
             };
-            let directory = self.directory.clone();
+            let directory = current(&self.directory);
             let project = blocking(move || read_project_file(directory)).await?;
-            let mut policy = Policy::default();
+            let mut policy = Policy {
+                locked: self.locked_servers.clone(),
+                ..Default::default()
+            };
             for layer in &layers {
                 policy.apply(&layer.document);
             }
@@ -670,7 +716,7 @@ impl ConfigStore for LocalConfigStore {
         raw: Option<&Value>,
     ) -> McpFuture<'_, ()> {
         // 借用的参数先转成拥有所有权的值，返回的将来只借用存取实现本身。
-        let directory = self.directory.clone();
+        let directory = current(&self.directory);
         let name = name.to_owned();
         let raw = raw.cloned();
         Box::pin(async move {

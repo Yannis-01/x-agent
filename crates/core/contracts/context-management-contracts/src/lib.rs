@@ -1,6 +1,7 @@
 //! Core-local context/session contracts and pending dependency types.
 
 pub mod context;
+pub mod event_envelope;
 pub mod session;
 pub mod session_management;
 
@@ -24,6 +25,8 @@ pub use context_management_external_contracts::*;
 pub use core_contracts::{
     CancellationToken, CheckpointId, SessionId, ToolCallId, TurnId, WorkspaceId,
 };
+pub use core_domain_events::{EventEnvelope, EventVisibility};
+pub use event_envelope::{SessionEventEnvelope, build_session_facts_tags, session_facts_tags};
 pub use model_access_contracts::inference::ToolSchema;
 pub use tool_execution_contracts::{ToolCatalogApi, ToolCatalogError, ToolCatalogService};
 

@@ -23,7 +23,12 @@ pub struct RefreshMcpTools {
 
 /// Model-visible description, kept byte-stable for prompt caching.
 pub fn describe() -> &'static str {
-    "\nRefreshes the cached list of tools from connected MCP servers.\nEach result entry reports the server, its status, the current tool count, and the added and removed tool names.\n\nUsage examples:\n- Refresh every connected server: `refreshMcpTools`\n- Refresh one server: `refreshMcpTools({ server: \"myserver\" })`\n"
+    "Refresh the available tools from configured MCP servers. \
+     This invalidates the cached MCP tools/list result, re-queries connected servers, \
+     and updates the current session's MCP tool registry.\n\n\
+     Parameters:\n\
+     - server (optional): the name of a specific MCP server to refresh. \
+     When omitted, tools from every known MCP server are refreshed."
 }
 
 pub fn input_schema() -> Value {

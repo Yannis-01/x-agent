@@ -1,5 +1,6 @@
 //! 为每次 Run 创建单独句柄，处理业务执行、取消受理和报告结算。
 
+mod approval;
 mod context;
 mod context_assembly_invoke;
 mod continuation_input;
@@ -16,9 +17,9 @@ mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;
 mod tool_batch;
-mod turn;
 mod tool_execution_invoke;
 mod tool_runtime;
+mod turn;
 
 use agent_runtime_contracts::execution_and_scheduling::LoopInput;
 pub use agent_runtime_contracts::execution_and_scheduling::{

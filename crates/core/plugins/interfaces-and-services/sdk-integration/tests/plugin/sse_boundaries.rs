@@ -2,7 +2,14 @@
 
 use std::{fs, path::PathBuf};
 
-const FORBIDDEN: [&str; 3] = ["SseEventBusService", "EventAppendInput", "SessionFactEvent"];
+const FORBIDDEN: [&str; 5] = [
+    "SseEventBusService",
+    "EventAppendInput",
+    "SessionFactEvent",
+    // 已退役的旁路符号：防止第六代入口回流。
+    "SsePublicationBus",
+    "RuntimePublicEvents",
+];
 
 #[test]
 fn business_plugins_never_reference_sse_contracts() {

@@ -3,9 +3,7 @@ use crate::hooks::HooksHandle;
 use codeagent_plugin_tool_runtime::{
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolInputRewriterConfig, ToolInputRewriterPlugin,
 };
-use context_management_contracts::session::{
-    ConversationMessage, ConversationMessageExt, Message, MessageBlock, service::SessionService,
-};
+use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookBatchResult, HookDecision};
 use permission_contracts::ApplyPermissionUpdates;
@@ -19,9 +17,12 @@ use std::{
 use tool_execution_contracts::{
     AskResolution, PreToolDecision, ScopeKey, ToolAfterInput, ToolAskEvent, ToolBeforeEvent,
     ToolCall, ToolCallOrigin, ToolCallerReference, ToolEnvironmentContribution,
-    ToolEnvironmentEvent, ToolExecutionState, ToolInputRewriteInput, ToolInvocationResult,
-    ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent, ToolRuntimeError,
+    ToolEnvironmentEvent, ToolExecutionState, ToolInputRewriteInput, ToolInvocationRegistration,
+    ToolInvocationResult, ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent,
+    ToolRuntimeError,
 };
+
+use super::session::{inject_subagent_identity, session_is_subagent};
 
 const RESULT_HOOK_BUDGET: Duration = Duration::from_secs(30);
 
@@ -58,26 +59,6 @@ struct PendingDecision {
 
 type PendingDecisions = Arc<Mutex<HashMap<CallKey, PendingDecision>>>;
 
-/// PreToolUse hook context that must reach the model with this tool's result.
-type PendingContexts = Arc<Mutex<HashMap<ContextKey, Vec<String>>>>;
-
-/// contexts 只需定位到“哪一次调用”，不需要 origin 的请求/trace/deadline，
-/// 以便 after 出口与结果 observer 都能用同一把键 drain。
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct ContextKey {
-    call_address: usize,
-    session: String,
-}
-
-impl ContextKey {
-    fn new(call: &ToolCall, caller: &ToolCallerReference) -> Self {
-        Self {
-            call_address: std::ptr::from_ref(call).addr(),
-            session: caller.session_id().as_str().into(),
-        }
-    }
-}
-
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct CallKey {
     call_address: usize,
@@ -107,7 +88,6 @@ pub(super) async fn register(
 ) -> io::Result<()> {
     let sessions = ctx.get::<SessionService>().ok();
     let pending = PendingDecisions::default();
-    let contexts = PendingContexts::default();
     let retiring = pending.clone();
     ctx.defer("hooks.tool-decisions", move || async move {
         retiring
@@ -117,24 +97,13 @@ pub(super) async fn register(
         Ok::<_, io::Error>(())
     })
     .map_err(io::Error::other)?;
-    let retiring_contexts = contexts.clone();
-    ctx.defer("hooks.tool-contexts", move || async move {
-        retiring_contexts
-            .lock()
-            .map_err(|_| io::Error::other("hook tool contexts poisoned"))?
-            .clear();
-        Ok::<_, io::Error>(())
-    })
-    .map_err(io::Error::other)?;
     register_environment(ctx, engine.clone())?;
     if let Some(scope) = scope {
         let engine = engine.clone();
         let sessions = sessions.clone();
         let pending = pending.clone();
-        let rewrite_contexts = contexts.clone();
         let after_engine = engine.clone();
         let after_sessions = sessions.clone();
-        let after_contexts = contexts.clone();
         ToolInputRewriterPlugin::install_owned(
             ctx.clone(),
             &ToolInputRewriterConfig {
@@ -144,38 +113,44 @@ pub(super) async fn register(
                     let engine = engine.clone();
                     let sessions = sessions.clone();
                     let pending = pending.clone();
-                    let contexts = rewrite_contexts.clone();
-                    let contexts = contexts.clone();
                     Box::pin(async move {
                         let mut arguments = input.arguments().clone();
-                        let hook = input
-                            .deadline()
-                            .checked_duration_since(Instant::now())
-                            .and_then(|budget| {
-                                hook_request(
-                                    &engine,
-                                    sessions.as_ref(),
-                                    input.call(),
-                                    input.caller(),
-                                    input.arguments(),
-                                    "PreToolUse",
-                                    budget,
-                                )
-                            });
+                        let hook = if let Some(budget) =
+                            input.deadline().checked_duration_since(Instant::now())
+                        {
+                            hook_request(
+                                &engine,
+                                sessions.as_ref(),
+                                input.call(),
+                                input.caller(),
+                                Some(input.registration()),
+                                input.arguments(),
+                                "PreToolUse",
+                                budget,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         if let Some(hook) = hook {
-                            let batch = run_tool_hook(&engine, hook).await;
+                            let hook_session = hook.session_id.clone();
+                            let batch = run_tool_hook(&engine, &hook).await;
+                            if let Err(_error) =
+                                engine.0.deliver_notification(&hook, batch.clone()).await
+                            {
+                                tracing::warn!("hook.notification_delivery_failed");
+                            }
+                            engine.0.pending_stops.record(&hook_session, &batch);
                             if let Some(patch) = &batch.updated_input {
-                                crate::merge::merge_input(&mut arguments, patch, &mut Vec::new());
+                                // updatedInput replaces the whole tool input object.
+                                arguments = patch.clone();
                             }
                             let key = CallKey::new(input.call(), input.caller(), input.origin());
-                            if !batch.additional_contexts.is_empty() {
-                                let mut stored =
-                                    contexts.lock().map_err(|_| ToolRuntimeError::Unavailable)?;
-                                stored
-                                    .entry(ContextKey::new(input.call(), input.caller()))
-                                    .or_default()
-                                    .extend(batch.additional_contexts.iter().cloned());
-                            }
+                            engine.0.hook_contexts.record(
+                                &hook_session,
+                                "PreToolUse",
+                                &batch.additional_contexts,
+                            );
                             let mut entries =
                                 pending.lock().map_err(|_| ToolRuntimeError::Unavailable)?;
                             let now = Instant::now();
@@ -195,8 +170,6 @@ pub(super) async fn register(
                             entries
                                 .try_reserve(1)
                                 .map_err(|_| ToolRuntimeError::Unavailable)?;
-                            // STUB(PreToolUse stop_loop needs Agent Runtime to consume it after
-                            // this real tool call settles and before submitting another model request.)
                             entries.insert(
                                 key,
                                 PendingDecision {
@@ -221,10 +194,8 @@ pub(super) async fn register(
                 handler: Arc::new(move |input: Arc<ToolAfterInput>, draft: ToolOutputDraft| {
                     let engine = after_engine.clone();
                     let sessions = after_sessions.clone();
-                    let contexts = after_contexts.clone();
                     Box::pin(async move {
-                        tool_after_handler(&engine, sessions.as_ref(), &contexts, input, draft)
-                            .await
+                        tool_after_handler(&engine, sessions.as_ref(), input, draft).await
                     })
                 }),
             },
@@ -257,22 +228,33 @@ pub(super) async fn register(
                 let decision = match recorded {
                     Some(recorded) => recorded.decision,
                     None => {
-                        let hook = input
-                            .deadline()
-                            .checked_duration_since(Instant::now())
-                            .and_then(|budget| {
-                                hook_request(
-                                    &engine,
-                                    sessions.as_ref(),
-                                    input.call(),
-                                    input.caller(),
-                                    input.effective_arguments(),
-                                    "PreToolUse",
-                                    budget,
-                                )
-                            });
+                        let hook = if let Some(budget) =
+                            input.deadline().checked_duration_since(Instant::now())
+                        {
+                            hook_request(
+                                &engine,
+                                sessions.as_ref(),
+                                input.call(),
+                                input.caller(),
+                                Some(input.registration()),
+                                input.effective_arguments(),
+                                "PreToolUse",
+                                budget,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         match hook {
-                            Some(hook) => before_decision(&run_tool_hook(&engine, hook).await),
+                            Some(hook) => {
+                                let batch = run_tool_hook(&engine, &hook).await;
+                                engine.0.hook_contexts.record(
+                                    &hook.session_id,
+                                    "PreToolUse",
+                                    &batch.additional_contexts,
+                                );
+                                before_decision(&batch)
+                            }
                             None => PreToolDecision::Allow,
                         }
                     }
@@ -296,13 +278,11 @@ pub(super) async fn register(
             .ok(),
     )?;
     let after = engine.clone();
-    let result_contexts = contexts.clone();
     // The final notification also covers governance fallback and execution exceptions.
     ctx.on(Listener::<ToolResultEvent>::observer(move |_, notice| {
         let engine = after.clone();
         let sessions = sessions.clone();
         let pending = pending.clone();
-        let contexts = result_contexts.clone();
         async move {
             let call = std::ptr::from_ref(notice.result.call()).addr();
             let session = notice.result.caller().session_id().as_str();
@@ -310,19 +290,6 @@ pub(super) async fn register(
                 .lock()
                 .map_err(|_| cordis_plugin_sdk::CallbackError::new("hook tool decisions poisoned"))?
                 .retain(|key, _| key.call_address != call || key.session != session);
-            // 产出路径的 contexts 已被 after 出口消费；这里兜底拒绝/失败/未启动路径，
-            // 把 PreToolUse 提醒以 system-reminder 用户消息进会话，模型下一轮可见。
-            let reminders = contexts
-                .lock()
-                .map_err(|_| cordis_plugin_sdk::CallbackError::new("hook tool contexts poisoned"))?
-                .remove(&ContextKey {
-                    call_address: call,
-                    session: session.into(),
-                })
-                .unwrap_or_default();
-            if !reminders.is_empty() {
-                emit_context_reminder(sessions.as_ref(), session, "PreToolUse", &reminders).await;
-            }
             handle_result(&engine, sessions.as_ref(), &notice.result).await;
             Ok(())
         }
@@ -345,24 +312,35 @@ fn register_permission_request(
         let applier = applier.clone();
         Box::pin(async move {
             let execution = request.input().execution();
-            if let Some(hook) = execution
-                .deadline()
-                .checked_duration_since(Instant::now())
-                .and_then(|budget| {
+            let hook =
+                if let Some(budget) = execution.deadline().checked_duration_since(Instant::now()) {
                     hook_request(
                         &engine,
                         sessions.as_ref(),
                         execution.call(),
                         execution.caller(),
+                        Some(execution.registration()),
                         execution.effective_arguments(),
                         "PermissionRequest",
                         budget,
                     )
-                })
-            {
+                    .await
+                } else {
+                    None
+                };
+            if let Some(hook) = hook {
                 let session_id = hook.session_id.clone();
                 let cwd = hook.cwd.to_string_lossy().into_owned();
-                let batch = run_tool_hook(&engine, hook).await;
+                let batch = run_tool_hook(&engine, &hook).await;
+                if let Err(_error) = engine.0.deliver_notification(&hook, batch.clone()).await {
+                    tracing::warn!("hook.notification_delivery_failed");
+                }
+                engine.0.pending_stops.record(&session_id, &batch);
+                engine.0.hook_contexts.record(
+                    &session_id,
+                    "PermissionRequest",
+                    &batch.additional_contexts,
+                );
                 match permission_verdict(&batch) {
                     PermissionVerdict::Reject(reason) => {
                         return Ok(AskResolution::Rejected { reason });
@@ -421,22 +399,42 @@ async fn handle_result(
         // PostToolUse / PostToolUseFailure 均在 tool.execute.after 出口同步执行
         // （见 tool_after_handler），observer 不再重复触发。
         Ok(ToolOutcome::Completed(_)) => return,
+        // 工具体没有启动，defer 不是成功或失败。
+        Ok(ToolOutcome::Deferred { .. }) => return,
+        // Claude: cancellation is reported through the interrupted tool result,
+        // not by PostToolUseFailure. A before-start cancellation is likewise
+        // outside the failure lifecycle.
+        Err(ToolRuntimeError::Cancelled) => return,
         Err(error) => ("PostToolUseFailure", "error", json!(error.to_string())),
-        Ok(ToolOutcome::Denied { reason, .. }) => ("PermissionDenied", "reason", json!(reason)),
+        // 3.x 只对 auto-mode 分类器拒绝触发 PermissionDenied；规则拒绝、
+        // 用户拒绝等走各自的失败生命周期，不触发该钩子。
+        Ok(ToolOutcome::Denied { reason, code }) => {
+            if !auto_mode_permission_denied(&reason, code.as_deref()) {
+                return;
+            }
+            ("PermissionDenied", "reason", json!(reason))
+        }
     };
     let arguments = result
         .effective_arguments()
         .unwrap_or(&result.call().arguments);
     let interrupted = matches!(result.outcome(), Err(ToolRuntimeError::Cancelled));
+    let denial_code = match result.outcome() {
+        Ok(ToolOutcome::Denied { code, .. }) => code.as_deref(),
+        _ => None,
+    };
     let Some(mut request) = hook_request(
         engine,
         sessions,
         result.call(),
         result.caller(),
+        result.registration(),
         arguments,
         event,
         RESULT_HOOK_BUDGET,
-    ) else {
+    )
+    .await
+    else {
         return;
     };
     request.input[field] = value;
@@ -445,18 +443,23 @@ async fn handle_result(
     }
     let session = request.session_id.as_str().to_owned();
     if event == "PermissionDenied" {
-        let batch = run_tool_hook(engine, request).await;
-        emit_context_reminder(
-            sessions,
-            &session,
-            "PermissionDenied",
-            &batch.additional_contexts,
-        )
-        .await;
+        let batch = run_tool_hook(engine, &request).await;
+        if let Err(_error) = engine.0.deliver_notification(&request, batch.clone()).await {
+            tracing::warn!("hook.notification_delivery_failed");
+        }
+        if permission_denial_allows_retry(
+            request.input["reason"].as_str().unwrap_or_default(),
+            denial_code,
+        ) {
+            engine
+                .0
+                .hook_contexts
+                .record(&session, "PermissionDenied", &batch.additional_contexts);
+        }
         return;
     }
     let delivered = tokio::time::timeout(RESULT_HOOK_BUDGET, async {
-        let mut batch = run_tool_hook(engine, request.clone()).await;
+        let mut batch = run_tool_hook(engine, &request.clone()).await;
         let extra = batch.additional_contexts.clone();
         for effect in &mut batch.results {
             // STUB(Loop still needs a real tool outcome and an ordered context consumer.
@@ -478,16 +481,39 @@ async fn handle_result(
     .await;
     match delivered {
         Ok((Ok(()), extra)) => {
-            emit_context_reminder(sessions, &session, event, &extra).await;
+            engine.0.hook_contexts.record(&session, event, &extra);
         }
         _ => tracing::warn!("hook.notification_delivery_failed"),
     }
 }
 
+/// Claude only treats auto-mode classifier denials as PermissionDenied. Rule
+/// denials, user refusals, and tool-specific denials have their own lifecycles.
+/// 按稳定分类码判定；旧结果没有分类码时退回原因文本，避免升级期间漏掉事件。
+fn auto_mode_permission_denied(reason: &str, code: Option<&str>) -> bool {
+    match code {
+        Some(code) => permission_contracts::denial_code::is_auto_classifier(Some(code)),
+        None => {
+            reason == "auto mode classifier denied the operation"
+                || reason == "auto mode classifier unavailable: write operation denied"
+        }
+    }
+}
+
+/// Claude suppresses the retry hint when the classifier could not produce a
+/// verdict; only an explicit classifier denial may invite a retry.
+fn permission_denial_allows_retry(reason: &str, code: Option<&str>) -> bool {
+    match code {
+        Some(code) => code == permission_contracts::denial_code::AUTO_CLASSIFIER,
+        None => reason == "auto mode classifier denied the operation",
+    }
+}
+
 async fn run_tool_hook(
     engine: &HooksHandle,
-    mut request: ExecuteCodeAgentHookRequest,
+    request: &ExecuteCodeAgentHookRequest,
 ) -> HookBatchResult {
+    let mut request = request.clone();
     let started = Instant::now();
     let preparation = engine
         .0
@@ -504,11 +530,12 @@ async fn run_tool_hook(
     event_result(engine, request).await
 }
 
-fn hook_request(
+async fn hook_request(
     engine: &HooksHandle,
     sessions: Option<&ServiceRef<SessionService>>,
     call: &ToolCall,
     caller: &ToolCallerReference,
+    registration: Option<&ToolInvocationRegistration>,
     arguments: &Value,
     event: &str,
     budget: Duration,
@@ -517,27 +544,78 @@ fn hook_request(
     let cwd = match sessions {
         Some(sessions) => sessions
             .call(|service, _| service.api.get_cwd(session))
-            .ok()?
-            .ok()?,
-        None => engine.0.session_cwd(session.as_str())?,
-    };
+            .ok()
+            .and_then(Result::ok),
+        None => None,
+    }
+    .or_else(|| engine.0.session_cwd(session.as_str()))?;
+    let mut input = json!({
+        "tool_name": call.name.as_str(),
+        "tool_use_id": call.call_id.as_str(),
+        "tool_input": arguments,
+        "agent_id": caller.agent_id().as_str(),
+    });
+    // 3.x hooks 把内置子代理类型写作 general；新版默认名是 general-purpose。
+    if call.name.as_str() == "Agent"
+        && input["tool_input"]
+            .get("subagent_type")
+            .and_then(Value::as_str)
+            == Some("general-purpose")
+    {
+        input["tool_input"]["subagent_type"] = Value::String("general".to_owned());
+    }
+    let is_subagent = session_is_subagent(sessions, session.as_str()).await;
+    inject_subagent_identity(&mut input, is_subagent);
+    if let Some(server) = mcp_server(registration) {
+        input["mcp_server"] = server;
+    }
     Some(ExecuteCodeAgentHookRequest {
         invocation_id: None,
         recheck: None,
         hook_name: event.into(),
         cwd,
         session_id: session.as_str().into(),
-        input: json!({
-            "tool_name": call.name.as_str(),
-            "tool_use_id": call.call_id.as_str(),
-            "tool_input": arguments,
-            "agent_id": caller.agent_id().as_str(),
-        }),
+        input,
         managed: false,
         decision_only: false,
         budget,
         non_interactive: false,
     })
+}
+
+/// Parse the MCP server provenance from a tool registration source.
+fn mcp_server(registration: Option<&ToolInvocationRegistration>) -> Option<Value> {
+    let source = registration?.source().as_str();
+    let rest = source.strip_prefix("mcp/")?;
+    let mut parts = rest.splitn(2, '/');
+    let scope = parts.next()?;
+    let rest = parts.next()?;
+    let (server, _tool) = rest.rsplit_once('/')?;
+    Some(json!({
+        "name": decode_source_segment(server),
+        "source": scope,
+    }))
+}
+
+/// Decode a percent-encoded registration-source segment.
+fn decode_source_segment(segment: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut chars = segment.bytes();
+    while let Some(byte) = chars.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let mut hex = String::new();
+        for _ in 0..2 {
+            if let Some(next) = chars.next() {
+                hex.push(next as char);
+            }
+        }
+        let decoded = u8::from_str_radix(&hex, 16).unwrap_or(byte);
+        bytes.push(decoded);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
@@ -552,9 +630,27 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
     match batch.decision {
         Some(HookDecision::Deny) => PreToolDecision::Deny {
             reason: reason(HookDecision::Deny, "Hook denied the tool call."),
+            code: None,
         },
-        Some(decision @ (HookDecision::Ask | HookDecision::Defer)) => PreToolDecision::Ask {
-            reason: reason(decision, "Hook requires tool approval."),
+        Some(HookDecision::Ask) => PreToolDecision::Ask {
+            reason: reason(HookDecision::Ask, "Hook requires tool approval."),
+        },
+        Some(HookDecision::Defer) => PreToolDecision::Deferred {
+            reason: reason(HookDecision::Defer, "Hook deferred the tool call."),
+        },
+        _ if batch.stop_loop => PreToolDecision::Deny {
+            reason: batch
+                .results
+                .iter()
+                .find_map(|result| result.stop_reason.clone())
+                .or_else(|| {
+                    batch
+                        .results
+                        .iter()
+                        .find_map(|result| result.reason.clone())
+                })
+                .unwrap_or_else(|| "Execution stopped by PreToolUse hook.".into()),
+            code: None,
         },
         _ => PreToolDecision::Allow,
     }
@@ -597,16 +693,16 @@ mod tests;
 async fn tool_after_handler(
     engine: &HooksHandle,
     sessions: Option<&ServiceRef<SessionService>>,
-    contexts: &PendingContexts,
     input: Arc<ToolAfterInput>,
     mut draft: ToolOutputDraft,
 ) -> Result<ToolOutputDraft, ToolRuntimeError> {
     let execution = input.execution();
-    let mut reminders = contexts
-        .lock()
-        .map_err(|_| ToolRuntimeError::Unavailable)?
-        .remove(&ContextKey::new(execution.call(), execution.caller()))
-        .unwrap_or_default();
+    let mut reminders = Vec::new();
+    // Claude does not run PostToolUseFailure for a cancelled call; the result
+    // observer handles context delivery and lifecycle cleanup.
+    if execution.cancellation().is_cancelled() {
+        return Ok(draft);
+    }
     let failure = draft.result.is_error;
     let budget = input
         .governance_deadline()
@@ -618,6 +714,7 @@ async fn tool_after_handler(
         sessions,
         execution.call(),
         execution.caller(),
+        Some(execution.registration()),
         execution.effective_arguments(),
         if failure {
             "PostToolUseFailure"
@@ -625,24 +722,37 @@ async fn tool_after_handler(
             "PostToolUse"
         },
         budget,
-    );
+    )
+    .await;
     if let Some(request) = hook {
         let mut request = request;
+        if let Some(duration) = input.duration_ms() {
+            request.input["duration_ms"] = json!(duration);
+        }
         if failure {
             request.input["error"] = json!(draft.result.content);
             request.input["is_interrupt"] = json!(false);
         } else {
-            request.input["tool_response"] = json!({
-                "content": draft.result.content,
-                "structured": draft.result.structured,
-                "truncated": draft.result.truncated,
-            });
+            request.input["tool_response"] = tool_response(&draft.result);
         }
-        let batch = run_tool_hook(engine, request).await;
-        if !failure && let Some(patch) = &batch.updated_tool_output {
-            apply_tool_output_patch(&mut draft.result, patch);
+        let hook_session = input.execution().caller().session_id().to_string();
+        let batch = run_tool_hook(engine, &request).await;
+        if !failure {
+            apply_output_replacement(&mut draft.result, &batch, execution.call().name.as_str());
         }
-        reminders.extend(batch.additional_contexts.iter().cloned());
+        if let Err(_error) = engine.0.deliver_notification(&request, batch.clone()).await {
+            tracing::warn!("hook.notification_delivery_failed");
+        }
+        engine.0.pending_stops.record(&hook_session, &batch);
+        engine.0.hook_contexts.record(
+            &hook_session,
+            if failure {
+                "PostToolUseFailure"
+            } else {
+                "PostToolUse"
+            },
+            &batch.additional_contexts,
+        );
         reminders.extend(batch.blocking_errors.iter().cloned());
     }
     if !reminders.is_empty() {
@@ -659,54 +769,106 @@ async fn tool_after_handler(
     Ok(draft)
 }
 
-/// 拒绝/失败/未启动路径没有 after 出口可改结果，把 PreToolUse 提醒作为
-/// system-reminder 用户消息写入会话（等价参考实现的附件→user 消息），模型下一轮可见。
-pub(super) async fn emit_context_reminder(
-    sessions: Option<&ServiceRef<SessionService>>,
-    session: &str,
-    hook_name: &str,
-    reminders: &[String],
-) {
-    if reminders.is_empty() {
-        return;
+/// 选出本次工具调用适用的输出替换值。
+///
+/// 两个来源的取值范围不同：
+/// - `updatedToolOutput`：替换任意工具的输出；
+/// - `updatedMCPToolOutput`：只替换 MCP 工具的输出。
+///
+/// 两者同时出现时用 `updatedToolOutput`：Claude Code 明确建议优先用它，
+/// 因为它对内置工具同样有效。
+fn pick_output_replacement<'a>(batch: &'a HookBatchResult, tool_name: &str) -> Option<&'a Value> {
+    if let Some(value) = &batch.updated_tool_output {
+        return Some(value);
     }
-    let Some(sessions) = sessions else {
-        return;
-    };
-    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
-        text: format!(
-            "<system-reminder>\n{}\n</system-reminder>",
-            format!(
-                "{hook_name} hook additional context: {}",
-                reminders.join("\n")
-            )
-        ),
-    }]);
-    // 对齐旧 isMeta：上层/UI 不感知（不发布 message/created），但仍在视图、模型可见。
-    body.head.is_mute = true;
-    let message = Message::User(body);
-    let session_id = context_management_contracts::SessionId::from(session.to_owned());
-    let _ = sessions
-        .call_async(move |sessions, _| async move {
-            sessions
-                .api
-                .append_message(&session_id, message, None)
-                .await
-        })
-        .await;
+    if is_mcp_tool(tool_name) {
+        return batch.updated_mcp_tool_output.as_ref();
+    }
+    None
 }
 
-/// `updatedToolOutput` 的宽松形状：字符串整体替换文本，对象按字段覆盖。
-fn apply_tool_output_patch(result: &mut ToolResult, patch: &Value) {
+/// MCP 工具由 MCP 插件以 `mcp__<服务器>__<工具>` 登记（名字超长时截断并追加稳定哈希，
+/// 前缀保留）。旧 CodeAgent 的 `isMcpTool` 用的是同一个前缀判定。
+fn is_mcp_tool(tool_name: &str) -> bool {
+    tool_name.starts_with("mcp__")
+}
+
+/// 组装 PostToolUse 的 `tool_response`。
+///
+/// Core 的工具产物统一是 `{content, structured, truncated}`，但旧 CodeAgent 与
+/// Claude Code 的 Bash 类工具产物是 `{stdout, stderr, interrupted}`，脚本按这三个字段
+/// 判断命令是否成功。这里保留 Core 的字段，同时补上这三个兼容字段：命令类工具取结构化
+/// 产物里的真实标准输出与标准错误，其他工具用模型可见文本充当标准输出。
+fn tool_response(result: &ToolResult) -> serde_json::Value {
+    let structured = result.structured.as_ref();
+    let stdout = structured
+        .and_then(|value| value.get("stdout"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| result.content.clone());
+    let stderr = structured
+        .and_then(|value| value.get("stderr"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let interrupted = structured
+        .and_then(|value| value.get("cancelled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    json!({
+        "content": result.content,
+        "structured": result.structured,
+        "truncated": result.truncated,
+        "stdout": stdout,
+        "stderr": stderr,
+        "interrupted": interrupted,
+    })
+}
+
+/// 把钩子给出的替换值渲染成模型可见的输出。
+///
+/// 钩子拿到的是 Core 给它的 `tool_response`（`{content, structured, truncated}`），
+/// Claude Code 则要求替换值"与工具的输出结构相匹配"（例如 Bash 的
+/// `{stdout, stderr, interrupted, isImage}`）。两种写法都要能用。
+///
+/// 替换只改模型看到的内容：工具已经执行完，它的结构化产物、截断标记和错误状态
+/// 是既成事实，除非替换值显式给出，否则原样保留——这既符合 Claude Code
+/// "updatedToolOutput 只会改变 Claude 看到的内容"，也避免抹掉文件历史依赖的
+/// 编辑前镜像。
+///
+/// 任何情况下都不能把模型可见输出清空：清空等于吞掉工具结果，模型只会看到空串。
+fn apply_tool_output_patch(result: &mut ToolResult, patch: &Value) -> Option<&'static str> {
     match patch {
         Value::String(content) => {
             result.content = content.clone();
-            result.truncated = false;
+            None
+        }
+        Value::Array(blocks) => {
+            // Claude Code 允许 MCP 工具用内容块数组替换输出（`[{"type":"text",…}]`），
+            // 旧 CodeAgent 的 MCP 产物也带内容块数组。模型只看文本，取出文本块。
+            match content_blocks_text(blocks) {
+                Some(text) => {
+                    result.content = text;
+                    None
+                }
+                None => {
+                    result.content = serde_json::to_string(patch).unwrap_or_default();
+                    Some("hook.output_shape_unknown")
+                }
+            }
         }
         Value::Object(fields) => {
-            if let Some(Value::String(content)) = fields.get("content") {
-                result.content = content.clone();
-            }
+            let text = fields
+                .get("content")
+                .and_then(content_text)
+                .or_else(|| shell_output_text(fields));
+            let understood = text.is_some()
+                || fields.contains_key("structured")
+                || fields.contains_key("truncated")
+                || fields.contains_key("isError")
+                || fields.contains_key("is_error");
+            result.content =
+                text.unwrap_or_else(|| serde_json::to_string(fields).unwrap_or_default());
             if let Some(structured) = fields.get("structured") {
                 result.structured = (!structured.is_null()).then(|| structured.clone());
             }
@@ -718,8 +880,76 @@ fn apply_tool_output_patch(result: &mut ToolResult, patch: &Value) {
             {
                 result.is_error = *is_error;
             }
+            if !understood {
+                // 形状不认识：模型看到替换值的 JSON，工具结果没有被吞掉。
+                return Some("hook.output_shape_unknown");
+            }
+            None
         }
-        _ => {}
+        _ => Some("hook.output_shape_unknown"),
+    }
+}
+
+/// 取替换值里的模型可见文本。
+///
+/// 文本可以直接是字符串；也可以是内容块数组（Claude Code 的 MCP 写法和旧 CodeAgent
+/// 的 MCP 产物都是这种形状），此时取出其中的文本块。
+fn content_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => content_blocks_text(blocks),
+        _ => None,
+    }
+}
+
+/// 把内容块数组拼成模型可见文本；没有文本块时返回 `None`。
+fn content_blocks_text(blocks: &[Value]) -> Option<String> {
+    let mut text = String::new();
+    let mut found = false;
+    for block in blocks {
+        let Some(fields) = block.as_object() else {
+            continue;
+        };
+        if fields.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let Some(part) = fields.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(part);
+        found = true;
+    }
+    found.then_some(text)
+}
+
+/// Claude Code 的 Bash 输出结构是 `{stdout, stderr, interrupted, isImage}`；
+/// Core 的 shell 工具产物同样是 `stdout`/`stderr`。命中时拼成模型可见文本。
+fn shell_output_text(fields: &serde_json::Map<String, Value>) -> Option<String> {
+    let stdout = fields.get("stdout").and_then(Value::as_str);
+    let stderr = fields.get("stderr").and_then(Value::as_str);
+    if stdout.is_none() && stderr.is_none() {
+        return None;
+    }
+    let mut text = stdout.unwrap_or_default().to_owned();
+    if let Some(stderr) = stderr.filter(|text| !text.is_empty()) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(stderr);
+    }
+    Some(text)
+}
+
+/// 选出替换值并写入模型可见结果。作用域不同的两个字段在这里分流。
+fn apply_output_replacement(result: &mut ToolResult, batch: &HookBatchResult, tool_name: &str) {
+    if let Some(patch) = pick_output_replacement(batch, tool_name) {
+        if apply_tool_output_patch(result, patch).is_some() {
+            // 替换发生在钩子批次发出之后，诊断进不了批次输出，只能记告警。
+            tracing::warn!("hook.output_shape_unknown");
+        }
     }
 }
 
@@ -728,6 +958,8 @@ fn restrict(downstream: PreToolDecision, hook: PreToolDecision) -> PreToolDecisi
         (denied @ PreToolDecision::Deny { .. }, _) | (_, denied @ PreToolDecision::Deny { .. }) => {
             denied
         }
+        (deferred @ PreToolDecision::Deferred { .. }, _)
+        | (_, deferred @ PreToolDecision::Deferred { .. }) => deferred,
         (PreToolDecision::Ask { reason: downstream }, PreToolDecision::Ask { reason: hook })
             if downstream != hook =>
         {

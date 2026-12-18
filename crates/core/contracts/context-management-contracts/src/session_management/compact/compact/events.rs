@@ -3,6 +3,7 @@
 use crate::QuerySource;
 use crate::SessionId;
 use crate::session_management::DecisionAction;
+use crate::session_management::compact::CompactError;
 use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
@@ -10,6 +11,7 @@ use crate::session_management::context::RequestContext;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
 use core_contracts::ModelRef;
+use serde::{Deserialize, Serialize};
 
 /// `pre/compact` 的载荷。引擎调用前经 `waterfall` 允许扩展取消或覆盖压缩参数。
 #[derive(Clone, Debug)]
@@ -35,6 +37,10 @@ pub struct PreCompactDecision {
 ///
 /// `summary` 是模型返回的纯摘要正文；`summary_text` 是写入转录的摘要消息正文（固定前缀 +
 /// 去除 `<analysis>`/`<summary>` 草稿后的内容），两者都随候选结果给出，订阅方不必再解构消息。
+///
+/// 压缩在引擎阶段失败或被取消时同样分发一次：此时 `failure` 给出失败原因，`candidate` 是没有
+/// 摘要的空壳（`messages_summarized` 为 0），`summary` 与 `summary_text` 为空串。订阅方以
+/// `failure` 是否有值区分两种载荷。
 #[derive(Clone, Debug)]
 pub struct PostCompactPayload {
     pub session_id: SessionId,
@@ -47,6 +53,8 @@ pub struct PostCompactPayload {
     pub summary: String,
     /// 写入转录的摘要消息正文。
     pub summary_text: String,
+    /// 引擎阶段失败或被取消的原因；候选结果已生成时为空。
+    pub failure: Option<CompactError>,
 }
 
 /// `post/compact` 的决策。此阶段仅接受 `Final`。
@@ -55,6 +63,9 @@ pub struct PostCompactDecision {
     pub action: DecisionAction,
     /// 替换候选结果：给出后用这份结果落库。
     pub result_override: Option<CompactionResult>,
+    /// 压缩提交后是否允许自动继续。旧生态的 `experimental.compaction.autocontinue`
+    /// 输出 `/enabled`，这里是其内核落点。
+    pub autocontinue_enabled: bool,
 }
 
 /// 压缩终态通知里的清理原因。
@@ -66,10 +77,9 @@ pub enum CleanupReason {
     ErrorRecovery,
 }
 
-/// `compact/completed` 的载荷，压缩收尾后通过 `emit` 通知。
+/// `session-management/compact/completed` 的业务属性，压缩收尾后通过 `emit` 通知；会话归属在外层。
 #[derive(Clone)]
 pub struct CompactCompletedArgs {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub reason: CleanupReason,
     pub trigger: CompactTrigger,
@@ -108,31 +118,40 @@ pub enum CompactTriggeredDecision {
 
 /// `compact/manual-requested` 的决策，决定是否使用响应式压缩结果。
 pub enum CompactManualRequestedDecision {
+    /// 未接管：主流程按默认路径（`pre/compact` + 压缩引擎）处理。
     Continue,
+    /// 已接管并生成摘要：主流程以这份结果提交，不再调用压缩引擎。
     UseCompactionResult(Box<CompactionResult>),
+    /// 已接管但未成功（失败或中止）：这次手动压缩直接结束，不回退默认路径。
+    ///
+    /// 为何需要：此前没有这个取值，接管失败只能借瀑布事件的错误通道表达，主流程要靠错误
+    /// 来源链下转型才能还原压缩错误；失败是压缩的正常终态之一，应当作为决策返回。
+    TakeoverFailed {
+        /// 错误码：`aborted` 表示中止，其余为失败码。进入日志与 `compaction/ended` 的错误位。
+        error_code: String,
+        /// 失败原因：错误种类名，供主流程还原压缩错误；不带错误正文，避免进入日志与事件。
+        reason: String,
+    },
 }
 
-/// 自动或响应式压缩开始时通过 `emit` 发布 `compaction/started`。
-#[derive(Clone, Debug)]
+/// `session-management/compaction/started` 的业务属性，自动或响应式压缩开始时通过 `emit` 发布；会话归属在外层。
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionStarted {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub trigger: CompactTrigger,
 }
 
-/// `compaction/delta` 通过 `waterfall` 分发摘要增量，输入与输出均为此类型。
-#[derive(Clone, Debug)]
+/// `session-management/compaction/delta` 的业务属性，通过 `emit` 分发摘要增量；会话归属在外层。
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionDelta {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub text: String,
 }
 
-/// `compaction/ended` 通过 `waterfall` 分发压缩终态，输入与输出均为此类型。
+/// `session-management/compaction/ended` 的业务属性，通过 `emit` 分发压缩终态；会话归属在外层。
 /// `operation_id` 与同一次压缩的 `CompactionStarted`、`CompactionDelta` 一致，供订阅方关联合并展示；未生成摘要消息的终态（如创建消息前取消）`message_id` 为 `None`。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionEnded {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub message_id: Option<MessageId>,
     pub reason: CompactionEndReason,
@@ -147,26 +166,26 @@ pub struct CompactionEnded {
     pub summary_text: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompactionEndReason {
     Auto,
     Aborted,
 }
 
-/// `session.compacted` 的 SSE 载荷，提交完成后使用 `emit`。
+/// `session-management/session/compacted` 的业务属性，提交完成后使用 `emit`；会话归属在外层。
+/// 字段与 SSE `session.compacted` 的载荷一一对应，投影时补上 `sessionID`。
 #[derive(Clone, Debug)]
 pub struct SessionCompacted {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     pub revision: MessageRevision,
     /// 触发来源：wire 的 `session.compacted.trigger`。
     pub trigger: CompactTrigger,
 }
 
-/// `compact_boundary` 的 SSE 载荷，边界写入后使用 `emit`。
-#[derive(Clone, Debug)]
+/// `session-management/compact/boundary` 的业务属性，边界写入后使用 `emit`；会话归属在外层。
+/// 字段与 SSE `compact_boundary` 的载荷一一对应，投影时补上 `sessionID`。
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactBoundary {
-    pub session_id: SessionId,
     pub operation_id: OperationId,
     /// 触发来源（`auto` / `manual`）。
     pub trigger: CompactTrigger,
@@ -180,12 +199,12 @@ pub struct CompactBoundary {
 
 pub type OnPreCompact = fn(PreCompactPayload) -> PreCompactDecision;
 pub type OnPostCompact = fn(PostCompactPayload) -> PostCompactDecision;
-pub type OnCompactCompleted = fn(CompactCompletedArgs);
+pub type OnCompactCompleted = fn(core_domain_events::EventEnvelope<CompactCompletedArgs>);
 pub type OnCompactTriggered = fn(CompactTriggeredArgs) -> CompactTriggeredDecision;
 pub type OnCompactManualRequested =
     fn(CompactManualRequestedArgs) -> CompactManualRequestedDecision;
-pub type OnCompactionStarted = fn(CompactionStarted);
-pub type OnCompactionDelta = fn(CompactionDelta) -> CompactionDelta;
-pub type OnCompactionEnded = fn(CompactionEnded) -> CompactionEnded;
-pub type OnSessionCompacted = fn(SessionCompacted);
-pub type OnCompactBoundary = fn(CompactBoundary);
+pub type OnCompactionStarted = fn(core_domain_events::EventEnvelope<CompactionStarted>);
+pub type OnCompactionDelta = fn(core_domain_events::EventEnvelope<CompactionDelta>);
+pub type OnCompactionEnded = fn(core_domain_events::EventEnvelope<CompactionEnded>);
+pub type OnSessionCompacted = fn(core_domain_events::EventEnvelope<SessionCompacted>);
+pub type OnCompactBoundary = fn(core_domain_events::EventEnvelope<CompactBoundary>);

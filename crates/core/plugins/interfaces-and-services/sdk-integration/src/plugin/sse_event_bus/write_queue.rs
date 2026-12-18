@@ -17,16 +17,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// 回执回传：同步等待或异步回调都经由它。
-pub(crate) type ReplySink =
-    Box<dyn FnOnce(Result<EventAppendReceipt, EventAppendError>) + Send>;
+pub(crate) type ReplySink = Box<dyn FnOnce(Result<EventAppendReceipt, EventAppendError>) + Send>;
+
+/// 仅在首次提交成功后、广播前更新会话预览。
+pub(crate) type CommitObserver = Box<dyn FnOnce() + Send>;
 
 /// 写入队列中的一条请求。
 pub(crate) struct WriteEntry {
     pub(crate) request: BatchAppend,
     pub(crate) reply: Option<ReplySink>,
+    pub(crate) on_commit: Option<CommitObserver>,
     /// 批次字节封顶用的粗略估算。
     pub(crate) approx_bytes: usize,
-    pub(crate) queued_at: Instant,
 }
 
 #[derive(Default)]
@@ -112,7 +114,9 @@ impl BoundedQueue {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<WriteEntry>> {
-        self.entries.lock().unwrap_or_else(|error| error.into_inner())
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     /// 阻塞入队：容量已满时原地等待（背压）；队列关闭返回 Unavailable。
@@ -165,7 +169,11 @@ impl BoundedQueue {
 
     /// 取一个批次：阻塞等第一条，随后尽量收满（条数/字节封顶，队列空即收手）。
     /// 返回 `None` 表示队列已关闭且已清空，写线程应当退出。
-    pub(crate) fn pop_batch(&self, max_records: usize, max_bytes: usize) -> Option<Vec<WriteEntry>> {
+    pub(crate) fn pop_batch(
+        &self,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<WriteEntry>> {
         let mut queue = self.lock();
         let first = loop {
             if let Some(first) = queue.pop_front() {
@@ -230,11 +238,7 @@ const CREDIT_WARMUP_BATCHES: u64 = 8;
 const CREDIT_STEP_FRACTION: f64 = 0.25;
 
 impl CreditController {
-    pub(crate) fn new(
-        min_capacity: usize,
-        max_capacity: usize,
-        target_wait: Duration,
-    ) -> Self {
+    pub(crate) fn new(min_capacity: usize, max_capacity: usize, target_wait: Duration) -> Self {
         Self {
             min_capacity: min_capacity.max(1),
             max_capacity: max_capacity.max(min_capacity.max(1)),
@@ -270,7 +274,9 @@ impl CreditController {
         let proposed = (self.rate * self.target_wait.as_secs_f64())
             .round()
             .clamp(self.min_capacity as f64, self.max_capacity as f64);
-        let step = ((self.current as f64) * CREDIT_STEP_FRACTION).ceil().max(1.0) as usize;
+        let step = ((self.current as f64) * CREDIT_STEP_FRACTION)
+            .ceil()
+            .max(1.0) as usize;
         self.current = proposed
             .clamp(
                 (self.current.saturating_sub(step)) as f64,
@@ -284,8 +290,7 @@ impl CreditController {
 
 /// 请求体量的粗略估算：只用于批次的字节封顶，不精确。
 pub(crate) fn approx_request_bytes(request: &BatchAppend) -> usize {
-    128
-        + request.publication_key.len()
+    128 + request.publication_key.len()
         + request.input.event_type.len()
         + approx_payload_bytes(&request.input.payload)
 }
@@ -293,11 +298,13 @@ pub(crate) fn approx_request_bytes(request: &BatchAppend) -> usize {
 fn approx_payload_bytes(value: &serde_json::Value) -> usize {
     match value {
         serde_json::Value::String(text) => text.len() + 2,
-        serde_json::Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| key.len() + 2 + approx_payload_bytes(value))
-            .sum::<usize>()
-            + 16,
+        serde_json::Value::Object(fields) => {
+            fields
+                .iter()
+                .map(|(key, value)| key.len() + 2 + approx_payload_bytes(value))
+                .sum::<usize>()
+                + 16
+        }
         serde_json::Value::Array(items) => {
             items.iter().map(approx_payload_bytes).sum::<usize>() + 8
         }

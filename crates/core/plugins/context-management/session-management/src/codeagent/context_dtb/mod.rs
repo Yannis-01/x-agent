@@ -1,6 +1,6 @@
 //! context-dtb：动态工具预算注入（`sr.session-dtb.budget-guidance`）。
 //!
-//! 三个事件入口把「工具调用预算」提示以**附件消息**注入会话：
+//! 工具调用预算提示以附件消息注入会话。
 //!
 //! | 事件 | 处理 | 注入 |
 //! | --- | --- | --- |
@@ -8,6 +8,9 @@
 //! | `session/state-restored` | 恢复会话前清掉同进程里的陈旧计数与波次状态 | 不注入 |
 //! | `loop-lifecycle` 的 `BeforeLoopStart`（用户输入） | 重置工具窗口 + `conversation_turns += 1` + 清波次状态 | 完整初始策略 |
 //! | `loop-lifecycle` 的 `AfterTurnEnd`（工具循环轮结束） | wave batching 后计数，命中 checkpoint 时提醒；子代理只计数不提醒 | 阶段提醒 |
+//!
+//! 每个会话只保留当前 Run 的窗口。仅在计划阶段完成时重估储备，首窗口和配置中的储备下限不变。
+//! `BeforeLoopEnd` 释放匹配的窗口，迟到的轮末或结束事件不影响新窗口。
 //!
 //! 接线以用户裁决为准：不订阅 hook-management 事件；指引经 `SessionService` 写成 `dtb_guidance`
 //! 子类型的附件消息，由 context-attachments 的序列化服务转成给模型的文本。所有入口先判
@@ -23,14 +26,15 @@
 //!   telemetry 实现换成事件发布（调用点不变）。
 
 mod config;
+mod estimate;
 mod events;
 mod guidance;
 mod inject;
+mod progress;
 mod tracker;
 mod wave;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use context_management_contracts::SessionId;
 use context_management_contracts::context::context_dtb::{
@@ -104,9 +108,6 @@ impl DtbTelemetrySink for TracingDtbTelemetry {
 pub struct ContextDtb {
     config: DynamicTurnConfig,
     tracker: TurnTracker,
-    waves: WaveTracker,
-    /// 会话是否子代理会话：子代理只计数、不注入阶段提醒。
-    subagents: Mutex<HashMap<String, bool>>,
     telemetry: Arc<dyn DtbTelemetrySink>,
 }
 
@@ -121,8 +122,6 @@ impl ContextDtb {
         Self {
             config,
             tracker: TurnTracker::new(),
-            waves: WaveTracker::new(),
-            subagents: Mutex::new(HashMap::new()),
             telemetry,
         }
     }
@@ -142,32 +141,9 @@ impl ContextDtb {
         self.tracker.snapshot(conversation_id)
     }
 
-    /// 会话是否子代理会话。
-    fn is_subagent(&self, conversation_id: &str) -> bool {
-        self.lock_subagents()
-            .get(conversation_id)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// 记录会话的子代理属性（会话开始时写一次）。
-    fn remember_subagent(&self, conversation_id: &str, is_subagent: bool) {
-        self.lock_subagents()
-            .insert(conversation_id.to_owned(), is_subagent);
-    }
-
-    /// 会话结束：丢弃该会话的轮次、波次与属性状态。
+    /// 关闭或恢复会话时一起清理计划、波次和预算。
     pub fn forget_session(&self, session_id: &SessionId) {
-        let key = session_id.as_str();
-        self.tracker.forget(key);
-        self.waves.forget(key);
-        self.lock_subagents().remove(key);
-    }
-
-    fn lock_subagents(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
-        self.subagents
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.tracker.forget(session_id.as_str());
     }
 
     /// 发布一条遥测。
@@ -179,3 +155,7 @@ impl ContextDtb {
 #[cfg(test)]
 #[path = "../../../tests/unit/codeagent/context_dtb/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/context_dtb/dynamic.rs"]
+mod dynamic;

@@ -5,8 +5,12 @@ resolver = "3"
 default-members = ["apps/server"]
 exclude = ["packaging/windows-installer"]
 members = [
+    "crates/common/agent-core-embedded",
+    "crates/common/run-store-sqlite",
+    "crates/common/agent-core-kernel",
     "apps/dev",
     "apps/server",
+    "apps/server/acp-sdk",
     "clients/agent-client-sdk/rust",
     "examples/plugins",
     "examples/plugins/agent",
@@ -16,6 +20,7 @@ members = [
     "crates/common/local-credentials",
     "crates/core/model-management/model-selection-storage",
     "crates/common/plugin-http",
+    "crates/common/task-jobs-adapter",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
     "crates/common/runtime-health",
@@ -27,6 +32,7 @@ members = [
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/mcp-contracts",
+    "crates/core/contracts/language-service-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/cac-llm-contracts",
     "crates/core/contracts/debug-sessions-contracts",
@@ -34,7 +40,8 @@ members = [
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
     "crates/core/contracts/plugin-management-contracts",
-    "crates/core/contracts/agent-coordination-contracts",
+    "crates/core/contracts/subagent-contracts",
+    "crates/core/contracts/agent-team-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/sandbox-execution-contracts",
@@ -56,7 +63,8 @@ members = [
     "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
-    "crates/core/plugins/execution-and-scheduling/agent-coordination",
+    "crates/core/plugins/execution-and-scheduling/subagent",
+    "crates/core/plugins/execution-and-scheduling/agent-team",
     "crates/core/plugins/execution-and-scheduling/agent-kernel",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
@@ -93,6 +101,7 @@ members = [
     "crates/core/plugins/interfaces-and-services/cli-update-commands",
     "crates/core/plugins/interfaces-and-services/cli-model-commands",
     "crates/core/plugins/interfaces-and-services/cli-update-commands",
+    "crates/core/plugins/interfaces-and-services/acp-integration",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",
@@ -100,6 +109,8 @@ members = [
     "crates/core/plugins/model-management/model-selection",
     "crates/core/plugins/model-management/model-providers",
     "crates/core/plugins/observability/observability-service",
+    "crates/core/plugins/observability/lightweight-memory-monitor",
+    "crates/core/plugins/observability/otel-telemetry",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
     "crates/core/plugins/tools-and-extensions/hook-management",
@@ -117,6 +128,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-task-list",
     "crates/core/plugins/tools-and-extensions/tool-notebook",
     "crates/core/plugins/tools-and-extensions/tool-lsp",
+    "crates/core/plugins/tools-and-extensions/language-service",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
@@ -127,6 +139,13 @@ members = [
     "crates/core/plugins/tools-and-extensions/plugin-management",
     "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
+    "crates/core/bootstrap-cli",
+    "crates/core/bootstrap-plan",
+    "crates/core/bootstrap-runtime",
+    "crates/core/bootstrap-transport",
+    "crates/core/bootstrap-backup",
+    "crates/core/bootstrap-recovery",
+    "crates/core/bootstrap-agent-kernel",
 ]
 
 # The Cordis framework and the Agent contracts live in their own repositories.
@@ -134,6 +153,7 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
@@ -154,7 +174,9 @@ identity-and-credentials-contracts = { git = "ssh://git@gitcode.com/rit-cac/Code
 authorization-and-approval-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 task-jobs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+session-controller-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 observability-service-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
+lightweight-memory-monitor-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 storage-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 fs-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 plugin-framework-contracts = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
@@ -163,7 +185,8 @@ model-selection-contracts = { path = "crates/core/contracts/model-selection-cont
 skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 subagent-management-contracts = { path = "crates/core/contracts/subagent-management-contracts" }
 plugin-management-contracts = { path = "crates/core/contracts/plugin-management-contracts" }
-agent-coordination-contracts = { path = "crates/core/contracts/agent-coordination-contracts" }
+subagent-contracts = { path = "crates/core/contracts/subagent-contracts" }
+agent-team-contracts = { path = "crates/core/contracts/agent-team-contracts" }
 task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 goal-contracts = { path = "crates/core/contracts/goal-contracts" }
@@ -181,6 +204,7 @@ rmcp = { version = "3.12.1", default-features = false, features = [
     "transport-streamable-http-client-reqwest",
 ] }
 mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
+language-service-contracts = { path = "crates/core/contracts/language-service-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 sandbox-execution-contracts = { path = "crates/core/contracts/sandbox-execution-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }

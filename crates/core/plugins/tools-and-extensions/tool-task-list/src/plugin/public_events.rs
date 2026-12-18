@@ -1,12 +1,12 @@
-//! `todo.updated` 的公开投影。
+//! `todo.updated` 的公开事件登记。
 //!
 //! 待办与任务列表只存在于工具插件的内存与任务目录，变更由工具插件直接发出，
-//! 不经过会话存储；只沿会话已有的 Scope 绑定发布。
+//! 不经过会话存储。注册器形态只声明发送范围；路由由信封外层推导，只沿会话
+//! 已有的 Scope 绑定发布，载荷原样透传。
 
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{
-    ErasedMapping, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingService,
+    ErasedMapping, EventDelivery, EventMapping, PublicEventMappingService,
 };
 
 use crate::TodoUpdated;
@@ -20,21 +20,5 @@ pub(super) fn register(
 }
 
 fn mappings() -> Vec<ErasedMapping> {
-    vec![
-        EventMapping::<TodoUpdated>::new(
-            "todo_updated",
-            &["todo.updated"],
-            EventVisibility::Workspace,
-            |properties| {
-                let session_id = properties.session_id.clone();
-                Some(Notification {
-                    event_type: "todo.updated",
-                    scope: NotificationScope::Session { session_id },
-                    parent_session_id: None,
-                    payload: serde_json::to_value(properties).ok()?,
-                })
-            },
-        )
-        .into(),
-    ]
+    vec![EventMapping::<TodoUpdated>::envelope_typed(EventDelivery::Instance).into()]
 }

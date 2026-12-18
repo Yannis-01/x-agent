@@ -1,4 +1,4 @@
-//! Real plugin-route coverage for the model catalog, session selection and default model.
+//! Real plugin-route coverage for the model catalog and default model.
 
 use axum::{
     Router,
@@ -10,13 +10,17 @@ use axum::{
 use codeagent_plugin_http_server::HttpServerPlugin;
 use codeagent_plugin_model_selection::{
     CatalogAuthorization, CatalogCaller, CatalogProviderRead, CatalogRead, CatalogReader,
-    CatalogScopeResolver, DeclaredProviderRead, DeclaredUnavailable, ModelSelectionPlugin,
-    ProvidersReadCheck, RefreshPublisher, SelectionConfig, SessionScopeResolver,
+    CatalogScopeResolver, DeclaredProviderRead, DeclaredUnavailable, DefaultModelUpdater,
+    ModelSelectionPlugin, ProvidersReadCheck, RefreshPublisher, SelectionConfig,
 };
-use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+mod support;
+use cordis_plugin_sdk::{
+    InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility, sdk::PropertyContextExt,
+};
 use core_contracts::{ModelRef, ModelRouteScope};
-use core_runtime_services::http_server::{HttpServerService, NativeResidentClient, RequestPrincipal};
+use core_runtime_services::http_server::{
+    HttpServerService, NativeResidentClient, RequestPrincipal,
+};
 use model_access_contracts::{
     ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
     services::{CatalogContribution, CatalogContributor, CatalogContributorService},
@@ -31,9 +35,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use support::Preferences;
 use tower::ServiceExt;
-
-const OWNER: &str = "local-user";
 
 struct TestCatalog {
     default: ModelRef,
@@ -99,10 +102,7 @@ fn catalog_read() -> CatalogRead {
             DeclaredProviderRead {
                 name: "Custom Ready".into(),
                 model_ids: vec!["custom-model".into()],
-                model_names: BTreeMap::from([(
-                    "custom-model".to_owned(),
-                    "Friendly".to_owned(),
-                )]),
+                model_names: BTreeMap::from([("custom-model".to_owned(), "Friendly".to_owned())]),
                 base_url: Some("https://provider.example/v1".into()),
                 credential_configured: true,
                 read_only: false,
@@ -172,10 +172,13 @@ struct Fixture {
     router: Router,
     refreshed: Arc<AtomicBool>,
     contributed: Arc<AtomicBool>,
-    store: SqliteStore,
 }
 
 async fn start(providers_read: bool) -> Fixture {
+    start_with_updater(providers_read, None).await
+}
+
+async fn start_with_updater(providers_read: bool, updater: Option<DefaultModelUpdater>) -> Fixture {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
     let http = context
@@ -201,7 +204,6 @@ async fn start(providers_read: bool) -> Fixture {
         "contributor service is visible"
     );
 
-    let store = SqliteStore::open_in_memory().unwrap();
     let default = model_ref("first", "model-a");
     let alternative = model_ref("second", "model-b");
     let catalog = Arc::new(TestCatalog {
@@ -215,7 +217,7 @@ async fn start(providers_read: bool) -> Fixture {
             Ok(CatalogAuthorization {
                 scope: owner.map(|owner| ModelRouteScope::new(owner, None)),
                 desktop_default: is_v2,
-                desktop_bin: false,
+                desktop_read: false,
             })
         })
     });
@@ -229,13 +231,14 @@ async fn start(providers_read: bool) -> Fixture {
         })
     };
     let providers: ProvidersReadCheck = Arc::new(move |_| providers_read);
-    let session_scope: SessionScopeResolver = Arc::new(|_session, _scope| Ok(None));
-    let config = SelectionConfig::new(Arc::new(store.clone()), catalog)
+    let mut config = SelectionConfig::new(Arc::new(Preferences::default()), catalog)
         .with_catalog_reader(reader)
         .with_catalog_scope_resolver(scope)
         .with_refresh_publisher(refresh)
-        .with_providers_read_check(providers)
-        .with_session_scope(session_scope);
+        .with_providers_read_check(providers);
+    if let Some(updater) = updater {
+        config = config.with_default_model_updater(updater);
+    }
     let selection = context.plugin(ModelSelectionPlugin, config).await;
     selection
         .expect("model selection plugin")
@@ -255,7 +258,6 @@ async fn start(providers_read: bool) -> Fixture {
         router,
         refreshed,
         contributed,
-        store,
     }
 }
 
@@ -296,25 +298,12 @@ async fn body_json(response: Response) -> Value {
     serde_json::from_slice(&bytes).expect("body is JSON")
 }
 
-fn device(owner: &str) -> RequestPrincipal {
-    RequestPrincipal::Device {
-        owner_id: owner.into(),
-    }
-}
-
 #[tokio::test]
 async fn catalog_routes_require_an_authenticated_identity() {
     let fixture = start(true).await;
     for path in ["/api/v1/models", "/api/v2/config/providers"] {
-        let (status, body, _) = request(
-            &fixture.router,
-            Method::GET,
-            path,
-            None,
-            false,
-            None,
-        )
-        .await;
+        let (status, body, _) =
+            request(&fixture.router, Method::GET, path, None, false, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["code"], "permission_denied");
     }
@@ -398,58 +387,24 @@ async fn v2_catalog_projects_declarations_and_merges_contributions() {
 }
 
 #[tokio::test]
-async fn session_selection_round_trips_and_rejects_other_owners() {
+async fn model_plugin_no_longer_serves_session_routes() {
     let fixture = start(true).await;
-    let initial = model_ref("first", "model-a");
-    fixture
-        .store
-        .create_local_session_with_model("session", Some(&initial))
-        .unwrap();
-    let (status, created, _) = request(
-        &fixture.router,
-        Method::GET,
-        "/api/v1/sessions/session/model",
-        Some(device(OWNER)),
-        false,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    assert_eq!(
-        created["model_selection"],
-        json!({"provider_id": "first", "model_id": "model-a"})
+    let legacy = "/api/v1/sessions/session/model";
+    assert!(
+        codeagent_plugin_model_selection::HTTP_ROUTES
+            .iter()
+            .all(|route| !route.path.starts_with("/api/v1/sessions/"))
     );
-
-    let (status, selected, _) = request(
-        &fixture.router,
-        Method::PUT,
-        "/api/v1/sessions/session/model",
-        Some(device(OWNER)),
-        false,
-        Some(json!({
-            "selection": {
-                "kind": "fixed",
-                "model": {"provider_id": "second", "model_id": "model-b"}
-            }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{selected}");
-    assert_eq!(
-        selected["model_selection"],
-        json!({"provider_id": "second", "model_id": "model-b"})
-    );
-
-    let (status, denied, _) = request(
-        &fixture.router,
-        Method::GET,
-        "/api/v1/sessions/session/model",
-        Some(device("other-owner")),
-        false,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    for method in [Method::GET, Method::PUT] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(legacy)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(RequestPrincipal::Launcher);
+        let response = fixture.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 #[tokio::test]
@@ -489,6 +444,35 @@ async fn default_model_reports_the_deployment_default() {
         body["deployment_default"],
         json!({"provider_id": "first", "model_id": "model-a"})
     );
+}
+
+#[tokio::test]
+async fn unavailable_default_model_updater_does_not_fall_back_to_a_direct_write() {
+    let updater: DefaultModelUpdater = Arc::new(|_, _, _| Err(ModelSelectionError::Unavailable));
+    let fixture = start_with_updater(true, Some(updater)).await;
+    let path = "/api/v1/preferences/default-model";
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::PUT,
+        path,
+        Some(RequestPrincipal::Launcher),
+        false,
+        Some(json!({"model": {"provider_id": "second", "model_id": "model-b"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::GET,
+        path,
+        Some(RequestPrincipal::Launcher),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], Value::Null);
 }
 
 #[tokio::test]

@@ -10,6 +10,9 @@ use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRec
 use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
+use context_management_contracts::EventEnvelope;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use core_contracts::{AgentId, CancellationToken, SessionId};
@@ -39,7 +42,7 @@ struct Harness {
     project_file: std::path::PathBuf,
     /// 测试用的主目录，全局状态文件在它的 `user/.cac.json`。
     home: support::settings::Home,
-    authority: ToolAuthority,
+    authority: Arc<ToolAuthority>,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
     /// mcp_tool 型 Hook 的执行入口。
@@ -112,7 +115,7 @@ async fn mount_at(
         std::fs::write(&home.global_store, document.to_string()).unwrap();
     }
     home.mount(&context).await;
-    let authority = ToolAuthority::new();
+    let authority = Arc::new(ToolAuthority::new());
     let limit = |value| NonZeroUsize::new(value).expect("nonzero limit");
     let limits = OperationRecordLimits {
         max_operations: limit(256),
@@ -123,7 +126,7 @@ async fn mount_at(
     };
     let recorder = OperationRecordsHost::new(limits).unwrap().recorder();
     let host = ToolRuntimeHost::new(
-        authority.verifier(),
+        Arc::clone(&authority),
         ToolRuntimeLimits::default(),
         Handle::current(),
         recorder,
@@ -1514,4 +1517,156 @@ mod agent_definition_servers {
 
         harness.fiber.dispose().await.unwrap();
     }
+}
+
+/// 像会话模块那样发布 `session-management/session/cwd_change`：会话的工作目录切换到了
+/// `directory`。
+fn change_directory(harness: &Harness, directory: impl AsRef<std::path::Path>, trusted: bool) {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let payload = SessionCwdChangePayload {
+        previous_directory: std::path::PathBuf::new(),
+        directory: directory.as_ref().to_path_buf(),
+        trusted,
+    };
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let envelope = EventEnvelope::new(
+        format!("cwd-event-{sequence}"),
+        "session-management/session/cwd_change".to_owned(),
+        "2026-12-17T07:00:00.000Z".to_owned(),
+        payload,
+    )
+    .with_session_id("session".to_owned());
+    harness
+        .runtime
+        .context()
+        .emit::<SessionCwdChangeEvent>(envelope)
+        .unwrap();
+}
+
+/// 等到 `name` 这台服务器的状态满足 `done`。
+async fn wait_state(
+    harness: &Harness,
+    name: &str,
+    done: impl Fn(&mcp_contracts::McpServerStatus) -> bool,
+) -> mcp_contracts::McpServerStatus {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let statuses = harness.mcp.servers().await.unwrap();
+        if let Some(found) = statuses.iter().find(|status| status.name == name)
+            && done(found)
+        {
+            return found.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} did not reach the expected state: {statuses:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 等到服务器列表满足 `done`。
+async fn wait_until(
+    harness: &Harness,
+    mut done: impl FnMut(&[mcp_contracts::McpServerStatus]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let statuses = harness.mcp.servers().await.unwrap();
+        if done(&statuses) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server list did not reach the expected state: {statuses:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn connected(status: &mcp_contracts::McpServerStatus) -> bool {
+    status.state == McpServerState::Connected
+}
+
+fn writes_project_config(directory: &std::path::Path, servers: Value) {
+    std::fs::write(
+        directory.join(".mcp.json"),
+        json!({ "mcpServers": servers }).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_project_configuration_follows_the_working_directory_of_the_session() {
+    let first = tempfile::tempdir().unwrap();
+    let first_path = first.path().to_path_buf();
+    let harness = mount_at(
+        first,
+        json!({ "old": stdio_server::server_config() }),
+        None,
+        Arc::new(stdio_server::TestLauncher),
+    )
+    .await;
+    wait_state(&harness, "old", connected).await;
+
+    // 另一个目录里配置了另一台服务器。
+    let second = tempfile::tempdir().unwrap();
+    writes_project_config(
+        second.path(),
+        json!({ "new": stdio_server::server_config() }),
+    );
+    change_directory(&harness, second.path(), true);
+    let status = wait_state(&harness, "new", connected).await;
+    assert_eq!(status.scope, McpScope::Project);
+    // 只在旧目录里配置的服务器被断开，它的工具随之注销。
+    let listed = harness.mcp.servers().await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .all(|status| status.name != "old" || status.state != McpServerState::Connected),
+        "{listed:?}"
+    );
+    let mut visible = visible_tools(&harness);
+    visible.retain(|name| name.starts_with("mcp__old__"));
+    assert!(visible.is_empty(), "{visible:?}");
+
+    // 切回原来的目录：原来的服务器重新连接，新目录的服务器被断开。
+    change_directory(&harness, first_path, true);
+    wait_state(&harness, "old", connected).await;
+    // 新目录的服务器被断开：要么不在列表里，要么不再是已连接。
+    wait_until(&harness, |statuses| {
+        statuses
+            .iter()
+            .all(|status| status.name != "new" || status.state != McpServerState::Connected)
+    })
+    .await;
+    let mut visible = visible_tools(&harness);
+    visible.retain(|name| name.starts_with("mcp__new__"));
+    assert!(visible.is_empty(), "{visible:?}");
+    harness.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_of_an_untrusted_directory_wait_for_an_explicit_connection() {
+    let first = tempfile::tempdir().unwrap();
+    let harness = mount_at(first, json!({}), None, Arc::new(stdio_server::TestLauncher)).await;
+    let second = tempfile::tempdir().unwrap();
+    writes_project_config(
+        second.path(),
+        json!({ "untrusted": stdio_server::server_config() }),
+    );
+
+    change_directory(&harness, second.path(), false);
+    // 配置已经来自新的目录，但其中的服务器没有自动连接：它们会启动本机的进程。
+    wait_state(&harness, "untrusted", |_| true).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let status = wait_state(&harness, "untrusted", |_| true).await;
+    assert_ne!(status.state, McpServerState::Connected, "{status:?}");
+    assert!(status.tools.is_empty(), "{status:?}");
+
+    // 用户显式连接之后才连接。
+    let connected_status = harness.mcp.connect("untrusted").await.unwrap();
+    assert_eq!(connected_status.state, McpServerState::Connected);
+    assert_eq!(connected_status.tools.len(), 3);
+    harness.fiber.dispose().await.unwrap();
 }

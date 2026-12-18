@@ -1,6 +1,6 @@
-//! `context/usage` 的载荷。
+//! `session-management/context/usage` 的业务属性；会话归属在外层。
 
-use crate::SessionId;
+use serde::{Deserialize, Serialize};
 
 /// 一轮结束时的用量快照。
 ///
@@ -8,10 +8,8 @@ use crate::SessionId;
 /// `cache_usage` 是缓存写入与缓存命中之和。`estimate_total_usage` 是包含本轮新增消息的
 /// 上下文总量估算：没有可用模型时退回最近一次 API usage 的合计。`context_window` 是该会话
 /// 当前模型声明的窗口上限，与 `/context` 报告的口径一致；解析不到窗口时是 0。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
-    /// 产生这次用量的会话。
-    pub session_id: SessionId,
     /// 最近一次模型请求的输入 token 数。
     pub input_usage: u64,
     /// 最近一次模型回复的输出 token 数。

@@ -303,27 +303,28 @@ async fn compress_retries_then_reports_write_failure() {
     assert_eq!(fake.messages_snapshot().len(), 3);
 }
 
-/// UT for 子 agent 判定：继承树根节点不是当前节点时为子 agent。
+/// UT for 子 agent 判定：身份里声明了父代理就是子 agent，主代理不是。
 #[test]
-fn subagent_detection_uses_the_root_node() {
-    use core_contracts::{AgentId, InheritanceTree};
+fn subagent_detection_uses_the_parent_agent() {
+    use core_contracts::AgentIdentity;
 
-    let leaf = InheritanceTree {
-        agent_id: AgentId::from("child".to_owned()),
-        children: Vec::new(),
-        is_current: true,
+    let child = AgentIdentity {
+        agent_id: "child".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "root".into(),
+        session_id: "child".into(),
+        parent_agent_id: Some("root".into()),
+        parent_session_id: Some("root".into()),
+        ..AgentIdentity::default()
     };
-    let root = InheritanceTree {
-        agent_id: AgentId::from("root".to_owned()),
-        children: vec![leaf],
-        is_current: false,
-    };
-    assert!(is_subagent(Some(&root)));
+    assert!(is_subagent(Some(&child)));
 
-    let root = InheritanceTree {
-        agent_id: AgentId::from("root".to_owned()),
-        children: Vec::new(),
-        is_current: true,
+    let root = AgentIdentity {
+        agent_id: "root".into(),
+        main_agent_id: "root".into(),
+        main_session_id: "root".into(),
+        session_id: "root".into(),
+        ..AgentIdentity::default()
     };
     assert!(!is_subagent(Some(&root)));
     assert!(!is_subagent(None));

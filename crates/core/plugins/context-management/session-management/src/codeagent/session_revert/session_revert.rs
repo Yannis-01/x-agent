@@ -10,6 +10,7 @@ use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::SessionId;
+use context_management_contracts::session::file_backup::DiffStats;
 use context_management_contracts::session::service::{SessionHistoryService, SessionService};
 use context_management_contracts::session::session_history::HistoryError;
 use context_management_contracts::session::session_revert::{
@@ -25,9 +26,11 @@ use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::{BoxFuture, CancellationToken};
 use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::ModelSelector;
+use subagent_contracts::SubagentService;
 
 use super::checkpoint::CheckpointManager;
 use super::events::RevertEventPort;
+use super::subagents::SubagentScope;
 use super::tokens::{accumulated_tokens, append_accumulated_tokens};
 
 /// 日志 target。
@@ -48,7 +51,8 @@ const TURN_END_REASON: &str = "turn_end";
 /// 可选依赖（absent 时的行为）：
 /// - agent-runtime 缺席：不做 busy 短路，按不忙继续；
 /// - compact 缺席：`summarize` / `summarize_up_to` 返回内部错误（区间压缩是唯一实现路径）；
-/// - 选模服务缺席：`summarize` / `summarize_up_to` 返回 `model selector unavailable`。
+/// - 选模服务缺席：`summarize` / `summarize_up_to` 返回 `model selector unavailable`；
+/// - 子代理端口或 session-meta 缺席：回退后不做子代理回退标记（只记 debug），回退本身照常。
 #[derive(Clone)]
 pub struct SessionRevert {
     session: Arc<SessionService>,
@@ -67,6 +71,8 @@ pub struct SessionRevert {
     checkpoint: CheckpointManager,
     /// 两阶段标记：boundary/视图回退已提交、内存截断尚未执行。
     pending: Arc<Mutex<HashMap<SessionId, PendingRevert>>>,
+    /// 子代理范围：判定哪些子会话在锚点之后派发，回退时连带撤销它们的文件变更。
+    subagent_scope: SubagentScope,
 }
 
 impl SessionRevert {
@@ -88,6 +94,7 @@ impl SessionRevert {
             locks: Arc::default(),
             checkpoint: CheckpointManager::new(),
             pending: Arc::default(),
+            subagent_scope: SubagentScope::new(),
         }
     }
 
@@ -106,6 +113,14 @@ impl SessionRevert {
     /// 装入选模服务：压缩请求按它取会话当前模型。
     pub fn with_model_selector(mut self, model_selector: Arc<ModelSelector>) -> Self {
         self.model_selector = Some(model_selector);
+        self
+    }
+
+    /// 装入子代理端口：在场时回退能连带撤销「锚点之后派发的子会话」产出的文件变更。
+    ///
+    /// 端口缺席时这一步空操作（只记 debug），父会话自己的回退照常进行。
+    pub fn with_subagent_scope(mut self, coordination: Arc<SubagentService>) -> Self {
+        self.subagent_scope = self.subagent_scope.with_coordination(coordination);
         self
     }
 
@@ -319,6 +334,8 @@ impl SessionRevert {
                 message_id.0
             )));
         };
+        // 子代理回退标记的锚点时刻：取锚点消息自己的时间戳，回退后视图已被重建，这里先留一份。
+        let anchor_timestamp = view.messages[anchor].head().timestamp.clone();
         // `code` 不动会话：不截断视图、不写回退边界、不做 token 补偿，`removedMessageIDs` 为空。
         let reverts_conversation = matches!(
             operation,
@@ -337,7 +354,6 @@ impl SessionRevert {
         } else {
             0
         };
-
         // 文件恢复只在 both/code 分支执行：经 session-history 的 revert_effects 编排，
         // diff 汇总由回退报告承接。失败只 warn、不中止回退（boundary/视图回退才是中止点）。
         let mut diff = None;
@@ -358,6 +374,13 @@ impl SessionRevert {
                     );
                 }
             }
+            // 子代理跑在独立会话里、自己不会回退消息：锚点之后派发的子会话产出的文件变更
+            // 也要一并撤销，否则会留下「上文已消失、文件已改」的脏工作区。
+            diff = merge_diff_stats(
+                diff,
+                self.revert_subagent_effects(&session_id, &anchor_timestamp)
+                    .await,
+            );
         } else {
             tracing::debug!(
                 target: LOG_TARGET,
@@ -382,15 +405,17 @@ impl SessionRevert {
         }
 
         // 回退完成通知：`code` 只回文件也算一次回退（会话未动，`removedMessageIDs` 为空）。
-        // 被移除消息的 `message/removed` 由 `rewind_message` 的视图重建路径逐条发布，本插件不
+        // 被移除消息的 `session-management/message/removed` 由 `rewind_message` 的视图重建路径逐条发布，本插件不
         // 重复发布（否则同一消息会有两条移除事件）。
         self.events
-            .session_reverted(SessionRevertedPayload {
-                session_id: session_id.clone(),
-                message_id: message_id.clone(),
-                part_id: part_id.clone(),
-                snapshot: None,
-            })
+            .session_reverted(
+                &session_id,
+                SessionRevertedPayload {
+                    message_id: message_id.clone(),
+                    part_id: part_id.clone(),
+                    snapshot: None,
+                },
+            )
             .await;
 
         // 用回退后的重建视图重算会话响应，保证调用方拿到截断后的会话。
@@ -428,6 +453,87 @@ impl SessionRevert {
                 removed_message_ids,
             },
         })
+    }
+
+    /// 回退锚点之后派发的子会话产出的文件变更，返回合并后的 diff 统计。
+    ///
+    /// 子会话各自持有自己的文件变更记录（`file-backup` 按工具运行所在会话落库），但子会话不会
+    /// 回退消息：父会话回退到锚点后，这些子会话的产出仍然留在工作区。这里按
+    /// [`SubagentScope::children_after_anchor`] 的同一批子会话逐个调用 session-history 的
+    /// `revert_effects`：用子会话的首条消息与当前最后一条消息夹出区间，撤销这段里的文件变更
+    /// （子会话在锚点之后派发，它这一段的产出都落在被截断的窗口里）。
+    ///
+    /// 失败一律 fail-soft：读不到子会话视图只 debug，单个子会话回退失败只 warn，不影响父会话
+    /// 已完成的回退。
+    async fn revert_subagent_effects(
+        &self,
+        session_id: &SessionId,
+        anchor_timestamp: &str,
+    ) -> Option<DiffStats> {
+        let children = self
+            .subagent_scope
+            .children_after_anchor(session_id, Some(anchor_timestamp))
+            .await;
+        if children.is_empty() {
+            return None;
+        }
+        let mut merged = None;
+        let mut reverted = 0_u32;
+        for child in children {
+            let Some((first, last)) = self.child_message_bounds(&child.session_id) else {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = child.session_id.as_str(),
+                    depth = child.depth,
+                    "session_revert_subagent_effects_view_unavailable"
+                );
+                continue;
+            };
+            match self
+                .history
+                .api
+                .revert_effects(&child.session_id, first, Some(last))
+                .await
+            {
+                Ok(report) => {
+                    reverted = reverted.saturating_add(report.rolled_back);
+                    merged = merge_diff_stats(merged, report.diff_stats);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = child.session_id.as_str(),
+                        depth = child.depth,
+                        error_kind = history_error_kind(&error),
+                        "session_revert_subagent_effects_failed"
+                    );
+                }
+            }
+        }
+        // 只记计数，不记路径与文件内容。
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            reverted,
+            "session_revert_subagent_effects_reverted"
+        );
+        merged
+    }
+
+    /// 子会话的消息边界：首条与快照的最后一条。
+    ///
+    /// 回退只要「这次看到的这段」：`file_history` 的每条变更都带 `message_id`，`revert_effects`
+    /// 用这两个边界换算成消息下标区间去夹；已经回退过的条目在库里标成 `reverted`，重复回退只会
+    /// 计 `skipped`，不会二次撤销。
+    fn child_message_bounds(&self, session_id: &SessionId) -> Option<(MessageId, MessageId)> {
+        let view = self
+            .session
+            .api
+            .get_session_messages(session_id, None)
+            .ok()?;
+        let first = view.messages.first()?.head().id.clone();
+        let last = view.messages.last()?.head().id.clone();
+        Some((first, last))
     }
 
     /// engine Stop hook 的 TurnEnd 入口：对会话最后一条消息落检查点。
@@ -504,6 +610,24 @@ impl SessionRevertApi for SessionRevert {
 
     fn pending_revert(&self, session_id: &SessionId) -> Option<PendingRevert> {
         self.lock_pending().get(session_id).cloned()
+    }
+}
+
+/// 合并两份回退统计：文件去重、增删行数相加。
+fn merge_diff_stats(base: Option<DiffStats>, incoming: Option<DiffStats>) -> Option<DiffStats> {
+    match (base, incoming) {
+        (None, None) => None,
+        (Some(stats), None) | (None, Some(stats)) => Some(stats),
+        (Some(mut base), Some(incoming)) => {
+            for path in incoming.files_changed {
+                if !base.files_changed.contains(&path) {
+                    base.files_changed.push(path);
+                }
+            }
+            base.insertions = base.insertions.saturating_add(incoming.insertions);
+            base.deletions = base.deletions.saturating_add(incoming.deletions);
+            Some(base)
+        }
     }
 }
 

@@ -28,7 +28,6 @@ use core_contracts::SessionId;
 use core_contracts::{ModelCapabilities, ModelRef};
 use model_access_contracts::inference::ToolSchema;
 
-use super::LOG_TARGET;
 use super::estimation::{
     OPAQUE_MEDIA_TOKENS, attachment_value_tokens, estimate_token_count_local, tool_result_tokens,
 };
@@ -50,9 +49,6 @@ const MAX_OUTPUT_RATIO: u64 = 4;
 const MAX_OUTPUT_CAP: u64 = 32_000;
 /// 无文本负载、且未注册专属预估器的附件保守估算。
 const OPAQUE_ATTACHMENT_TOKENS: u64 = 1_000;
-/// 文本计数的口径标识：本地 BPE 精确计数与采样加权粗估（可定位性埋点用）。
-const ESTIMATOR_LOCAL_BPE: &str = "local_bpe";
-const ESTIMATOR_SAMPLED_WEIGHTS: &str = "sampled_weights";
 
 /// 附件类型专属估算器注册表：类型标识为附件类型在线上契约里的 snake_case 名，
 /// 重复注册不做静默覆盖。
@@ -166,14 +162,6 @@ impl ContextTokenMeter {
         }
     }
 
-    /// 当前文本计数的实际口径：该模型词表已加载成功即精确计数，否则为采样加权。
-    pub(super) fn estimator_id(&self, model: &ModelRef) -> &'static str {
-        match self.tokenizer.as_ref() {
-            Some(tokenizer) if tokenizer.is_loaded(model) => ESTIMATOR_LOCAL_BPE,
-            _ => ESTIMATOR_SAMPLED_WEIGHTS,
-        }
-    }
-
     /// 单块的计数：文本/思考走精确计数链，工具调用带上工具名前缀，工具结果递归折算，
     /// image/document 走保守常量。
     pub(super) fn block_tokens(&self, model: &ModelRef, block: &MessageBlock) -> u64 {
@@ -202,15 +190,8 @@ impl ContextTokenMeter {
         let value = AttachmentMessage::new(attachment.subtype.clone(), attachment.content.clone());
         match self.estimate_attachment(&value, model) {
             Ok(estimate) => estimate.tokens,
-            Err(error) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    attachment_type = %attachment.subtype,
-                    error = ?error,
-                    "attachment_estimate_fallback"
-                );
-                attachment_value_tokens(&attachment.content, count_text)
-            }
+            // 未注册或专属预估失败：按元数据的 JSON 折算，属于正常回退，不记日志。
+            Err(_) => attachment_value_tokens(&attachment.content, count_text),
         }
     }
 
@@ -321,7 +302,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
 
     fn get_last_api_usage(
         &self,
-        session_id: &SessionId,
+        _session_id: &SessionId,
         messages: &[Message],
     ) -> Result<Option<NormalizedTokenUsage>, MeterError> {
         // 压缩边界之前的历史不再属于当前上下文：回溯到边界即停止，不返回旧用量。
@@ -334,11 +315,6 @@ impl ContextTokenMeterApi for ContextTokenMeter {
                 return Ok(usage);
             }
         }
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            "context_api_usage_absent"
-        );
         Ok(None)
     }
 
@@ -348,16 +324,8 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
         let declared = self.declared_capabilities(session_id, model);
-        let limits = resolve_window_limits(declared.as_ref(), model);
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            model = %model.model_id,
-            context_window = limits.context_window,
-            source = if declared.is_some() { "catalog" } else { "rules" },
-            "context_window_resolved"
-        );
-        Ok(limits)
+        // 每次请求都会查询窗口，解析结果是返回值而不是事件，不记日志。
+        Ok(resolve_window_limits(declared.as_ref(), model))
     }
 
     fn register_attachment_estimate(
@@ -378,66 +346,39 @@ impl ContextTokenMeterApi for ContextTokenMeter {
 
     fn get_token_category(
         &self,
-        session_id: &SessionId,
+        _session_id: &SessionId,
         category: TokenCategory,
         opts: &CategoryOpts,
     ) -> Result<u64, MeterError> {
         match category {
             TokenCategory::Tools => self.tools_tokens(&opts.tools, &opts.model),
-            // 其余分类的提供方尚未落地：/context 报告按 0 记录并留痕，不伪造数值。
-            // - SystemPrompt：提示词文本由 context-prompt 组装，未进入本接口入参；
-            // - Messages：消息序列不在 `CategoryOpts` 里，调用方经 `estimate_messages` 自行计量；
-            // - Memory：记忆文件（codeagent.md 等）的加载方插件未实现；
-            // - Skill：skill 清单的加载方插件未实现；
-            // - Agents：自定义 agent 定义清单的提供方插件未实现。
-            other => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    category = ?other,
-                    model = %opts.model.model_id,
-                    "token_category_provider_absent"
-                );
-                Err(MeterError::EstimateFailed(format!(
-                    "token category {other:?} has no provider"
-                )))
-            }
+            // 依赖其他业务域的分类不在这里取数：skill / agents / memory 的明细由各自业务域在
+            // `post/context/analyze` 上回填，context 侧按明细汇总分类值（见 `report.rs` 的
+            // `DETAIL_CATEGORY_SPECS`）。本插件不反向依赖技能、子代理或记忆插件。
+            other => Err(MeterError::EstimateFailed(format!(
+                "token category {other:?} is filled by its domain via post/context/analyze"
+            ))),
         }
     }
 
     fn get_token_details(
         &self,
-        session_id: &SessionId,
-        model: &ModelRef,
+        _session_id: &SessionId,
+        _model: &ModelRef,
     ) -> Result<TokenDetails, MeterError> {
-        // TODO(design): 明细数据源（记忆文件逐文件 / MCP 工具逐工具 / 自定义 agent / skill）
-        // 的提供方插件未实现；调用方按空明细记录并留痕。
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            model = %model.model_id,
-            "token_details_provider_absent"
-        );
-        Err(MeterError::EstimateFailed(
-            "token details have no provider".to_owned(),
-        ))
+        // 明细由各业务域经 `post/context/analyze` 回填；本插件只给空种子，避免把「没有订阅方」
+        // 误报成明细查询失败。
+        Ok(TokenDetails::default())
     }
 
     fn count_tokens_via_api(
         &self,
-        session_id: &SessionId,
-        messages: &[Message],
-        tools: Option<&[ToolSchema]>,
+        _session_id: &SessionId,
+        _messages: &[Message],
+        _tools: Option<&[ToolSchema]>,
     ) -> Result<u64, CountTokensError> {
         // TODO(design): countTokens API 本体属 llm 域（providers），模型域尚未提供该接口；
-        // 不可用时调用方回退 estimate_*（本地 BPE 优先、采样加权兜底）。
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            messages = messages.len(),
-            tools = tools.map_or(0, |tools| tools.len()),
-            "count_tokens_api_absent"
-        );
+        // 不可用时调用方回退 estimate_*（本地 BPE 优先、采样加权兜底），不逐次记日志。
         Err(CountTokensError::ApiUnavailable)
     }
 }

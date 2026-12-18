@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleHook;
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
@@ -23,6 +24,8 @@ use cordis_plugin_sdk::{
 };
 
 use crate::codeagent::context_attachments::{ContextAttachments, LifecycleCollect};
+use crate::codeagent::event_envelope::unpack;
+use context_management_contracts::EventEnvelope;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContextAttachmentsPluginError {
@@ -56,9 +59,12 @@ impl Plugin for ContextAttachmentsPlugin {
         // 预算裁剪与静态段限流按 context-token-meter 的计量结果执行：声明为可选依赖，
         // 宿主未提供计量服务时插件照常激活，本次收集的附件全部保留。
         // 计量服务须先于本插件发布：晚发布会让框架重启本插件，旧实例上登记的静态段随之失效。
+        // 工具目录同样声明为可选依赖：`token_usage` 自留项要把工具定义计入用量，目录缺席时
+        // 该自留项按「本轮不产出」处理；目录须与计量服务一样先于本插件发布。
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<ContextTokenMeterService>()
+            .optional::<ToolCatalogService>()
     }
 
     async fn apply(
@@ -79,14 +85,15 @@ impl Plugin for ContextAttachmentsPlugin {
         }
         ContextAttachments::subscribe_self_retained(&attachments, &context)?;
 
-        // 会话创建：系统提示词不再注入日期，首日日期改由一条静音附件给出。`session/created`
+        // 会话创建：系统提示词不再注入日期，首日日期改由一条静音附件给出。`session-management/session/created`
         // 由会话等待订阅方完成，因此这次写入发生在 `create_session` 返回之前。
         context.on(Listener::<SessionCreatedEvent>::observer({
             let attachments = Arc::clone(&attachments);
-            move |_, payload: SessionCreatedPayload| {
+            move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
+                let (session_id, _) = unpack(envelope);
                 let attachments = Arc::clone(&attachments);
                 Box::pin(async move {
-                    attachments.on_session_created(&payload.session_id).await;
+                    attachments.on_session_created(&session_id).await;
                     Ok(())
                 })
             }
@@ -114,8 +121,9 @@ impl Plugin for ContextAttachmentsPlugin {
         // 会话关闭：丢弃该会话的自留项日期状态。
         context.on(Listener::<SessionClosedEvent>::observer({
             let attachments = Arc::clone(&attachments);
-            move |_, payload| {
-                attachments.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                attachments.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

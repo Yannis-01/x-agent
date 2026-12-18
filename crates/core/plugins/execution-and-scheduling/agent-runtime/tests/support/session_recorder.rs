@@ -28,6 +28,10 @@ struct RecordingState {
     written: AtomicUsize,
     /// 写满这么多条之后拒绝追加。
     limit: AtomicUsize,
+    /// 只拒绝第这么多条追加（从 1 开始）；它之后照常写入。用于让单条消息写入失败。
+    refuse_at: AtomicUsize,
+    /// 「单条拒绝」是否已经用掉：同一位置只拒绝一次。
+    refused_at: AtomicBool,
     /// 每次追加之前先等待这么久；为零时不等待。
     delay: std::sync::Mutex<std::time::Duration>,
     /// 每次追加实际收到的预期修订，包括被拒绝的追加。
@@ -46,6 +50,8 @@ impl Default for RecordingSessions {
                 refusing: AtomicBool::new(false),
                 written: AtomicUsize::new(0),
                 limit: AtomicUsize::new(NO_LIMIT),
+                refuse_at: AtomicUsize::new(NO_LIMIT),
+                refused_at: AtomicBool::new(false),
                 delay: std::sync::Mutex::new(std::time::Duration::ZERO),
                 expected_revisions: std::sync::Mutex::new(Vec::new()),
                 revision: AtomicU64::new(0),
@@ -69,6 +75,15 @@ impl RecordingSessions {
     /// 写满指定条数之后拒绝追加；用于只让某一种消息写入失败。
     pub fn refuse_appends_after(&self, written: usize) {
         self.state.limit.store(written, Ordering::SeqCst);
+    }
+
+    /// 只拒绝第 `position` 条追加（从 1 开始），它之后的追加照常成功。
+    ///
+    /// 用于"某一条消息写入失败、后续消息仍然要写"的场景：`refuse_appends_after` 会让它之后的
+    /// 所有写入一起失败，分不清失败的影响面。
+    pub fn refuse_append_at(&self, position: usize) {
+        self.state.refuse_at.store(position, Ordering::SeqCst);
+        self.state.refused_at.store(false, Ordering::SeqCst);
     }
 
     /// 返回每次追加实际收到的预期修订。
@@ -122,7 +137,12 @@ impl SessionApi for RecordingSessions {
             }
             let written = self.state.written.load(Ordering::SeqCst);
             let over_limit = written >= self.state.limit.load(Ordering::SeqCst);
-            if self.state.refusing.load(Ordering::SeqCst) || over_limit {
+            // 「单条拒绝」只在目标位置生效一次，之后照常写入。
+            let refuse_at = self.state.refuse_at.load(Ordering::SeqCst);
+            let refuse_once = refuse_at != NO_LIMIT
+                && written + 1 == refuse_at
+                && !self.state.refused_at.swap(true, Ordering::SeqCst);
+            if self.state.refusing.load(Ordering::SeqCst) || over_limit || refuse_once {
                 return Err(AppendMessageError::Write(MessageWriteError::Internal(
                     REFUSED.into(),
                 )));
@@ -161,7 +181,7 @@ impl SessionApi for RecordingSessions {
     }
 
     fn get_cwd(&self, _: &SessionId) -> Result<std::path::PathBuf, SessionError> {
-        unreachable!("the agent loop never reads the working directory")
+        Ok(std::env::temp_dir())
     }
 
     fn change_cwd(

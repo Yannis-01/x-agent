@@ -150,12 +150,19 @@ async fn reload(
 }
 
 fn command_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    // 注册表自带内置的 `/reload`，这里只关心技能贡献的命令。
+    // 注册表自带内置的 `/reload` 和 `/statusline`，随程序发布的内置技能也登记为斜杠命令；
+    // 这里只关心磁盘上的技能贡献的命令。
     let mut names: Vec<String> = registry
         .list()
         .into_iter()
-        .filter(|command| command.name != "reload")
+        .filter(|command| {
+            command.name != "reload"
+                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
+        })
         .map(|command| command.name)
+        .filter(|name| {
+            !codeagent_plugin_skill_management::BUNDLED_SKILL_NAMES.contains(&name.as_str())
+        })
         .collect();
     names.sort();
     names

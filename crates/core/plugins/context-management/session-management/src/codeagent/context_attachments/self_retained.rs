@@ -5,14 +5,19 @@
 //! 启动时经登记接口登记（见 [`register_serializers`]）。
 
 use super::*;
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::session::AttachmentMessageExt;
 use context_management_contracts::session::MessageExt;
+use model_access_contracts::inference::ToolSchema;
 
 impl ContextAttachments {
     /// 自留项（设计 §1597 的主流程成分）：按会话状态和收集时机产出。
     ///
     /// 已落地的两项——日期提醒（`date_change`）、当前上下文用量（`token_usage`）；
-    /// 其余项的提供方未实现，只经统一漏斗留痕。
+    /// 其余项的提供方未实现，暂不产出：
+    /// - TODO(design): budget_usd——计价表与成本累计服务未落地；
+    /// - TODO(design): changed_files——文件变更追踪（session-worktree / file-backup）未接入本编排层；
+    /// - TODO(design): critical_system_reminder——关键系统提醒的规则源未落地。
     ///
     /// 日期提醒对主线程与子代理都产出；用量类附件只在主线程产出（`main_thread`）。
     /// 用量类附件（`token_usage`）每轮只产出一次：只在轮次开始时产出，用户输入提交与轮次
@@ -22,7 +27,7 @@ impl ContextAttachments {
     /// 原「最近响应的输出用量」（`output_token_usage`）已移除：它把
     /// `Last response output tokens: N.` 当成用户侧的文本附件写进会话，界面上表现为一条
     /// 用户发言，收益不抵噪声。
-    pub(super) fn self_retained(
+    pub(super) async fn self_retained(
         &self,
         session_id: &SessionId,
         model: &ModelRef,
@@ -35,10 +40,12 @@ impl ContextAttachments {
         if main_thread && let AttachmentCollectPhase::TurnStart { .. } = phase {
             let meter = self.meter(session_id);
             if token_usage_attachment_enabled() {
-                attachments.extend(self.token_usage(session_id, messages, model, meter.as_deref()));
+                attachments.extend(
+                    self.token_usage(session_id, messages, model, meter.as_deref())
+                        .await,
+                );
             }
         }
-        self.log_unimplemented_self_retained(session_id, model);
         attachments
     }
 
@@ -98,7 +105,11 @@ impl ContextAttachments {
     }
 
     /// 当前上下文用量（设计 §1597 `token_usage`）：经域内 context-token-meter 计量。
-    fn token_usage(
+    ///
+    /// 工具定义同样计入：工具清单取自已发布的 `ToolCatalogService`，与请求组装的取数口径一致
+    /// （`Inner::tools`）。目录缺席或查询失败时不产出该附件——只计消息会系统性少报用量，比
+    /// 本轮不注入更容易误导模型。
+    async fn token_usage(
         &self,
         session_id: &SessionId,
         messages: &[Message],
@@ -106,9 +117,11 @@ impl ContextAttachments {
         meter: Option<&ContextTokenMeterService>,
     ) -> Option<AttachmentMessage> {
         let meter = meter?;
-        // TODO(design): tool catalog provider not wired into this orchestration layer——
-        // token_usage 暂只计消息侧，工具定义随工具目录提供方接入后计入。
-        match meter.api.get_token(session_id, messages, &[], model, false) {
+        let tools = self.tool_schemas(session_id, model).await?;
+        match meter
+            .api
+            .get_token(session_id, messages, &tools, model, false)
+        {
             Ok(tokens) => Some(AttachmentMessage::text(
                 attachment_subtype::TOKEN_USAGE,
                 format!("Current context usage: {tokens} tokens."),
@@ -125,19 +138,40 @@ impl ContextAttachments {
         }
     }
 
-    /// 未落地的自留项统一漏斗：每次收集记一条 debug（列出缺失的提供方），不伪造任何数据。
-    // TODO(design): budget_usd provider not implemented——计价表与成本累计服务未落地。
-    // TODO(design): changed_files provider not implemented——文件变更追踪（session-worktree /
-    // file-backup）未接入本编排层。
-    // TODO(design): critical_system_reminder provider not implemented——关键系统提醒的规则源未落地。
-    fn log_unimplemented_self_retained(&self, session_id: &SessionId, model: &ModelRef) {
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            model = ?model,
-            items = "budget_usd, changed_files, critical_system_reminder",
-            "attachment_self_retained_unavailable"
-        );
+    /// 当前会话的工具清单：经 tools 域的目录服务查询。
+    ///
+    /// 目录服务缺席或查询失败时返回 `None`，由调用方按「本轮不产出」处理；两种情况各留一条
+    /// debug，说明是服务缺席还是目录查询失败。
+    async fn tool_schemas(
+        &self,
+        session_id: &SessionId,
+        model: &ModelRef,
+    ) -> Option<Vec<ToolSchema>> {
+        let catalog = match self.run.service_snapshot::<ToolCatalogService>() {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "attachment_self_retained_tool_catalog_absent"
+                );
+                return None;
+            }
+        };
+        // 自留项按会话解析工具清单，不带代理身份：用量口径与会话级一致即可。
+        match catalog.api.list_tools(session_id, None, model).await {
+            Ok(tools) => Some(tools),
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "attachment_self_retained_tool_catalog_unavailable"
+                );
+                None
+            }
+        }
     }
 }
 

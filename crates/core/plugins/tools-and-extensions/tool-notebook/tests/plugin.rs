@@ -225,3 +225,32 @@ async fn notebook_edit_is_not_bounded_by_a_tool_side_directory_check() {
     owner.dispose().await.unwrap();
     f.close().await;
 }
+
+#[tokio::test]
+async fn workspace_binds_notebook_writes_without_mutating_the_default_root() {
+    let f = Fixture::new().await;
+    let original = f.main.join("nb.ipynb");
+    let selected = f.main.join("worktree");
+    let target = selected.join("nb.ipynb");
+    let source = notebook().to_string();
+    f.fs.insert(&original, &source);
+    f.fs.insert(&target, &source);
+    let owner = mount(&f).await;
+    let mut request = f.call_context().request().clone();
+    request.workspace_id = Some(selected.to_str().unwrap().to_owned().into());
+    let context = ToolCallContext::new(request, f.policy()).unwrap();
+    let input = call(
+        NOTEBOOK_EDIT_TOOL_NAME,
+        json!({"notebook_path":"nb.ipynb","cell_id":"first","new_source":"worktree"}),
+    );
+    let ToolPreparation::Ready(prepared) = f.service.prepare(input, context).await.unwrap() else {
+        panic!("expected notebook edit");
+    };
+    let invocation = f.service.invoke(prepared).await.unwrap();
+    assert!(!result(&invocation).is_error);
+    assert_eq!(f.fs.text(&original), source);
+    let edited: serde_json::Value = serde_json::from_str(&f.fs.text(&target)).unwrap();
+    assert_eq!(edited["cells"][0]["source"], json!("worktree"));
+    owner.dispose().await.unwrap();
+    f.close().await;
+}

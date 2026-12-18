@@ -14,6 +14,7 @@ use codeagent_plugin_permission::permission_rules::{
     EditSessionPermissionRules, EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults,
     ManagePermissionRules, MemoryRuleStore, session_rule_scope,
 };
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::session::{SessionCloseReason, SessionClosedPayload};
 use cordis_plugin_sdk::Runtime;
@@ -154,6 +155,36 @@ async fn sdv_session_rules_updated_event() {
     permission.dispose().await.unwrap();
 }
 
+/// SDV for the silence of process-scoped rule changes.
+/// # Brief
+/// The plugin loads its builtin rules into the process scope at startup; a rule change without
+/// a session or a workspace emits no rules_updated event, keeping the old public projection's
+/// silence for process-level facts.
+#[tokio::test]
+async fn sdv_process_scoped_rule_changes_stay_silent() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let (log, sink) = log::<EventEnvelope<PermissionRulesUpdatedProperties>>();
+    listen::<_, PermissionRulesUpdated>(&root, sink).await;
+    let permission = root
+        .spawn(
+            cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_permission::PermissionEvaluatePlugin,
+                codeagent_plugin_permission::PermissionConfig::default(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 内置规则按进程作用域加载：没有会话归属的事实不发事件。
+    assert!(
+        take(&log).is_empty(),
+        "the process-scoped builtin rule load emits no rules event"
+    );
+
+    permission.dispose().await.unwrap();
+}
+
 /// SDV for clearing session rules when the session closes.
 /// # Brief
 /// After the session module reports a session as closed the permission plugin drops that session's
@@ -176,11 +207,20 @@ async fn sdv_session_rules_cleared_on_session_closed() {
     deny_read_in_session(&root, "other").await;
     assert_eq!(session_revision(&root, "s").await, 1);
 
-    root.emit::<SessionClosedEvent>(SessionClosedPayload {
-        session_id: "s".into(),
-        cwd: None,
-        reason: SessionCloseReason::UserRequest,
-    })
+    root.emit::<SessionClosedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::UserRequest,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        )
+        .with_session_id("s"),
+    )
     .unwrap();
     // 监听器异步执行：等到该会话的规则被清除为止。
     for _ in 0..100 {

@@ -1,7 +1,7 @@
 //! compact-llm 引擎实现与提示词内置模块。
 
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
-mod compact_llm;
+pub(crate) mod compact_llm;
 pub(crate) mod prompt;
 mod timing;
 

@@ -412,7 +412,7 @@ fn project_replaces_the_whole_provider_and_preserves_other_providers() {
 }
 
 #[test]
-fn trusted_documents_keep_pairs_atomic_and_do_not_inherit_credentials() {
+fn trusted_documents_merge_selectors_independently_without_inheriting_credentials() {
     let user: Document = serde_json::from_str(
         r#"{
         "provider":"user","model":"user-model",
@@ -428,7 +428,9 @@ fn trusted_documents_keep_pairs_atomic_and_do_not_inherit_credentials() {
         "enterprise":{"providers":{"shared":{"mainModel":"new","apiBaseUrl":"https://local.test/v1"}}}
     }"#).unwrap();
     let merged = CustomSettings::from_documents(Some(&user), Some(&local)).unwrap();
-    assert_eq!(merged.selected.unwrap().model_id, "user-model");
+    let selected = merged.selected.unwrap();
+    assert_eq!(selected.provider_id.as_deref(), Some("shared"));
+    assert_eq!(selected.model_id, "user-model");
     assert!(merged.providers.contains_key("user"));
     let shared = &merged.providers["shared"];
     assert!(shared.from_project);
@@ -458,4 +460,43 @@ fn encrypted_key_takes_precedence_and_unknown_protocol_survives() {
         settings.providers["default"].protocol(),
         ModelProtocol::OpenAiChat
     );
+}
+
+#[test]
+fn bare_settings_model_uses_exact_id_and_only_breaks_ties_with_a_matching_hint() {
+    let select = |model: &str, provider: Option<&str>, active: &str| {
+        let source = serde_json::json!({
+            "model":model, "provider":provider,
+            "enterprise":{"activeProvider":active,"providers":{
+                "a":{"apiBaseUrl":"https://a.test","apiKey":"fixture","mainModel":"other","smallModel":"shared"},
+                "b":{"apiBaseUrl":"https://b.test","apiKey":"fixture","mainModel":"family/ID","smallModel":"shared"}
+            }}
+        }).to_string();
+        CustomSettings::parse(Some(source.as_bytes()), None)
+            .unwrap()
+            .prepare_models_with_request_options(
+                |_, _, _, _| Ok(Arc::new(TestGateway)),
+                |_| unreachable!(),
+                false,
+                false,
+                |_| true,
+            )
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let unique = select("family/ID", None, "a");
+    assert_eq!(unique.provider_id.as_deref(), Some("b"));
+    assert_eq!(unique.model_id, "family/ID");
+    assert_eq!(
+        select("shared", None, "b").provider_id.as_deref(),
+        Some("b")
+    );
+    assert_eq!(
+        select("shared", Some("a"), "b").provider_id.as_deref(),
+        Some("a")
+    );
+    for id in ["shared", "family/id", "stale"] {
+        assert_eq!(select(id, None, "missing").model_id, "other");
+    }
 }

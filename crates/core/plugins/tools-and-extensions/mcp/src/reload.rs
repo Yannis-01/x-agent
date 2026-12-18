@@ -8,9 +8,10 @@
 //! - 应当连接、但尚未连接，或者连接所用的配置已经变化的服务器重新连接；
 //! - 应当连接、并且配置没有变化的服务器保持不动，不重启进程。
 //!
-//! MCP 的项目级配置取自服务的工作目录，它在插件激活时确定；请求里的
-//! `directory` 和 `workspace` 不改变配置来源。作用域 `user` 只处理用户级的
-//! 服务器，`project` 处理项目级和项目本地的服务器，`all` 处理全部。
+//! MCP 的项目级配置取自当前的配置目录：启动时是服务的工作目录，会话切换工作目录后
+//! 是新的目录（见 `cwd` 模块）；请求里的 `directory` 和 `workspace` 不改变配置来源。
+//! 作用域 `user` 只处理用户级的服务器，`project` 处理项目级和项目本地的服务器，
+//! `all` 处理全部。
 
 use crate::registry::{Registry, ReloadScopes};
 use cordis_plugin_sdk::{Listener, PluginRunContext};

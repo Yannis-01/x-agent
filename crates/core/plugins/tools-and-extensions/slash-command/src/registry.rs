@@ -1,7 +1,9 @@
 //! 内存注册表：名称/别名查找、注册归属和分发。
 
+use cordis_plugin_sdk::Context;
 use skill_command_contracts::{
-    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
+    SlashCommandBeforeSubmitArgs, SlashCommandBeforeSubmitEvent, SlashCommandContext,
+    SlashCommandError, SlashCommandHandler, SlashCommandResult,
 };
 use skill_command_contracts::{
     SlashCommandDescriptor, SlashCommandOrigin, SlashCommandRegistryBackend,
@@ -85,6 +87,8 @@ pub struct SlashCommandRegistry {
     in_flight: std::sync::atomic::AtomicUsize,
     /// 有调用结束时唤醒正在等待的退役。
     drained: tokio::sync::Notify,
+    /// 发出提交前挂点用的上下文；单元测试等没有宿主上下文的场合为空，此时不发事件。
+    context: Option<Context>,
 }
 
 impl Default for SlashCommandRegistry {
@@ -100,6 +104,15 @@ impl SlashCommandRegistry {
             state: Mutex::new(State::default()),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
+            context: None,
+        }
+    }
+
+    /// 创建一个带宿主上下文的空注册表：提交命令内容前会发出 `slash.before_submit`。
+    pub fn with_context(context: Context) -> Self {
+        Self {
+            context: Some(context),
+            ..Self::new()
         }
     }
 
@@ -226,7 +239,7 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
                 .map(|entry| entry.handler.clone())
                 .ok_or_else(|| SlashCommandError::Unknown(name.to_owned()))?;
             self.in_flight.fetch_add(1, Ordering::SeqCst);
-            Ok(handler)
+            Ok((handler, primary.to_owned()))
         });
         // 守卫必须在计数增加之后立即创建，而不是等到这个 Future 第一次被轮询：
         // 调用方可能在轮询之前就丢弃它，那时计数已经加了，却没有任何东西会把它
@@ -234,11 +247,53 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
         // Future 从未被创建（解析失败）时没有计数需要减。
         let call = resolved.as_ref().ok().map(|_| InFlight(self));
         Box::pin(async move {
-            let handler = resolved?;
+            let (handler, primary_name) = resolved?;
             // 处理程序由这个 Future 持有，在锁外运行。守卫保证无论它正常结束、
             // 返回错误还是被取消，在途数量都会减回去并唤醒正在等待的退役。
             let _call = call;
-            handler.execute(raw_args, context).await
+            let result = handler.execute(raw_args, context).await;
+            // 只有要提交给模型的内容才经过改写挂点。直接展示给用户的文本不进模型，
+            // 改写它没有意义，原样返回。
+            let content = match result {
+                Ok(SlashCommandResult::Submit(content)) => content,
+                other => return other,
+            };
+            // 没有宿主上下文时（例如单元测试）跳过挂点，行为与改动前相同。
+            let Some(host) = &self.context else {
+                return Ok(SlashCommandResult::Submit(content));
+            };
+            let args = Arc::new(SlashCommandBeforeSubmitArgs {
+                // 交给监听者的是解析别名后的主名称，与旧 CodeAgent 的行为一致；
+                // 用户输入的别名只用于错误提示。
+                name: primary_name.clone(),
+                raw_args: raw_args.to_owned(),
+                session_id: context.session_id.map(str::to_owned),
+                directory: context
+                    .directory
+                    .map(|directory| directory.to_string_lossy().into_owned()),
+                content: content.clone(),
+            });
+            let rewritten = host
+                .clone()
+                // 终点取链上传下来的 content：这样 Around 监听者用 next.run 传入的新
+                // 参数、以及 Mapper 监听者对 args 的改写，都能成为最终内容。
+                .waterfall::<SlashCommandBeforeSubmitEvent, _, _>(
+                    args,
+                    move |args| async move { Ok(args.content.clone()) },
+                )
+                .await;
+            Ok(SlashCommandResult::Submit(match rewritten {
+                Ok(content) => content,
+                Err(error) => {
+                    // 挂点出错时保留处理程序给出的内容，不让扩展故障吞掉这次调用。
+                    tracing::warn!(
+                        command = %name,
+                        error = %error,
+                        "slash before-submit hook failed"
+                    );
+                    content
+                }
+            }))
         })
     }
 

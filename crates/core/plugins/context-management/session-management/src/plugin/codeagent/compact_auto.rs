@@ -1,13 +1,16 @@
 //! `compact-auto` 的 Cordis 适配入口：订阅 agent loop 的生命周期，在 `BeforeTurnStart`
-//! 等自动压缩完成后再放行；并订阅 `session.closed` 自清；
-//! 并发布 `CompactAutoService`。
+//! 等自动压缩完成后再放行，并在 Run 被受理中止时取消在途的自动压缩；订阅 `session.closed`
+//! 自清；并发布 `CompactAutoService`。
 //!
 //! 触发方不持有任何实现方：达到阈值后只调 compact 的 `request_compaction(trigger=Auto)`。
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    AgentAbortingEvent, AgentLifecycle, EventEnvelope, LoopAbortingEvent, LoopLifecycleWaterfall,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
@@ -20,12 +23,13 @@ use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService,
 };
 use cordis_plugin_sdk::{
-    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+    Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::TurnId;
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_auto::{AutoCompactConfig, CompactAuto};
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session::pre_compact::register_fields;
 
 /// 挂载失败原因：服务发布或事件订阅被拒。
@@ -44,9 +48,34 @@ pub enum CompactAutoPluginError {
 /// 挂载自动压缩触发插件的 Cordis 插件。
 pub struct CompactAutoPlugin;
 
-/// `BeforeTurnStart` 是唯一需要等待压缩的阶段；返回该轮的 TurnId。
-fn turn_starting(hook: &LoopLifecycleHook) -> Option<TurnId> {
-    (hook.stage == LoopLifecycleStage::BeforeTurnStart).then(|| hook.turn_id.clone())?
+/// `BeforeTurnStart` 是唯一需要等待压缩的阶段；返回该轮的 TurnId 与所属的 Run。
+fn turn_starting(hook: &LoopLifecycleHook) -> Option<(TurnId, RunId)> {
+    if hook.stage != LoopLifecycleStage::BeforeTurnStart {
+        return None;
+    }
+    Some((hook.turn_id.clone()?, hook.run_id.clone()))
+}
+
+/// 订阅一条表示「Run 已被受理中止」的生命周期通知，交给 [`CompactAuto::on_run_aborting`]。
+///
+/// 两种通知共用 `AgentLifecycle` 载荷：`agent.aborting` 在中止请求被受理时发布；
+/// `loop.aborting` 在 Loop 正在运行时被中断（含实例立即关闭）时发布。
+fn subscribe_run_aborting<E>(
+    context: &PluginRunContext,
+    auto: &CompactAuto,
+) -> Result<(), ResourceError>
+where
+    E: Event<Args = EventEnvelope<AgentLifecycle>>,
+{
+    let auto = auto.clone();
+    context
+        .on(Listener::<E>::observer(move |_, envelope| {
+            let (session_id, lifecycle) = unpack(envelope);
+            auto.on_run_aborting(&session_id, lifecycle.run_id);
+            async { Ok(()) }
+        })
+        .options(ListenerOptions::global()))
+        .map(|_| ())
 }
 
 impl Plugin for CompactAutoPlugin {
@@ -106,8 +135,8 @@ impl Plugin for CompactAutoPlugin {
             move |_, hook: LoopLifecycleHook, next| {
                 let auto = auto.clone();
                 Box::pin(async move {
-                    if let Some(turn_id) = turn_starting(&hook) {
-                        auto.on_before_turn_start(hook.session_id.clone(), turn_id)
+                    if let Some((turn_id, run_id)) = turn_starting(&hook) {
+                        auto.on_before_turn_start(hook.session_id.clone(), turn_id, run_id)
                             .await;
                     }
                     next.run(hook).await
@@ -115,10 +144,15 @@ impl Plugin for CompactAutoPlugin {
             }
         })
         .options(ListenerOptions::global()))?;
+        // Run 被受理中止时取消它在途的自动压缩：Loop 正在 `BeforeTurnStart` 上等待这次压缩，
+        // 压缩不结束，Run 的中止就停不下来。
+        subscribe_run_aborting::<AgentAbortingEvent>(&context, &auto)?;
+        subscribe_run_aborting::<LoopAbortingEvent>(&context, &auto)?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let auto = auto.clone();
-            move |_, payload| {
-                auto.on_session_closed(&payload.session_id);
+            move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                auto.on_session_closed(&session_id);
                 async { Ok(()) }
             }
         })

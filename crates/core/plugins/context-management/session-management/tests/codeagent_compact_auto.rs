@@ -1,6 +1,8 @@
 //! compact-auto 的 Cordis 适配：agent loop 在轮次开始的生命周期 waterfall 上等待阈值触发、
 //! 余量告警与压缩完成的事件驱动测试。
 
+#[path = "codeagent_compact_auto/abort.rs"]
+mod abort;
 mod support;
 
 use context_management_contracts::session::MessageExt;
@@ -18,6 +20,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage, LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::ContextTokenMeterApi;
@@ -187,28 +190,17 @@ impl CompactApi for FakeCompact {
         let result = *self.result.lock().unwrap();
         let gate = self.gate.lock().unwrap().take();
         Box::pin(async move {
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
-            match result {
-                FakeResult::Success => Ok(CompactionCommitted {
-                    revision: MessageRevision {
-                        revision_id: "2".to_owned(),
-                    },
-                    operation_id: "op".to_owned(),
-                    summary_text: "summary".to_owned(),
-                    trigger: CompactTrigger::Auto,
-                    pre_tokens: 0,
-                    messages_summarized: 0,
-                    preserved_segment: false,
-                }),
-                FakeResult::Aborted => Err(CompactionFailure::Aborted {
-                    operation_id: "op".to_owned(),
-                }),
-                FakeResult::Failed => Err(CompactionFailure::Failed {
-                    error: "engine unavailable".to_owned(),
-                    operation_id: "op".to_owned(),
-                }),
+            let settled = async {
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                result
+            };
+            // 与压缩主流程一致：请求令牌被取消（Run 中止）时以 Aborted 结束，不再等待引擎。
+            tokio::select! {
+                biased;
+                _ = request.cancellation.cancelled() => settle(FakeResult::Aborted),
+                result = settled => settle(result),
             }
         })
     }
@@ -223,6 +215,31 @@ impl CompactApi for FakeCompact {
 
     fn register_engine(&self, _engine: Box<dyn CompactEngine>) -> Result<(), CompactError> {
         Ok(())
+    }
+}
+
+/// 压缩替身对一次请求的最终结果。
+fn settle(result: FakeResult) -> Result<CompactionCommitted, CompactionFailure> {
+    match result {
+        FakeResult::Success => Ok(CompactionCommitted {
+            revision: MessageRevision {
+                revision_id: "2".to_owned(),
+            },
+            operation_id: "op".to_owned(),
+            summary_text: "summary".to_owned(),
+            trigger: CompactTrigger::Auto,
+            pre_tokens: 0,
+            messages_summarized: 0,
+            preserved_segment: false,
+            autocontinue: true,
+        }),
+        FakeResult::Aborted => Err(CompactionFailure::Aborted {
+            operation_id: "op".to_owned(),
+        }),
+        FakeResult::Failed => Err(CompactionFailure::Failed {
+            error: "engine unavailable".to_owned(),
+            operation_id: "op".to_owned(),
+        }),
     }
 }
 
@@ -430,7 +447,7 @@ async fn mount_warning_listener(
             async move {
                 run.on(
                     Listener::<TokenWarningStateChangedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args.state);
+                        captured.lock().unwrap().push(args.properties.state);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()),
@@ -458,7 +475,7 @@ async fn mount_started_listener(
                 async move {
                     run.on(
                         Listener::<CompactionStartedEvent>::observer(move |_, args| {
-                            captured.lock().unwrap().push(args);
+                            captured.lock().unwrap().push(args.properties);
                             async { Ok(()) }
                         })
                         .options(ListenerOptions::global()),
@@ -486,7 +503,7 @@ async fn mount_ended_listener(
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -513,7 +530,7 @@ async fn mount_delta_listener(
                 let captured = Arc::clone(&captured);
                 async move {
                     run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
-                        captured.lock().unwrap().push(args);
+                        captured.lock().unwrap().push(args.properties);
                         async { Ok(()) }
                     })
                     .options(ListenerOptions::global()))?;
@@ -543,10 +560,20 @@ async fn before_turn_start(
     session: &SessionId,
     turn: &str,
 ) -> bool {
+    before_turn_start_of_run(root, session, turn, "r").await
+}
+
+/// 同 [`before_turn_start`]，本轮属于标识为 `run_id` 的 Run。
+async fn before_turn_start_of_run(
+    root: &cordis_plugin_sdk::Context,
+    session: &SessionId,
+    turn: &str,
+    run_id: &str,
+) -> bool {
     let reached_tail = Arc::new(AtomicBool::new(false));
     let hook = LoopLifecycleHook {
         session_id: session.clone(),
-        run_id: RunId::new("r"),
+        run_id: RunId::new(run_id),
         turn_id: Some(TurnId::new(turn)),
         stage: LoopLifecycleStage::BeforeTurnStart,
         payload: LoopPayload::default(),
@@ -833,11 +860,15 @@ async fn closing_the_session_clears_its_breaker() {
 
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: session.clone(),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &session.clone(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -859,11 +890,15 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
     assert!(wait_for_requests(&harness.compact, 1).await);
     harness
         .root
-        .emit::<SessionClosedEvent>(SessionClosedPayload {
-            session_id: session.clone(),
-            cwd: None,
-            reason: SessionCloseReason::Other,
-        })
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &session.clone(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.send(()).unwrap();

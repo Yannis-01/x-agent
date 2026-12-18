@@ -8,6 +8,7 @@ description = "Contracts for context-management units and pending plugin types"
 [dependencies]
 cordis-rs = { workspace = true }
 core-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 context-management-external-contracts = { workspace = true }
 model-access-contracts = { workspace = true }
 futures-core = "0.3"

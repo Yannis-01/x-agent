@@ -14,10 +14,6 @@
 
 use super::session::wire_parent_type;
 use super::{ApiResult, Generation, error_response, problem, unauthenticated, valid_session_id};
-use agent_coordination_contracts::SubagentMetadataService;
-use agent_coordination_contracts::subagent::{
-    SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
-};
 use axum::{
     Json,
     extract::{Extension, Path},
@@ -33,6 +29,10 @@ use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::responses::session::{Session, SessionArray, SessionTime};
 use std::sync::Arc;
+use subagent_contracts::SubagentMetadataService;
+use subagent_contracts::subagent::{
+    SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
+};
 
 /// `GET /api/{version}/session/{session_id}/children` 的路径后缀。
 pub const SESSION_CHILDREN_SUFFIX: &str = "/session/{session_id}/children";

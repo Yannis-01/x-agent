@@ -64,6 +64,7 @@ fn tool_ask(key: &str) -> CreateAskRequest {
 }
 
 async fn mount_approval(root: &Context) -> (FiberHandle, TestManager) {
+    support::session::mount(root).await;
     let owner = root
         .spawn(
             PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),
@@ -76,7 +77,7 @@ async fn mount_approval(root: &Context) -> (FiberHandle, TestManager) {
 
 /// SDV for the pending list shaped like permission.list.
 /// # Brief
-/// The list returns every pending request with the fields of the HTTP interface; directory and workspace are ignored.
+/// The list returns every pending request with the fields of the HTTP interface when no filter is given.
 #[tokio::test]
 async fn sdv_sdk_pending_list_matches_spec() {
     let rt = runtime();
@@ -86,14 +87,16 @@ async fn sdv_sdk_pending_list_matches_spec() {
         subject: "alice".into(),
         workspace: Some("w".into()),
         session: Some("s2".into()),
+        directory: None,
     };
     let mut second = tool_ask("list-2");
     second.scope = second_scope.clone();
     m.create_permission_ask(second).await.unwrap();
     let listed = m
         .list_pending_permissions(ListPendingPermissionsQuery {
-            directory: Some("ignored".into()),
+            directory: None,
             workspace: None,
+            session: None,
         })
         .await
         .unwrap();
@@ -118,6 +121,76 @@ async fn sdv_sdk_pending_list_matches_spec() {
     let wire = serde_json::to_value(&listed).unwrap();
     assert_eq!(wire["permissions"][0]["status"], json!("pending"));
     assert!(wire["permissions"][0].get("sessionID").is_some());
+    owner.dispose().await.unwrap();
+}
+
+/// SDV for filtering the pending list by session, workspace and directory.
+/// # Brief
+/// Each filter narrows the list; combining them takes the intersection; an unmatched filter returns nothing.
+#[tokio::test]
+async fn sdv_sdk_pending_list_filters_by_scope() {
+    let rt = runtime();
+    let (owner, m) = mount_approval(&rt.context()).await;
+    let directory = std::path::PathBuf::from("/work/project");
+    let first_scope = AskScope {
+        subject: "alice".into(),
+        workspace: Some("w1".into()),
+        session: Some("s1".into()),
+        directory: Some(directory.clone()),
+    };
+    let second_scope = AskScope {
+        subject: "alice".into(),
+        workspace: Some("w2".into()),
+        session: Some("s2".into()),
+        directory: None,
+    };
+    let mut first = tool_ask("filter-1");
+    first.scope = first_scope;
+    m.create_permission_ask(first).await.unwrap();
+    let mut second = tool_ask("filter-2");
+    second.scope = second_scope;
+    m.create_permission_ask(second).await.unwrap();
+
+    let by_session = m
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            session: Some("s1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_session.permissions.len(), 1);
+    assert_eq!(by_session.permissions[0].session_id.as_deref(), Some("s1"));
+
+    let by_workspace = m
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            workspace: Some("w2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_workspace.permissions.len(), 1);
+    assert_eq!(by_workspace.permissions[0].session_id.as_deref(), Some("s2"));
+
+    let by_directory = m
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            directory: Some(directory.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_directory.permissions.len(), 1);
+    assert_eq!(by_directory.permissions[0].session_id.as_deref(), Some("s1"));
+
+    let intersection = m
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            session: Some("s1".into()),
+            workspace: Some("w2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(intersection.permissions.is_empty());
+
     owner.dispose().await.unwrap();
 }
 
@@ -208,6 +281,46 @@ async fn sdv_sdk_reply_matches_spec() {
         .await
         .unwrap_err();
     assert_eq!(missing.http_status(), 404);
+    owner.dispose().await.unwrap();
+}
+
+/// SDV: two devices race opposite decisions. A lost response can be retried
+/// without changing the revision or running the decision effect again.
+#[tokio::test]
+async fn sdv_sdk_opposite_replies_conflict_and_winner_replays() {
+    let rt = runtime();
+    let (owner, m) = mount_approval(&rt.context()).await;
+    for round in 0..16 {
+        let id = m
+            .create_permission_ask(tool_ask(&format!("two-devices-{round}")))
+            .await
+            .unwrap()
+            .request
+            .id;
+        let decide = |reply| ReplyPermission {
+            request_id: id.clone(),
+            reply: Some(reply),
+            message: None,
+        };
+        let (yes, no) = tokio::join!(
+            m.reply_permission(decide(ReplyChoice::Once)),
+            m.reply_permission(decide(ReplyChoice::Reject))
+        );
+        let (winner, loser, final_state) = match (yes, no) {
+            (Ok(true), Err(e)) => (ReplyChoice::Once, e, AskState::Approved),
+            (Err(e), Ok(true)) => (ReplyChoice::Reject, e, AskState::Rejected),
+            _ => panic!("exactly one decision must succeed"),
+        };
+        assert_eq!(loser.http_status(), 409);
+        let before = m.get_permission_ask(id.clone()).await.unwrap();
+        assert_eq!(before.state, final_state);
+        assert!(m.reply_permission(decide(winner)).await.unwrap());
+        let after = m.get_permission_ask(id.clone()).await.unwrap();
+        assert_eq!(
+            (after.state, after.revision),
+            (final_state, before.revision)
+        );
+    }
     owner.dispose().await.unwrap();
 }
 
