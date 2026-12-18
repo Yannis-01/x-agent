@@ -29,7 +29,6 @@ use support::{RunStore, binding, facts};
 
 fn start_request(turn: &str, op: &str, input: &str) -> StartRunRequest {
     StartRunRequest {
-        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new(op),
         turn_id: TurnId::new(turn),
@@ -225,7 +224,6 @@ async fn stale_fence_writes_rejected_after_successor() {
     // AfterTurn 转向建立新 run_id＋新 fence。
     let steered = kernel
         .steer(SteerRunRequest {
-            confirmed_input: None,
             turn_id: TurnId::new("turn-stale"),
             operation_id: OperationId::new("op-next"),
             input: "next".to_string(),
@@ -592,7 +590,6 @@ async fn budget_exhaustion_after_tools_no_next_model() {
         host_contexts: None,
     });
     let request = StartRunRequest {
-        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new("op-budget"),
         turn_id: TurnId::new("turn-budget"),
@@ -633,7 +630,6 @@ async fn redirect_supersedes_parked_run_with_new_fence() {
 
     let steered = kernel
         .steer(SteerRunRequest {
-            confirmed_input: None,
             turn_id: TurnId::new("turn-redirect"),
             operation_id: OperationId::new("op-redirect-next"),
             input: "redirected input".to_string(),
@@ -945,7 +941,6 @@ async fn successor_run_assembly_sees_prior_run_history() {
     wait_terminal(&kernel, &first.run_id).await; // run1: call-a Succeeded → Completed.
     let steered = kernel
         .steer(SteerRunRequest {
-            confirmed_input: None,
             turn_id: TurnId::new("turn-m4"),
             operation_id: OperationId::new("op-m4-next"),
             input: "next".to_string(),

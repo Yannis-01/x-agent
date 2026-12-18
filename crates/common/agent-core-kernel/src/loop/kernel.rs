@@ -57,7 +57,6 @@ fn now_timestamp() -> Timestamp {
 pub(crate) struct SteerCommand {
     pub intent: SteerIntent,
     pub input: String,
-    pub confirmed_input: Option<agent_core_spec::agent_kernel::ConfirmedInputRef>,
     pub operation_id: OperationId,
 }
 
@@ -334,21 +333,20 @@ impl AgentKernel {
                 "successor turn revision is unknown",
             )
         })?;
-        let mut payload = serde_json::json!({
+        let request_digest = digest::domain_digest(
+            ADMIT_DOMAIN,
+            REQUEST_SCHEMA_VERSION,
+            &serde_json::json!({
                 "turn_id": turn_id,
                 "run_id": run_id,
                 "operation_id": admit_op,
                 "input": command.input,
                 "binding": binding,
-        });
-        if let Some(input) = &command.confirmed_input {
-            payload["confirmed_input"] = serde_json::json!(input);
-        }
-        let request_digest = digest::domain_digest(ADMIT_DOMAIN, REQUEST_SCHEMA_VERSION, &payload)?;
+            }),
+        )?;
         let lease = self
             .store
             .admit(AdmitRun {
-                confirmed_input: command.confirmed_input,
                 schema_version: 1,
                 turn_id: turn_id.clone(),
                 run_id: run_id.clone(),
@@ -361,7 +359,7 @@ impl AgentKernel {
             })
             .await?;
         let handle = lease.handle.clone();
-        if !lease.admission_replayed && self.register(lease.clone())? {
+        if self.register(lease.clone())? {
             self.spawn_driver(lease, command.input)?;
         }
         Ok(handle)
@@ -482,15 +480,6 @@ impl LoopFactory for AgentKernel {
             agent_core_spec::agent_kernel::validate_kernel_id(request.turn_id.as_str())?;
             agent_core_spec::agent_kernel::validate_kernel_id(request.operation_id.as_str())?;
             request.binding.validate()?;
-            if let Some(input) = &request.confirmed_input {
-                input.validate()?;
-                if input.operation_id != request.operation_id {
-                    return Err(KernelError::new(
-                        KernelErrorCode::InvalidInput,
-                        "confirmed input belongs to another admission operation",
-                    ));
-                }
-            }
             let run_id = run_id_for(&request.operation_id);
             if let Some(control) = self.lock_runs()?.get(&run_id)
                 && control.turn_id != request.turn_id
@@ -501,23 +490,20 @@ impl LoopFactory for AgentKernel {
                 ));
             }
             let expected = self.turn_revision(&request.turn_id).await?;
-            let mut payload = serde_json::json!({
-                "turn_id": request.turn_id,
-                "run_id": run_id,
-                "operation_id": request.operation_id,
-                "input": request.input,
-                "binding": request.binding,
-            });
-            if let (Some(input), Some(fields)) = (&request.confirmed_input, payload.as_object_mut())
-            {
-                fields.insert("confirmed_input".to_owned(), serde_json::json!(input));
-            }
-            let request_digest =
-                digest::domain_digest(ADMIT_DOMAIN, REQUEST_SCHEMA_VERSION, &payload)?;
+            let request_digest = digest::domain_digest(
+                ADMIT_DOMAIN,
+                REQUEST_SCHEMA_VERSION,
+                &serde_json::json!({
+                    "turn_id": request.turn_id,
+                    "run_id": run_id,
+                    "operation_id": request.operation_id,
+                    "input": request.input,
+                    "binding": request.binding,
+                }),
+            )?;
             let lease = self
                 .store
                 .admit(AdmitRun {
-                    confirmed_input: request.confirmed_input,
                     schema_version: 1,
                     turn_id: request.turn_id.clone(),
                     run_id: run_id.clone(),
@@ -530,7 +516,7 @@ impl LoopFactory for AgentKernel {
                 })
                 .await?;
             let handle = lease.handle.clone();
-            if !lease.admission_replayed && self.register(lease.clone())? {
+            if self.register(lease.clone())? {
                 // Scheduling happens only after durable semantic replay validation.
                 let kernel = self.arc_self()?;
                 kernel.spawn_driver(lease, request.input)?;
@@ -688,15 +674,6 @@ impl AgentRuntime for AgentKernel {
         request: SteerRunRequest,
     ) -> BoxFuture<'a, Result<SteerAccepted, KernelError>> {
         Box::pin(async move {
-            if let Some(input) = &request.confirmed_input {
-                input.validate()?;
-                if input.operation_id != request.operation_id {
-                    return Err(KernelError::new(
-                        KernelErrorCode::InvalidInput,
-                        "confirmed input belongs to another steering operation",
-                    ));
-                }
-            }
             let current = self
                 .lock_turns()?
                 .get(&request.turn_id)
@@ -724,7 +701,6 @@ impl AgentRuntime for AgentKernel {
                 .await?;
             let terminated = matches!(snapshot.state, RunState::Terminated(_));
             let command = SteerCommand {
-                confirmed_input: request.confirmed_input,
                 intent: request.intent,
                 input: request.input.clone(),
                 operation_id: request.operation_id.clone(),

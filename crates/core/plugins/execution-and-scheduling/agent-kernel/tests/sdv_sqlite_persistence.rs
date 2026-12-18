@@ -924,49 +924,8 @@ async fn migration_ledger_is_stable_across_reopen() {
     let store = sqlite_store_at(db.path());
     admit(&store, "turn-1", "run-1", "op-admit").await;
     drop(store);
-    let raw = rusqlite::Connection::open(db.path()).unwrap();
-    raw.execute_batch(
-        "DROP TRIGGER kernel_transcript_export_new_turn;
-         DROP TRIGGER kernel_transcript_export_turn_advanced;
-         DROP TABLE kernel_transcript_export_checkpoint;
-         DELETE FROM kernel_schema_migrations WHERE version = 2;",
-    )
-    .unwrap();
-    drop(raw);
-
     let reopened = sqlite_store_at(db.path());
-    let turn = TurnId::new("turn-1");
     assert_eq!(facts(&reopened, "turn-1").await.len(), 1);
-    assert_eq!(
-        reopened.pending_transcript_exports(None, 1).unwrap(),
-        vec![(turn.clone(), CommitSeq(1))]
-    );
-    assert_eq!(
-        reopened
-            .checkpoint_transcript_fact(&turn, CommitSeq(2))
-            .unwrap_err()
-            .code,
-        KernelErrorCode::RevisionConflict
-    );
-    reopened
-        .checkpoint_transcript_fact(&turn, CommitSeq(1))
-        .unwrap();
-    drop(reopened);
-
-    let reopened = sqlite_store_at(db.path());
-    assert_eq!(
-        reopened.transcript_export_checkpoint(&turn).unwrap(),
-        CommitSeq(1)
-    );
-    assert!(
-        reopened
-            .pending_transcript_exports(None, 1)
-            .unwrap()
-            .is_empty()
-    );
-    reopened
-        .checkpoint_transcript_fact(&turn, CommitSeq(1))
-        .unwrap();
     drop(reopened);
     let raw = rusqlite::Connection::open(db.path()).unwrap();
     let (count, version): (i64, i64) = raw
@@ -976,8 +935,8 @@ async fn migration_ledger_is_stable_across_reopen() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(version, 2);
+    assert_eq!(count, 1);
+    assert_eq!(version, 1);
 }
 
 #[tokio::test]

@@ -436,7 +436,6 @@ pub fn binding(catalog_digest: Digest) -> RunBinding {
 
 pub fn start_request(turn: &str, op: &str, input: &str, catalog_digest: Digest) -> StartRunRequest {
     StartRunRequest {
-        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new(op),
         turn_id: TurnId::new(turn),

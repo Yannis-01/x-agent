@@ -32,7 +32,7 @@ use futures_util::future::{BoxFuture, join_all};
 
 use super::kernel::{AgentKernel, run_id_for};
 use super::view::{CallView, RunView, read_view};
-use crate::digest;
+use crate::digest::{self, CANDIDATE_SCHEMA_VERSION, FACT_PAYLOAD_DOMAIN};
 
 /// 提交请求摘要域（排除 fence 与 expected_revision）。
 const COMMIT_DOMAIN: &str = "agent_kernel.commit_request.v1";
@@ -754,12 +754,7 @@ impl LoopDriver {
             if reply.finish == ModelFinish::Cancelled || self.cancel.is_cancelled() {
                 return Ok(ModelOutcome::Cancelled);
             }
-            // Never execute truncated tool arguments or report a rejected generation as success.
-            if matches!(reply.finish, ModelFinish::Error | ModelFinish::Length)
-                || (reply.finish == ModelFinish::ToolCalls && reply.tool_calls.is_empty())
-                || reply.attempt_id != attempt_id
-                || reply.model_request_id != model_request_id
-            {
+            if reply.attempt_id != attempt_id || reply.model_request_id != model_request_id {
                 return Ok(ModelOutcome::Failed);
             }
             let calls: Vec<CallId> = reply
@@ -801,7 +796,7 @@ impl LoopDriver {
     // ---- 工具批次结算 ----
 
     async fn settle_batch(&mut self, view: &RunView) -> Result<BatchOutcome, KernelError> {
-        let mut ready = Vec::new();
+        let mut executions: Vec<(PreparedToolCall, ExecutionPermit)> = Vec::new();
         let mut immediate: Vec<(
             CallId,
             ToolOutcome,
@@ -861,16 +856,11 @@ impl LoopDriver {
                 }
                 DecisionFlow::Parked => return Ok(BatchOutcome::Parked),
             };
-            ready.push((preparation.prepared, grant));
-        }
-        // A later call can park the entire batch. Never consume a permit
-        // until every call has passed the preparation and approval phase.
-        let mut executions = Vec::with_capacity(ready.len());
-        for (prepared, grant) in ready {
+            let prepared = preparation.prepared;
             // 门前取消：裁决期间到达的取消使调用以 Cancelled 收尾，不开门、不执行。
             if self.cancel.is_cancelled() {
                 immediate.push((
-                    prepared.call_id.clone(),
+                    call.call_id.clone(),
                     ToolOutcome::Cancelled(CancellationData {
                         reason: "cancel-before-gate".to_string(),
                     }),
@@ -956,8 +946,8 @@ impl LoopDriver {
                 Ok(descriptor) => descriptor,
                 Err(error) => return self.defer_preparation(call, error.code).await,
             };
-            let mut result = self
-                .authorize_prepared(call, request.clone(), descriptor)
+            let result = self
+                .authorize_prepared(call, request.clone(), descriptor.clone())
                 .await?;
             if matches!(
                 result.decision,
@@ -967,12 +957,11 @@ impl LoopDriver {
                     Ok(prepared) => prepared,
                     Err(error) => return self.defer_preparation(call, error.code).await,
                 };
-                if !same_preparation(result.prepared, &prepared) {
+                if prepared != descriptor {
                     return self
                         .defer_preparation(call, KernelErrorCode::BindingChanged)
                         .await;
                 }
-                result.prepared = prepared;
             }
             return Ok(Some(result));
         }
@@ -1003,7 +992,7 @@ impl LoopDriver {
                 Ok(restored) => restored,
                 Err(error) => return self.defer_preparation(call, error.code).await,
             };
-            if !same_preparation(restored, &prepared) {
+            if restored != prepared {
                 return self
                     .defer_preparation(call, KernelErrorCode::BindingChanged)
                     .await;
@@ -1204,28 +1193,7 @@ impl LoopDriver {
                 request_digest: request_digest.clone(),
             };
             match self.kernel.store.open_execution_gate(request).await {
-                Ok(permit) => {
-                    // The store commits this fact inside the gate transaction,
-                    // outside the regular commit/publish path.
-                    if let Ok(page) = self
-                        .kernel
-                        .store
-                        .history(agent_core_spec::agent_kernel::HistoryQuery {
-                            turn_id: self.turn_id(),
-                            run_id: Some(self.run_id()),
-                            after_commit_seq: Some(CommitSeq(
-                                permit.gate_commit_seq.0.saturating_sub(1),
-                            )),
-                            limit: 1,
-                        })
-                        .await
-                        && let Some(fact) = page.facts.into_iter().next()
-                        && matches!(&fact.fact, DurableFact::ExecutionPermitted { permit: stored } if stored == &permit)
-                    {
-                        self.publish_fact(fact).await;
-                    }
-                    return Ok(permit);
-                }
+                Ok(permit) => return Ok(permit),
                 Err(error) if error.code == KernelErrorCode::RevisionConflict => continue,
                 Err(error) => return Err(error),
             }
@@ -1373,18 +1341,13 @@ impl LoopDriver {
             )
         })?;
         for (index, payload) in payloads.iter().enumerate() {
-            let fact_id = match payload {
-                DurableFact::ModelResponseCommitted { attempt_id, .. } => {
-                    super::model_response_id(attempt_id)
-                }
-                _ => FactId::new(format!(
-                    "f-{}-{}-{}-{}",
-                    self.run_id().as_str(),
-                    self.lease.fencing_token.0,
-                    self.seq,
-                    index
-                )),
-            };
+            let fact_id = FactId::new(format!(
+                "f-{}-{}-{}-{}",
+                self.run_id().as_str(),
+                self.lease.fencing_token.0,
+                self.seq,
+                index
+            ));
             facts.push(NewFact {
                 fact_id,
                 kind: payload.kind(),
@@ -1418,7 +1381,7 @@ impl LoopDriver {
             };
             match self.kernel.store.commit(request).await {
                 Ok(receipt) => {
-                    self.publish(&receipt, &operation_id, &facts).await;
+                    self.publish(&receipt, &payloads).await;
                     return Ok(receipt);
                 }
                 Err(error)
@@ -1437,13 +1400,8 @@ impl LoopDriver {
     }
 
     /// 事实提交后发布公开投影；失败登记 PublicationGap，不回滚源事实。
-    async fn publish(
-        &self,
-        receipt: &CommitReceipt,
-        operation_id: &OperationId,
-        facts: &[NewFact],
-    ) {
-        for (index, fact) in facts.iter().enumerate() {
+    async fn publish(&self, receipt: &CommitReceipt, payloads: &[DurableFact]) {
+        for (index, payload) in payloads.iter().enumerate() {
             let Some(fact_id) = receipt.fact_ids.get(index) else {
                 continue;
             };
@@ -1453,6 +1411,20 @@ impl LoopDriver {
             let Some(seq) = receipt.first_commit_seq.0.checked_add(offset) else {
                 continue;
             };
+            let wire_payload = match serde_json::to_value(payload) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            // 经白名单投影器映射到已登记公开类型与固定 projection_version；
+            // 未登记/内部事实 Suppress，不写 journal（与生产 SseEventSink 闸门一致）。
+            let fact_digest = match digest::domain_digest(
+                FACT_PAYLOAD_DOMAIN,
+                CANDIDATE_SCHEMA_VERSION,
+                &wire_payload,
+            ) {
+                Ok(digest) => digest,
+                Err(_) => continue,
+            };
             let envelope = FactEnvelope {
                 schema_version: 1,
                 fact_id: fact_id.clone(),
@@ -1460,27 +1432,22 @@ impl LoopDriver {
                 run_id: self.run_id(),
                 call_id: None,
                 commit_seq: CommitSeq(seq),
-                operation_id: operation_id.clone(),
-                occurred_at: fact.occurred_at.clone(),
-                payload_digest: fact.payload_digest.clone(),
-                fact: fact.payload.clone(),
+                operation_id: OperationId::new(fact_id.as_str()),
+                occurred_at: now_timestamp(),
+                payload_digest: fact_digest,
+                fact: payload.clone(),
             };
-            self.publish_fact(envelope).await;
-        }
-    }
-
-    async fn publish_fact(&self, envelope: FactEnvelope) {
-        if self.kernel.events.durable(envelope.clone()).await.is_err() {
-            let fact_id = &envelope.fact_id;
-            self.kernel.record_gap(PublicationGap {
-                publish_key: format!("agent_kernel:{}:{}", self.turn_id(), fact_id),
-                source_fact_id: fact_id.clone(),
-                turn_id: self.turn_id(),
-                commit_seq: envelope.commit_seq,
-                payload_digest: envelope.payload_digest,
-                reason: PublicationGapReason::PublicationRejected,
-                detected_at: now_timestamp(),
-            });
+            if self.kernel.events.durable(envelope.clone()).await.is_err() {
+                self.kernel.record_gap(PublicationGap {
+                    publish_key: format!("agent_kernel:{}:{}", self.turn_id(), fact_id),
+                    source_fact_id: fact_id.clone(),
+                    turn_id: self.turn_id(),
+                    commit_seq: CommitSeq(seq),
+                    payload_digest: envelope.payload_digest,
+                    reason: PublicationGapReason::PublicationRejected,
+                    detected_at: now_timestamp(),
+                });
+            }
         }
     }
 
@@ -1595,11 +1562,4 @@ enum DecisionFlow {
     Grant(Box<ExecutionGrant>),
     Outcome(ToolOutcome),
     Parked,
-}
-
-// CallPrepared persists the frozen inputs, not the per-call scheduling mode.
-// Recompute scheduling from the live token exactly as on the first prepare.
-fn same_preparation(mut restored: PreparedToolCall, live: &PreparedToolCall) -> bool {
-    restored.execution_mode = live.execution_mode;
-    &restored == live
 }

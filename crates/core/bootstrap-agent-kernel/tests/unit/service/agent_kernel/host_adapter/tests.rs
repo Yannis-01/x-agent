@@ -218,50 +218,23 @@ fn binding_builder_rejects_invalid_facts_and_limits() {
 }
 
 #[test]
-fn limits_mapping_drops_time_default_and_keeps_a_finite_turn_bound() {
-    let defaults = RunLimits {
-        max_turns: Some(8),
-        max_total_tokens: Some(100_000),
-        total_time_ms: Some(60_000),
-    };
-    let limits = LoopLimits::default();
-    let merged = map_limits(&limits, &defaults).expect("turn bound applies");
-    assert_eq!(merged.max_turns, Some(8));
-    assert_eq!(merged.max_total_tokens, Some(100_000));
-    assert_eq!(
-        merged.total_time_ms, None,
-        "human approval must not expire a run by wall clock"
-    );
-}
-
-#[test]
-fn explicit_request_limits_match_the_legacy_runtime_contract() {
+fn limits_mapping_merges_explicit_values_with_frozen_defaults() {
     let defaults = RunLimits {
         max_turns: Some(8),
         max_total_tokens: Some(100_000),
         total_time_ms: Some(60_000),
     };
     let mut limits = LoopLimits::default();
+    let merged = map_limits(&limits, &defaults).expect("defaults apply");
+    assert_eq!(merged, defaults);
     limits.max_turns = Some(3);
     limits.max_tokens = Some(500);
-    let merged = map_limits(&limits, &defaults).expect("explicit values win");
+    let merged = map_limits(&limits, &defaults).expect("explicit wins");
     assert_eq!(merged.max_turns, Some(3));
     assert_eq!(merged.max_total_tokens, Some(500));
-    assert_eq!(merged.total_time_ms, None);
+    assert_eq!(merged.total_time_ms, Some(60_000));
 }
 
-#[test]
-fn map_limits_does_not_fold_continuations_into_turn_cap() {
-    let defaults = RunLimits {
-        max_turns: Some(8),
-        max_total_tokens: Some(100_000),
-        total_time_ms: None,
-    };
-    let mut limits = LoopLimits::default();
-    limits.max_continuations = Some(0);
-    let merged = map_limits(&limits, &defaults).expect("continuations remain independent");
-    assert_eq!(merged.max_turns, Some(8));
-}
 #[test]
 fn visibility_mapping_covers_every_run_state() {
     assert_eq!(

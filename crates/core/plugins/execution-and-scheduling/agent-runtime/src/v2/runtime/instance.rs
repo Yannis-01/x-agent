@@ -468,7 +468,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         recovery::admit(
             &self.ctx,
             RunAgentRequest {
-                input_id: None,
                 session_id: self.session_id.clone(),
                 prompt: prompt.clone(),
                 agent_options: state.options.clone(),
