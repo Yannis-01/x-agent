@@ -13,6 +13,7 @@ logical_plugins = ["agent_team"]
 [dependencies]
 environment-management-contracts = { workspace = true }
 agent-team-contracts = { workspace = true }
+hook-management-contracts = { workspace = true }
 subagent-contracts = { workspace = true }
 agent-task-jobs-adapter = { path = "../../../../common/task-jobs-adapter" }
 agent-runtime-contracts = { workspace = true }

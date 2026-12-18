@@ -11,7 +11,7 @@ pub(crate) struct Entry {
     pub origin: HookOrigin,
     pub id: String,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     pub settings_disabled: bool,
     pub generation: u64,

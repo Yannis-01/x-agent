@@ -251,7 +251,7 @@ fn summary(name: &str, record: &MarketplaceRecord) -> MarketplaceSummary {
 
 /// 插件目录。
 pub struct PluginCatalog {
-    config: PluginConfig,
+    pub(crate) config: PluginConfig,
     pub(crate) inline_dirs: Vec<PathBuf>,
     settings: Option<SettingsAccess>,
     catalogs: ComponentCatalogs,
@@ -261,6 +261,11 @@ pub struct PluginCatalog {
     registrations: Mutex<Registrations>,
     /// 已经登记到 MCP 模块的服务器，登记名到它的来源和配置。
     registered_mcp: Mutex<BTreeMap<String, RegisteredMcp>>,
+    /// 受管插件钩子：每个 catalog 实例一个秘密 lease，按来源记录注册 token。
+    pub(crate) hook_service:
+        Option<std::sync::Arc<hook_management_contracts::services::CodeAgentHooksService>>,
+    pub(crate) hook_owner_lease: String,
+    pub(crate) owned_hooks: Mutex<std::collections::HashMap<String, (u64, String)>>,
     /// 串行化重新登记，两次并发的登记不会交错地添加和移除服务器。
     reconciling: tokio::sync::Mutex<()>,
     retired: AtomicBool,
@@ -281,6 +286,9 @@ impl PluginCatalog {
             mutation: tokio::sync::Mutex::new(()),
             registrations: Mutex::new(Registrations::default()),
             registered_mcp: Mutex::new(BTreeMap::new()),
+            hook_service: None,
+            hook_owner_lease: crate::hooks::new_hook_owner_lease(),
+            owned_hooks: Mutex::new(std::collections::HashMap::new()),
             reconciling: tokio::sync::Mutex::new(()),
             retired: AtomicBool::new(false),
         }
@@ -672,6 +680,7 @@ impl PluginCatalog {
             *registrations = self.catalogs.register(&instances, &self.config.working_dir);
         }
         self.reconcile_mcp(&instances).await;
+        self.reconcile_hooks(&instances).await;
         reconciled
     }
 
@@ -806,6 +815,16 @@ impl PluginCatalog {
         }
         if let Ok(mut registrations) = self.registrations.lock() {
             *registrations = Registrations::default();
+        }
+        if let Some(hooks) = &self.hook_service {
+            for _ in 0..3 {
+                if hooks.0.retire_plugin_owner(&self.hook_owner_lease).is_ok() {
+                    break;
+                }
+            }
+        }
+        if let Ok(mut owned) = self.owned_hooks.lock() {
+            owned.clear();
         }
     }
 

@@ -208,6 +208,10 @@ impl CodeAgentHooksPlugin {
             ctx.get::<context_management_contracts::transcript::service::TranscriptService>()
                 .ok(),
             ctx.clone(),
+        )
+        .with_permission_mode(
+            ctx.get::<permission_contracts::SessionPermissionModeQueryService>()
+                .ok(),
         )));
         engine
             .set_disabled(input.disable_all_hooks)
@@ -339,6 +343,7 @@ mod tasks;
 mod tool_runtime;
 mod watch;
 pub use factory::{Activation, Factory};
+pub use http::HTTP_ROUTES;
 
 fn register_event<E>(ctx: &PluginRunContext, engine: HooksHandle, intercept: bool) -> io::Result<()>
 where

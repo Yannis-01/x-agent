@@ -22,6 +22,7 @@ mod builtin;
 mod catalog;
 mod config;
 mod http;
+mod hooks;
 mod install;
 mod manifest;
 mod marketplace;
