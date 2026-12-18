@@ -519,10 +519,10 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 | 运行时开关关闭且存在旧扩展 | `CODEAGENT_PLUGIN_EXTENSIONS=0`，旧扩展存在 | `fn disabled_flag_keeps_legacy_extensions()` | sdv | 旧扩展加载，插件扩展不注册 `[design.md:D1-11]` |
 | 运行时开关关闭且无旧扩展 | `CODEAGENT_PLUGIN_EXTENSIONS=0`，无旧扩展 | `fn disabled_flag_without_legacy_does_not_mount()` | sdv | 不挂载、不发布服务、不注册插件扩展 `[design.md:D1-11]` |
 | 默认启用 | 未设置开关 | `fn feature_is_enabled_by_default()` | sdv | 插件扩展注册 `[design.md:D1-11]` |
-| sidecar 主动注册 | sidecar 发布服务并调用 register_extension_service | `fn service_registration_reconciles_extensions()` | sdv | 扩展被注册，且不重复登记其他组件 `[design.md:D1-2]` |
+| sidecar 主动注册 | sidecar 发布服务并调用 register_extension_service | `fn direct_registration_reconciles_extensions_once()` | sdv | 扩展被注册，且不重复登记其他组件 `[design.md:D1-2]` |
 | retire 清理 | 先注册再调用 retire | `fn retire_unregisters_plugin_extensions()` | sdv | 扩展被注销 `[design.md:D1-13]` |
 | retire 部分卸载失败 | 一个扩展拒绝 unload 后 retire | `fn retire_continues_after_failed_extension_unload()` | sdv | 记录失败，其他组件继续退役 `[design.md:D1-16]` |
-| 注册路径失败进入 reload 报告 | 仅直接注册发现扩展失败后 reload | `fn reload_reports_registration_extension_failure()` | sdv | reload 结果含失败 `[design.md:D1-10]` |
+| 注册路径失败进入 reload 报告 | 仅直接注册发现扩展失败后 reload | `fn reload_reports_extension_failure_found_by_direct_registration()` | sdv | reload 结果含失败 `[design.md:D1-10]` |
 | 安全插件基础 ID 映射 | 基础 ID 在安全集合 | `fn security_plugin_base_id_marks_extensions()` | sdv | 扩展 ID 进入统一安全视图，权限预检 fail-closed `[design.md:D1-12]` |
 | session-scoped 下安装插件 hook | 旧版 session requirement + 插件扩展 | `fn hooks_are_installed_with_plugin_extensions()` | sdv | tool-before/after/permission.ask 安装 `[design.md:D1-14]` |
 | session-scoped hook 不影响旧扩展 | 旧版 session requirement，无插件扩展 | `fn session_scoped_hooks_ignore_legacy_extensions()` | sdv | 旧扩展不参与这些 hook `[design.md:D1-14]` |
@@ -536,8 +536,8 @@ retire 的扩展清理是 best-effort：个别卸载失败不阻止技能、命�
 | 注销后工具目录刷新 | 注册工具后禁用插件 | `fn unregister_refreshes_tool_catalog()` | sdv | 工具从目录移除 `[design.md:D1-16]` |
 | reload 报告扩展失败 | reload 时扩展扫描失败 | `fn reload_reports_extension_failures()` | sdv | `ReloadPartResult` 含插件与文件 `[design.md:D1-10]` |
 | set_active(None) 保留 cwd | 先记录 cwd 再清空活跃会话 | `fn set_active_none_keeps_session_cwd()` | sdv | cwd 映射保留 `[design.md:D1-7]` |
-| 完整 reconcile 不死锁 | 启动时完整 reconcile 与轮询并发 | `fn full_reconcile_does_not_deadlock()` | sdv | 两条路径都完成，报告不丢 `[design.md:D1-2]` |
-| 关闭开关不注册 | `CODEAGENT_PLUGIN_EXTENSIONS=0` | `fn disabled_flag_skips_service_registration()` | sdv | 不发布服务、不调用注册 `[design.md:D1-2]` |
+| 完整 reconcile 不死锁 | 启动时完整 reconcile 与直接注册并发 | `fn full_reconcile_does_not_deadlock()` | sdv | 两条路径都完成，报告不丢 `[design.md:D1-2]` |
+| 关闭开关不注册 | `CODEAGENT_PLUGIN_EXTENSIONS=0` | `fn ut_mount_skips_when_disabled_and_no_legacy()` | sdv | 不发布服务、不调用注册 `[design.md:D1-2]` |
 | 缺少 ToolRuntimeService | 无工具运行时 | `fn missing_tool_runtime_fails_mount()` | sdv | 返回错误且不发布服务 `[design.md:D1-17]` |
 | 关闭开关且缺少 ToolRuntimeService | 开关关闭，无工具运行时 | `fn flag_off_without_tool_runtime_keeps_legacy_behavior()` | sdv | 不返回错误、不发布服务、旧扩展按原逻辑处理 `[design.md:D1-17]` |
 
