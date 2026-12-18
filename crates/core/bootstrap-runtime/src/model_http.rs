@@ -28,7 +28,6 @@ use core_contracts::{ModelRouteScope, SessionId};
 use model_access_contracts::ModelSelectionError;
 use std::path::{Path as FsPath, PathBuf};
 
-pub(crate) const CATALOG_PATH: &str = "/api/v2/config/providers";
 pub(crate) const MODELS_PATH: &str = "/api/v1/models";
 pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 
@@ -220,12 +219,12 @@ pub(crate) async fn resolve_catalog_scope(
     inputs: crate::model_scope::ModelScopeInputs,
     caller: CatalogCaller<'_>,
     query: &ModelCatalogQuery,
-    is_v2: bool,
+    config_providers: bool,
 ) -> Result<CatalogAuthorization, ModelHttpError> {
     let owner = caller.owner.map(str::to_owned);
     let query = query.clone();
-    let desktop =
-        is_v2 && ((inputs.has_launcher_token && caller.launcher) || caller.native_resident);
+    let desktop = config_providers
+        && ((inputs.has_launcher_token && caller.launcher) || caller.native_resident);
     let resolution_inputs = inputs.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         if desktop
@@ -246,7 +245,7 @@ pub(crate) async fn resolve_catalog_scope(
             )?;
             return Ok((CatalogScopeResolution::Resolved(scope), true));
         }
-        if is_v2
+        if config_providers
             && caller.native_resident
             && owner.as_deref() == Some("local-user")
             && resident_selector(query.workspace.as_deref())
@@ -259,7 +258,7 @@ pub(crate) async fn resolve_catalog_scope(
                 true,
             ));
         }
-        let launcher = is_v2 && resolution_inputs.has_launcher_token && caller.launcher;
+        let launcher = config_providers && resolution_inputs.has_launcher_token && caller.launcher;
         let scope = if launcher
             && query.workspace.is_none()
             && let Some(directory) = query.directory.as_deref()

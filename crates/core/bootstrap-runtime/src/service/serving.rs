@@ -414,7 +414,7 @@ impl LocalService {
         }));
         let scope_inputs = Arc::downgrade(&transcript_inputs);
         selection_config = selection_config.with_catalog_scope_resolver(Arc::new(
-            move |caller: CatalogCaller<'_>, query, is_v2| {
+            move |caller: CatalogCaller<'_>, query, config_providers| {
                 let inputs = scope_inputs.upgrade();
                 let owner = caller.owner.map(str::to_owned);
                 let launcher = caller.launcher;
@@ -432,7 +432,7 @@ impl LocalService {
                             native_resident,
                         },
                         &query,
-                        is_v2,
+                        config_providers,
                     )
                     .await
                     .map_err(|error| match error {
