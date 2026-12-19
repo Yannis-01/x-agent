@@ -2016,7 +2016,8 @@ async fn requests_without_a_principal_are_refused() {
 #[tokio::test]
 async fn abort_reports_command_cancellation_without_a_run_receipt() {
     use axum::http::Method;
-    use session_state_contracts::{AcquireRequest, AcquireTarget, compact::compact_intent};
+    use codeagent_plugin_session_controller::compact_intent;
+    use session_state_contracts::{AcquireRequest, AcquireTarget};
     let host = start().await;
     let state = &host.runtime.state;
     host.mount().await;

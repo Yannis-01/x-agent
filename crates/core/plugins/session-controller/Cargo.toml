@@ -16,6 +16,7 @@ core-runtime-services = { path = "../../contracts/core-runtime-services" }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tracing = "0.1"
 
 [dependencies.agent-plugin-http]

@@ -3,6 +3,7 @@
 
 pub mod abort;
 pub mod cd;
+pub mod compact;
 pub mod history;
 pub mod prompt_async;
 pub(crate) mod queue;
