@@ -1,8 +1,9 @@
 //! 组合视图、撤销及单目标取消，统一使用会话串行权。
 use super::*;
+use core_runtime_services::http_server::RequestPrincipal;
 use session_state_contracts::{
-    RuntimeQueueApi, RuntimeStatusView, SessionStateApi, SessionStateService, StateError,
-    StateResult,
+    RuntimeCancelPromptResult, RuntimeQueueApi, RuntimeStatusView, SessionStateApi,
+    SessionStateService, StateError, StateResult,
 };
 
 /// 当前代次控制器的附加服务。
@@ -75,38 +76,132 @@ where
         })
     }
 
+    /// 先处理 Runtime 本地缓冲，再由 Controller 回退到 State 删除 Pending 项。
+    fn cancel_unconfirmed_prompt(
+        &self,
+        sid: &SessionId,
+        id: &str,
+        principal: &str,
+    ) -> Result<RuntimeCancelPromptResult, AgentError> {
+        self.0.cancel_unconfirmed_prompt(sid, id, principal)
+    }
+
     /// 只结算由 State 明确确认撤销的编号。
     fn settle_removed_prompt(&self, sid: &SessionId, id: &str) -> Result<(), AgentError> {
         self.0.serialized(sid, |instance| {
             let instance = instance.ok_or(AgentError::NotFound)?;
-            let submission_id = SubmissionId::new(id.to_owned());
-            if !instance
-                .state
-                .lock()
-                .unwrap()
-                .report_waiters
-                .contains_key(&submission_id)
-            {
-                return Ok(());
-            }
-            recovery::checkpoint(
-                &instance.ctx,
-                sid,
-                &submission_id,
-                None,
-                RecoveryPhase::Cancelled,
-            )?;
-            instance.record_settlement(
-                &mut instance.state.lock().unwrap(),
-                SubmissionReport {
-                    submission_id,
-                    run_id: None,
-                    outcome: SubmissionOutcome::CancelledBeforeStart,
-                    abort_requested: false,
-                    errors: vec![],
-                },
-            );
-            Ok(())
+            self.0.settle_removed_prompt_locked(&instance, sid, id)
         })
+    }
+}
+
+impl<F: LoopFactory + 'static> AgentRuntimeController<F>
+where
+    F::Handle: 'static,
+{
+    /// 先处理 Runtime 本地缓冲，再由 Controller 回退到 State 删除 Pending 项。
+    pub fn cancel_unconfirmed_prompt(
+        &self,
+        sid: &SessionId,
+        id: &str,
+        principal: &str,
+    ) -> Result<RuntimeCancelPromptResult, AgentError> {
+        self.serialized(sid, |instance| {
+            let Some(instance) = instance else {
+                return Ok(RuntimeCancelPromptResult::NotFound);
+            };
+
+            let (local, first_unconfirmed, consumed) = {
+                let mut state = instance.state.lock().unwrap();
+                let local = state.steer.remove_for(id, principal);
+                let first_unconfirmed = state
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| {
+                        run.first_work
+                            .as_ref()
+                            .is_some_and(|token| {
+                                token.work_id() == id
+                                    && !run.first_written
+                                    && runtime_principal_key(&run.principal) == principal
+                            })
+                    });
+                let consumed = state.active_run.as_ref().is_some_and(|run| {
+                    runtime_principal_key(&run.principal) == principal
+                        && run
+                            .consumed_steers
+                            .iter()
+                            .any(|submission| submission.as_str() == id)
+                });
+                (local, first_unconfirmed, consumed)
+            };
+
+            if let Some(mut input) = local {
+                if let Err(error) = instance.finish_token(&mut input.work_token, false) {
+                    instance.state.lock().unwrap().steer.restore(vec![input]);
+                    return Err(error);
+                }
+                self.settle_removed_prompt_locked(&instance, sid, id)?;
+                return Ok(RuntimeCancelPromptResult::Removed);
+            }
+
+            if first_unconfirmed {
+                if let Some(run) = instance.state.lock().unwrap().active_run.as_ref() {
+                    run.cancellation_token.cancel();
+                }
+                return Ok(RuntimeCancelPromptResult::Removed);
+            }
+
+            Ok(if consumed {
+                RuntimeCancelPromptResult::Consumed
+            } else {
+                RuntimeCancelPromptResult::NotFound
+            })
+        })
+    }
+
+    /// 在已持有会话串行权时登记撤回输入的终态。
+    fn settle_removed_prompt_locked(
+        &self,
+        instance: &Arc<AgentInstance<F::Handle>>,
+        sid: &SessionId,
+        id: &str,
+    ) -> Result<(), AgentError> {
+        let submission_id = SubmissionId::new(id.to_owned());
+        if !instance
+            .state
+            .lock()
+            .unwrap()
+            .report_waiters
+            .contains_key(&submission_id)
+        {
+            return Ok(());
+        }
+        recovery::checkpoint(
+            &instance.ctx,
+            sid,
+            &submission_id,
+            None,
+            RecoveryPhase::Cancelled,
+        )?;
+        instance.record_settlement(
+            &mut instance.state.lock().unwrap(),
+            SubmissionReport {
+                submission_id,
+                run_id: None,
+                outcome: SubmissionOutcome::CancelledBeforeStart,
+                abort_requested: false,
+                errors: vec![],
+            },
+        );
+        Ok(())
+    }
+}
+
+/// 把 Runtime 内部主体映射为 State 队列使用的稳定键。
+fn runtime_principal_key(principal: &Option<RequestPrincipal>) -> String {
+    match principal {
+        Some(RequestPrincipal::Device { owner_id }) => format!("device:{owner_id}"),
+        _ => "launcher".into(),
     }
 }
