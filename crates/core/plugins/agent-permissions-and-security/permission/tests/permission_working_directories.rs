@@ -29,9 +29,11 @@ fn log() -> (
     )
 }
 
-/// 一个位于系统临时目录下的绝对路径；额外工作目录的增删不要求它真实存在。
+/// 一个位于系统临时目录下、已经创建好的绝对路径。
 fn absolute(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("codex-working-directories-{name}"))
+    let path = std::env::temp_dir().join(format!("codex-working-directories-{name}"));
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 /// 取出已记录的事件。
@@ -191,6 +193,12 @@ async fn sdv_working_directories_updated_event() {
     let other = absolute("other");
     assert!(change(&root, false, &other, false).await.is_err());
     assert!(take(&log).is_empty(), "a failed change emits nothing");
+
+    // 添加不存在的目录同样失败，不发事件。
+    let missing = std::env::temp_dir().join("codex-working-directories-missing");
+    let _ = std::fs::remove_dir_all(&missing);
+    assert!(change(&root, true, &missing, false).await.is_err());
+    assert!(take(&log).is_empty(), "a rejected add emits nothing");
 
     change(&root, false, &directory, false).await.unwrap();
     let events = take(&log);

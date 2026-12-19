@@ -39,6 +39,18 @@ pub enum PermissionError {
     /// 额外工作目录来自只能手工编辑的配置来源，不能通过接口删除。
     #[error("additional working directory {1} comes from {0} settings and must be removed there")]
     DirectoryNotRemovable(String, String),
+    /// 要添加的额外工作目录路径为空。
+    #[error("additional working directory path is empty")]
+    EmptyDirectoryPath,
+    /// 要添加的额外工作目录不存在或不可访问。
+    #[error("Path {0} was not found.")]
+    DirectoryPathNotFound(String),
+    /// 要添加的额外工作目录不是目录。
+    #[error("{0} is not a directory.")]
+    NotADirectory(String),
+    /// 要添加的目录已经包含在会话现有的某个工作目录之内。
+    #[error("{0} is already accessible within the existing working directory {1}.")]
+    DirectoryAlreadyInWorkingDirectory(String, String),
     /// A matcher cannot be called.
     #[error("rule matcher is unavailable: {0}")]
     MatcherUnavailable(String),
@@ -183,7 +195,12 @@ impl PermissionError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::InvalidRequest(_) | Self::DirectoryNotRemovable(..) => 400,
+            Self::InvalidRequest(_)
+            | Self::DirectoryNotRemovable(..)
+            | Self::EmptyDirectoryPath
+            | Self::DirectoryPathNotFound(_)
+            | Self::NotADirectory(_)
+            | Self::DirectoryAlreadyInWorkingDirectory(..) => 400,
             Self::RuleNotFound(_) | Self::SessionNotFound | Self::DirectoryNotFound(_) => 404,
             Self::ModeUnavailable(_)
             | Self::ModeStateIncompatible

@@ -142,6 +142,8 @@ pub struct AdditionalDirectories {
     writer: Option<Arc<SettingsAdditionalDirectoryWriter>>,
     /// 目录变化后的通知入口；没有它时只返回结果，不发布事件。
     notifications: Option<DirectoryChangeNotification>,
+    /// 会话模块查询不到工作目录时使用的目录。
+    default_working_directory: Option<PathBuf>,
 }
 /// 目录变化后的通知回调：参数是发生变化的会话和 `working_directories.updated` 的属性。
 pub type DirectoryChangeNotification =
@@ -154,6 +156,7 @@ impl AdditionalDirectories {
         settings: Option<Arc<dyn ReadPermissionSettings>>,
         directories: Option<Arc<dyn ReadSessionDirectory>>,
         writer: Option<Arc<SettingsAdditionalDirectoryWriter>>,
+        default_working_directory: Option<PathBuf>,
     ) -> Self {
         Self {
             sessions,
@@ -161,6 +164,7 @@ impl AdditionalDirectories {
             directories,
             writer,
             notifications: None,
+            default_working_directory,
         }
     }
     /// 目录变化后调用这个回调发布 `working_directories.updated`。
@@ -256,6 +260,61 @@ impl AdditionalDirectories {
         }
         Ok(items)
     }
+
+    /// 添加前的校验：目录必须存在且是目录，并且不被会话现有的工作目录覆盖。
+    async fn validate(&self, session_id: &str, path: PathBuf) -> Result<PathBuf, PermissionError> {
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(PermissionError::NotADirectory(
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+            Err(error) if is_not_found(&error) => {
+                return Err(PermissionError::DirectoryPathNotFound(
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+            Err(error) => return Err(PermissionError::StoreFailure(error.to_string())),
+        }
+        let directory = self.directory(session_id, None).await?;
+        // 已经生效的目录：会话工作目录和该会话当前的额外工作目录。
+        let mut covering = Vec::new();
+        if let Some(working) = directory
+            .clone()
+            .or_else(|| self.default_working_directory.clone())
+        {
+            covering.push(working);
+        }
+        covering.extend(
+            self.list(session_id, directory.as_deref())
+                .await?
+                .into_iter()
+                .map(|item| item.path),
+        );
+        let candidate = super::check_path_in_working_directory::normalize_path(&path);
+        for working in covering {
+            if candidate.starts_with(super::check_path_in_working_directory::normalize_path(
+                &working,
+            )) {
+                return Err(PermissionError::DirectoryAlreadyInWorkingDirectory(
+                    path.to_string_lossy().into_owned(),
+                    working.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        Ok(path)
+    }
+}
+
+/// `stat` 失败是否表示“路径不存在或不可访问”。
+fn is_not_found(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::PermissionDenied
+    )
 }
 
 impl ManageAdditionalDirectories for AdditionalDirectories {
@@ -276,6 +335,8 @@ impl ManageAdditionalDirectories for AdditionalDirectories {
     ) -> PermissionFuture<'_, Vec<AdditionalDirectory>> {
         Box::pin(async move {
             let path = absolute_directory(&request.path)?;
+            // 与 add-dir 命令一致：路径必须存在、是目录，且不在现有工作目录内。
+            let path = self.validate(&request.session_id, path).await?;
             if request.persist {
                 let writer = self.writer.as_ref().ok_or_else(|| {
                     PermissionError::StoreFailure("settings are not writable".into())

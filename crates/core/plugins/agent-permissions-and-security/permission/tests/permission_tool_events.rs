@@ -151,6 +151,62 @@ async fn sdv_plan_mode_tools_switch_mode_without_approval() {
     plugin.dispose().await.unwrap();
 }
 
+/// SDV for the plan mode exit gate.
+/// # Brief
+/// Without a plan mode exit listener, leaving plan mode is allowed. A listener can turn the decision
+/// into Ask, which the tool runtime turns into an approval.
+#[tokio::test]
+async fn sdv_plan_mode_exit_gate_asks_when_a_listener_requires_approval() {
+    use permission_contracts::{PlanModeExitDecision, PlanModeExitEvent, PlanModeExitRequest};
+
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let plugin = support::permission_evaluate::mount_permission(&root, vec![]).await;
+    let evaluator = support::permission_evaluate::evaluator(&root);
+    let exit_tool = policy_input(EXIT_PLAN_MODE, json!({}), ToolEffect::Mutating, None);
+
+    // 没有监听器时直接允许退出 plan 模式。
+    assert_eq!(
+        handle_tool_execute_before(&evaluator, &exit_tool)
+            .await
+            .unwrap(),
+        PreToolDecision::Allow
+    );
+
+    // 监听器把退出改成需要确认：工具运行时据此发起询问，批准后才执行退出。
+    let gate = root
+        .spawn(
+            cordis_plugin_sdk::PreparedPlugin::prepare(
+                cordis_plugin_sdk::sdk::FunctionPlugin::new("plan-exit-gate", |ctx: cordis_plugin_sdk::PluginRunContext, _: Arc<()>| async move {
+                    ctx.on::<PlanModeExitEvent>(
+                        cordis_plugin_sdk::Listener::mapper(|_, mut args: PlanModeExitRequest| async move {
+                            args.decision = PlanModeExitDecision::Ask("leader approval required".into());
+                            Ok(args)
+                        })
+                        .options(cordis_plugin_sdk::ListenerOptions::global()),
+                    )
+                    .unwrap();
+                    Ok::<_, std::io::Error>(())
+                }),
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        handle_tool_execute_before(&evaluator, &exit_tool)
+            .await
+            .unwrap(),
+        PreToolDecision::Ask {
+            reason: "leader approval required".into()
+        }
+    );
+
+    gate.dispose().await.unwrap();
+    plugin.dispose().await.unwrap();
+}
+
 /// 交互式问答工具本身就是向用户提问的通道：执行前不进入权限审批，
 /// 让提问在工具调用时立即登记（否则用户要先过一层权限弹窗）。
 #[tokio::test]

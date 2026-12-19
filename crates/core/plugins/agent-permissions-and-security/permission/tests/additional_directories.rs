@@ -34,9 +34,11 @@ fn session_envelope<P>(session_id: &str, properties: P) -> EventEnvelope<P> {
     .with_session_id(session_id)
 }
 
-/// 一个位于临时目录下、不需要真实存在的绝对路径。
+/// 一个位于临时目录下、已经创建好的绝对路径；同一个名字总是指向同一个目录。
 fn absolute(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("codex-extra-{name}"))
+    let path = std::env::temp_dir().join(format!("codex-extra-{name}"));
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 fn directory_source(source: AdditionalDirectorySource) -> &'static str {
@@ -265,6 +267,33 @@ async fn sdv_session_directories_are_added_and_removed() {
 
     let error = add(&root, &first, "relative", false).await.unwrap_err();
     assert!(matches!(error, PermissionError::InvalidRequest(_)));
+    // 空路径按“路径为空”返回，不与相对路径混在一起。
+    let error = add(&root, &first, "   ", false).await.unwrap_err();
+    assert_eq!(error, PermissionError::EmptyDirectoryPath);
+    assert_eq!(error.http_status(), 400);
+    // 不存在的目录不会被登记：校验失败并给出可读的提示。
+    let missing = std::env::temp_dir().join("codex-extra-missing-directory");
+    let _ = std::fs::remove_dir_all(&missing);
+    let error = add(&root, &first, &missing.to_string_lossy(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PermissionError::DirectoryPathNotFound(missing.to_string_lossy().into_owned())
+    );
+    assert_eq!(error.http_status(), 400);
+    assert!(listed(&root, &first).await.len() == 1);
+    // 路径存在但不是目录。
+    let file = std::env::temp_dir().join("codex-extra-not-a-directory-file");
+    let _ = std::fs::remove_dir_all(&file);
+    std::fs::write(&file, "").unwrap();
+    let error = add(&root, &first, &file.to_string_lossy(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PermissionError::NotADirectory(file.to_string_lossy().into_owned())
+    );
     // 没有挂载配置模块时不能持久化。
     let error = add(&root, &first, &absolute("b").to_string_lossy(), true)
         .await
@@ -279,6 +308,41 @@ async fn sdv_session_directories_are_added_and_removed() {
         .await
         .unwrap_err();
     assert!(matches!(error, PermissionError::DirectoryNotFound(_)));
+}
+
+/// SDV for the working-directory containment check.
+/// # Brief
+/// A directory that is already inside the session working directory is refused, and the request
+/// names that working directory in the error.
+#[tokio::test]
+async fn sdv_adding_a_directory_inside_the_working_directory_is_refused() {
+    let working = absolute("working");
+    let runtime = runtime();
+    let root = runtime.context();
+    mount_permission_with(
+        &root,
+        PermissionConfig {
+            default_working_directory: Some(working.clone()),
+            ..PermissionConfig::default()
+        },
+    )
+    .await;
+    let session_id = session();
+    let nested = working.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let error = add(&root, &session_id, &nested.to_string_lossy(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PermissionError::DirectoryAlreadyInWorkingDirectory(
+            nested.to_string_lossy().into_owned(),
+            working.to_string_lossy().into_owned()
+        )
+    );
+    assert_eq!(error.http_status(), 400);
+    assert!(listed(&root, &session_id).await.is_empty());
 }
 
 /// SDV for directories that come from settings files.

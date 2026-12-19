@@ -4,10 +4,11 @@ use crate::contracts::permission::{
     EvaluationScope, FrozenToolCall, PermissionDecision, PermissionError, PermissionFuture,
 };
 use crate::permission_evaluate::EvaluatePermission;
+use permission_contracts::{PlanModeExitDecision, PlanModeExitEvent, PlanModeExitRequest};
 use serde_json::{Value, json};
 use tool_execution_contracts::{PreToolDecision, ToolPolicyInput};
 
-use super::plan_mode_tools::is_plan_mode_tool;
+use super::plan_mode_tools::{EXIT_PLAN_MODE, is_plan_mode_tool};
 
 /// 交互式问答工具名。它本身就是向用户提问的通道：再套一层权限审批只会把提问登记
 /// 推迟到审批之后，用户还要连续确认两次。
@@ -17,8 +18,48 @@ const ASK_USER_QUESTION: &str = "AskUserQuestion";
 ///
 /// plan 模式的两个工具由权限插件自己提供，执行前不经过权限判断；交互式问答工具
 /// 本身就是用户作答的通道，也不需要再走权限判断。
-fn is_exempt_from_permission(name: &str) -> bool {
+pub(crate) fn is_exempt_from_permission(name: &str) -> bool {
     is_plan_mode_tool(name) || name == ASK_USER_QUESTION
+}
+
+/// 退出 plan 模式之前的拦截结论：没有监听器时直接退出；有监听器时取 waterfall 的最终结论。
+/// 派发失败按允许退出处理，拦截方失效不应把会话锁死在 plan 模式。
+pub async fn plan_mode_exit_decision(
+    context: Option<&cordis_plugin_sdk::Context>,
+    session: &str,
+) -> PreToolDecision {
+    let Some(context) = context else {
+        return PreToolDecision::Allow;
+    };
+    let args = PlanModeExitRequest {
+        session: session.to_owned(),
+        decision: PlanModeExitDecision::Allow,
+    };
+    let has_listener = matches!(
+        context.dispatch::<PlanModeExitEvent>(
+            cordis_plugin_sdk::EventRouting::Broadcast,
+            args.clone(),
+            cordis_plugin_sdk::DispatchMode::Waterfall,
+        ),
+        Ok(dispatch) if !dispatch.is_empty()
+    );
+    if !has_listener {
+        return PreToolDecision::Allow;
+    }
+    match context
+        .waterfall::<PlanModeExitEvent, _, _>(args, |args| async move {
+            Ok::<_, cordis_plugin_sdk::CallbackError>(args.decision)
+        })
+        .await
+    {
+        Ok(PlanModeExitDecision::Allow) => PreToolDecision::Allow,
+        Ok(PlanModeExitDecision::Ask(reason)) => PreToolDecision::Ask { reason },
+        Ok(PlanModeExitDecision::Deny(reason)) => PreToolDecision::Deny {
+            reason,
+            code: Some("plan_mode_exit_denied".to_owned()),
+        },
+        Err(_) => PreToolDecision::Allow,
+    }
 }
 
 /// 把工具运行时给出的调用资料转成权限判断使用的请求。
@@ -116,6 +157,15 @@ pub async fn handle_tool_execute_before(
     );
     // plan 模式的两个工具由权限插件自己提供，交互式问答工具本身就是用户作答的通道：
     // 执行前都不经过权限判断，否则提问登记会被推迟到审批之后。
+    // 退出 plan 模式先经过 permission.plan_mode.exit：没有监听器时直接退出；监听器要求确认时
+    // 转成询问，由工具运行时发起审批，批准后才执行退出。进入 plan 模式和问答工具保持直接允许。
+    if call.name.as_str() == EXIT_PLAN_MODE {
+        return Ok(plan_mode_exit_decision(
+            evaluate.plan_exit_context(),
+            input.caller().session_id().as_str(),
+        )
+        .await);
+    }
     if is_exempt_from_permission(call.name.as_str()) {
         return Ok(PreToolDecision::Allow);
     }
@@ -167,6 +217,12 @@ fn permission_error_type(error: &PermissionError) -> &'static str {
         PermissionError::RuleNotFound(_) => "rule_not_found",
         PermissionError::DirectoryNotFound(_) => "directory_not_found",
         PermissionError::DirectoryNotRemovable(_, _) => "directory_not_removable",
+        PermissionError::EmptyDirectoryPath => "empty_directory_path",
+        PermissionError::DirectoryPathNotFound(_) => "directory_path_not_found",
+        PermissionError::NotADirectory(_) => "not_a_directory",
+        PermissionError::DirectoryAlreadyInWorkingDirectory(..) => {
+            "directory_already_in_working_directory"
+        }
         PermissionError::MatcherUnavailable(_) => "matcher_unavailable",
         PermissionError::MatcherIncompatible => "matcher_incompatible",
         PermissionError::RevisionConflict => "revision_conflict",
