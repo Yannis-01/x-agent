@@ -36,10 +36,7 @@ fn ready_compact_blocks_prompts_until_removed() -> std::io::Result<()> {
 #[test]
 fn prompts_cannot_cross_manual_compaction() -> std::io::Result<()> {
     Host::run(async |mut host| {
-        let one = host.prompt("P1").await;
-        host.snapshot(&[&one]).await;
-        host.consumed(&one, "P1").await;
-        host.snapshot(&[]).await;
+        host.start_next_run("P1").await;
         let first = host.hold("P1").await;
         let two = host.prompt("P2").await;
         host.snapshot(&[&two]).await;
@@ -73,10 +70,7 @@ fn prompts_cannot_cross_manual_compaction() -> std::io::Result<()> {
 #[test]
 fn abort_running_v1_compact_releases_prompt_after_ended() -> std::io::Result<()> {
     Host::run(async |mut host| {
-        let one = host.prompt("before-cancel").await;
-        host.snapshot(&[&one]).await;
-        host.consumed(&one, "before-cancel").await;
-        host.snapshot(&[]).await;
+        host.start_next_run("before-cancel").await;
         let first = host.hold("before-cancel").await;
         let compact = host.enqueue_compact().await;
         host.snapshot(&[&compact]).await;

@@ -4,11 +4,11 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 
 ## 输入和状态
 
-- 首次与后续 Prompt 都返回 `Queued`，回执只表示已受理。每次提交冻结自己的身份、选项和限制。调用方使用 submission ID 等待终态，不把排位当作 Run ID。
+- 空闲且没有前驱或命令阻挡时，Runtime 为本次 Prompt 安装 ActiveRun 后返回 `Started` 和真实 Run ID。HTTP 回执包含 `prompt_id` 和 `message_id`，不带 `commandUuid`。需要等待的输入返回 `Queued`，HTTP 通过 `commandUuid` 关联队列事件。每次提交冻结自己的身份、选项和限制。调用方使用 submission ID 等待终态，不把排位当作 Run ID。
 - Runtime 在会话串行区内申请 `StartPrompt`，只在成功后安装 ActiveRun。运行中只领取同主体、同配置的连续 Steer 前缀。NextRun、不同配置或命令都是边界。无法无损表示的非文本输入明确拒绝。
 - 首项在用户消息接管后确认。TurnStart 只取一次本轮输入。附件收集器按原有规则逐条判断可见性、重复和预算，不登记或校验插队批次。Runtime 在写入后核对实际消息的类型、标识、正文、静默位和顺序，只确认连续写入的前缀。未写入的后缀排在新到输入之前。无下一轮时，有令牌的输入原位退回，直投的内部通知首次入队。
 - 队列按 FIFO 领取，但附件过滤不保证写入顺序。例如 P2 超出预算而 P3 能写入时，Runtime 发现写入有缺口会返回 `InstanceFaulted`，不会将这批输入确认为已消费。
-- State 不把内部通知投影给客户端。可见条目变化发布 `agent-runtime/queue.snapshot`，已接管的客户输入发布 `agent-runtime/queue.consumed`。这两种事件保留原有信封来源供 SDK 转换。命令首次就绪也发 consumed，用来唤醒客户端；这时命令仍是 Pending。
+- State 不把内部通知投影给客户端。可见条目变化发布 `agent-runtime/queue.snapshot`，曾进入等待区的 Prompt 在确认接管后发布 `agent-runtime/queue.consumed`。这两种事件保留原有信封来源供 SDK 转换。立即启动的 Prompt 仍通过 FIFO 领取和确认，不占公开排位，也不产生队列事件。若未接管就退回等待区，State 此时才公开该项。命令首次就绪也发 consumed，用来唤醒客户端；这时命令仍是 Pending。
 - `Idle` 只表示没有活动 Run，不能用来判断命令是否正在压缩。命令占用由 Running 记录表达。Runtime 检查配置上限，State 对每个来源另按 Runtime 默认值限制未确认输入数（当前为 64）。
 
 ## 命令与执行插件
@@ -45,7 +45,8 @@ V2 的非定向 HTTP Abort 由 Controller 绑定已认证主体，直接调用 `
 执行 `cargo test --locked -p core-bootstrap-runtime --test session_queue_e2e -- --nocapture --test-threads=1`。测试启动 Runtime V2 宿主和本地回环模型，通过 HTTP 提交请求，从工作区 `/api/v2/event` 读取 SSE。模型请求由测试逐次放行，不依赖固定延时。固定模型路径与动态目录一样，在推理服务发布后挂载压缩引擎。队列信封时间必须是 UTC 毫秒格式（如 `2026-12-19T00:00:00.123Z`），否则 EventJournal 会拒绝写入。
 
 - 将 HTTP 回执的 `commandUuid` 与 `session.queued_command_snapshot`、`session.queued_command_consumed` 逐项比对。重复查询就绪命令不会重复通知，已撤销的 Prompt 不得被消费。
-- v2 手动压缩：P1、P2、命令依次消费；同一 `messageID` 的 `session.next.compaction.started → delta → ended` 中，正文与 HTTP 摘要一致。收到 `session.compacted` 后才能消费 P3。
+- 用 `prompt::idle_prompts_start_without_queue_events` 验证首次提交和回到 Idle 后的再次提交。两次 HTTP 都返回 `started`，公开队列为空，SSE 中没有排队快照或消费通知。
+- v2 手动压缩：P1 直接启动，P2 和命令依次发出消费通知；同一 `messageID` 的 `session.next.compaction.started → delta → ended` 中，正文与 HTTP 摘要一致。收到 `session.compacted` 后才能消费 P3。
 - v1 后台压缩：回执为 `true` 后仍持有命令。Abort 命中后，先收到无摘要的 `ended`，再消费后继 Prompt，不发布成功的 `session.compacted`。只有 Pending 命令时 Abort 返回 `false`。
 
 单独运行 Prompt 场景：`cargo test --locked -p core-bootstrap-runtime --test session_queue_e2e -- prompt:: --nocapture --test-threads=1`。

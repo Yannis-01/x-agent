@@ -79,10 +79,18 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             return Err(error);
         }
         self.drive_or_fault();
+        // 仍持有会话串行权。只有本次提交实际成为 Run 首项才返回该 Run 的标识。
+        let state = self.state.lock().unwrap();
+        let disposition = match &state.active_run {
+            Some(run) if run.submission_id == submission_id => RunDisposition::Started {
+                run_id: run.run_id.clone(),
+            },
+            _ => RunDisposition::Queued { position },
+        };
         Ok(RunAgentReceipt {
             instance_id,
             submission_id,
-            disposition: RunDisposition::Queued { position },
+            disposition,
         })
     }
 

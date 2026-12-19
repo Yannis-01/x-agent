@@ -635,7 +635,7 @@ async fn a_failing_listener_stops_the_continuation_without_faulting_the_instance
     // 没有留下故障：下一条输入照常以新的 Run 执行。
     let next = runtime.run_agent(request("s", "next")).await.unwrap();
     assert!(
-        matches!(next.disposition, RunDisposition::Queued { position: 1 }),
+        matches!(next.disposition, RunDisposition::Started { .. }),
         "实例没有故障时输入直接启动运行：{:?}",
         next.disposition
     );

@@ -32,14 +32,18 @@ impl Turn {
 impl Host {
     /// 等首项提交和接管，模型停在首轮，不靠定时器猜测可插队时机。
     pub async fn start_prompt(&mut self, text: &str) -> (String, Turn) {
-        let id = self.submit(text, None).await;
+        let id = self
+            .start_body(json!({
+                "parts":[{"type":"text","text":text}],"model":super::model()
+            }))
+            .await;
         self.first_turn(&id, text).await
     }
 
     /// 切换到默认审批模式，使用工作区内的临时目标触发真实工具审批。
     pub async fn ask_to_write(&mut self) -> (String, String) {
         let text = "permission-check";
-        let id = self.submit_body(json!({
+        let id = self.start_body(json!({
             "parts":[{"type":"text","text":text}],"model":super::model(),"permission_mode":"default"
         })).await;
         let (run, turn) = self.first_turn(&id, text).await;
@@ -71,11 +75,8 @@ impl Host {
         );
     }
 
-    /// 交叉检查受理回执、消费事件和首轮模型输入。
+    /// 首个状态前禁止出现排队事件，并核对首轮模型输入和回执中的 Run。
     async fn first_turn(&mut self, id: &str, text: &str) -> (String, Turn) {
-        self.snapshot(&[id]).await;
-        self.consumed(id, text).await;
-        self.snapshot(&[]).await;
         self.states(&["busy"]).await;
         let (body, reply) = timeout(LIMIT, self.calls.recv()).await.unwrap().unwrap();
         let last = body["messages"].as_array().unwrap().last().unwrap();
@@ -86,7 +87,9 @@ impl Host {
             .iter()
             .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
             .collect();
-        (self.status("busy").await.unwrap(), Turn { tools, reply })
+        let active = self.status("busy").await.unwrap();
+        assert_eq!(active, id);
+        (active, Turn { tools, reply })
     }
 
     /// 每次读取都用目标会话请求 Run 头，Idle 必须没有活动标识。

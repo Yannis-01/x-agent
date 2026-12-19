@@ -86,10 +86,9 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         ))
         .await
         .unwrap();
-    assert!(
-        matches!(receipt.disposition, RunDisposition::Queued { position: 1 }),
-        "first input must receive the first visible queue position"
-    );
+    let RunDisposition::Started { run_id } = receipt.disposition else {
+        panic!("idle prompt must start immediately");
+    };
     // 宿主只依赖契约接口即可领取终态，不需要实现类的实例句柄。
     let report = runtime
         .api
@@ -99,6 +98,7 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
     let SubmissionOutcome::Executed(run) = report.outcome else {
         panic!("the accepted input must be executed");
     };
+    assert_eq!(run.run_id, run_id);
     assert_eq!(run.reply.as_deref(), Some("echo: hello"));
 
     // 先退役 Runtime 再撤销模型服务；退役动作必须收敛 worker 并关闭受理门禁。

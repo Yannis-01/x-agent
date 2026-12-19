@@ -15,6 +15,8 @@ pub(crate) struct Work {
     generation: u64,
     /// 是否已经接管。
     pub consumed: bool,
+    /// 空闲时可立即启动的首条客户输入，退回等待区后清除。
+    pub immediate_prompt: bool,
     /// 命令首次就绪后从客户等待区隐藏。
     pub notified: bool,
     /// 命令每次领取时独立生成的取消源。
@@ -33,6 +35,7 @@ impl Work {
             status: WorkStatus::Pending,
             generation: 0,
             consumed: false,
+            immediate_prompt: false,
             notified: false,
             cancel: None,
         }
@@ -253,12 +256,13 @@ impl Slot {
         }
         for index in indices {
             let w = &mut self.works[index];
-            w.consumed = true;
             if w.req.kind == WorkKind::Prompt
+                && w.visible()
                 && let Some(input) = w.display()
             {
                 self.confirmed.push(input);
             }
+            w.consumed = true;
         }
         Ok(())
     }
@@ -274,6 +278,7 @@ impl Slot {
             return Err(StateError::Closing);
         }
         w.status = WorkStatus::Pending;
+        w.immediate_prompt = false;
         w.cancel = None;
         Ok(())
     }

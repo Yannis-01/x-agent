@@ -58,7 +58,7 @@ fn only_legal_transitions_emit_status_changes() {
     );
 }
 
-/// 审批中结束运行：未消费的输入只移除展示，回到 Idle 才能唤醒命令。
+/// 审批中释放立即启动项不改变等待区，回到 Idle 才能唤醒命令。
 #[test]
 fn rejected_prompt_blocks_compact_until_approval_run_exits() {
     let (state, events) = observed();
@@ -74,9 +74,8 @@ fn rejected_prompt_blocks_compact_until_approval_run_exits() {
     assert_eq!(state.list(&sid).unwrap().ready_command, None);
     state.transition_status(&sid, RequiresAction, Idle).unwrap();
     assert!(matches!(&events.lock().unwrap()[..],
-        [Notice::Snapshot(wait), Notice::Consumed(wake), Notice::Snapshot(after), Notice::Status(status), Notice::Ready(ready)]
-        if wait.queue.iter().map(|item| item.submission_id.as_str()).collect::<Vec<_>>() == ["C", "next"]
-        && wake.items.len() == 1 && wake.items[0].submission_id == "C"
+        [Notice::Consumed(wake), Notice::Snapshot(after), Notice::Status(status), Notice::Ready(ready)]
+        if wake.items.len() == 1 && wake.items[0].submission_id == "C"
         && after.queue.len() == 1 && after.queue[0].submission_id == "next"
         && (status.previous, status.current) == (RequiresAction, Idle)
         && ready.head == "C"

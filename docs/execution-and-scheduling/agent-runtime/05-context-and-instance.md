@@ -153,7 +153,7 @@ struct AcceptedInput {
 
 输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup/`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
 
-排队区的变化通过 `v2/queue/events.rs` 发布内部事件：可见输入入队时发全量快照（`agent-runtime/queue.snapshot`），插队输入被注入或排队输入成为下一轮时发消费事实（`agent-runtime/queue.consumed`），故障或关闭清空排队区时发空快照；`is_mute` 的任务通知不进入事件。宿主把它投影成 `session.queued_command_snapshot` / `session.queued_command_consumed`（见[事件文档](../agent-runtime-events.md) 4.1 与 7）。
+Session State 通过 `session-state/src/events.rs` 记录排队区事件。客户输入进入等待区时发全量快照（`agent-runtime/queue.snapshot`），排队输入确认写入后发消费事实（`agent-runtime/queue.consumed`），故障或关闭清空排队区时发空快照；`is_mute` 的任务通知及空闲时立即启动的首项不进入事件。宿主把它投影成 `session.queued_command_snapshot` / `session.queued_command_consumed`（见[事件文档](../agent-runtime-events.md) 4.1 与 7）。
 
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 

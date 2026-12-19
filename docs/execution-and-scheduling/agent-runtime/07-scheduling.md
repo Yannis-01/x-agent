@@ -1,6 +1,6 @@
 # AgentRuntime 设计：调度、Followup、Abort 与 Dispose
 
-> **当前 Runtime V2** 以 [会话排队与互斥](../../session-state.md) 为准。下文保留早期设计供对照。当前没有独立的 Followup 队列，首次提交同样返回 Queued；State 原子领取队首，Runtime 在会话串行区内安装 Run。Loop 写入后才确认消费，未写入的后续项保留原位，Compact 命令在 Run 安全退出前不可领取。取消不释放占用。
+> **当前 Runtime V2** 以 [会话排队与互斥](../../session-state.md) 为准。下文保留早期设计供对照。当前没有独立的 Followup 队列。State 原子领取队首，Runtime 在会话串行区内安装 Run。立即启动的首项返回 `Started`，等待中的输入返回 `Queued`。Loop 写入后才确认消费，未写入的后续项保留原位，Compact 命令在 Run 安全退出前不可领取。取消不释放占用。
 
 > 本文是 [AgentRuntime 详细设计 V1.3](../agent-runtime-design.md) 的一部分，包含原设计文档的第 8 章。各章内容原样保留，章节编号沿用拆分前的设计文档。
 

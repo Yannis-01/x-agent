@@ -1,6 +1,41 @@
 //! 队列事件与真实操作交错时，检查可见性、顺序和去重。
 use super::*;
 
+/// 空闲首项只唤醒调度器，领取和写入都不改变公开等待区。
+#[test]
+fn idle_prompt_stays_out_of_the_public_queue() {
+    let (state, events) = observed();
+    let sid = SessionId::from("sid");
+    let public = || with_queue_principal("launcher", || state.list(&sid)).unwrap();
+    let empty = public();
+    let receipt = state.enqueue(prompt("P")).unwrap();
+    assert_eq!(receipt.position, None);
+    assert_eq!(public(), empty);
+    assert_eq!(state.list(&sid).unwrap().items[0].id, "P");
+    let work = state.acquire(claim("P")).unwrap().pop().unwrap();
+    assert_eq!(public(), empty);
+    state.consume(&[&work.work_token]).unwrap();
+    state.release(work.work_token).unwrap();
+    assert_eq!(public(), empty);
+    assert!(matches!(&events.lock().unwrap()[..],
+        [Notice::Ready(r), Notice::Status(s)]
+        if r.head == "P" && s.current == SessionStatus::Busy
+    ));
+}
+
+/// 用静默前驱让首项真实等待，再移除前驱，保留原有的队列排位。
+fn enqueue_waiting_prompt(state: &Store, id: &str) {
+    let blocker = EnqueueRequest {
+        source: WorkSource::Internal,
+        display: None,
+        ..prompt("blocker")
+    };
+    let sid = blocker.session_id.clone();
+    state.enqueue(blocker).unwrap();
+    assert_eq!(state.enqueue(prompt(id)).unwrap().position, Some(1));
+    state.remove(&sid, &"blocker".into()).unwrap();
+}
+
 /// 在消费通知尚未发送完时撤销后继，旧快照必须先于撤销后的空快照。
 #[test]
 fn removal_during_consumed_delivery_preserves_commit_order() {
@@ -23,7 +58,7 @@ fn removal_during_consumed_delivery_preserves_commit_order() {
         captured.lock().unwrap().push(event);
     })
     .unwrap();
-    state.enqueue(prompt("P1")).unwrap();
+    enqueue_waiting_prompt(&state, "P1");
     let work = state.acquire(claim("P1")).unwrap().pop().unwrap();
     state.enqueue(prompt("P2")).unwrap();
     events.lock().unwrap().clear();
@@ -48,7 +83,8 @@ fn removal_during_consumed_delivery_preserves_commit_order() {
 fn partially_consumed_batch_restores_the_suffix_before_compact() {
     let (state, events) = observed();
     let sid = SessionId::from("sid");
-    for req in [prompt("P1"), prompt("P2"), command(), prompt("P3")] {
+    enqueue_waiting_prompt(&state, "P1");
+    for req in [prompt("P2"), command(), prompt("P3")] {
         state.enqueue(req).unwrap();
     }
     let pending = state.list(&sid).unwrap().items;

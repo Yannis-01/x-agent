@@ -154,20 +154,16 @@ async fn run_v2(session: &str, input: &str, reply: &str) -> V2Run {
         .run_agent(same_request(session, input))
         .await
         .expect("v2 accepts");
-    assert!(matches!(
-        receipt.disposition,
-        RunDisposition::Queued { position: 1 }
-    ));
+    let RunDisposition::Started { run_id: started } = receipt.disposition else {
+        panic!("idle v2 prompt must start immediately");
+    };
     let report = runtime
         .api
         .wait_submission(&session_id, &receipt.submission_id)
         .await
         .expect("v2 settles");
-    let run_id = report
-        .run_id
-        .as_ref()
-        .expect("executed submission has a run")
-        .to_string();
+    assert_eq!(report.run_id.as_ref(), Some(&started));
+    let run_id = started.to_string();
     let SubmissionOutcome::Executed(run) = report.outcome else {
         panic!("v2 input must execute: {:?}", report.outcome);
     };
