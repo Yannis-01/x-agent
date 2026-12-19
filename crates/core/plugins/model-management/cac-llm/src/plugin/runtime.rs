@@ -1,7 +1,12 @@
-use crate::{CodecRegistry, ScopedModelRuntime, inference::SessionDefault};
+use crate::{
+    CodecRegistry, ScopedModelRuntime, agent_model_config::AgentModelConfigs,
+    inference::SessionDefault,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cac_llm_contracts::services::RequestLog;
 use cordis_plugin_sdk::{
-    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service, ServiceRef,
+    GenerationCancellation, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    Service, ServiceRef,
 };
 use core_contracts::{CallContext, ModelRouteScope};
 use core_runtime_services::llm::{LlmRuntimeBinder, LlmRuntimeService, profiles::SessionProfiles};
@@ -94,6 +99,7 @@ impl Plugin for FixedCatalogRuntimePlugin {
                 catalog: self.0.clone(),
                 session_default: SessionDefault::FixedCatalog,
                 profiles: context.service_snapshot().ok(),
+                agent_models: listen_for_agent_models(&context)?,
                 request_log: context.get::<RequestLog>().ok(),
                 selector: None,
                 session_models: None,
@@ -140,6 +146,7 @@ impl Plugin for LlmRuntimePlugin {
                 catalog: Some(catalog),
                 session_default: SessionDefault::RequireSelection,
                 profiles: context.service_snapshot().ok(),
+                agent_models: listen_for_agent_models(&context)?,
                 request_log: context.get::<RequestLog>().ok(),
                 selector,
                 session_models,
@@ -163,10 +170,58 @@ fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
     Ok(())
 }
 
+/// 两种目录入口共用同一套监听逻辑。每个插件代次独立持有配置，监听器不改写用户输入。
+fn listen_for_agent_models(context: &PluginRunContext) -> io::Result<Arc<AgentModelConfigs>> {
+    let configs = Arc::new(AgentModelConfigs::default());
+    let pending = configs.clone();
+    context
+        .on(Listener::<ev::AgentLoopStartEvent>::sync(move |_, event| {
+            pending.start(&event.properties);
+            Ok(())
+        })
+        .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    let prompt = configs.clone();
+    context
+        .on(
+            Listener::<ev::LoopPromptWaterfall>::around(move |_, args, next| {
+                prompt.activate(&args.session_id, &args.submission_id, &args.run_id);
+                Box::pin(async move { next.run(args).await })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    let completed = configs.clone();
+    context
+        .on(Listener::<ev::AgentCompletedEvent>::sync(move |_, event| {
+            completed.complete(&event.properties.identity, &event.properties.run_id);
+            Ok(())
+        })
+        .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    let disposed = configs.clone();
+    context
+        .on(Listener::<ev::AgentDisposedEvent>::sync(move |_, event| {
+            disposed.dispose(&event.properties.identity);
+            Ok(())
+        })
+        .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    let retired = configs.clone();
+    context
+        .defer_sync("clear agent model configurations", move || {
+            retired.clear();
+            Ok::<_, Infallible>(())
+        })
+        .map_err(io::Error::other)?;
+    Ok(configs)
+}
+
 struct CatalogBinder {
     session_default: SessionDefault,
     catalog: Option<Arc<LlmRuntime>>,
     profiles: Option<Arc<SessionProfiles>>,
+    agent_models: Arc<AgentModelConfigs>,
     request_log: Option<ServiceRef<RequestLog>>,
     selector: Option<Arc<ModelSelector>>,
     session_models: Option<ServiceRef<TranscriptModelSelector>>,
@@ -209,6 +264,7 @@ impl LlmRuntimeBinder for CatalogBinder {
                     context,
                     CodecRegistry::https_builtins(),
                 )
+                .with_agent_models(&self.agent_models)
                 .with_request_log(self.request_log.clone()),
             ));
         }
@@ -224,6 +280,7 @@ impl LlmRuntimeBinder for CatalogBinder {
                 self.session_models.as_ref(),
                 self.session_default,
             )
+            .with_agent_models(&self.agent_models)
             .with_call_defaults(self.call_defaults.clone())
             .with_request_log(self.request_log.clone()),
         ))

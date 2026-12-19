@@ -206,7 +206,7 @@ pub(super) struct SettingsModelPolicy {
     defaults: BTreeMap<String, ModelDefaults>,
     thinking_format: Option<ThinkingFormat>,
     reasoning_effort_none: Option<bool>,
-    max_retries: u32,
+    max_retries: Option<u32>,
     credential_revision: [u8; 32],
     pub(super) profile: String,
     temperature: Option<u64>,
@@ -341,11 +341,14 @@ impl CustomProviderSettings {
         self.api_key.as_ref().map(|key| key.as_str())
     }
 
-    fn max_retries(&self) -> u32 {
-        self.retry
-            .as_ref()
-            .filter(|retry| retry.enabled != Some(false))
-            .map_or(0, |retry| retry.max_retries.unwrap_or(2))
+    fn max_retries(&self) -> Option<u32> {
+        self.retry.as_ref().map(|retry| {
+            if retry.enabled == Some(false) {
+                0
+            } else {
+                retry.max_retries.unwrap_or(2)
+            }
+        })
     }
 
     fn roles_for(&self, model: &str) -> Vec<ModelRole> {

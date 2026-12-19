@@ -26,6 +26,7 @@ impl HttpsModelProvider {
         let bearer = parse_bearer(bearer)?;
         Ok(Self {
             error_mapper: None,
+            reasoning: Arc::default(),
             client: https_client(),
             endpoint,
             base: None,
