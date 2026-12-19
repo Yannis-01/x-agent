@@ -1024,6 +1024,7 @@ dependencies = [
  "agent-runtime-contracts",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-session-state",
  "codeagent-plugin-task-jobs",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
@@ -1036,6 +1037,7 @@ dependencies = [
  "permission-contracts",
  "serde",
  "serde_json",
+ "session-state-contracts",
  "task-jobs-contracts",
  "tokio",
  "tool-execution-contracts",
@@ -1543,6 +1545,7 @@ dependencies = [
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-model-providers",
+ "codeagent-plugin-session-state",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -2319,6 +2322,7 @@ dependencies = [
  "chrono",
  "codeagent-plugin-http-server",
  "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-session-state",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -2333,12 +2337,14 @@ dependencies = [
  "serde",
  "serde_json",
  "session-controller-contracts",
+ "session-state-contracts",
  "subagent-contracts",
  "subagent-management-contracts",
  "tempfile",
  "tokio",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2361,6 +2367,7 @@ dependencies = [
  "codeagent-plugin-http-server",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-session-state",
  "codeagent-plugin-storage",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-workspace-management",
@@ -2395,6 +2402,7 @@ dependencies = [
  "sdk-integration-contracts",
  "serde",
  "serde_json",
+ "session-state-contracts",
  "sha2 0.10.9",
  "similar",
  "sqlx-core",
@@ -2410,6 +2418,23 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "codeagent-plugin-session-state"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "chrono",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "session-state-contracts",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3305,6 +3330,7 @@ dependencies = [
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-controller",
  "codeagent-plugin-session-management",
+ "codeagent-plugin-session-state",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-skill-tool",
  "codeagent-plugin-slash-command",
@@ -3382,6 +3408,7 @@ dependencies = [
  "sdk-integration-contracts",
  "serde",
  "serde_json",
+ "session-state-contracts",
  "sha2 0.10.9",
  "shell-contracts",
  "skill-command-contracts",
@@ -3585,6 +3612,7 @@ dependencies = [
  "plugin-management-contracts",
  "sandbox-execution-contracts",
  "sdk-integration-contracts",
+ "session-state-contracts",
  "shell-contracts",
  "skill-command-contracts",
  "storage-contracts",
@@ -3613,6 +3641,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "session-state-contracts",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -3686,6 +3715,7 @@ dependencies = [
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-controller",
  "codeagent-plugin-session-management",
+ "codeagent-plugin-session-state",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-skill-tool",
  "codeagent-plugin-slash-command",
@@ -3767,6 +3797,7 @@ dependencies = [
  "sdk-integration-contracts",
  "serde",
  "serde_json",
+ "session-state-contracts",
  "sha2 0.10.9",
  "shell-contracts",
  "skill-command-contracts",
@@ -7410,6 +7441,20 @@ dependencies = [
  "cordis-rs",
  "core-contracts",
  "serde",
+]
+
+[[package]]
+name = "session-state-contracts"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-wire",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

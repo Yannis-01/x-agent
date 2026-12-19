@@ -13,6 +13,18 @@ pub trait LoopExtension: Send + Sync {
     fn priority(&self) -> i32 {
         0
     }
+    /// 主输入写入成功或已核实恢复后调用。
+    fn input_accepted<'a>(&'a self, _: &'a LoopContext, _: bool) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// 在轮次附件收集前登记本轮身份。
+    fn before_turn_collect<'a>(&'a self, _: &'a LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// 附件收集后核对实际落盘的输入，失败时禁止进入上下文装配。
+    fn after_turn_collect<'a>(&'a self, _: &'a LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// 在本轮业务开始前准备工作数据。
     fn turn_start<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })

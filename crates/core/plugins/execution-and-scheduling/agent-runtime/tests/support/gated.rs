@@ -2,7 +2,10 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::AgentRuntimeController;
+use codeagent_plugin_agent_runtime::{
+    AgentRuntimeController,
+    v2::runtime::{InputObserver, RuntimeLoopFactory},
+};
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::SessionId;
 use std::sync::{Arc, Mutex};
@@ -56,18 +59,28 @@ impl Gate {
 
 /// 记录 Run 输入，并把闸门交给 Run。
 pub struct Recorder {
+    /// 显式报告首项已由受控执行器接管。
+    observer: Option<Arc<dyn InputObserver>>,
     inputs: Arc<Mutex<Vec<LoopInput>>>,
     gate: Arc<Gate>,
 }
 
 /// 一个 Run 的句柄：输入快照 + 闸门。
 pub struct RecordedLoop {
+    /// 显式报告首项已由受控执行器接管。
+    observer: Option<Arc<dyn InputObserver>>,
     input: LoopInput,
     gate: Arc<Gate>,
 }
 
 impl LoopHandle for RecordedLoop {
     async fn run(&self) -> LoopReport {
+        let input = &self.input;
+        self.observer
+            .as_ref()
+            .unwrap()
+            .confirm_first(&input.session_id, &input.run_id, &input.submission_id)
+            .unwrap();
         self.gate.wait().await;
         let i = &self.input;
         LoopReport::completed(
@@ -93,6 +106,14 @@ impl LoopHandle for RecordedLoop {
     }
 }
 
+impl RuntimeLoopFactory for Recorder {
+    /// 将接管回调传给本次受控执行。
+    fn with_input_observer(mut self, observer: Arc<dyn InputObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
+
 impl LoopFactory for Recorder {
     type Handle = RecordedLoop;
 
@@ -100,6 +121,7 @@ impl LoopFactory for Recorder {
         self.inputs.lock().unwrap().push(input.clone());
         self.gate.started.send_replace(true);
         Ok(RecordedLoop {
+            observer: self.observer.clone(),
             input,
             gate: self.gate.clone(),
         })
@@ -132,6 +154,7 @@ impl Fixture {
             ctx.clone(),
             RuntimeConfig::default(),
             Recorder {
+                observer: None,
                 inputs: inputs.clone(),
                 gate: gate.clone(),
             },

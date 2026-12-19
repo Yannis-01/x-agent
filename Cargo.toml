@@ -54,6 +54,7 @@ members = [
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-runtime-services",
+    "crates/core/contracts/session-state-contracts",
     "crates/core/contracts/core-assembly",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/task-jobs",
@@ -138,6 +139,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/subagent-management",
     "crates/core/plugins/tools-and-extensions/plugin-management",
     "crates/core/plugins/session-controller",
+    "crates/core/plugins/session-state",
     "crates/core/bootstrap",
     "crates/core/bootstrap-cli",
     "crates/core/bootstrap-plan",
@@ -153,6 +155,7 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+session-state-contracts = { path = "crates/core/contracts/session-state-contracts" }
 agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.

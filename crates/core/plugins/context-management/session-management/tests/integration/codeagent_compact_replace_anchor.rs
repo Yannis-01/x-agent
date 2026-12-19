@@ -86,6 +86,7 @@ async fn harness(messages: Vec<Message>) -> (Runtime, Context, Arc<support::Fake
     root.plugin(support::FakeSessionPlugin, Arc::clone(&session))
         .await
         .unwrap();
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     (runtime, root, session)
 }

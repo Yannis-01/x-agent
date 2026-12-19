@@ -1,6 +1,31 @@
 use super::*;
 use context_management_contracts::session::MessageExt;
 
+/// 收集器无需登记队列批次，附件按收集结果写入。
+#[tokio::test]
+async fn collector_writes_without_queue_registration() {
+    let harness = harness(false).await;
+    let session = SessionId::from("mixed");
+    harness.fake.register(&session);
+    let _collector = collector(&harness.root, "test.mixed", |_| {
+        vec![
+            text_attachment(attachment_subtype::STEER, "first"),
+            text_attachment(FILE_SUBTYPE, "file"),
+            text_attachment(attachment_subtype::STEER, "last"),
+        ]
+    })
+    .await;
+    harness
+        .attachments
+        .on_collect_request(turn_start_request(&session))
+        .await
+        .unwrap();
+    assert_eq!(
+        attachment_texts(&harness.fake.messages_snapshot()),
+        vec!["first", "file", "last"]
+    );
+}
+
 #[tokio::test]
 async fn provider_failure_is_caught_at_the_provider_boundary() {
     let harness = harness(false).await;

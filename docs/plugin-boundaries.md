@@ -18,6 +18,7 @@ crates/
       core-plugin-catalog/           # 由插件清单生成的逻辑插件目录数据
     plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
     plugins/session-controller/      # 面向宿主的编排插件直接位于 plugins/ 下，不占业务域
+    plugins/session-state/           # 会话状态和 FIFO，不依赖具体执行插件
   compatibility/
     external-wire/                  # 当前 Worker Protobuf 编译与传输类型；边界契约 C-B 的通道分帧与编解码（boundary）
     plugin-host-manager/            # 插件宿主单元的拉起、监督与空闲回收，单元请求的分发、patch 与标准事件面
@@ -132,7 +133,8 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `observability` | `otel_telemetry` | `codeagent-plugin-otel-telemetry` | 可选的 [Agent 链路遥测](../crates/core/plugins/observability/otel-telemetry/README.md)，负责生成 Trace、关联 Span 并通过 OTLP/HTTP 发往指定接收端。默认关闭，宿主只负责按配置挂载和卸载。 |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 
-| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async`、`abort` 与只读 `status`、`history`、`children` 五条会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（subagent 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
+| —（根层） | `session_state` | `codeagent-plugin-session-state` | [会话队列](session-state.md)、互斥领取、状态迁移和两种公开排队事件；由本地 `session-state-contracts` 向 Runtime、Controller 和 Compact 提供契约。 |
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | V2 queue 的登记、查询、撤销，以及 `prompt_async`、`abort` 与只读 `status`、`history`、`children` 会话控制路由；`children` 按会话服务枚举下级会话，经 `SubagentMetadataService`（subagent 发布，按请求解析）判定子代理并取 `parentID`，经 `SessionMetaService` 取 `firstPrompt`，响应保持 `SessionArray` 契约；同一 crate 另有独立代次的 `session-prompt-history` 组件承载输入历史（`history.jsonl`），以及仅在 `--inspector <port>` 时启动的回环 inspector 页面宿主和内部 network 页面（订阅模型请求前置 Waterfall 与 LLM 事件） |
 
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。

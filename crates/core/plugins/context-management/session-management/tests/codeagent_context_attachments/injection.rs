@@ -1,5 +1,30 @@
 use super::*;
 
+/// 空附件只过滤自身，后续同类型附件与其他类型附件按相同规则处理。
+#[tokio::test]
+async fn empty_attachment_does_not_block_later_items_of_the_same_type() {
+    let harness = harness(false).await;
+    let session = SessionId::from("s");
+    harness.fake.register(&session);
+    harness
+        .attachments
+        .write_attachment_messages(
+            &session,
+            &crate::support::model_ref("m"),
+            &[
+                text_attachment(attachment_subtype::STEER, ""),
+                text_attachment(FILE_SUBTYPE, "file"),
+                text_attachment(attachment_subtype::STEER, "later"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attachment_texts(&harness.fake.messages_snapshot()),
+        vec!["file", "later"]
+    );
+}
+
 #[tokio::test]
 async fn collection_budget_drops_the_slow_dispatch() {
     let harness = harness(false).await;

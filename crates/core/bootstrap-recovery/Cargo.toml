@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+session-state-contracts.workspace = true
 core-runtime-services = { path = "../contracts/core-runtime-services" }
 agent-runtime-contracts = { workspace = true }
 codeagent-plugin-agent-runtime = { path = "../plugins/execution-and-scheduling/agent-runtime" }

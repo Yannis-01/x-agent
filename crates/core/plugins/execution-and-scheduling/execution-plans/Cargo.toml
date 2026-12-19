@@ -33,6 +33,7 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+codeagent-plugin-session-state = { path = "../../session-state" }
 codeagent-plugin-agent-runtime = { path = "../agent-runtime" }
 codeagent-plugin-cac-llm = { path = "../../model-management/cac-llm" }
 codeagent-plugin-model-providers = { path = "../../model-management/model-providers" }

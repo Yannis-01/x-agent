@@ -5,7 +5,10 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
-use codeagent_plugin_agent_runtime::AgentRuntimeController;
+use codeagent_plugin_agent_runtime::{
+    AgentRuntimeController,
+    v2::runtime::{InputObserver, RuntimeLoopFactory},
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -50,17 +53,29 @@ impl Driver {
 
 /// 创建受控假 Loop 的工厂。
 pub struct ControlledFactory {
+    /// 显式报告首项已由受控执行器接管。
+    observer: Option<Arc<dyn InputObserver>>,
     tx: mpsc::UnboundedSender<Driver>,
 }
 
 /// 受控假 Loop 的句柄：把输入交给测试后，等待测试给出的报告。
 pub struct Controlled {
+    /// 显式报告首项已由受控执行器接管。
+    observer: Option<Arc<dyn InputObserver>>,
     input: LoopInput,
     tx: mpsc::UnboundedSender<Driver>,
     aborts: Arc<AtomicUsize>,
     interrupting: Arc<AtomicBool>,
     idle: Arc<AtomicBool>,
 }
+impl RuntimeLoopFactory for ControlledFactory {
+    /// 将接管回调传给本次受控执行。
+    fn with_input_observer(mut self, observer: Arc<dyn InputObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
+
 impl LoopFactory for ControlledFactory {
     type Handle = Controlled;
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
@@ -70,6 +85,7 @@ impl LoopFactory for ControlledFactory {
             });
         }
         Ok(Controlled {
+            observer: self.observer.clone(),
             input,
             tx: self.tx.clone(),
             aborts: Arc::default(),
@@ -98,6 +114,12 @@ impl LoopHandle for Controlled {
         AbortResult::Accepted
     }
     async fn run(&self) -> LoopReport {
+        let input = &self.input;
+        self.observer
+            .as_ref()
+            .unwrap()
+            .confirm_first(&input.session_id, &input.run_id, &input.submission_id)
+            .unwrap();
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Driver {
@@ -129,7 +151,7 @@ pub fn controlled(
         AgentRuntimeController::with_delegates(
             test_context.ctx.clone(),
             config,
-            ControlledFactory { tx },
+            ControlledFactory { tx, observer: None },
         )
         .unwrap(),
         rx,

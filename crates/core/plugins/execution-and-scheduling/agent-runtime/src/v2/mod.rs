@@ -6,9 +6,9 @@ mod envelope;
 mod input_origin;
 /// 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
 pub mod loop_runtime;
-/// 实例的两条输入队列：排队（followup）与插队（steering）。
+/// 已领取的当轮输入及其附件投递。
 mod queue;
-pub use queue::events::{
+pub use session_state_contracts::{
     QueueConsumed, QueueConsumedEvent, QueueSnapshot, QueueSnapshotEvent, QueuedInput,
 };
 /// 按 Session 路由输入，管理实例代次、受理门禁和 worker 的关闭。

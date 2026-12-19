@@ -668,7 +668,8 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        Ok(())
+        // 固定模型与动态目录一样，需要在发布推理服务后为手动压缩注册摘要引擎。
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime, false).await
     }
 
     /// 运行本机服务及注入的模型。调度器从已持久化的执行槽取任务。

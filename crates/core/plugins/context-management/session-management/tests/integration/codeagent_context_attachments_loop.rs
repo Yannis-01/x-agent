@@ -171,6 +171,9 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
     root.plugin(ContextPlugin, ()).await.unwrap();
     let calls: AdapterCallLog = Arc::new(Mutex::new(Vec::new()));
     mount_recording_model(&root, &calls).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
     root.plugin(AgentRuntimePlugin, None).await.unwrap();
 
     let seen = Arc::new(Mutex::new(Seen {

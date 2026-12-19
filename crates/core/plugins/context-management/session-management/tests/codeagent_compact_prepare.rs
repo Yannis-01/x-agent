@@ -561,6 +561,7 @@ async fn mount_compact(root: &Context) -> FakeEngine {
     )
     .await
     .unwrap();
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     let registered = engine.clone();
     root.get::<CompactService>()

@@ -2,14 +2,13 @@
 
 use super::*;
 use crate::v2::input_origin::{INPUT_KIND_META_KEY, INPUT_PLUGIN_META_KEY};
-use crate::v2::queue::{
-    AcceptedInput, QueueKind, events as queue_events, followup::FollowupQueue,
-    merge_in_acceptance_order, now_ms, steering::queue::SteerQueue,
-};
+use crate::v2::queue::{AcceptedInput, PromptData, QueueKind, steering::queue::SteerQueue};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     RunContinuation, RunContinuationInput, RunContinuationWaterfall,
 };
 use cordis_plugin_sdk::Event as _;
+use core_contracts::TurnId;
+use session_state_contracts::{SessionStatus, WorkSource, WorkToken};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Weak,
@@ -68,6 +67,28 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
+    /// 当前 Run 冻结的选项。
+    pub options: AgentOptions,
+    /// 允许接收相同配置的后续输入。
+    pub compatibility: String,
+    /// 首项写入确认前的独占凭证。
+    pub first_work: Option<WorkToken>,
+    /// 已核实首项写入，收尾时只需补齐确认。
+    pub first_written: bool,
+    /// 已确认但尚未释放的令牌。
+    pub releasing: Vec<WorkToken>,
+    /// 已开放的轮次，取出一次后清空。
+    pub collecting: Option<TurnId>,
+    /// 已取出、未核对的轮次标识。
+    pub in_flight_turn: Option<TurnId>,
+    /// 等待核对会话写入的原始批次。
+    pub in_flight: Vec<AcceptedInput>,
+    /// 已完成检查点的前缀长度。
+    pub checkpointed: usize,
+    /// 收尾或取消后关闭接收。
+    pub input_open: bool,
+    /// 本次等待涉及的请求编号，过滤新 Run 启动后才送达的旧回复。
+    pub permission_requests: std::collections::HashSet<String>,
     /// 本 Run 输入的来源：用户提交，还是插件生成；随输入受理时确定，原样交给 Loop。
     pub origin: InputOrigin,
     /// 本 Run 的限额；未设置的项不施加对应上限。
@@ -83,17 +104,21 @@ pub(super) struct ActiveRun<H> {
     /// 本次 Run 交给 Loop 的 Agent 上下文；Run 结束后的续推询问把它原样交给监听器。
     pub agent_context: Option<Arc<AgentContext>>,
 }
-/// 同一临界区维护两条队列、活动槽和终态记录，避免提交者观察到半完成的切换。
+/// 本地仅维护活动槽、已领取输入缓冲与终态，跨运行顺序由 State 保存。
 pub(super) struct InstanceState<H> {
     /// 状态机原始状态；对外 idle/busy 不存储，查询时现算。
     pub agent_state: AgentState,
     pub lifecycle: InstanceLifecycle,
     pub fault: Option<AgentError>,
     pub active_run: Option<ActiveRun<H>>,
+    /// 领取的载荷无效且原位退回失败时，保留令牌供故障核对。
+    pub quarantined: Vec<WorkToken>,
     /// 实例当前生效的配置；准入阶段按「非空即刷新」合并后写回这里。
     pub options: AgentOptions,
-    /// 排队（followup）输入：当前 Run 结束后按 FIFO 依次作为新的 Run 执行。
-    pub followup: FollowupQueue,
+    /// 最近受理的客户端主体，给空闲通知继承。
+    pub principal: Option<core_runtime_services::http_server::RequestPrincipal>,
+    /// 当前实例已接收的后台任务结果，独立于短期报告缓存。
+    pub notifications: std::collections::HashSet<SubmissionId>,
     /// 插队（steer）输入：当前 Run 的下一轮上下文装配时一次性出队注入。
     pub steer: SteerQueue,
     pub settled_reports: VecDeque<(Instant, SubmissionReport)>,
@@ -118,7 +143,12 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     pub state_updates: watch::Sender<AgentState>,
     /// 本地 `permission.asked` 序号：回复时用它判断计数查询期间是否又出现新请求。
     pub(super) permission_wait_epoch: AtomicU64,
-    worker_wakeup: Arc<Notify>,
+    /// 本会话的调度串行权，调用同步服务时不持有实例数据锁。
+    pub serial: Arc<Mutex<()>>,
+    /// 等待中与运行中的 Ready 信号，供短任务合并处理。
+    pub ready: Mutex<(bool, bool)>,
+    /// 唤醒此会话唯一的执行 Worker。
+    pub worker_wakeup: Arc<Notify>,
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
@@ -133,6 +163,8 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     /// 进程启动方式决定的交互式语义，写入实例上下文与对外快照。
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
+    /// 与无实例控制操作共用的串行权。
+    pub serial: Arc<Mutex<()>>,
     pub loop_factory: Arc<F>,
 }
 
@@ -150,6 +182,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             interactive,
             runtime_config,
             loop_factory,
+            serial,
         } = assembly;
         let worker_wakeup = Arc::new(Notify::new());
         // create 事件在实例装配完成后发布；形态先从配置里取出来，随生命周期载荷一起发出。
@@ -178,13 +211,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 session_id,
                 interactive,
                 runtime_config,
+                serial,
+                ready: Mutex::new((false, false)),
                 state: Mutex::new(InstanceState {
                     agent_state,
                     lifecycle: InstanceLifecycle::Active,
                     fault: None,
                     active_run: None,
+                    quarantined: Vec::new(),
                     options: agent_options,
-                    followup: FollowupQueue::default(),
+                    principal: None,
+                    notifications: Default::default(),
                     steer: SteerQueue::default(),
                     settled_reports: VecDeque::new(),
                     report_waiters: HashMap::new(),
@@ -345,270 +382,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         state.ensure_accepting()?;
         Ok(state.options.clone())
     }
-    /// 把本次请求声明的配置合并进实例；实例身份不一致时返回 [`AgentError::AgentOptionsConflict`]。
-    ///
-    /// 合并在状态锁内完成，因此并发的两个准入不会互相覆盖成半合状态；
-    /// 合并结果只影响之后的 Run（`LoopInput.agent_context` 在 Run 开始时现拼）。
-    pub fn apply_requested_options(&self, requested: &AgentOptions) -> Result<(), AgentError> {
-        let mut state = self.state.lock().unwrap();
-        state.ensure_accepting()?;
-        use core_runtime_services::llm::profiles::PROFILE_IDENTITY;
-        if state.active_run.is_some()
-            && state.options.extras.get(PROFILE_IDENTITY) != requested.extras.get(PROFILE_IDENTITY)
-        {
-            return Err(AgentError::AgentOptionsConflict);
-        }
-        let merged = admission::merge_options(&state.options, requested)?;
-        if merged != state.options {
-            state.options = merged;
-        }
-        Ok(())
-    }
     /// Returns the lifecycle error that currently prevents accepting input.
     /// `None` means the instance is still active; the caller decides whether a
     /// missing/failed lane is stale.
     pub(super) fn current_admission_error(&self) -> Option<AgentError> {
         self.state.lock().unwrap().ensure_accepting().err()
-    }
-    /// 受理一条用户输入；`limits` 是调用方为这次 Run 声明的限额，未声明时各项不设上限。
-    pub fn accept_input(
-        &self,
-        prompt: Prompt,
-        kind: QueueKind,
-        limits: LoopLimits,
-    ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(prompt, kind, None, limits, None)
-    }
-
-    pub(super) fn accept_bound_input(
-        &self,
-        prompt: Prompt,
-        kind: QueueKind,
-        limits: LoopLimits,
-        requested: &AgentOptions,
-    ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(prompt, kind, None, limits, Some(requested))
-    }
-
-    /// 受理一条由 Runtime 自己产生的输入（任务通知）。
-    ///
-    /// 与用户输入走同一条受理路径与同一组队列，只是写入会话时放进 `Message.is_mute`：模型的
-    /// 下一轮请求会看到这段文本，客户端则按旁路消息处理。通知不是调用方发起的 Run，限额取默认值。
-    pub fn accept_muted_input(
-        &self,
-        prompt: Prompt,
-        kind: QueueKind,
-        notification: SubmissionId,
-    ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(
-            prompt,
-            kind,
-            Some(notification),
-            LoopLimits::default(),
-            None,
-        )
-    }
-
-    /// 原子分配提交标识，并按调度语义预留活动位置或加入对应队列。
-    ///
-    /// 实例空闲时两种语义都以新 Run 执行：`Steer` 只有在实例正在运行时才插队，
-    /// 否则与排队输入没有区别。两条队列各自受 `max_pending_inputs` 约束。
-    fn accept(
-        &self,
-        prompt: Prompt,
-        kind: QueueKind,
-        notification: Option<SubmissionId>,
-        limits: LoopLimits,
-        requested: Option<&AgentOptions>,
-    ) -> Result<RunAgentReceipt, AgentError> {
-        let mut state = self.state.lock().unwrap();
-        state.ensure_accepting()?;
-        // Preparation can yield after admission. Recheck the binding in the queue lock.
-        use core_runtime_services::llm::profiles::PROFILE_IDENTITY;
-        if let Some(options) = requested
-            && options.extras.get(PROFILE_IDENTITY) != state.options.extras.get(PROFILE_IDENTITY)
-        {
-            return Err(AgentError::AgentOptionsConflict);
-        }
-        let principal = core_runtime_services::llm::model_route_principal();
-        let queued = match kind {
-            QueueKind::Steer => state.steer.len(),
-            QueueKind::Followup => state.followup.len(),
-        };
-        if state.active_run.is_some() && queued >= self.runtime_config.max_pending_inputs {
-            return Err(AgentError::QueueFull);
-        }
-        // 继承位置在实例创建时按会话树冻结进身份，受理不再登记任何进程内结构。
-        state.next_submission_seq += 1;
-        let instance_id = self.identity.agent_instance_id.clone();
-        let claim = core_runtime_services::recovery::current_claim();
-        let submission_id = claim
-            .as_ref()
-            .map(|k| k.submission_id.clone())
-            .or(notification)
-            .unwrap_or_else(|| {
-                SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq))
-            });
-        let is_mute = core_runtime_services::recovery::is_notification(&submission_id.to_string());
-        if is_mute
-            && (state.active_run.as_ref().is_some_and(|run| {
-                run.submission_id == submission_id || run.consumed_steers.contains(&submission_id)
-            }) || state
-                .steer
-                .iter()
-                .chain(state.followup.iter())
-                .any(|input| input.submission_id == submission_id)
-                || state
-                    .settled_reports
-                    .iter()
-                    .any(|(_, report)| report.submission_id == submission_id))
-        {
-            return Err(AgentError::CancelledBeforeStart);
-        }
-        recovery::admit(
-            &self.ctx,
-            RunAgentRequest {
-                session_id: self.session_id.clone(),
-                prompt: prompt.clone(),
-                agent_options: state.options.clone(),
-                steer: Some(kind == QueueKind::Steer),
-                limits: limits.clone(),
-            },
-            &submission_id,
-            is_mute,
-            claim.as_ref(),
-        )?;
-        let input = AcceptedInput {
-            submission_id: submission_id.clone(),
-            kind,
-            sequence: state.next_submission_seq,
-            is_mute,
-            prompt,
-            // 经 run_agent 提交的输入和 Runtime 自己产生的任务通知都按用户来源受理；
-            // 只有续推产生的输入是系统来源。
-            origin: InputOrigin::User,
-            limits,
-            principal,
-            queued_at_ms: now_ms(),
-        };
-        let idle = state.active_run.is_none();
-        let disposition = if idle {
-            RunDisposition::Started {
-                run_id: self.begin_run(&mut state, input),
-            }
-        } else {
-            RunDisposition::Queued {
-                position: match kind {
-                    QueueKind::Steer => state.steer.push(input),
-                    QueueKind::Followup => state.followup.push(input),
-                },
-            }
-        };
-        // 入队事件只描述用户可见的排队区：Runtime 自己的任务通知不进快照。
-        let mut queue_events = Vec::new();
-        if matches!(&disposition, RunDisposition::Queued { .. }) && !is_mute {
-            queue_events.push(queue_events::QueueEvent::Snapshot(queue_events::snapshot(
-                &self.session_id.to_string(),
-                state.followup.iter().chain(state.steer.iter()),
-            )));
-        }
-        let position = match &disposition {
-            RunDisposition::Started { .. } => None,
-            RunDisposition::Queued { position } => Some(*position),
-        };
-        // 受理事实是判断插队是否生效的唯一事实源：这条输入进了哪条队列、实例当时是否空闲。
-        tracing::debug!(
-            target: crate::LOG_TARGET,
-            session_id = %self.session_id,
-            submission_id = %submission_id,
-            queue = ?kind,
-            idle,
-            position,
-            steer_pending = state.steer.len(),
-            followup_pending = state.followup.len(),
-            "input_admitted"
-        );
-        let change = self.publish_state(&mut state);
-        self.worker_wakeup.notify_one();
-        drop(state);
-        queue_events::emit(&self.ctx, &queue_events);
-        if let Some(change) = change {
-            events::emit(
-                &self.ctx,
-                &self.identity,
-                &events::project_status_change(&change),
-            );
-        }
-        Ok(RunAgentReceipt {
-            submission_id,
-            instance_id,
-            disposition,
-        })
-    }
-    /// 一次性取出全部插队输入，返回顺序为受理顺序。
-    ///
-    /// 上下文装配阶段调用：这些输入不再属于任何队列，由调用方注入当前 Run。取走的
-    /// 可见输入作为出队事实发布；`is_mute` 的任务通知不对外可见。
-    pub fn take_steer_inputs(&self) -> Vec<AcceptedInput> {
-        let taken = {
-            let mut state = self.state.lock().unwrap();
-            let Some(run) = state.active_run.as_ref() else {
-                return Vec::new();
-            };
-            // Cross-principal inputs keep priority but must start with their own
-            // authority. Never attach them to a more privileged execution.
-            let count = state
-                .steer
-                .iter()
-                .take_while(|input| input.principal == run.principal)
-                .count();
-            {
-                for input in state.steer.iter().take(count) {
-                    if recovery::checkpoint(
-                        &self.ctx,
-                        &self.session_id,
-                        &input.submission_id,
-                        Some(&run.run_id),
-                        RecoveryPhase::Consumed,
-                    )
-                    .is_err()
-                    {
-                        run.cancellation_token.cancel();
-                        return Vec::new();
-                    }
-                }
-            }
-            state.take_steer_inputs(count)
-        };
-        let consumed = queue_events::consumed(&self.session_id.to_string(), taken.iter());
-        if !consumed.items.is_empty() {
-            queue_events::emit(&self.ctx, &[queue_events::QueueEvent::Consumed(consumed)]);
-        }
-        taken
-    }
-    /// 输入占用活动位置时才分配新的 RunId 和独立的取消令牌。
-    pub fn begin_run(&self, state: &mut InstanceState<H>, input: AcceptedInput) -> RunId {
-        state.next_run_seq += 1;
-        let run_id = RunId::new(format!(
-            "{}-r{}",
-            self.identity.agent_instance_id, state.next_run_seq
-        ));
-        state.active_run = Some(ActiveRun {
-            run_id: run_id.clone(),
-            submission_id: input.submission_id,
-            stage: RunStage::Pending,
-            cancellation_token: CancellationToken::new(),
-            pending_prompt: Some(input.prompt),
-            origin: input.origin,
-            limits: input.limits,
-            principal: input.principal,
-            is_mute: input.is_mute,
-            loop_handle: None,
-            abort_requested: false,
-            consumed_steers: Vec::new(),
-            agent_context: None,
-        });
-        run_id
     }
     /// 结算第一段的末尾：判断这次 Run 结束后是否询问插件续推；询问则进入占位并签发租约。
     ///
@@ -617,7 +395,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// - 本代次登记了续推询问的监听器。没有监听器时不占位，结算流程与以前完全相同。
     /// - 实例没有故障，且生命周期仍在进行中。
     /// - 本次 Run 得到了 Loop 的报告。Loop 创建失败或 worker 出错时没有可交给插件的结果。
-    /// - 排队与插队两条队列都是空的。有排队输入时排队输入优先，不续推。
+    /// - State 等待区及运行中输入缓冲均为空，已受理输入优先于续推。
     /// - 状态机允许现在结束这次 Run 的 Loop。这条直接采用状态机对 Loop Finish 的判定：Agent 处于
     ///   运行中、中止中或关闭中，并且 Loop 处于运行中或中断中。不满足时不询问续推，由原有的结算
     ///   路径收尾。不满足的情形是 Agent 在等待用户回复（权限请求还没有回复）：这时询问插件是否
@@ -650,7 +428,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if state.fault.is_some()
             || state.lifecycle != InstanceLifecycle::Active
             || !can_finish_loop
-            || !state.followup.is_empty()
             || state.steer.len() != 0
             || !self.has_continuation_listener()
         {
@@ -664,7 +441,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 agent_context: active_run.agent_context.clone()?,
                 report: report.clone(),
                 abort_requested: active_run.abort_requested,
-                // 走到这里两条队列都是空的。
+                // 调用者已复核 State，此处也已完成本地交接。
                 queued_inputs: 0,
                 first_message_id: report.first_message_id.clone(),
                 input_origin: active_run.origin.clone(),
@@ -733,23 +510,18 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             finish,
         }
     }
-    /// 结算第三段：复核续推。五项检查全部通过时以监听器给出的输入启动新的 Run 并返回 `true`
-    /// （新 Run 取代活动槽位里占位的旧 Run）；任一项不满足就放弃续推并返回 `false`，
-    /// 活动槽位保持原样，由调用方清空。
-    ///
-    /// 检查顺序见设计 3.5 节：中止标记与取消令牌、生命周期、故障、两条队列、决定本身。
-    /// 调用方必须持有状态锁。
+    /// 锁内复核旧 Run 身份并返回候选，由调用方按 FIFO 提交。
     pub(super) fn resolve_continuation(
         &self,
         state: &mut InstanceState<H>,
         answer: &ContinuationAnswer,
-    ) -> bool {
+    ) -> Option<PromptData> {
         let active_run = state
             .active_run
             .as_mut()
             .filter(|run| run.run_id == answer.run_id);
         let Some(active_run) = active_run else {
-            return false;
+            return None;
         };
         let (prompt, meta, limits) = match &answer.decision {
             RunContinuation::Continue {
@@ -757,16 +529,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 meta,
                 limits,
             } => (prompt.clone(), meta, limits.clone()),
-            RunContinuation::Stop => return false,
+            RunContinuation::Stop => return None,
         };
         if active_run.abort_requested
             || active_run.cancellation_token.is_cancelled()
             || state.lifecycle != InstanceLifecycle::Active
             || state.fault.is_some()
-            || !state.followup.is_empty()
             || state.steer.len() != 0
         {
-            return false;
+            return None;
         }
         // 续推产生的输入不是调用方提交的：按系统来源受理，提交标识与用户输入共用同一个序号。
         state.next_submission_seq += 1;
@@ -774,21 +545,18 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             "{}-s{}",
             self.identity.agent_instance_id, state.next_submission_seq
         ));
-        self.begin_run(
-            state,
-            AcceptedInput {
-                submission_id,
-                kind: QueueKind::Followup,
-                sequence: state.next_submission_seq,
-                is_mute: true,
-                prompt,
-                origin: continuation_origin(&meta),
-                limits,
-                principal: None,
-                queued_at_ms: now_ms(),
-            },
-        );
-        true
+        Some(PromptData {
+            source: WorkSource::Internal,
+            options: active_run.options.clone(),
+            submission_id,
+            kind: QueueKind::Followup,
+            sequence: state.next_submission_seq,
+            is_mute: true,
+            prompt,
+            origin: continuation_origin(meta),
+            limits,
+            principal: active_run.principal.clone(),
+        })
     }
     /// 在状态锁内刷新派生状态并发布 `AgentState`。
     ///
@@ -813,12 +581,31 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 计数按会话聚合，同一会话可能连续收到多条 ask：只有第一条需要状态迁移，
     /// 后续只推进本地序号，供回复时判断计数查询期间是否又出现了新请求。
     /// 返回本次是否真的发生了 `Running → Pending`。
-    pub(super) fn note_permission_asked(&self) -> bool {
+    pub(super) fn note_permission_asked(&self, request_id: &str) -> bool {
+        let _serial = self.serial.lock().unwrap();
         let mut state = self.state.lock().unwrap();
+        let Some(run) = state
+            .active_run
+            .as_mut()
+            .filter(|run| run.stage == RunStage::Running && run.accepts_input())
+        else {
+            return false;
+        };
+        if !run.permission_requests.insert(request_id.to_owned()) {
+            return false;
+        }
         self.permission_wait_epoch.fetch_add(1, Ordering::SeqCst);
         if state.agent_state.agent_status != AgentStatus::Running {
             return false;
         }
+        drop(state);
+        if self
+            .transition(SessionStatus::Busy, SessionStatus::RequiresAction)
+            .is_err()
+        {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
         let outcome = self.advance(
             &mut state,
             state::Action::Agent(state::AgentAction::Ask),
@@ -826,29 +613,55 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         );
         let change = self.publish_state(&mut state);
         drop(state);
+        drop(_serial);
         self.publish_wait_transition(outcome, change);
         true
     }
-    /// 当前等待序号；回复处理在计数查询前读取，查询后交给
-    /// [`Self::finish_permission_wait`] 复核。
-    pub(super) fn permission_wait_epoch(&self) -> u64 {
-        self.permission_wait_epoch.load(Ordering::SeqCst)
-    }
-    /// 当前是否正在等待用户回复权限请求。
-    pub(super) fn is_awaiting_permission(&self) -> bool {
-        self.state.lock().unwrap().agent_state.agent_status == AgentStatus::Pending
+    /// 在同一串行区采样 Run 和等待序号，旧 Run 的查询结果不得恢复新 Run。
+    pub(super) fn permission_wait_snapshot(&self, request_id: &str) -> Option<(RunId, u64)> {
+        let _serial = self.serial.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let run = state.active_run.as_ref()?;
+        (run.stage == RunStage::Running
+            && run.accepts_input()
+            && run.permission_requests.contains(request_id)
+            && state.agent_state.agent_status == AgentStatus::Pending)
+            .then(|| {
+                (
+                    run.run_id.clone(),
+                    self.permission_wait_epoch.load(Ordering::SeqCst),
+                )
+            })
     }
     /// `permission.replied` 且会话待审批计数归零：`Pending → Running`。
     ///
     /// 计数查询与状态迁移之间可能又有新的 ask：序号不一致时保持等待，由新的
     /// ask 继续维持 `Pending`。返回本次是否真的恢复了运行。
-    pub(super) fn finish_permission_wait(&self, observed_epoch: u64) -> bool {
-        let mut state = self.state.lock().unwrap();
+    pub(super) fn finish_permission_wait(&self, (run_id, observed_epoch): (RunId, u64)) -> bool {
+        let _serial = self.serial.lock().unwrap();
+        let state = self.state.lock().unwrap();
         if self.permission_wait_epoch.load(Ordering::SeqCst) != observed_epoch
+            || !state.active_run.as_ref().is_some_and(|run| {
+                run.run_id == run_id && run.stage == RunStage::Running && run.accepts_input()
+            })
             || state.agent_state.agent_status != AgentStatus::Pending
         {
             return false;
         }
+        drop(state);
+        if self
+            .transition(SessionStatus::RequiresAction, SessionStatus::Busy)
+            .is_err()
+        {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        state
+            .active_run
+            .as_mut()
+            .unwrap()
+            .permission_requests
+            .clear();
         let outcome = self.advance(
             &mut state,
             state::Action::Agent(state::AgentAction::Reply),
@@ -856,6 +669,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         );
         let change = self.publish_state(&mut state);
         drop(state);
+        drop(_serial);
         self.publish_wait_transition(outcome, change);
         true
     }
@@ -913,42 +727,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             state.settled_reports.pop_front();
         }
     }
-    /// 逐项结算尚未分配 RunId 的输入（插队与排队），唤醒相应等待者。
-    ///
-    /// 两条队列都按受理顺序结算，每条输入各自得到一个终态。返回这次清空是否移除了
-    /// 对外可见的输入：调用方据此在锁外补一条空快照，客户端不会再把它们当成待执行。
-    pub fn settle_pending_inputs(
-        &self,
-        state: &mut InstanceState<H>,
-        reason: NotProcessedReason,
-    ) -> bool {
-        let inputs = merge_in_acceptance_order(state.followup.take_all(), state.steer.take_all());
-        let purged_visible = inputs.iter().any(|input| !input.is_mute);
-        for input in inputs {
-            if recovery::checkpoint(
-                &self.ctx,
-                &self.session_id,
-                &input.submission_id,
-                None,
-                RecoveryPhase::Cancelled,
-            )
-            .is_err()
-            {
-                tracing::warn!("queued cancellation checkpoint failed");
-            }
-            self.record_settlement(
-                state,
-                SubmissionReport {
-                    submission_id: input.submission_id,
-                    run_id: None,
-                    outcome: SubmissionOutcome::NotProcessed(reason.clone()),
-                    abort_requested: false,
-                    errors: Vec::new(),
-                },
-            );
-        }
-        purged_visible
-    }
     /// 锁内确认目标并标记请求，再在锁外调用 Loop 的取消入口。
     pub fn request_abort(&self, expected: Option<&RunId>) -> Result<AbortReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
@@ -965,9 +743,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 (AbortDisposition::StaleRun, None)
             }
             None => (AbortDisposition::NotRunning, None),
+            Some(run) if run.stage == RunStage::Finishing => (AbortDisposition::NotRunning, None),
             Some(run) if run.abort_requested => (AbortDisposition::AlreadyInterrupting, None),
             Some(run) => {
                 run.abort_requested = true;
+                run.input_open = false;
                 // 续推询问期间（占位）的中止只标记与取消令牌，不交给状态机：
                 // 此时 Loop 已经结束，提交 Abort 会让 Agent 停在没有 Loop 可以收尾的状态。
                 let in_continuation = run.stage == RunStage::Continuing;
@@ -1035,21 +815,35 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             disposition,
         })
     }
+    /// 与定向中断串行；重复信号由 request_abort 去重，关闭和故障由各自的收尾路径负责。
+    pub(super) fn on_run_cancelled(&self, run_id: &RunId) {
+        let _serial = self.serial.lock().unwrap();
+        if self.state.lock().unwrap().fault.is_none() {
+            let _ = self.request_abort(Some(run_id));
+        }
+    }
+
     /// 关闭受理门禁。立即关闭需结算队列并取消当前 Run，平滑关闭由 worker 排空。
     pub fn begin_shutdown(&self, mode: ShutdownMode) {
+        let _serial = self.serial.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         if state.lifecycle == InstanceLifecycle::Closed {
             return;
         }
         state.lifecycle = InstanceLifecycle::Closing;
-        let mut purged = false;
+        if let Some(run) = &mut state.active_run {
+            run.input_open = false;
+        }
         let loop_handle = if mode == ShutdownMode::AbortActive {
-            purged = self.settle_pending_inputs(&mut state, NotProcessedReason::Closing);
             state
                 .active_run
                 .as_mut()
-                .filter(|run| !run.cancellation_token.is_cancelled())
-                .and_then(|run| run.interrupt())
+                .filter(|run| !run.abort_requested)
+                .and_then(|run| {
+                    // 信号已触发不代表 Worker 已通知 Loop；退役时只接管一次句柄。
+                    run.cancellation_token.cancel();
+                    run.loop_handle.take()
+                })
         } else {
             None
         };
@@ -1075,14 +869,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let change = self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
         drop(state);
-        if purged {
-            queue_events::emit(
-                &self.ctx,
-                &[queue_events::QueueEvent::Snapshot(
-                    queue_events::empty_snapshot(&self.session_id.to_string()),
-                )],
-            );
-        }
+        self.cancel_pending();
+        drop(_serial);
         self.publish_transitions(&outcomes);
         if let Some(change) = change {
             events::emit(
@@ -1139,7 +927,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     }
 }
 impl<H> InstanceState<H> {
-    fn ensure_accepting(&self) -> Result<(), AgentError> {
+    /// 统一验证本代次受理门禁。
+    pub(super) fn ensure_accepting(&self) -> Result<(), AgentError> {
         match self.lifecycle {
             InstanceLifecycle::Closed => Err(AgentError::Disposed),
             InstanceLifecycle::Closing => Err(AgentError::Closing),
@@ -1147,29 +936,14 @@ impl<H> InstanceState<H> {
             InstanceLifecycle::Active => Ok(()),
         }
     }
-    /// 一次性取出全部插队输入，返回顺序为受理顺序。
-    ///
-    /// 上下文装配阶段由插队监听器调用：这些输入不再属于任何队列，由监听器转成附件
-    /// 注入当前 Run。被消费的输入登记到活动 Run 上，终态随这次 Run 的报告一起交付。
-    pub(super) fn take_steer_inputs(&mut self, count: usize) -> Vec<AcceptedInput> {
-        let taken = self.steer.take_prefix(count);
-        if let Some(run) = self.active_run.as_mut() {
-            run.consumed_steers
-                .extend(taken.iter().map(|input| input.submission_id.clone()));
-        }
-        taken
-    }
-    /// 把插队队列的第一条转入排队队列，由它负责触发下一次 Run。
-    ///
-    /// Run 结束后仍留在插队队列里的输入没有 Run 可以注入：第一条转入排队队列，
-    /// 其余留在插队队列，由下一次 Run 的上下文装配阶段注入。
-    pub(super) fn promote_first_steer(&mut self) {
-        if let Some(input) = self.steer.take_first() {
-            self.followup.promote(input);
-        }
-    }
 }
 impl<H> ActiveRun<H> {
+    /// State 可在 Worker 收到唤醒之前取消本次 Run，此时也不能再接收新输入。
+    pub(super) fn accepts_input(&self) -> bool {
+        self.input_open && !self.cancellation_token.is_cancelled()
+    }
+
+    /// 请求终止当前执行，调用者在锁外通知句柄。
     fn interrupt(&mut self) -> Option<Arc<H>> {
         self.cancellation_token.cancel();
         self.loop_handle.clone()
