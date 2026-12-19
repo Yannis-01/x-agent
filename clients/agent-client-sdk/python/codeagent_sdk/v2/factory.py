@@ -9,8 +9,8 @@ from .client import AuthenticatedClient
 def create_client(
     base_url: str,
     token: str,
-    app_id: str,
-    api_key: str,
+    app_id: str = "",
+    api_key: str = "",
     directory: str | None = None,
     *,
     admission_timeout: float | httpx.Timeout | None = None,

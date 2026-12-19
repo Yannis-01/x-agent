@@ -2,6 +2,7 @@ import asyncio
 from contextlib import aclosing
 import importlib
 from importlib import metadata
+import json
 import warnings
 import os
 from pathlib import Path
@@ -32,6 +33,54 @@ class ChunkedEvents(httpx.SyncByteStream, httpx.AsyncByteStream):
 
 
 class FactoryTests(unittest.TestCase):
+    def test_missing_credentials_are_decided_by_server(self):
+        for version, module in (("v1", sdk), ("v2", v2)):
+            for credentials in (
+                {},
+                {"app_id": "", "api_key": ""},
+                {"app_id": "app"},
+                {"api_key": "key"},
+            ):
+                with self.subTest(version=version, credentials=credentials):
+                    requests = []
+
+                    def serve(request):
+                        requests.append(request)
+                        return httpx.Response(
+                            200,
+                            json={"success": len(requests) == 1, "message": "denied"},
+                        )
+
+                    options = {"transport": httpx.MockTransport(serve)}
+                    with module.create_client(
+                        "http://core", "token", **credentials, httpx_args=options
+                    ):
+                        pass
+                    with self.assertRaisesRegex(ValueError, "denied"):
+                        module.create_client(
+                            "http://core", "token", **credentials, httpx_args=options
+                        )
+                    self.assertEqual(len(requests), 2)
+                    for request in requests:
+                        self.assertEqual(request.method, "POST")
+                        self.assertEqual(
+                            request.url.path, f"/api/{version}/auth/validate"
+                        )
+                        self.assertEqual(
+                            request.headers.get("x-app-id"),
+                            credentials.get("app_id") or None,
+                        )
+                        self.assertEqual(
+                            request.headers["authorization"], "Bearer token"
+                        )
+                        self.assertEqual(
+                            json.loads(request.content),
+                            {
+                                "appId": credentials.get("app_id", ""),
+                                "apiKey": credentials.get("api_key", ""),
+                            },
+                        )
+
     def test_admission_timeout_at_public_entry_points(self):
         from codeagent_sdk.server import CodeAgentServer
 
@@ -874,7 +923,11 @@ import json,sys
 class Admission(BaseHTTPRequestHandler):
     def do_POST(self):
         credentials = json.loads(self.rfile.read(int(self.headers['content-length'])))
-        assert credentials == {'appId':'app','apiKey':'key'}
+        if sys.argv[2] == 'empty':
+            assert credentials == {'appId':'','apiKey':''}
+            assert 'x-app-id' not in self.headers
+        else:
+            assert credentials == {'appId':'app','apiKey':'key'}
         assert self.path in ('/api/v1/auth/validate','/api/v2/auth/validate')
         self.send_response(int(sys.argv[1]))
         self.end_headers()
@@ -890,18 +943,24 @@ host.serve_forever()
                 cwd=root,
                 config_dir=root,
                 binary_path=sys.executable,
-                app_id="app",
-                api_key="key",
             )
-            app = sdk.create_code_agent(**options, binary_args=[str(script), "200"])
-            try:
-                with app.client, app.server.client("v2"):
-                    self.assertIsNone(app.server.process.poll())
-            finally:
-                app.server.close()
+            for mode, credentials in (
+                ("configured", {"app_id": "app", "api_key": "key"}),
+                ("empty", {}),
+            ):
+                app = sdk.create_code_agent(
+                    **options, **credentials, binary_args=[str(script), "200", mode]
+                )
+                try:
+                    with app.client, app.server.client("v2"):
+                        self.assertIsNone(app.server.process.poll())
+                finally:
+                    app.server.close()
             with patch.object(server, "_stop", wraps=server._stop) as stop:
                 with self.assertRaisesRegex(ValueError, "HTTP 404"):
-                    sdk.create_code_agent(**options, binary_args=[str(script), "404"])
+                    sdk.create_code_agent(
+                        **options, binary_args=[str(script), "404", "empty"]
+                    )
                 self.assertIsNotNone(stop.call_args.args[0].poll())
 
     def test_failed_handshake(self):
