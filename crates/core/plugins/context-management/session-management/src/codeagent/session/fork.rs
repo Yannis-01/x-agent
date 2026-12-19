@@ -319,7 +319,7 @@ impl Session {
             .iter()
             .filter(|record| matches!(project(&record.entry), Projected::Message(_)))
             .count();
-        // 工作区沿用源会话 init 记录的目录与标识：分叉不改变工作目录，也没有新的工作区表项。
+        // 工作区沿用源会话 init 记录的目录与标识：分叉不改变工作目录，也不产生新的工作区标识。
         let workspace = SessionDirectory {
             id: init.workspace_id.clone(),
             cwd: Some(init.cwd.clone()),
