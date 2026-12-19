@@ -1,6 +1,6 @@
-use super::{PendingStops, hook_output_reportable};
-use hook_management_contracts::HookDecision;
+use super::{PendingStops, hook_output_reportable, hook_output_reportable_for_sse, hook_output_source, hook_output_text};
 use hook_management_contracts::{HookBatchResult, HookOutcome, HookResult};
+use hook_management_contracts::{HookDecision, HookEffects};
 
 fn batch(stop_loop: bool, reason: Option<&str>) -> HookBatchResult {
     HookBatchResult {
@@ -65,36 +65,166 @@ fn silent_success_is_not_reported_as_hook_output() {
     assert!(!hook_output_reportable(&succeeded));
 }
 
-/// 阻断、失败、系统消息和附加上下文都是客户端需要看到的事实。
+/// 阻断、失败、系统消息、停止续推、改写输入和展示内容都是客户端需要看到的事实。
 #[test]
 fn blocking_and_informative_batches_are_reported() {
-    let mut denied = HookBatchResult::default();
-    denied.decision = Some(HookDecision::Deny);
+    let denied = HookBatchResult {
+        decision: Some(HookDecision::Deny),
+        ..Default::default()
+    };
     assert!(hook_output_reportable(&denied));
 
-    let mut blocking = HookBatchResult::default();
-    blocking.blocking_errors.push("blocked".into());
+    let blocking = HookBatchResult {
+        blocking_errors: vec!["blocked".into()],
+        ..Default::default()
+    };
     assert!(hook_output_reportable(&blocking));
 
-    let mut failed = HookBatchResult::default();
-    failed.outcome = HookOutcome::Failed;
+    let failed = HookBatchResult {
+        outcome: HookOutcome::Failed,
+        ..Default::default()
+    };
     assert!(hook_output_reportable(&failed));
 
-    let mut context = HookBatchResult::default();
-    context.additional_contexts.push("context".into());
-    assert!(hook_output_reportable(&context));
-
-    let mut system = HookBatchResult::default();
-    system.results.push(HookResult {
-        system_message: Some("message".into()),
+    let stop_loop = HookBatchResult {
+        stop_loop: true,
         ..Default::default()
-    });
+    };
+    assert!(hook_output_reportable(&stop_loop));
+
+    let updated_input = HookBatchResult {
+        updated_input: Some(serde_json::json!({"rewritten": true})),
+        ..Default::default()
+    };
+    assert!(hook_output_reportable(&updated_input));
+
+    let display = HookBatchResult {
+        results: vec![HookResult {
+            effects: HookEffects {
+                display_content: Some("display".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(hook_output_reportable(&display));
+
+    let system = HookBatchResult {
+        results: vec![HookResult {
+            system_message: Some("message".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
     assert!(hook_output_reportable(&system));
 
-    let mut result_error = HookBatchResult::default();
-    result_error.results.push(HookResult {
-        succeeded: false,
+    let result_error = HookBatchResult {
+        results: vec![HookResult {
+            succeeded: false,
+            ..Default::default()
+        }],
         ..Default::default()
-    });
+    };
     assert!(hook_output_reportable(&result_error));
+}
+
+/// 模型侧上下文不是用户可见输出：已由 host.deliver / record 投递，不再作为发布理由。
+#[test]
+fn model_side_context_is_not_reported_as_hook_output() {
+    let context = HookBatchResult {
+        additional_contexts: vec!["context".into()],
+        ..Default::default()
+    };
+    assert!(!hook_output_reportable(&context));
+
+    let result_context = HookBatchResult {
+        results: vec![HookResult {
+            succeeded: true,
+            additional_context: Some("context".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!hook_output_reportable(&result_context));
+
+    let instructions = HookBatchResult {
+        results: vec![HookResult {
+            succeeded: true,
+            custom_instructions: Some("instruction".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!hook_output_reportable(&instructions));
+}
+
+/// SSE 口径：hook_output 只在 SessionStart/Setup 批次有可展示内容时发布，
+/// 其余声明式事件由 hook_execution 承担输出。
+#[test]
+fn only_startup_events_trigger_hook_output_sse() {
+    let startup = HookBatchResult {
+        results: vec![HookResult {
+            system_message: Some("message".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(hook_output_reportable_for_sse("SessionStart", &startup));
+    assert!(hook_output_reportable_for_sse("Setup", &startup));
+    assert!(!hook_output_reportable_for_sse("PreToolUse", &startup));
+    assert!(!hook_output_reportable_for_sse("PostToolUse", &startup));
+    assert!(!hook_output_reportable_for_sse("Stop", &startup));
+
+    let silent = HookBatchResult::default();
+    assert!(!hook_output_reportable_for_sse("SessionStart", &silent));
+}
+
+/// SSE 口径：source 用语义化来源标识，不用声明式事件名。
+#[test]
+fn hook_output_source_is_semantic() {
+    assert_eq!(hook_output_source("SessionStart"), "startup");
+    assert_eq!(hook_output_source("Setup"), "startup");
+    assert_eq!(hook_output_source("PreToolUse"), "hook");
+}
+
+/// SSE 口径：output 提取人类可读文本，优先 system_message，其次 display_content，
+/// 最后 blocking_errors 拼接；绝不序列化批次 JSON。
+#[test]
+fn hook_output_text_extracts_readable_text() {
+    let system = HookBatchResult {
+        results: vec![HookResult {
+            system_message: Some("system message".into()),
+            effects: HookEffects {
+                display_content: Some("display".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        hook_output_text(&system).as_deref(),
+        Some("system message")
+    );
+
+    let display = HookBatchResult {
+        results: vec![HookResult {
+            effects: HookEffects {
+                display_content: Some("display".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(hook_output_text(&display).as_deref(), Some("display"));
+
+    let blocked = HookBatchResult {
+        blocking_errors: vec!["first".into(), "second".into()],
+        ..Default::default()
+    };
+    assert_eq!(hook_output_text(&blocked).as_deref(), Some("first\nsecond"));
+
+    assert_eq!(hook_output_text(&HookBatchResult::default()), None);
 }
