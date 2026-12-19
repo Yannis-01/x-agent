@@ -1,6 +1,6 @@
 use super::*;
 use crate::support::{
-    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config,
+    InMemoryBackend, RecordedEvent, RecordingEventSink, meta_service, stored_cwd, test_config,
     transcript_service_with_pending,
 };
 use context_management_contracts::session::session::SessionApi;
@@ -104,6 +104,27 @@ async fn create_with_a_cwd_registers_a_workspace_without_an_id() {
     assert_eq!(
         h.session.get_workspace(&"s".into()).unwrap(),
         handle.context.workspace
+    );
+}
+
+/// 关闭事件必须带上关闭时的当前工作目录：取值发生在从注册表移除条目之前。
+#[tokio::test]
+async fn closed_payload_carries_the_current_working_directory() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    h.session
+        .close_session(&"s".into(), Some(SessionCloseReason::UserRequest))
+        .await
+        .unwrap();
+    let events = h.sink.events.lock().unwrap();
+    let closed = events.iter().find_map(|event| match event {
+        RecordedEvent::Closed(session_id, payload) if session_id.as_str() == "s" => Some(payload),
+        _ => None,
+    });
+    assert_eq!(
+        closed.expect("closed event emitted").cwd.as_deref(),
+        Some(stored_cwd(&work).as_path())
     );
 }
 

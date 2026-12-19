@@ -111,9 +111,11 @@ fn session_model_route(
         Err(SessionError::NotFound) => return Ok(None),
         Err(_) => return Err(route_unavailable()),
     };
+    // 目录型会话（没有 workspace 标识）按当前工作目录匹配工作区：工作区关联在 `cd` 后已
+    // 切到新目录，不能再用创建目录把模型路由钉在旧项目上。
     let directory = workspace
         .is_none()
-        .then(|| SessionApi::get_create_cwd(sessions, id).ok())
+        .then(|| SessionApi::get_cwd(sessions, id).ok())
         .flatten();
     let directory = directory.as_deref().and_then(Path::to_str);
     let owner_scope = match admission {
