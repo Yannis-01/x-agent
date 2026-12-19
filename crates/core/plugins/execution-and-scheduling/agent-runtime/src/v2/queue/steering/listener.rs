@@ -63,13 +63,6 @@ where
         .iter()
         .map(|input| input.submission_id.to_string())
         .collect();
-    session_state_contracts::steering::record(inputs.iter().map(|input| {
-        (
-            input.submission_id.as_str(),
-            Some(input.prompt.text.as_str()),
-            input.is_mute,
-        )
-    }));
     payload.attachments.extend(inputs.into_iter().map(|input| {
         // 插队正文在界面上显示为一条文本片段。
         let mut attachment =

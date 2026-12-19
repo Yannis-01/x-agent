@@ -23,23 +23,15 @@ impl ContextAttachments {
         // 估算失败的附件数（连同首个类型）：逐附件不记，随汇总日志记一条。
         let mut unmetered = 0_u64;
         let mut unmetered_type: Option<String> = None;
-        // 插队消息只能写入连续前缀。其余来源仍各自进行预算与去重判断。
-        let mut steer_blocked = false;
         for attachment in attachments {
-            let steer = attachment.subtype == attachment_subtype::STEER;
-            if steer && steer_blocked {
-                continue;
-            }
             // 可见性：空串内容注入后不可见，直接丢弃。
             // TODO(design): visibility limit is empty content only——设计要求的可见内容判定
             // （README/代码围栏等过滤）尚无独立规则源，当前只拦空串。
             if attachment.content.as_str().is_some_and(str::is_empty) {
-                steer_blocked |= steer;
                 dropped.push((attachment, DropReason::Visibility));
                 continue;
             }
             if !seen.insert(dedupe_key(&attachment)) {
-                steer_blocked |= steer;
                 dropped.push((attachment, DropReason::Duplicate));
                 continue;
             }
@@ -60,7 +52,7 @@ impl ContextAttachments {
             };
             if let (Some(budget), Some(estimate)) = (budget, estimate) {
                 if used.saturating_add(estimate) > budget {
-                    steer_blocked |= steer;
+                    // 预算按单条判定：装不下的这一条丢弃，其后仍能装下的附件照常注入。
                     dropped.push((attachment, DropReason::Budget));
                     continue;
                 }

@@ -5,7 +5,6 @@ mod events;
 mod recovery;
 mod runtime;
 mod services;
-pub mod steering;
 mod types;
 
 pub use access::*;

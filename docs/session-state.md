@@ -6,7 +6,8 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 
 - 首次与后续 Prompt 都返回 `Queued`，回执只表示已受理。每次提交冻结自己的身份、选项和限制。调用方使用 submission ID 等待终态，不把排位当作 Run ID。
 - Runtime 在会话串行区内申请 `StartPrompt`，只在成功后安装 ActiveRun。运行中只领取同主体、同配置的连续 Steer 前缀。NextRun、不同配置或命令都是边界。无法无损表示的非文本输入明确拒绝。
-- 首项在用户消息接管后确认。TurnStart 仅排出一次本轮输入，写入前校验 STEER 的顺序、标识、正文和静默位；预算拒绝任一条后阻止其余 STEER。写入后按会话实际消息确认连续前缀，未写入的后缀留在新到输入之前。无下一轮时，有令牌的输入原位退回，直投的内部通知首次入队。
+- 首项在用户消息接管后确认。TurnStart 只取一次本轮输入。附件收集器按原有规则逐条判断可见性、重复和预算，不登记或校验插队批次。Runtime 在写入后核对实际消息的类型、标识、正文、静默位和顺序，只确认连续写入的前缀。未写入的后缀排在新到输入之前。无下一轮时，有令牌的输入原位退回，直投的内部通知首次入队。
+- 队列按 FIFO 领取，但附件过滤不保证写入顺序。例如 P2 超出预算而 P3 能写入时，Runtime 发现写入有缺口会返回 `InstanceFaulted`，不会将这批输入确认为已消费。
 - State 不把内部通知投影给客户端。可见条目变化发布 `agent-runtime/queue.snapshot`，已接管的客户输入发布 `agent-runtime/queue.consumed`。这两种事件保留原有信封来源供 SDK 转换。命令首次就绪也发 consumed，用来唤醒客户端；这时命令仍是 Pending。
 - `Idle` 只表示没有活动 Run，不能用来判断命令是否正在压缩。命令占用由 Running 记录表达。Runtime 检查配置上限，State 对每个来源另按 Runtime 默认值限制未确认输入数（当前为 64）。
 
@@ -40,7 +41,7 @@ HTTP 返回的是本次是否命中执行。State 捕获当前命令的取消信
 单独运行 Prompt 场景：`cargo test --locked -p core-bootstrap-runtime --test session_queue_e2e -- prompt:: --nocapture --test-threads=1`。
 
 - 省略 `queued` 和显式 `false` 均允许插队。首轮模型请求到达后再提交两条输入，借助只读工具触发下一 Turn。两条输入要在同一 Run 按原顺序写入并合并确认；`queued: true` 则要求另起 Run，后到的插队输入不能越过它。
-- 附件收集必须先进入校验作用域，再创建 Cordis waterfall。创建时可能同步执行首批回调，过早创建会使合法输入缺少校验记录。
+- 附件过滤可单独运行 `cargo test --locked -p codeagent-plugin-session-management --test codeagent_context_attachments`，验证过滤空附件不阻挡后续有效项，收集器无需预先登记批次。
 - 使用 `x-codeagent-run-session` 查询状态，把响应头 `x-codeagent-active-run` 作为定向中断的 `x-codeagent-expected-run`。中断应产生 `session.error`（`result=aborted`），排队输入仍启动。旧 RunId 返回 409，不影响新 Run；Idle 时不再返回活动 Run 头。
 - 不指定 RunId 中断时，已领取但尚未写入的插队输入在原位恢复。它先于后到的 NextRun 启动，消费时沿用原来的 `commandUuid`。
 - 审批场景使用临时工作区的 Write 请求。客户端按 `permission.asked` 的 ID 拒绝，核对 `permission.replied`、文件未创建和同一 Run 的 `busy → requires_action → busy → idle` 迁移。

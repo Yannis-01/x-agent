@@ -1,8 +1,8 @@
 use super::*;
 
-/// 第一条插队输入被丢弃后，后续插队输入不能越过它，普通附件仍然独立处理。
+/// 空附件只过滤自身，后续同类型附件与其他类型附件按相同规则处理。
 #[tokio::test]
-async fn steer_rejection_blocks_only_the_remaining_steers() {
+async fn empty_attachment_does_not_block_later_items_of_the_same_type() {
     let harness = harness(false).await;
     let session = SessionId::from("s");
     harness.fake.register(&session);
@@ -14,14 +14,14 @@ async fn steer_rejection_blocks_only_the_remaining_steers() {
             &[
                 text_attachment(attachment_subtype::STEER, ""),
                 text_attachment(FILE_SUBTYPE, "file"),
-                text_attachment(attachment_subtype::STEER, "must wait"),
+                text_attachment(attachment_subtype::STEER, "later"),
             ],
         )
         .await
         .unwrap();
     assert_eq!(
         attachment_texts(&harness.fake.messages_snapshot()),
-        vec!["file"]
+        vec!["file", "later"]
     );
 }
 

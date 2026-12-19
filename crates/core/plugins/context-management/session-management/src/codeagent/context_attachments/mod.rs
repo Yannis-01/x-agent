@@ -493,39 +493,19 @@ impl ContextAttachments {
     ) -> Result<Vec<AttachmentMessage>, SessionWriteError> {
         let session_id = payload.session_id.clone();
         let phase = payload.phase.clone();
-        use session_state_contracts::steering;
-        // Cordis 在构造 waterfall 时就会执行首轮回调，必须在批次作用域内创建它。
-        let (collected, verify) = steering::collect(async {
-            let dispatch = self.run.context().waterfall::<AttachmentCollectEvent, _, _>(
-                payload,
-                |payload| async move {
+        let collected = tokio::time::timeout(
+            COLLECT_BUDGET,
+            self.run
+                .context()
+                .waterfall::<AttachmentCollectEvent, _, _>(payload, |payload| async move {
                     Ok::<Vec<AttachmentMessage>, cordis_plugin_sdk::CallbackError>(
                         payload.attachments,
                     )
-                },
-            );
-            tokio::time::timeout(COLLECT_BUDGET, dispatch).await
-        })
+                }),
+        )
         .await;
         match collected {
-            Ok(Ok(attachments)) => {
-                let actual = attachments
-                    .iter()
-                    .filter(|item| item.subtype == attachment_subtype::STEER)
-                    .map(|item| {
-                        (
-                            item.head.id.0.as_str(),
-                            item.content.as_str(),
-                            item.head.is_mute,
-                        )
-                    });
-                if !verify.matches(actual) {
-                    return Err(SessionWriteError::Internal(
-                        "steering batch changed during collection".into(),
-                    ));
-                }
-                Ok(attachments)
-            }
+            Ok(Ok(attachments)) => Ok(attachments),
             Ok(Err(error)) => {
                 tracing::error!(
                     target: LOG_TARGET,
