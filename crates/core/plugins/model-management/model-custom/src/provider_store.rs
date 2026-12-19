@@ -2,10 +2,7 @@
 
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsValue};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -79,6 +76,11 @@ pub enum ProviderMutation {
         fields: Document,
         add: bool,
     },
+    RenameModel {
+        previous: String,
+        id: String,
+        fields: Document,
+    },
     DeleteModel(String),
 }
 
@@ -115,7 +117,7 @@ fn set_model_list(provider: &mut Document, field: &str, ids: BTreeSet<String>) {
 fn configure_model(
     provider: &mut Document,
     id: &str,
-    fields: Document,
+    mut fields: Document,
     add: bool,
     known: impl FnOnce(&str) -> bool,
 ) -> Result<(), StoreError> {
@@ -131,6 +133,19 @@ fn configure_model(
     }
     if !add && !exists {
         return Err(StoreError::NotFound);
+    }
+    // Legacy clients rename by deleting the old model and then adding the new one.
+    // Treat a name equal to a previously deleted ID as the old default name.
+    if add
+        && nonblank(&fields, "name").is_some_and(|name| {
+            let name = name.trim();
+            name != id
+                && !configured.contains(name)
+                && !model_in_slot(provider, name)
+                && model_list(provider, "excludedModels").any(|excluded| excluded == name)
+        })
+    {
+        fields.insert("name".into(), id.to_owned().into());
     }
     configured.insert(id.to_owned());
     set_model_list(provider, "configuredModels", configured);
@@ -162,6 +177,64 @@ fn model_in_slot(provider: &Document, id: &str) -> bool {
     MODEL_SLOTS
         .iter()
         .any(|slot| field(provider, slot) == Some(id))
+}
+
+fn rename_model(
+    provider: &mut Document,
+    previous: &str,
+    id: &str,
+    fields: Document,
+    known: impl Fn(&str) -> bool,
+) -> Result<(), StoreError> {
+    if !valid_identifier(previous) || !valid_identifier(id) {
+        return Err(StoreError::InvalidRequest);
+    }
+    let exists = |candidate: &str| {
+        model_in_slot(provider, candidate)
+            || model_list(provider, "configuredModels").any(|model| model == candidate)
+            || known(candidate)
+    };
+    if !exists(previous) {
+        return Err(StoreError::NotFound);
+    }
+    if exists(id) {
+        return Err(StoreError::AlreadyExists);
+    }
+
+    let mut renamed = provider.clone();
+    for map in ["modelCapabilities", "modelDefaults"] {
+        if renamed.contains_key(map) {
+            let rows = table_mut(&mut renamed, map)?;
+            if rows.contains_key(id) {
+                return Err(StoreError::AlreadyExists);
+            }
+            if let Some(row) = rows.remove(previous) {
+                rows.insert(id.to_owned(), row);
+            }
+        }
+    }
+    let row = table_mut(table_mut(&mut renamed, "modelCapabilities")?, id)?;
+    if nonblank(row, "name").is_none_or(|name| name.trim() == previous) {
+        row.insert("name".into(), id.to_owned().into());
+    }
+    for slot in MODEL_SLOTS {
+        if field(&renamed, slot) == Some(previous) {
+            renamed.insert(slot.into(), id.to_owned().into());
+        }
+    }
+    let configured = model_list(&renamed, "configuredModels")
+        .filter(|model| *model != previous)
+        .map(str::to_owned)
+        .collect();
+    set_model_list(&mut renamed, "configuredModels", configured);
+    let mut excluded: BTreeSet<_> = model_list(&renamed, "excludedModels")
+        .map(str::to_owned)
+        .collect();
+    excluded.insert(previous.to_owned());
+    set_model_list(&mut renamed, "excludedModels", excluded);
+    configure_model(&mut renamed, id, fields, false, |_| true)?;
+    *provider = renamed;
+    Ok(())
 }
 
 fn delete_model(
@@ -226,7 +299,6 @@ pub enum StoreError {
     AlreadyExists,
     NotFound,
     LegacyReadOnly,
-    CredentialUnavailable,
 }
 
 impl StoreError {
@@ -240,7 +312,6 @@ impl StoreError {
             Self::AlreadyExists => "provider_already_exists",
             Self::NotFound => "provider_not_found",
             Self::LegacyReadOnly => LEGACY_READ_ONLY,
-            Self::CredentialUnavailable => "provider_credential_unavailable",
         }
     }
 
@@ -254,7 +325,6 @@ impl StoreError {
             Self::AlreadyExists => "Provider already exists",
             Self::NotFound => "Provider does not exist",
             Self::LegacyReadOnly => "Migrate the legacy provider before editing it",
-            Self::CredentialUnavailable => "Protected credential storage is unavailable",
         }
     }
 }
@@ -631,8 +701,7 @@ pub fn apply(
     provider_id: &str,
     mutation: ProviderMutation,
     valid_base_url: impl Fn(&str) -> bool,
-    protect: impl Fn(&str) -> io::Result<String>,
-    known_model: impl FnOnce(&str) -> bool,
+    known_model: impl Fn(&str) -> bool,
 ) -> Result<(), StoreError> {
     if !valid_identifier(provider_id) || provider_id.contains(['/', '\\']) {
         return Err(StoreError::InvalidRequest);
@@ -681,7 +750,7 @@ pub fn apply(
                 );
             }
             let provider = table_mut(providers, provider_id)?;
-            edit(provider, patch, valid_base_url, protect)?;
+            edit(provider, patch, valid_base_url)?;
             if let Some(name) = name {
                 provider.insert("name".into(), name.into());
             }
@@ -694,7 +763,7 @@ pub fn apply(
                 return Err(StoreError::InvalidRequest);
             }
             let mut provider = Document::new();
-            edit(&mut provider, patch, valid_base_url, protect)?;
+            edit(&mut provider, patch, valid_base_url)?;
             providers.insert(provider_id.to_owned(), SettingsValue::Object(provider));
         }
         ProviderMutation::Remove => {
@@ -706,7 +775,7 @@ pub fn apply(
                 .and_then(SettingsValue::as_object_mut)
                 .ok_or(StoreError::InvalidDocument)?;
             match mutation {
-                ProviderMutation::Edit(patch) => edit(provider, patch, valid_base_url, protect)?,
+                ProviderMutation::Edit(patch) => edit(provider, patch, valid_base_url)?,
                 ProviderMutation::SetModel(model) => {
                     if !valid_identifier(&model) {
                         return Err(StoreError::InvalidRequest);
@@ -717,7 +786,7 @@ pub fn apply(
                     provider.remove("mainModel");
                 }
                 ProviderMutation::SetCredential(credential) => {
-                    credential_update(provider, credential, protect)?;
+                    credential_update(provider, credential)?;
                 }
                 ProviderMutation::ClearCredential | ProviderMutation::ClearAllCredentials => {
                     provider.remove("apiKey");
@@ -728,6 +797,18 @@ pub fn apply(
                 }
                 ProviderMutation::ConfigureModel { id, fields, add } => {
                     configure_model(provider, &id, fields, add, known_model)?
+                }
+                ProviderMutation::RenameModel {
+                    previous,
+                    id,
+                    fields,
+                } => {
+                    rename_model(provider, &previous, &id, fields, known_model)?;
+                    if field(user, "provider") == Some(provider_id)
+                        && field(user, "model") == Some(previous.as_str())
+                    {
+                        user.insert("model".into(), id.into());
+                    }
                 }
                 ProviderMutation::DeleteModel(id) => delete_model(provider, &id, known_model)?,
                 ProviderMutation::SetModelRow(id, patch) => {
@@ -770,7 +851,6 @@ fn edit(
     provider: &mut Document,
     patch: ProviderPatch,
     valid_base_url: impl Fn(&str) -> bool,
-    protect: impl Fn(&str) -> io::Result<String>,
 ) -> Result<(), StoreError> {
     if let Some(url) = patch.api_base_url {
         if !valid_base_url(&url) {
@@ -804,13 +884,12 @@ fn edit(
         }
         None => {}
     }
-    credential_update(provider, patch.credential_ref, protect)
+    credential_update(provider, patch.credential_ref)
 }
 
 fn credential_update(
     provider: &mut Document,
     credential: Option<ProviderCredential>,
-    protect: impl Fn(&str) -> io::Result<String>,
 ) -> Result<(), StoreError> {
     let Some(credential) = credential else {
         return Ok(());
@@ -822,9 +901,8 @@ fn credential_update(
     if value.chars().any(char::is_control) {
         return Err(StoreError::InvalidRequest);
     }
-    let protected = protect(value).map_err(|_| StoreError::CredentialUnavailable)?;
-    provider.remove("apiKey");
-    provider.insert("encryptedApiKey".into(), protected.into());
+    provider.remove("encryptedApiKey");
+    provider.insert("apiKey".into(), value.to_owned().into());
     Ok(())
 }
 

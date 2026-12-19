@@ -17,7 +17,6 @@ fn empty_deployment_needs_no_gateway_and_keeps_the_initial_choice_unset() {
             valid_base_url: |_| true,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!(),
         },
     )
     .unwrap();
@@ -64,6 +63,69 @@ struct SettingsFile {
 struct LockedSettings<'a> {
     initial: Document,
     file: &'a SettingsFile,
+}
+
+#[test]
+fn rename_commits_and_publishes_the_migrated_settings_once() {
+    let initial: Document = serde_json::from_value(serde_json::json!({
+        "provider":"fixture","model":"old",
+        "enterprise":{"providers":{"fixture":{
+            "apiBaseUrl":"https://example.test/v1","mainModel":"old",
+            "configuredModels":["old","other"],"modelCapabilities":{"old":{"name":"old"}}
+        }}}
+    }))
+    .unwrap();
+    let file = SettingsFile {
+        committed: RefCell::new(initial.clone()),
+        locked: Cell::new(false),
+        operations: RefCell::new(Vec::new()),
+    };
+    let management = ProviderManagement::new(
+        initial,
+        ProviderManagementPolicy {
+            valid_base_url: |_| true,
+            has_environment_credential: |_| false,
+            profile_available: |_| true,
+        },
+    )
+    .unwrap();
+    management
+        .apply(
+            || file.lock(),
+            || Ok(None),
+            (
+                "fixture",
+                ProviderMutation::RenameModel {
+                    previous: "old".into(),
+                    id: "new".into(),
+                    fields: Document::new(),
+                },
+            ),
+            None,
+            |document| {
+                file.record("prepare");
+                let value = serde_json::to_value(document).unwrap();
+                let provider = &value["enterprise"]["providers"]["fixture"];
+                assert_eq!(value["model"], "new");
+                assert_eq!(provider["mainModel"], "new");
+                assert_eq!(
+                    provider["configuredModels"],
+                    serde_json::json!(["new", "other"])
+                );
+                assert_eq!(provider["modelCapabilities"]["new"]["name"], "new");
+                assert!(provider["modelCapabilities"].get("old").is_none());
+                Ok((None, Vec::new()))
+            },
+            |_, _| {
+                file.record("publish");
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        *file.operations.borrow(),
+        ["lock", "document", "prepare", "commit", "publish", "unlock"]
+    );
 }
 
 impl SettingsFile {
@@ -127,7 +189,6 @@ fn failed_publication_reconciles_under_the_file_lock_and_keeps_the_original_erro
             valid_base_url: |_| true,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!("selecting a model does not change credentials"),
         },
     )
     .unwrap();
@@ -202,7 +263,6 @@ fn startup_overrides_shadow_whole_providers_without_leaking_into_user_writes() {
             valid_base_url: |_| true,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!(),
         },
         doc(json!({"model":"additional"})),
         doc(
