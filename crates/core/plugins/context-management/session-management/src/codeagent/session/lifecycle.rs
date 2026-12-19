@@ -660,6 +660,24 @@ impl Session {
         effective_cwd(cwd.as_deref())
     }
 
+    /// 读取会话的真实工作目录（`SessionContext::session_cwd`）；会话未登记返回 `Err(NotFound)`。
+    ///
+    /// 新建时取创建目录，恢复时取打开覆写、最后一次 `cd` 的目录或转录 init 记录的目录；运行期只有
+    /// `change_cwd`（`cd`）改它，worktree 的临时切换只改 `workspace.cwd`。登记值为空时按缺省规则
+    /// 回退当前工作目录、再回退 process.cwd()（AR-SE-10）。
+    pub(super) fn get_session_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let (real, cwd) = self.with_entry(session_id, |entry| {
+            (
+                entry.context.session_cwd.clone(),
+                entry.context.workspace.cwd.clone(),
+            )
+        })?;
+        if real.as_os_str().is_empty() {
+            return effective_cwd(cwd.as_deref());
+        }
+        Ok(real)
+    }
+
     /// 读取会话工作区：`id` 与 `cwd` 的当前值；会话未登记返回 `Err(NotFound)`。
     /// `NOTE(workspace-reserved)`：标识是契约保留字段，本方法只如实读出登记值，不按标识反查目录。
     pub(super) fn get_workspace(
