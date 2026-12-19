@@ -583,15 +583,34 @@ fn normalize_directory(value: &str) -> Result<std::path::PathBuf, ()> {
         .map_err(|_| ())
 }
 
+/// 把插件的待审批记录转成 SDK 响应的 JSON 值。`extras` 与
+/// `permission-approval/request.asked` 事件携带的内容一致；其余字段先按 SDK 类型校验，
+/// 再把 `extras` 合并回最终载荷，这样 SDK 契约尚未发布 `extras` 字段时列表也不会丢掉它。
 fn pending_requests(
     pending: &[PendingPermission],
     session: Option<&str>,
-) -> Result<Vec<PermissionRequest>, serde_json::Error> {
+) -> Result<Vec<serde_json::Value>, serde_json::Error> {
     let visible: Vec<_> = pending
         .iter()
         .filter(|item| session.is_none_or(|s| item.session_id.as_deref() == Some(s)))
         .collect();
-    serde_json::from_value(serde_json::to_value(visible)?)
+    let values: Vec<serde_json::Value> = serde_json::from_value(serde_json::to_value(&visible)?)?;
+    let mut requests = Vec::with_capacity(values.len());
+    for value in values {
+        let extras = value.get("extras").cloned().filter(|v| v.is_object());
+        let mut object = match value {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!("pending permission serializes to an object"),
+        };
+        object.remove("extras");
+        let request: PermissionRequest = serde_json::from_value(serde_json::Value::Object(object))?;
+        let mut json = serde_json::to_value(&request)?;
+        if let (Some(extras), Some(target)) = (extras, json.as_object_mut()) {
+            target.insert("extras".into(), extras);
+        }
+        requests.push(json);
+    }
+    Ok(requests)
 }
 
 fn rule_items(

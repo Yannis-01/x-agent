@@ -1,21 +1,18 @@
 //! `Skill` 工具注册的行为。
 //!
-//! 只驱动 [`register`]：它接收一个真实的 `ToolRuntimeService`，后端是一个
-//! 记录调用的最小 `ToolCatalog`。`ToolGateway` 的调用协议（prepare /
-//! invoke / reject）由 Tool Runtime 自己负责，这里不会被触及，因此留作
-//! `unimplemented!()`。
+//! 只驱动 [`register`]：它把工具登记到一个经提供方插件挂载的真实工具运行时。
+//! 断言读取运行时对外的查询结果，不触及执行；执行由 Tool Runtime 自己负责。
 
 use codeagent_plugin_skill_tool::{SKILL_SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SkillTool, Sources};
-use skill_command_contracts::{CommandCatalogService, SkillCatalogService, SkillSettings};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use codeagent_plugin_tool_runtime::{
+    ToolRuntimeHost, ToolRuntimeProviderPlugin, ToolSessionDiscoveryService,
 };
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use skill_command_contracts::{CommandCatalogService, SkillCatalogService, SkillSettings};
+use std::{num::NonZeroUsize, sync::OnceLock, time::Duration};
 use tool_execution_contracts::{
-    ScopeKey, ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog,
-    ToolDefinition, ToolExecutionMode, ToolGateway, ToolInfo, ToolName, ToolPreparationFuture,
-    ToolPreparedCall, ToolRawOutput, ToolRegistration, ToolRegistrationOptions, ToolRuntimeError,
-    ToolRuntimeFuture, ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
+    ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolEffect, ToolInfo, ToolName, ToolRawOutput,
+    ToolRuntimeService, ToolSchemaQuery,
 };
 
 /// 技能使用记录写进用户主目录下的全局状态文件。测试把主目录指向一个临时
@@ -30,234 +27,166 @@ fn isolate_usage_dir() {
     }
 }
 
-/// 一次被记录下来的注册。
-struct Recorded {
-    scope: ScopeKey,
-    /// 注册时给出的来源标签。
-    source: String,
-    name: String,
-    definition: ToolDefinition,
-}
-
-/// 记录注册调用的最小后端。
-#[derive(Default)]
-struct RecordingBackend {
-    registrations: Mutex<Vec<Recorded>>,
-    next_generation: AtomicU64,
-}
-
-impl ToolCatalog for RecordingBackend {
-    fn register(
-        &self,
-        scope: &ScopeKey,
-        definition: ToolDefinition,
-        options: ToolRegistrationOptions,
-    ) -> Result<ToolRegistration, ToolRuntimeError> {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let name = definition.name.as_str().to_owned();
-        self.registrations.lock().unwrap().push(Recorded {
-            scope: scope.clone(),
-            source: options.source.as_str().to_owned(),
-            name,
-            definition,
-        });
-        Ok(ToolRegistration::new(
-            scope.clone(),
-            ToolName::new(SKILL_TOOL_NAME).expect("SKILL_TOOL_NAME is a valid tool name"),
-            generation,
-        ))
-    }
-
-    fn unregister(&self, _registration: &ToolRegistration) -> Result<bool, ToolRuntimeError> {
-        Ok(true)
-    }
-
-    fn schemas(&self, _query: &ToolSchemaQuery) -> Result<ToolSchemaSnapshot, ToolRuntimeError> {
-        unimplemented!("not exercised by the registration tests")
-    }
-
-    fn lookup(
-        &self,
-        _name: &ToolName,
-        _access: &ToolAccessPolicy,
-    ) -> Result<Option<ToolInfo>, ToolRuntimeError> {
-        unimplemented!("not exercised by the registration tests")
+/// A limit profile sized for a single-tool test runtime.
+fn limits() -> codeagent_plugin_tool_runtime::ToolRuntimeLimits {
+    let n = |v| NonZeroUsize::new(v).unwrap();
+    codeagent_plugin_tool_runtime::ToolRuntimeLimits {
+        max_json_depth: n(32),
+        cancellation_poll: Duration::from_millis(2),
+        progress_interval: Duration::from_millis(20),
+        governance_timeout: Some(Duration::from_secs(2)),
     }
 }
 
-// Invocation belongs to the Tool Runtime; the registration tests never reach it.
-impl ToolGateway for RecordingBackend {
-    fn prepare<'a>(
-        &'a self,
-        _call: ToolCall,
-        _context: ToolCallContext,
-    ) -> ToolPreparationFuture<'a> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-
-    fn execution_mode(
-        &self,
-        _prepared: &ToolPreparedCall,
-    ) -> Result<ToolExecutionMode, ToolRuntimeError> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-
-    fn invoke<'a>(
-        &'a self,
-        _prepared: ToolPreparedCall,
-    ) -> ToolRuntimeFuture<'a, Arc<tool_execution_contracts::ToolInvocationResult>> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-
-    fn reject<'a>(
-        &'a self,
-        _call: ToolCall,
-        _context: ToolCallContext,
-        _error: ToolRuntimeError,
-    ) -> ToolRuntimeFuture<'a, Arc<tool_execution_contracts::ToolInvocationResult>> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
+/// One bounded process-lifetime recorder shared by the tests in this file.
+fn test_recorder() -> observability_service_contracts::OperationRecorder {
+    static HOST: OnceLock<codeagent_plugin_observability_service::OperationRecordsHost> =
+        OnceLock::new();
+    HOST.get_or_init(|| {
+        let n = |v| NonZeroUsize::new(v).unwrap();
+        codeagent_plugin_observability_service::OperationRecordsHost::new(
+            codeagent_plugin_observability_service::OperationRecordLimits {
+                max_operations: n(256),
+                max_active: n(128),
+                max_marks: n(32),
+                max_query: n(256),
+                max_storage_bytes: n(4 * 1024 * 1024),
+            },
+        )
+        .unwrap()
+    })
+    .recorder()
 }
 
-// Guard / drain plumbing belongs to the runtime; registration never reaches it.
-impl tool_execution_contracts::ToolRuntimeBackend for RecordingBackend {
-    fn drain_registration<'a>(
-        &'a self,
-        _registration: &'a ToolRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
-        unimplemented!("drain belongs to the Tool Runtime")
-    }
-    fn register_guard(
-        &self,
-        _binding: tool_execution_contracts::ToolGuardBinding,
-    ) -> Result<tool_execution_contracts::ToolGuardRegistration, ToolRuntimeError> {
-        unimplemented!("guards belong to the Tool Runtime")
-    }
-    fn unregister_guard(
-        &self,
-        _registration: &tool_execution_contracts::ToolGuardRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("guards belong to the Tool Runtime")
-    }
-    fn register_after(
-        &self,
-        _binding: tool_execution_contracts::ToolAfterBinding,
-    ) -> Result<tool_execution_contracts::ToolAfterRegistration, ToolRuntimeError> {
-        unimplemented!("after hooks belong to the Tool Runtime")
-    }
-    fn unregister_after(
-        &self,
-        _registration: &tool_execution_contracts::ToolAfterRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("after hooks belong to the Tool Runtime")
-    }
-    fn drain_after<'a>(
-        &'a self,
-        _registration: &'a tool_execution_contracts::ToolAfterRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
-        unimplemented!("drain belongs to the Tool Runtime")
-    }
-    fn register_rewrite(
-        &self,
-        _binding: tool_execution_contracts::ToolInputRewriteBinding,
-    ) -> Result<tool_execution_contracts::ToolInputRewriteRegistration, ToolRuntimeError> {
-        unimplemented!("rewrites belong to the Tool Runtime")
-    }
-    fn unregister_rewrite(
-        &self,
-        _registration: &tool_execution_contracts::ToolInputRewriteRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("rewrites belong to the Tool Runtime")
-    }
-    fn register_execution(
-        &self,
-        _binding: tool_execution_contracts::ToolExecutionBinding,
-    ) -> Result<tool_execution_contracts::ToolExecutionRegistration, ToolRuntimeError> {
-        unimplemented!("execution policies belong to the Tool Runtime")
-    }
-    fn unregister_execution(
-        &self,
-        _registration: &tool_execution_contracts::ToolExecutionRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("execution policies belong to the Tool Runtime")
-    }
-    fn drain_execution<'a>(
-        &'a self,
-        _registration: &'a tool_execution_contracts::ToolExecutionRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
-        unimplemented!("drain belongs to the Tool Runtime")
-    }
-    fn register_ask(
-        &self,
-        _binding: tool_execution_contracts::ToolAskBinding,
-    ) -> Result<tool_execution_contracts::ToolAskRegistration, ToolRuntimeError> {
-        unimplemented!("ask policies belong to the Tool Runtime")
-    }
-    fn unregister_ask(
-        &self,
-        _registration: &tool_execution_contracts::ToolAskRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("ask policies belong to the Tool Runtime")
-    }
-    fn register_before(
-        &self,
-        _binding: tool_execution_contracts::ToolBeforeBinding,
-    ) -> Result<tool_execution_contracts::ToolBeforeRegistration, ToolRuntimeError> {
-        unimplemented!("before hooks belong to the Tool Runtime")
-    }
-    fn unregister_before(
-        &self,
-        _registration: &tool_execution_contracts::ToolBeforeRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("before hooks belong to the Tool Runtime")
-    }
+/// A real Tool Runtime plus the access policy of one session.
+struct Mounted {
+    /// Keeps the runtime alive for as long as the tools are used.
+    _runtime: Runtime,
+    runtime: std::sync::Arc<ToolRuntimeService>,
+    discovery: std::sync::Arc<ToolSessionDiscoveryService>,
+    authority: std::sync::Arc<ToolAuthority>,
+    access: ToolAccessPolicy,
 }
 
-fn runtime() -> (ToolRuntimeService, Arc<RecordingBackend>, ToolAuthority) {
-    let authority = ToolAuthority::new();
-    let backend = Arc::new(RecordingBackend::default());
-    // The runtime takes only its backend; policy checks and operation
-    // recording moved out of the constructor.
-    let service = ToolRuntimeService::new(backend.clone());
-    (service, backend, authority)
-}
-
-#[test]
-fn registers_a_read_only_skill_tool_named_skill() {
-    isolate_usage_dir();
-    let (runtime, backend, authority) = runtime();
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
-    codeagent_plugin_skill_tool::register(&runtime, &config, Sources::default()).unwrap();
-
-    let regs = backend.registrations.lock().unwrap();
-    assert_eq!(regs.len(), 1);
-    let (scope, name, definition) = (&regs[0].scope, &regs[0].name, &regs[0].definition);
-    // The tool is registered on the host-issued root scope, not one the plugin made up.
-    assert_eq!(scope, &authority.root_scope());
-    assert_eq!(name, SKILL_TOOL_NAME);
-    assert_eq!(
-        definition.effect(),
-        tool_execution_contracts::ToolEffect::ReadOnly
+/// Mount the real Tool Runtime through its provider plugin.
+async fn mount() -> Mounted {
+    let authority = std::sync::Arc::new(ToolAuthority::new());
+    let host = std::sync::Arc::new(
+        ToolRuntimeHost::new(
+            std::sync::Arc::clone(&authority),
+            limits(),
+            tokio::runtime::Handle::current(),
+            test_recorder(),
+        )
+        .unwrap(),
     );
-    assert_eq!(definition.aliases, Vec::<ToolName>::new());
-    assert_eq!(definition.input_schema["type"], "object");
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+        .await
+        .unwrap();
+    let service = root
+        .reflect()
+        .get::<ToolRuntimeService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
+    let discovery = root
+        .reflect()
+        .get::<ToolSessionDiscoveryService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
+    let caller = authority
+        .caller("agent".into(), "session".into(), Vec::new())
+        .unwrap();
+    let access =
+        ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default()).unwrap();
+    Mounted {
+        _runtime: runtime,
+        runtime: service,
+        discovery,
+        authority,
+        access,
+    }
+}
+
+/// What the runtime reports about one registered tool.
+fn lookup(mounted: &Mounted, name: &str) -> ToolInfo {
+    mounted
+        .runtime
+        .lookup(&ToolName::new(name).unwrap(), &mounted.access)
+        .unwrap()
+        .expect("the tool is registered")
+}
+
+/// Names of the tools one session is shown before it discovers anything.
+fn listed_names(mounted: &Mounted) -> Vec<String> {
+    let mut query = ToolSchemaQuery::new(mounted.access.clone());
+    query.defer_loading = true;
+    mounted
+        .runtime
+        .schemas(&query)
+        .unwrap()
+        .into_infos()
+        .into_iter()
+        .map(|info| info.schema.name.to_string())
+        .collect()
+}
+
+/// Names of the deferrable tools one session can discover, in stable order.
+fn deferrable_names(mounted: &Mounted) -> Vec<String> {
+    mounted
+        .discovery
+        .deferred(&mounted.access)
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.info.schema.name.to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn registers_a_deferrable_read_only_skill_tool_named_skill() {
+    isolate_usage_dir();
+    let mounted = mount().await;
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&mounted.authority);
+    let _registrations = codeagent_plugin_skill_tool::register(
+        &mounted.runtime,
+        &mounted.discovery,
+        &config,
+        Sources::default(),
+    )
+    .unwrap();
+
+    let skill = lookup(&mounted, SKILL_TOOL_NAME);
+    // The tool is registered on the host-issued root scope, not one the plugin made up.
+    assert_eq!(skill.scope, mounted.authority.root_scope());
+    assert_eq!(skill.schema.name.as_str(), SKILL_TOOL_NAME);
+    assert_eq!(skill.effect, ToolEffect::ReadOnly);
+    assert!(skill.aliases.is_empty());
+    assert_eq!(skill.schema.input_schema["type"], "object");
     assert_eq!(
-        definition.input_schema["required"],
+        skill.schema.input_schema["required"],
         serde_json::json!(["name"])
     );
     assert!(
-        definition
+        skill
+            .schema
             .description
             .contains("Load a skill or prompt command by name")
     );
+    // The Skill tool is deferrable: a session that has discovered nothing is not
+    // shown it, and it is offered to discovery.
+    assert!(!listed_names(&mounted).contains(&SKILL_TOOL_NAME.to_owned()));
+    assert_eq!(deferrable_names(&mounted), [SKILL_TOOL_NAME]);
 }
 
-#[test]
-fn the_description_does_not_depend_on_the_catalogues() {
+#[tokio::test]
+async fn the_description_does_not_depend_on_the_catalogues() {
     isolate_usage_dir();
     // Registered with full catalogues, the description is the same fixed text
     // as with none: nothing in it can go stale when the catalogues change.
-    let (runtime, backend, authority) = runtime();
+    let mounted = mount().await;
     let user = tempfile::TempDir::new().unwrap();
     let project = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(user.path().join("review")).unwrap();
@@ -275,9 +204,10 @@ fn the_description_does_not_depend_on_the_catalogues() {
     assert_eq!(skills.list().unwrap().len(), 1, "the fixture has a skill");
     let commands =
         CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
-    codeagent_plugin_skill_tool::register(
-        &runtime,
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&mounted.authority);
+    let _registrations = codeagent_plugin_skill_tool::register(
+        &mounted.runtime,
+        &mounted.discovery,
         &config,
         Sources {
             skills: Some(skills),
@@ -286,23 +216,81 @@ fn the_description_does_not_depend_on_the_catalogues() {
         },
     )
     .unwrap();
-    let regs = backend.registrations.lock().unwrap();
-    let skill = regs
-        .iter()
-        .find(|recorded| recorded.name == SKILL_TOOL_NAME)
-        .expect("the Skill tool is registered");
-    let description = &skill.definition.description;
-    assert_eq!(*description, codeagent_plugin_skill_tool::describe());
+    let description = lookup(&mounted, SKILL_TOOL_NAME).schema.description;
+    assert_eq!(description, codeagent_plugin_skill_tool::describe());
     assert!(
         !description.contains("review") && !description.contains("Review a change"),
         "the description must not list assets: {description}"
     );
 }
 
+#[tokio::test]
+async fn the_search_tool_is_registered_under_its_own_source_when_search_is_on() {
+    isolate_usage_dir();
+    let mounted = mount().await;
+    // Skill search is on by default.
+    let skills =
+        SkillCatalogService::new(codeagent_plugin_skill_management::SkillCatalog::new(None));
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&mounted.authority);
+    let sources = Sources {
+        skills: Some(skills.clone()),
+        commands: None,
+        registry: None,
+    };
+    let _registrations = codeagent_plugin_skill_tool::register(
+        &mounted.runtime,
+        &mounted.discovery,
+        &config,
+        sources.clone(),
+    )
+    .unwrap();
+
+    let skill = lookup(&mounted, SKILL_TOOL_NAME);
+    let search = lookup(&mounted, SKILL_SEARCH_TOOL_NAME);
+    // The tool runtime refuses a second registration under the same source,
+    // so each tool has its own.
+    assert_ne!(skill.source, search.source);
+    assert_eq!(search.effect, ToolEffect::ReadOnly);
+    assert_eq!(
+        search.schema.input_schema["required"],
+        serde_json::json!(["query"])
+    );
+    // `skill_search` is the entry point of skill deferral, so it stays listed;
+    // only the Skill tool is deferrable.
+    assert_eq!(listed_names(&mounted), [SKILL_SEARCH_TOOL_NAME]);
+    assert_eq!(deferrable_names(&mounted), [SKILL_TOOL_NAME]);
+
+    // With search turned off only the Skill tool is registered.
+    skills
+        .apply_settings(&SkillSettings {
+            search_enabled: false,
+            ..SkillSettings::default()
+        })
+        .unwrap();
+    let second = mount().await;
+    // Each runtime only accepts a scope it issued itself.
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&second.authority);
+    let _registrations =
+        codeagent_plugin_skill_tool::register(&second.runtime, &second.discovery, &config, sources)
+            .unwrap();
+    assert!(
+        second
+            .runtime
+            .lookup(
+                &ToolName::new(SKILL_SEARCH_TOOL_NAME).unwrap(),
+                &second.access
+            )
+            .unwrap()
+            .is_none(),
+        "the search tool is not registered"
+    );
+    assert_eq!(deferrable_names(&second), [SKILL_TOOL_NAME]);
+}
+
 #[test]
 fn the_output_descriptor_turns_raw_output_into_a_text_result() {
     isolate_usage_dir();
-    let tool = Arc::new(SkillTool::new(Sources::default()));
+    let tool = std::sync::Arc::new(SkillTool::new(Sources::default()));
     let (_, description, schema) = tool.schema();
     let definition = codeagent_plugin_skill_tool::build_definition(
         SKILL_TOOL_NAME.to_owned(),
@@ -320,54 +308,4 @@ fn the_output_descriptor_turns_raw_output_into_a_text_result() {
     let result = descriptor(&raw).unwrap();
     assert_eq!(result.content, "hello");
     assert!(!result.is_error);
-}
-
-#[test]
-fn the_search_tool_is_registered_under_its_own_source_when_search_is_on() {
-    isolate_usage_dir();
-    let (first_runtime, backend, authority) = runtime();
-    // Skill search is on by default.
-    let skills =
-        SkillCatalogService::new(codeagent_plugin_skill_management::SkillCatalog::new(None));
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
-    let sources = Sources {
-        skills: Some(skills.clone()),
-        commands: None,
-        registry: None,
-    };
-    codeagent_plugin_skill_tool::register(&first_runtime, &config, sources.clone()).unwrap();
-
-    let regs = backend.registrations.lock().unwrap();
-    let names: Vec<&str> = regs.iter().map(|recorded| recorded.name.as_str()).collect();
-    assert_eq!(names, [SKILL_TOOL_NAME, SKILL_SEARCH_TOOL_NAME]);
-    // The tool runtime refuses a second registration under the same source,
-    // so each tool has its own.
-    assert_ne!(regs[0].source, regs[1].source);
-    let search = &regs[1];
-    assert_eq!(
-        search.definition.effect(),
-        tool_execution_contracts::ToolEffect::ReadOnly
-    );
-    assert_eq!(
-        search.definition.input_schema["required"],
-        serde_json::json!(["query"])
-    );
-    drop(regs);
-
-    // With search turned off only the Skill tool is registered.
-    skills
-        .apply_settings(&SkillSettings {
-            search_enabled: false,
-            ..SkillSettings::default()
-        })
-        .unwrap();
-    let (second_runtime, second_backend, _authority) = runtime();
-    codeagent_plugin_skill_tool::register(&second_runtime, &config, sources).unwrap();
-    let regs = second_backend.registrations.lock().unwrap();
-    assert_eq!(
-        regs.iter()
-            .map(|recorded| recorded.name.as_str())
-            .collect::<Vec<_>>(),
-        [SKILL_TOOL_NAME]
-    );
 }

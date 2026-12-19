@@ -256,14 +256,16 @@ async fn sdv_sdk_permission_explain_is_routed() {
 /// SDV for the working-directory routes.
 /// # Brief
 /// A directory added to a session without persisting is listed with the session source ahead of
-/// any configured directories, removing it drops it from the list, removing it again is 404, a
-/// relative path is 400, and v1 has no such route.
+/// any configured directories, removing it drops it from the list, removing it again is 404. A
+/// missing directory and a relative path are 400; v1 has no such route.
 #[tokio::test]
 async fn sdv_working_directory_routes() {
     let directory = tempfile::tempdir().unwrap();
     let (address, stop, server) = start(directory.path()).await;
     let route = "/api/v2/session/working-directory-test/working-directory";
-    let path = directory.path().to_string_lossy().into_owned();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.keep();
+    let outside_path = outside.to_string_lossy().into_owned();
 
     // 用户级配置里可能已有持久化目录，这里只关心本次添加的临时目录不在初始列表里。
     let (status, listed) = request(address, None, "GET", route, None).await;
@@ -273,7 +275,7 @@ async fn sdv_working_directory_routes() {
         .expect("directories is an array")
         .clone();
     assert!(
-        initial.iter().all(|item| item["path"] != path),
+        initial.iter().all(|item| item["path"] != outside_path),
         "{initial:?}"
     );
 
@@ -282,7 +284,7 @@ async fn sdv_working_directory_routes() {
         None,
         "POST",
         route,
-        Some(json!({"path": path, "persist": false})),
+        Some(json!({"path": outside_path, "persist": false})),
     )
     .await;
     assert_eq!(status, 200, "{added}");
@@ -292,7 +294,7 @@ async fn sdv_working_directory_routes() {
     assert_eq!(items.len(), initial.len() + 1, "{added}");
     assert_eq!(
         items[0],
-        json!({"path": path, "source": "session"}),
+        json!({"path": outside_path, "source": "session"}),
         "{added}"
     );
     assert!(
@@ -308,7 +310,7 @@ async fn sdv_working_directory_routes() {
     assert_eq!(items.len(), initial.len() + 1, "{listed}");
     assert_eq!(
         items[0],
-        json!({"path": path, "source": "session"}),
+        json!({"path": outside_path, "source": "session"}),
         "{listed}"
     );
     assert!(
@@ -316,8 +318,14 @@ async fn sdv_working_directory_routes() {
         "{listed}"
     );
 
-    let (status, removed) =
-        request(address, None, "DELETE", route, Some(json!({"path": path}))).await;
+    let (status, removed) = request(
+        address,
+        None,
+        "DELETE",
+        route,
+        Some(json!({"path": outside_path})),
+    )
+    .await;
     assert_eq!(status, 200, "{removed}");
     assert_eq!(
         removed["directories"].as_array().unwrap().len(),
@@ -337,13 +345,40 @@ async fn sdv_working_directory_routes() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| item["path"] != path),
+            .all(|item| item["path"] != outside_path),
         "{listed}"
     );
 
-    // 不存在的目录返回 404；相对路径返回 400。
-    let (status, _) = request(address, None, "DELETE", route, Some(json!({"path": path}))).await;
+    // 删除不存在的目录返回 404。
+    let (status, _) = request(
+        address,
+        None,
+        "DELETE",
+        route,
+        Some(json!({"path": outside_path})),
+    )
+    .await;
     assert_eq!(status, 404);
+
+    // 添加不存在的目录返回 400，并在错误里说明路径不存在。
+    let missing = directory.path().join("missing-directory");
+    let (status, body) = request(
+        address,
+        None,
+        "POST",
+        route,
+        Some(json!({"path": missing.to_string_lossy(), "persist": false})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("was not found")),
+        "{body}"
+    );
+
+    // 相对路径返回 400。
     let (status, _) = request(
         address,
         None,
@@ -369,7 +404,7 @@ async fn sdv_working_directory_routes() {
         None,
         "POST",
         "/api/v1/session/working-directory-test/working-directory",
-        Some(json!({"path": path, "persist": false})),
+        Some(json!({"path": outside_path, "persist": false})),
     )
     .await;
     assert_eq!(status, 404);

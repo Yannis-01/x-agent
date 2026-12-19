@@ -160,3 +160,30 @@ async fn sdv_will_ask_retry_keeps_the_first_extras() {
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].properties.extras.get("attempt"), Some(&json!(1)));
 }
+
+/// # Brief
+/// permission.list returns the same extras as the asked event for each pending request, so a
+/// consumer can handle the list and the events with one code path. The serialized entry exposes
+/// them under xtras and omits the field when a request has none.
+#[tokio::test]
+async fn sdv_pending_list_carries_the_same_extras_as_the_asked_event() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let (asked_log, _resolved_log) = mount(&root, Some(json!({ "subagent": { "team": "blue" } }))).await;
+    let (_owner, m) = support::permission_approval::mount(&root, Arc::new(TestClock::default()), ApprovalLimits::default()).await;
+
+    m.create_permission_ask(request("listed-extras")).await.unwrap();
+    let listed = m
+        .list_pending_permissions(ListPendingPermissionsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.permissions.len(), 1);
+    assert_eq!(
+        listed.permissions[0].extras.get("subagent"),
+        Some(&json!({ "team": "blue" }))
+    );
+    let asked = asked_log.lock().unwrap();
+    assert_eq!(listed.permissions[0].extras, asked[0].properties.extras);
+    let payload = serde_json::to_value(&listed).unwrap();
+    assert_eq!(payload["permissions"][0]["extras"]["subagent"]["team"], "blue");
+}

@@ -35,6 +35,35 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
     )
 }
 
+/// 客户端请求声明静音时，输入照常写入会话，但写入的消息带静音标记。
+#[tokio::test]
+async fn muted_request_writes_a_muted_user_message() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let (_, sessions) = support::loop_services::publish_session_backed_context(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let mut input = request("muted-session", "goal objective");
+    input.is_mute = Some(true);
+    let receipt = runtime.api.run_agent(input).await.unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&"muted-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Completed
+    ));
+    let persisted = sessions
+        .appended()
+        .into_iter()
+        .find(|message| matches!(message, context_management_contracts::session::Message::User(_)))
+        .expect("the muted input must still be persisted");
+    assert!(persisted.head().is_mute, "the muted request must write a muted message");
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 首次提交立即返回实际 Run，仍可按提交标识等待结果。
 #[tokio::test]
 async fn idle_run_uses_context_and_model_services() {

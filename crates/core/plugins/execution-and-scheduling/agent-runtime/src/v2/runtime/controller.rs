@@ -297,6 +297,7 @@ where
         let receipt = agent_instance.admit_client_input(
             request.prompt,
             QueueKind::from_steer(steer),
+            request.is_mute,
             request.limits,
             Some(&request.agent_options),
             || Ok(()),
@@ -342,6 +343,7 @@ where
         let agent_options = request.agent_options.clone();
         let prompt = request.prompt.clone();
         let limits = request.limits.clone();
+        let is_mute = request.is_mute;
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
         // 交互式语义来自进程的启动方式，同一进程内的实例一致；单次输入不能改写它。
@@ -453,6 +455,7 @@ where
                     agent_instance.admit_client_input(
                         prompt,
                         QueueKind::from_steer(steer),
+                        is_mute,
                         limits,
                         None,
                         publish,
