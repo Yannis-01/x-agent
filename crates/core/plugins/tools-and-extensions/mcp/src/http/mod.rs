@@ -393,6 +393,25 @@ struct HttpState {
 }
 
 impl HttpState {
+    /// 请求里说明了客户端正在工作的目录时，让项目级的配置改从这个目录读取。
+    ///
+    /// 服务进程的工作目录不一定是项目目录：TUI 共用的常驻服务就在它自己的数据目录下
+    /// 运行。所以由客户端在请求的 `directory` 里说明它正在哪个目录下工作，项目级的
+    /// 配置（`.mcp.json` 和项目本地的设置）从那里读取。目录不是绝对路径或者不存在时
+    /// 不改变配置目录。连接在后台建立，这次请求返回的状态里它们可能还在连接中。
+    async fn follow_directory(&self, directory: Option<&str>) {
+        let Some(directory) = directory else {
+            return;
+        };
+        let path = std::path::Path::new(directory);
+        if path.is_absolute()
+            && path.is_dir()
+            && let Err(error) = self.service.switch_directory(path.to_path_buf()).await
+        {
+            tracing::debug!(%error, "the MCP configuration directory could not be switched");
+        }
+    }
+
     /// `GET /api/v{1,2}/mcp`（`mcp.status`）。
     async fn status(&self, principal: Option<RequestPrincipal>, query: McpStatusQuery) -> Response {
         if let Err(response) = require_read(principal) {
@@ -401,6 +420,7 @@ impl HttpState {
         if let Err(rejected) = check_directory(query.workspace.as_deref()) {
             return *rejected;
         }
+        self.follow_directory(query.directory.as_deref()).await;
         match self.service.servers().await {
             Ok(servers) => Json(
                 servers
@@ -426,6 +446,7 @@ impl HttpState {
         if let Err(rejected) = check_directory(query.workspace.as_deref()) {
             return *rejected;
         }
+        self.follow_directory(query.directory.as_deref()).await;
         let request = match parse_body::<McpAddBody>(&body) {
             Ok(request) => request,
             Err(rejected) => return *rejected,
@@ -483,6 +504,7 @@ impl HttpState {
         if let Err(rejected) = check_directory(query.workspace.as_deref()) {
             return *rejected;
         }
+        self.follow_directory(query.directory.as_deref()).await;
         let scope = query.scope.map(|scope| match scope {
             McpRemoveQueryScope::Local => McpScope::Local,
             McpRemoveQueryScope::Project => McpScope::Project,
@@ -576,6 +598,7 @@ impl HttpState {
         if let Err(rejected) = check_directory(query.workspace.as_deref()) {
             return Outcome::Response(*rejected);
         }
+        self.follow_directory(query.directory.as_deref()).await;
         match self.service.connect(&path.name).await {
             Ok(status) => Outcome::Status(status),
             Err(error) => Outcome::Response(mcp_error(error)),
@@ -594,6 +617,7 @@ impl HttpState {
         if let Err(rejected) = check_directory(query.workspace.as_deref()) {
             return Outcome::Response(*rejected);
         }
+        self.follow_directory(query.directory.as_deref()).await;
         match self.service.disconnect(&path.name).await {
             Ok(status) => Outcome::Status(status),
             Err(error) => Outcome::Response(mcp_error(error)),
