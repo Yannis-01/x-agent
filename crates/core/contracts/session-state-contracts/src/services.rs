@@ -1,7 +1,11 @@
 //! 同步服务边界，一次调用最多提交一次会话变更。
-use crate::types::*;
+use crate::{events::WorkCancelDecision, types::*};
 use cordis_plugin_sdk::Service;
 use core_contracts::SessionId;
+use std::{future::Future, pin::Pin};
+
+/// Session State 异步跨插件调用的装箱 future。
+pub type StateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait SessionStateApi: Send + Sync {
     /// 读取会话状态。
@@ -25,6 +29,20 @@ pub trait SessionStateApi: Send + Sync {
     fn requeue(&self, token: WorkToken) -> Result<(), TokenError>;
     /// 撤销当前主体尚未被领取的客户任务。
     fn remove(&self, sid: &SessionId, id: &WorkId) -> StateResult<RemovedWork>;
+    /// 撤销当前主体的一项工作：Pending 直接删除，已领取项经 Waterfall 通知 Runtime。
+    fn preempt_cancel<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        id: &'a WorkId,
+        principal: &'a str,
+    ) -> StateFuture<'a, StateResult<WorkCancelDecision>>;
+    /// 结算已被 State 删除的 Prompt 等待者。
+    fn settle_removed_prompt<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        id: &'a WorkId,
+        principal: &'a str,
+    ) -> StateFuture<'a, StateResult<()>>;
     /// 按调用主体读取客户队列，内部调度者读取完整视图。
     fn list(&self, sid: &SessionId) -> StateResult<QueueView>;
     /// 向当前 Run 或执行中的命令请求取消，不撤销等待项。

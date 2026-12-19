@@ -28,26 +28,15 @@ async fn abort_active_run(
     }
     let id = SessionId::from(session_id.to_owned());
     let Some(run) = expected else {
-        if generation.controls.is_some() {
-            let key = super::queue::principal_key(principal);
-            let (result, matched) = generation
-                .root
-                .get::<SessionStateService>()
-                .map_err(|_| Box::new(runtime_unavailable()))?
-                .call(|state, _| with_session_abort(&key, || state.api.abort(&id)))
-                .map_err(|_| Box::new(runtime_unavailable()))?;
-            result.map_err(super::queue::state_error)?;
-            return Ok(matched);
-        }
-        // 旧内核未通过 State 领取 Run，仍使用自身的中断入口。
-        return match generation.runtime.api.abort(&id).await {
-            Ok(receipt) => Ok(matches!(
-                receipt.disposition,
-                AbortDisposition::Accepted | AbortDisposition::AlreadyInterrupting
-            )),
-            Err(AgentError::NotFound | AgentError::Disposed | AgentError::Closing) => Ok(false),
-            Err(error) => Err(agent_error(error)),
-        };
+        let key = super::queue::principal_key(principal);
+        let (result, matched) = generation
+            .root
+            .get::<SessionStateService>()
+            .map_err(|_| Box::new(runtime_unavailable()))?
+            .call(|state, _| with_session_abort(&key, || state.api.abort(&id)))
+            .map_err(|_| Box::new(runtime_unavailable()))?;
+        result.map_err(super::queue::state_error)?;
+        return Ok(matched);
     };
     let result = generation.runtime.api.abort_run(&id, run).await;
     let stale = || {

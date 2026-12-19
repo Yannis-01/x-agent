@@ -20,13 +20,13 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 
 1. 向 `POST /api/v2/session/{sessionID}/queue` 提交 `kind: "command"`、`name: "compact"` 和 `arguments`（原 summarize 请求体）。202 返回 `commandUuid` 和可见排位。每个会话最多一个未完成命令。
 2. 收到就绪事件或从 `GET /api/v2/session/{sessionID}/queue` 看到匹配的 `readyCommand` 后，用相同主体、相同业务参数调用原 v1 或 v2 summarize。不要在 summarize 请求中传队列 ID。v1 返回 true 后后台继续执行；v2 等待并返回摘要。未登记、未到队首或重复领取不能执行。外部 auto 标志不提供绕过路径。
-3. `DELETE /api/v2/session/{sessionID}/queue/{id}` 只撤销本人尚未领取的客户项；撤销 Prompt 后由 Runtime 结算等待者。查询和撤销的主体取自宿主鉴权信息。内部调度读取受信视图。
-4. TUI 批量撤销插队消息使用 `POST /api/v2/session/{sessionID}/preempt_cancel`，请求体为非空的 `commandUuids` 数组。接口按输入顺序逐条返回结果：State 先判断并删除 Pending 项；只有 Running 项才通过 Runtime 控制契约请求移除本地未确认资源。已领取但仍停留在 Runtime 本地缓冲、尚未确认进入模型上下文的 Prompt 为 `removed: true`；真正已确认进入模型上下文的项为 `removed: false, reason: "consumed"`；不存在、重复或无权访问的标识为 `removed: false, reason: "not_found"`。
+3. `DELETE /api/v2/session/{sessionID}/queue/{id}` 只撤销本人尚未领取的客户项。State 删除 Prompt 后通过 `WorkCancelWaterfall` 的 `SettleRemoved` 动作通知 Runtime 结算等待者；命令没有提交报告。查询和撤销的主体取自宿主鉴权信息，内部调度读取受信视图。
+4. TUI 批量撤销插队消息使用 `POST /api/v2/session/{sessionID}/preempt_cancel`，请求体为非空的 `commandUuids` 数组。接口按输入顺序逐条返回结果：State 先处理 Pending 项；已领取项再由 State 发起 `WorkCancelWaterfall` 的 `CancelUnconfirmed` 动作，Runtime 监听并返回 `WorkCancelDecision`，State 根据返回值完成对外映射。已领取但仍停留在 Runtime 本地缓冲、尚未确认进入模型上下文的 Prompt 为 `removed: true`；真正已确认进入模型上下文的项为 `removed: false, reason: "consumed"`；不存在、重复或无权访问的标识为 `removed: false, reason: "not_found"`。
 5. 已领取的命令用普通 Abort 请求取消。取消不等于释放；命令任务安全退出后才释放令牌。
 
-## Runtime 控制边界
+## 撤销与查询边界
 
-`session-state-contracts` 只定义队列状态事实，不再承载 Runtime 控制接口。Runtime 控制契约位于 `agent-runtime-control-contracts`：只提供活动 `RunId` 查询、工作撤销请求和已删除 Prompt 的等待者结算。`session.status` 的忙闲状态从 Session State 读取；`x-codeagent-active-run` 仅在请求指定会话时单独查询 Runtime 的活动 Run。
+`session-state-contracts` 定义队列状态事实与唯一一组撤销事件 `WorkCancelWaterfall`，由 Session State 发起、Runtime 监听：`CancelUnconfirmed` 撤销 Runtime 本地尚未确认的资源，`SettleRemoved` 结算已被 State 删除的 Prompt 等待者。Controller 不解析或持有 Runtime 控制服务。状态查询使用已有契约：`session.status` 的忙闲状态从 `SessionStateApi::get_status` 读取，`x-codeagent-active-run` 仅在请求指定会话时调用 `AgentRuntimeApi::active_run`。
 
 ## 中断当前执行
 
@@ -65,6 +65,6 @@ V2 的非定向 HTTP Abort 由 Controller 绑定已认证主体，直接调用 `
 
 ## 关闭与恢复
 
-Runtime 停止领取后通过受信 `list` 和 `remove` 处理尚未领取的输入，按实际撤销结果结算。State 只暴露设计第 4.2 节的十个方法。关闭会话与普通 Abort 不同：关闭后不允许重新启动工作。
+Runtime 停止领取后通过受信 `list` 和 `remove` 处理尚未领取的输入，按实际撤销结果结算。State 暴露状态查询、入队领取、消费释放、撤销和 Abort 等能力，并在撤销已领取项时通过 `WorkCancelWaterfall` 与 Runtime 协作。关闭会话与普通 Abort 不同：关闭后不允许重新启动工作。
 
 交互宿主在 SQLite 恢复日志中将队列归属与输入受理写入同一事务。命令登记时保存序号、ID 和意图摘要，启动前绑定操作号，安全结束后清除。若进程退出时仍有未决命令或无法证明是否写入的队列输入，该会话禁止自动认领与补写；恢复状态中的 `unresolved_session_commands` 和 `unverified_queue_sessions` 分别统计两类风险。其他会话可以继续恢复。没有恢复日志的部署仅保证进程内顺序与去重，不保证崩溃后自动续排。

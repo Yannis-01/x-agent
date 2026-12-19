@@ -9,10 +9,6 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
-use agent_runtime_control_contracts::{
-    RuntimeRunView, RuntimeSessionControlApi, RuntimeSessionControlService, WorkCancelDecision,
-    WorkCancelRequest,
-};
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
@@ -53,7 +49,8 @@ use model_selection_contracts::{
     TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
 };
 use session_state_contracts::{
-    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, WorkDisplay, WorkKind, WorkPayload,
+    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, WorkCancelAction,
+    WorkCancelDecision, WorkCancelRequest, WorkCancelWaterfall, WorkDisplay, WorkKind, WorkPayload,
     WorkSource,
 };
 use std::{
@@ -99,12 +96,12 @@ struct FakeRuntime {
     steering: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
+    /// 收到的未确认撤销请求。
+    cancel_works: Arc<std::sync::Mutex<Vec<WorkCancelRequest>>>,
     settled_prompts: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
     list_error: Option<AgentError>,
     run_error: Option<AgentError>,
-    /// HTTP 与测试共同使用真实的会话队列，Runtime 替身不代为取消。
-    state: Arc<session_state_contracts::SessionStateService>,
 }
 
 impl Clone for FakeRuntime {
@@ -113,11 +110,11 @@ impl Clone for FakeRuntime {
             runs: Arc::clone(&self.runs),
             steering: Arc::clone(&self.steering),
             aborts: Arc::clone(&self.aborts),
+            cancel_works: Arc::clone(&self.cancel_works),
             settled_prompts: Arc::clone(&self.settled_prompts),
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
             run_error: self.run_error,
-            state: self.state.clone(),
         }
     }
 }
@@ -128,11 +125,11 @@ impl FakeRuntime {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
             steering: Arc::default(),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            cancel_works: Arc::new(std::sync::Mutex::new(Vec::new())),
             settled_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
             run_error: None,
-            state: Arc::new(codeagent_plugin_session_state::service()),
         }
     }
 }
@@ -221,6 +218,15 @@ impl AgentRuntimeApi for FakeRuntime {
         Box::pin(async { Err(AgentError::NotFound) })
     }
 
+    /// 只返回 Runtime 当前持有的活动 Run。
+    fn active_run(
+        &self,
+        sid: &SessionId,
+    ) -> Result<Option<agent_runtime_contracts::execution_and_scheduling::RunId>, AgentError> {
+        let status = self.status(sid)?.agent_state.status;
+        Ok((status == VisibilityStatus::Busy).then(|| "observed-run".into()))
+    }
+
     fn dispose<'a>(&'a self, _session_id: &'a SessionId) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move { Ok(()) })
     }
@@ -231,34 +237,6 @@ impl AgentRuntimeApi for FakeRuntime {
 
     fn lifecycle(&self) -> RuntimeLifecycle {
         RuntimeLifecycle::Open
-    }
-}
-
-impl RuntimeSessionControlApi for FakeRuntime {
-    /// 只返回 Runtime 当前持有的活动 Run。
-    fn active_run(&self, sid: &SessionId) -> Result<RuntimeRunView, AgentError> {
-        let status = self.status(sid)?.agent_state.status;
-        Ok(RuntimeRunView {
-            session_id: sid.clone(),
-            active_run: (status == VisibilityStatus::Busy).then(|| "observed-run".into()),
-        })
-    }
-
-    fn cancel_work(&self, request: WorkCancelRequest) -> Result<WorkCancelDecision, AgentError> {
-        Ok(if request.work_id == "prompt-running" {
-            WorkCancelDecision::Consumed
-        } else {
-            WorkCancelDecision::NotFound
-        })
-    }
-
-    /// 测试替身没有等待者。
-    fn settle_removed_prompt(&self, sid: &SessionId, id: &str) -> Result<(), AgentError> {
-        self.settled_prompts
-            .lock()
-            .expect("settled prompts lock")
-            .push((sid.to_string(), id.to_owned()));
-        Ok(())
     }
 }
 
@@ -284,12 +262,40 @@ impl Plugin for Dependencies {
     }
 
     async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
-        ctx.provide(dependencies.0.state.clone())
+        let runtime = dependencies.0.clone();
+        ctx.on(cordis_plugin_sdk::Listener::<WorkCancelWaterfall>::around(
+            move |_, request: WorkCancelRequest, _next| {
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    let decision = match request.action {
+                        WorkCancelAction::SettleRemoved => {
+                            runtime
+                                .settled_prompts
+                                .lock()
+                                .expect("settled prompts lock")
+                                .push((request.session_id.to_string(), request.work_id));
+                            WorkCancelDecision::Settled
+                        }
+                        WorkCancelAction::CancelUnconfirmed => {
+                            let consumed = request.work_id == "prompt-running";
+                            runtime
+                                .cancel_works
+                                .lock()
+                                .expect("cancel works lock")
+                                .push(request);
+                            if consumed {
+                                WorkCancelDecision::Consumed
+                            } else {
+                                WorkCancelDecision::NotFound
+                            }
+                        }
+                    };
+                    Ok::<_, cordis_plugin_sdk::CallbackError>(decision)
+                })
+            },
+        )
+        .options(cordis_plugin_sdk::ListenerOptions::global()))
             .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(RuntimeSessionControlService {
-            api: Box::new(dependencies.0.clone()),
-        }))
-        .map_err(io::Error::other)?;
         ctx.provide(Arc::new(AgentRuntimeService {
             api: Box::new(dependencies.0.clone()),
         }))
@@ -792,6 +798,8 @@ impl SessionMetaTitleApi for FakeTitles {
 struct Host {
     host: Runtime,
     runtime: Arc<FakeRuntime>,
+    /// 真实 Session State 服务，供测试预置和核对队列。
+    state: Arc<session_state_contracts::SessionStateService>,
     router: Router,
 }
 
@@ -877,6 +885,13 @@ async fn start_with(runtime: FakeRuntime) -> Host {
 async fn start_with_sessions(runtime: FakeRuntime, sessions: NoSessions) -> Host {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context = host.context();
+    codeagent_plugin_session_state::SessionStatePlugin
+        .activate(&context)
+        .await
+        .expect("session state plugin")
+        .ready()
+        .await
+        .expect("session state ready");
     let runtime = Arc::new(runtime);
     let http = context
         .plugin(
@@ -901,9 +916,15 @@ async fn start_with_sessions(runtime: FakeRuntime, sessions: NoSessions) -> Host
         .0
         .clone()
         .with_plugin_routes(Router::new());
+    let state = context
+        .reflect()
+        .get::<session_state_contracts::SessionStateService>(ServiceVisibility::Published)
+        .expect("session state lookup")
+        .expect("session state published");
     Host {
         host,
         runtime,
+        state,
         router,
     }
 }
@@ -1244,8 +1265,7 @@ fn prompt_body_with_model(text: &str, provider: &str, model: &str) -> String {
 
 /// 向真实 SessionState 登记一条可由公开接口撤销的 Prompt。
 fn enqueue_pending_prompt(host: &Host, id: &str) {
-    host.runtime
-        .state
+    host.state
         .api
         .enqueue(EnqueueRequest {
             session_id: SessionId::from(KNOWN),
@@ -1434,8 +1454,7 @@ async fn preempt_cancel_reports_consumed_for_running_prompt() {
     let host = start().await;
     host.mount().await;
     enqueue_pending_prompt(&host, "prompt-running");
-    host.runtime
-        .state
+    host.state
         .api
         .acquire(AcquireRequest {
             session_id: SessionId::from(KNOWN),
@@ -1464,6 +1483,15 @@ async fn preempt_cancel_reports_consumed_for_running_prompt() {
                 {"commandUuid": "prompt-running", "removed": false, "reason": "consumed"}
             ]
         })
+    );
+    assert_eq!(
+        *host.runtime.cancel_works.lock().unwrap(),
+        [WorkCancelRequest {
+            session_id: SessionId::from(KNOWN),
+            work_id: "prompt-running".into(),
+            principal: "launcher".into(),
+            action: WorkCancelAction::CancelUnconfirmed,
+        }]
     );
 }
 
@@ -2017,7 +2045,7 @@ async fn abort_reports_command_cancellation_without_a_run_receipt() {
     use codeagent_plugin_session_controller::compact_intent;
     use session_state_contracts::{AcquireRequest, AcquireTarget};
     let host = start().await;
-    let state = &host.runtime.state;
+    let state = &host.state;
     host.mount().await;
     let queue = format!("/api/v2/session/{KNOWN}/queue");
     let abort = format!("/api/v2/session/{KNOWN}/abort");
@@ -2103,7 +2131,7 @@ async fn abort_reports_an_accepted_interruption() {
     use session_state_contracts::*;
     let host = start().await;
     host.mount().await;
-    let state = &host.runtime.state.api;
+    let state = &host.state.api;
     let sid = SessionId::from(SESSION);
     state
         .enqueue(EnqueueRequest {
@@ -2443,9 +2471,9 @@ async fn stale_abort_does_not_fall_back_to_current_target() {
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
-/// 响应头必须来自返回忙闲状态的同一次读取。
+/// 响应体忙闲状态读取 Session State，活动 Run 响应头单独读取 Runtime。
 #[tokio::test]
-async fn session_status_uses_composite_read_for_run_header() {
+async fn session_status_reads_state_and_active_run_separately() {
     let runtime = FakeRuntime::new();
     runtime
         .snapshots

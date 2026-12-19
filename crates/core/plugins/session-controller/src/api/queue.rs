@@ -1,13 +1,12 @@
 //! HTTP 仅登记命令意图、查看本人队列或撤销尚未领取的任务。
 use super::{
-    ApiResult, Generation, MAX_PROMPT_BYTES, agent_error,
+    ApiResult, Generation, MAX_PROMPT_BYTES,
     compact::{compact_intent, valid_arguments},
     error_response, problem,
     prompt_async::check_workspace,
     read_json, runtime_unavailable, unauthenticated, valid_session_id,
 };
 use agent_plugin_http::{HttpRegistrar, Method};
-use agent_runtime_control_contracts::{WorkCancelDecision, WorkCancelRequest};
 use axum::{
     Json,
     body::Body,
@@ -27,8 +26,8 @@ use core_wire::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use session_state_contracts::{
-    EnqueueRequest, SessionStateService, StateError, WorkDisplay, WorkKind, WorkPayload,
-    WorkSource, WorkStatus, WorkView,
+    EnqueueRequest, SessionStateService, StateError, WorkCancelDecision, WorkDisplay, WorkKind,
+    WorkPayload, WorkSource, WorkStatus, WorkView,
 };
 use std::{io, sync::Arc};
 
@@ -90,7 +89,6 @@ impl Queue {
         session: String,
     ) -> ApiResult<Self> {
         let Extension(user) = principal.ok_or_else(|| Box::new(unauthenticated()))?;
-        generation.controls()?;
         if !valid_session_id(&session) {
             return Err(Box::new(problem("validation", "invalid session id", false)));
         }
@@ -177,99 +175,69 @@ impl Queue {
             .into_response())
     }
 
-    /// 撤销排队输入后同步结算 Runtime 等待者。命令没有提交报告。
-    fn remove(
-        self,
-        generation: &Generation,
-        id: &session_state_contracts::WorkId,
-    ) -> ApiResult<Response> {
-        let runtime = generation.controls()?;
+    /// 删除 Pending 输入；Prompt 由 Session State 经 Waterfall 结算 Runtime 等待者。
+    async fn remove(self, id: &session_state_contracts::WorkId) -> ApiResult<Response> {
+        let principal = self.principal.clone();
         let removed = self
             .state
             .call(|state, _| {
-                session_state_contracts::with_queue_principal(&self.principal, || {
+                session_state_contracts::with_queue_principal(&principal, || {
                     state.api.remove(&self.sid, id)
                 })
             })
             .map_err(|_| Box::new(runtime_unavailable()))?
             .map_err(state_error)?;
         if removed.kind == WorkKind::Prompt {
-            runtime
-                .call(|runtime, _| runtime.api.settle_removed_prompt(&self.sid, &removed.id))
+            let sid = self.sid.clone();
+            let work_id = removed.id.clone();
+            self.state
+                .call_async(|state, _| async move {
+                    state
+                        .api
+                        .settle_removed_prompt(&sid, &work_id, &principal)
+                        .await
+                })
+                .await
                 .map_err(|_| Box::new(runtime_unavailable()))?
-                .map_err(agent_error)?;
+                .map_err(state_error)?;
         }
         Ok(Json(true).into_response())
     }
 
     /// 按输入顺序逐条撤销客户任务，Pending 成功删除，已领取任务报告为 consumed。
-    fn preempt_cancel(
-        self,
-        generation: &Generation,
-        command_uuids: Vec<String>,
-    ) -> ApiResult<Response> {
-        let runtime = generation.controls()?;
+    async fn preempt_cancel(self, command_uuids: Vec<String>) -> ApiResult<Response> {
         let mut results = Vec::with_capacity(command_uuids.len());
         for command_uuid in command_uuids {
+            let sid = self.sid.clone();
+            let principal = self.principal.clone();
+            let work_id = command_uuid.clone();
             let outcome = self
                 .state
-                .call(|state, _| {
-                    session_state_contracts::with_queue_principal(&self.principal, || {
-                        state.api.remove(&self.sid, &command_uuid)
-                    })
+                .call_async(|state, _| async move {
+                    state.api.preempt_cancel(&sid, &work_id, &principal).await
                 })
+                .await
                 .map_err(|_| Box::new(runtime_unavailable()))?;
             match outcome {
-                Ok(removed) => {
-                    if removed.kind == WorkKind::Prompt {
-                        runtime
-                            .call(|runtime, _| {
-                                runtime.api.settle_removed_prompt(&self.sid, &removed.id)
-                            })
-                            .map_err(|_| Box::new(runtime_unavailable()))?
-                            .map_err(agent_error)?;
-                    }
+                Ok(WorkCancelDecision::Removed) => {
                     results.push(PreemptCancelResult {
                         command_uuid,
                         removed: true,
                         reason: None,
                     });
                 }
-                Err(StateError::NotFound) | Err(StateError::Forbidden) => {
+                Ok(WorkCancelDecision::Consumed) => {
+                    results.push(PreemptCancelResult {
+                        command_uuid,
+                        removed: false,
+                        reason: Some(PreemptCancelResultReason::Consumed),
+                    });
+                }
+                Ok(WorkCancelDecision::NotFound | WorkCancelDecision::Settled) => {
                     results.push(PreemptCancelResult {
                         command_uuid,
                         removed: false,
                         reason: Some(PreemptCancelResultReason::NotFound),
-                    });
-                }
-                Err(StateError::NotReady) => {
-                    let decision = runtime
-                        .call(|runtime, _| {
-                            runtime.api.cancel_work(WorkCancelRequest {
-                                session_id: self.sid.clone(),
-                                work_id: command_uuid.clone(),
-                                principal: self.principal.clone(),
-                            })
-                        })
-                        .map_err(|_| Box::new(runtime_unavailable()))?
-                        .map_err(agent_error)?;
-                    results.push(match decision {
-                        WorkCancelDecision::Removed => PreemptCancelResult {
-                            command_uuid,
-                            removed: true,
-                            reason: None,
-                        },
-                        WorkCancelDecision::Consumed | WorkCancelDecision::NotFound => {
-                            PreemptCancelResult {
-                                command_uuid,
-                                removed: false,
-                                reason: Some(if decision == WorkCancelDecision::Consumed {
-                                    PreemptCancelResultReason::Consumed
-                                } else {
-                                    PreemptCancelResultReason::NotFound
-                                }),
-                            }
-                        }
                     });
                 }
                 Err(error) => return Err(state_error(error)),
@@ -342,10 +310,10 @@ pub(crate) fn register(
                 let generation = generation
                     .active()
                     .ok_or_else(|| error_response(Box::new(runtime_unavailable())))?;
-                Queue::open(&generation, user, sid)
-                    .await
-                    .and_then(|q| q.remove(&generation, &id))
-                    .map_err(error_response)
+                match Queue::open(&generation, user, sid).await {
+                    Ok(queue) => queue.remove(&id).await.map_err(error_response),
+                    Err(error) => Err(error_response(error)),
+                }
             }
         }
     })?;
@@ -360,10 +328,13 @@ pub(crate) fn register(
                 let request: SessionPreemptCancelBody = read_json(body, MAX_PROMPT_BYTES)
                     .await
                     .map_err(error_response)?;
-                Queue::open(&generation, user, sid)
-                    .await
-                    .and_then(|queue| queue.preempt_cancel(&generation, request.command_uuids))
-                    .map_err(error_response)
+                match Queue::open(&generation, user, sid).await {
+                    Ok(queue) => queue
+                        .preempt_cancel(request.command_uuids)
+                        .await
+                        .map_err(error_response),
+                    Err(error) => Err(error_response(error)),
+                }
             }
         }
     })?;

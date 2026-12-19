@@ -1,7 +1,5 @@
 //! 只根据 State 成功提交的状态迁移发布会话状态。
 use crate::plugin::event_envelope;
-use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
-use agent_runtime_contracts::services::execution_and_scheduling::events::AgentStatusChangedEvent;
 use cordis_plugin_sdk::{Event, Listener, PluginRunContext};
 use core_domain_events::{EventEnvelope, EventVisibility};
 use core_wire::events::session::{
@@ -45,44 +43,20 @@ pub(crate) fn status_envelope(
     .with_session_id(session_id)
 }
 
-/// 将旧内核的实例状态转换为会话状态。
-pub(crate) fn kernel_status(status: VisibilityStatus) -> StateStatus {
-    match status {
-        VisibilityStatus::Idle => StateStatus::Idle,
-        VisibilityStatus::Busy => StateStatus::Busy,
-        VisibilityStatus::RequiresAction => StateStatus::RequiresAction,
-    }
-}
-
 /// 监听状态迁移；实例创建本身不产生会话状态事件。
-pub(crate) fn mount(ctx: &PluginRunContext, v2: bool) -> io::Result<()> {
+pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
     let emitter = ctx.clone();
-    if v2 {
-        ctx.on(Listener::<SessionStatusChangedEvent>::sync(
-            move |_, payload| {
-                emit_status(
-                    &emitter,
-                    payload.session_id.to_string(),
-                    public_status(payload.current),
-                );
-                Ok(())
-            },
-        ))
-        .map_err(io::Error::other)?;
-    } else {
-        ctx.on(Listener::<AgentStatusChangedEvent>::sync(
-            move |_, payload| {
-                let status = kernel_status(payload.properties.status);
-                emit_status(
-                    &emitter,
-                    payload.properties.identity.session_id.to_string(),
-                    public_status(status),
-                );
-                Ok(())
-            },
-        ))
-        .map_err(io::Error::other)?;
-    }
+    ctx.on(Listener::<SessionStatusChangedEvent>::sync(
+        move |_, payload| {
+            emit_status(
+                &emitter,
+                payload.session_id.to_string(),
+                public_status(payload.current),
+            );
+            Ok(())
+        },
+    ))
+    .map_err(io::Error::other)?;
     Ok(())
 }
 

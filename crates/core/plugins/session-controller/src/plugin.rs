@@ -24,10 +24,10 @@ use std::{convert::Infallible, io, sync::Arc};
 use subagent_contracts::SubagentMetadataService;
 use subagent_management_contracts::SubagentCatalogService;
 
+pub(crate) mod event_envelope;
 mod factory;
 mod prompt_history;
 mod public_events;
-pub(crate) mod event_envelope;
 pub use factory::{Activation, Factory};
 pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
 
@@ -90,7 +90,6 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
             .require::<session_state_contracts::SessionStateService>()
-            .optional::<agent_runtime_control_contracts::RuntimeSessionControlService>()
             .require::<SessionService>()
             // 带 `agent` 的输入按名称从子代理目录取定义；目录缺席时这类输入按不可用拒绝，
             // 其余输入照常受理。
@@ -230,7 +229,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             public_events::register(&ctx, &registry)?;
         }
         // 会话状态通知与 HTTP 路由分开维护：见 `event` 模块。
-        crate::event::mount(&ctx, generation.controls.is_some())?;
+        crate::event::mount(&ctx)?;
         // 实例处置的会话侧订阅者：列出目标会话并中止活动 Run，见 `instance_dispose` 模块。
         crate::instance_dispose::mount(&ctx)?;
         // 开发者 inspector：只在宿主选中端口时启动独立回环服务；未开启时无监听、无事件订阅。

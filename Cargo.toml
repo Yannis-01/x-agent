@@ -55,7 +55,6 @@ members = [
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/session-state-contracts",
-    "crates/core/contracts/agent-runtime-control-contracts",
     "crates/core/contracts/core-assembly",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/task-jobs",
@@ -157,7 +156,6 @@ members = [
 # access to those repositories.
 [workspace.dependencies]
 session-state-contracts = { path = "crates/core/contracts/session-state-contracts" }
-agent-runtime-control-contracts = { path = "crates/core/contracts/agent-runtime-control-contracts" }
 agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.

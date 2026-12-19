@@ -11,7 +11,6 @@ source_components = ["agent-runtime"]
 
 [dependencies]
 session-state-contracts = { workspace = true }
-agent-runtime-control-contracts = { workspace = true }
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
 core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }

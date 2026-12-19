@@ -16,7 +16,6 @@ pub mod status;
 use agent_plugin_http::{ApiError, ApiErrorCode};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use agent_runtime_control_contracts::RuntimeSessionControlService;
 use axum::{
     Json,
     http::StatusCode,
@@ -52,8 +51,6 @@ pub const SESSION_STATUS_PATHS: [&str; 2] = ["/api/v1/session/status", "/api/v2/
 /// 发布，挂载顺序可能晚于本插件（`session.children` 依赖的元数据服务就晚于本插件挂载）。
 /// 每次请求从 [`Generation::root`] 解析，拿到的是当下仍然存活的那一份。
 pub struct Generation {
-    /// V2 代次在激活时绑定控制入口，旧内核仅支持原有运行接口。
-    pub(crate) controls: Option<ServiceRef<RuntimeSessionControlService>>,
     /// State 服务，会话状态的唯一事实来源。
     pub(crate) state: ServiceRef<SessionStateService>,
     /// 原有运行服务，负责提交输入和按编号中断。
@@ -71,13 +68,6 @@ pub struct Generation {
 }
 
 impl Generation {
-    /// 取本代次 Runtime 的组合状态和队列控制入口。
-    fn controls(&self) -> ApiResult<&ServiceRef<RuntimeSessionControlService>> {
-        self.controls
-            .as_ref()
-            .ok_or_else(|| Box::new(runtime_unavailable()))
-    }
-
     /// 用本次代次已解析的依赖构造句柄。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
@@ -88,7 +78,6 @@ impl Generation {
         cancellation: GenerationCancellation,
     ) -> Self {
         Self {
-            controls: root.get().ok(),
             state: root
                 .get()
                 .expect("session state service must be available for session controller"),

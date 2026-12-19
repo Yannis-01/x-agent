@@ -3,7 +3,8 @@ use super::instance::{ActiveRun, InstanceState, RunStage};
 use super::*;
 use crate::v2::queue::{AcceptedInput, PromptData};
 use session_state_contracts::{
-    AcquireRequest, AcquireTarget, SessionStatus, SessionWorkReadyEvent, StateError, WorkKind,
+    AcquireRequest, AcquireTarget, SessionStatus, SessionWorkReadyEvent, StateError,
+    WorkCancelAction, WorkCancelDecision, WorkCancelRequest, WorkCancelWaterfall, WorkKind,
     WorkPayload, WorkStatus, WorkToken,
 };
 
@@ -12,6 +13,7 @@ pub(super) fn register<H: LoopHandle + 'static>(
     ctx: &PluginRunContext,
     directory: &AgentRegistryHandle<H>,
 ) -> Result<(), AgentError> {
+    register_work_cancel(ctx, directory)?;
     let directory = Arc::downgrade(directory);
     ctx.on(
         Listener::<SessionWorkReadyEvent>::observer_sync(move |_, event| {
@@ -37,7 +39,135 @@ pub(super) fn register<H: LoopHandle + 'static>(
     Ok(())
 }
 
+/// 监听 Session State 发起的撤销 Waterfall，并在当前代次内完成 Runtime 侧处理。
+fn register_work_cancel<H: LoopHandle + 'static>(
+    ctx: &PluginRunContext,
+    directory: &AgentRegistryHandle<H>,
+) -> Result<(), AgentError> {
+    let directory = Arc::clone(directory);
+    let serial_directory = Arc::clone(&directory);
+    ctx.on(
+        Listener::<WorkCancelWaterfall>::around(move |_, request, next| {
+            let serial = serial_directory.lock().unwrap().serial(&request.session_id);
+            let _guard = serial.lock().unwrap();
+            let decision = directory
+                .lock()
+                .unwrap()
+                .entries
+                .get(&request.session_id)
+                .cloned()
+                .map(|instance| instance.handle_work_cancel(request.clone()));
+            match decision {
+                Some(decision) => Box::pin(async move {
+                    decision.map_err(cordis_plugin_sdk::CallbackError::with_source)
+                }),
+                None => Box::pin(async move { next.run(request).await }),
+            }
+        })
+        .options(ListenerOptions::global()),
+    )
+    .map_err(|_| AgentError::RuntimeClosed)?;
+    Ok(())
+}
+
 impl<H: LoopHandle + 'static> AgentInstance<H> {
+    /// 按 State 请求处理撤销：未确认资源由 Runtime 移除，已删除项只结算等待者。
+    pub(super) fn handle_work_cancel(
+        &self,
+        request: WorkCancelRequest,
+    ) -> Result<WorkCancelDecision, AgentError> {
+        match request.action {
+            WorkCancelAction::CancelUnconfirmed => {
+                self.cancel_unconfirmed_prompt(&request.work_id, &request.principal)
+            }
+            WorkCancelAction::SettleRemoved => {
+                self.settle_removed_prompt(&request.work_id)?;
+                Ok(WorkCancelDecision::Settled)
+            }
+        }
+    }
+
+    /// 只在尚未写入模型上下文时移除插队缓冲或首项执行；已消费后给出明确判定。
+    fn cancel_unconfirmed_prompt(
+        &self,
+        id: &str,
+        principal: &str,
+    ) -> Result<WorkCancelDecision, AgentError> {
+        let (local, first_unconfirmed, consumed) = {
+            let mut state = self.state.lock().unwrap();
+            let local = state.steer.remove_for(id, principal);
+            let first_unconfirmed = state.active_run.as_ref().is_some_and(|run| {
+                run.first_work.as_ref().is_some_and(|token| {
+                    token.work_id() == id
+                        && !run.first_written
+                        && queue_api::runtime_principal_key(&run.principal) == principal
+                })
+            });
+            let consumed = state.active_run.as_ref().is_some_and(|run| {
+                queue_api::runtime_principal_key(&run.principal) == principal
+                    && run
+                        .consumed_steers
+                        .iter()
+                        .any(|submission| submission.as_str() == id)
+            });
+            (local, first_unconfirmed, consumed)
+        };
+
+        if let Some(mut input) = local {
+            if let Err(error) = self.finish_token(&mut input.work_token, false) {
+                self.state.lock().unwrap().steer.restore(vec![input]);
+                return Err(error);
+            }
+            self.settle_removed_prompt(id)?;
+            return Ok(WorkCancelDecision::Removed);
+        }
+
+        if first_unconfirmed {
+            if let Some(run) = self.state.lock().unwrap().active_run.as_ref() {
+                run.cancellation_token.cancel();
+            }
+            return Ok(WorkCancelDecision::Removed);
+        }
+
+        Ok(if consumed {
+            WorkCancelDecision::Consumed
+        } else {
+            WorkCancelDecision::NotFound
+        })
+    }
+
+    /// 在已持有会话串行权时登记撤回输入的终态。
+    fn settle_removed_prompt(&self, id: &str) -> Result<(), AgentError> {
+        let submission_id = SubmissionId::new(id.to_owned());
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .report_waiters
+            .contains_key(&submission_id)
+        {
+            return Ok(());
+        }
+        recovery::checkpoint(
+            &self.ctx,
+            &self.session_id,
+            &submission_id,
+            None,
+            RecoveryPhase::Cancelled,
+        )?;
+        self.record_settlement(
+            &mut self.state.lock().unwrap(),
+            SubmissionReport {
+                submission_id,
+                run_id: None,
+                outcome: SubmissionOutcome::CancelledBeforeStart,
+                abort_requested: false,
+                errors: vec![],
+            },
+        );
+        Ok(())
+    }
+
     /// 同一会话至多一个调度任务，退出前复核执行期间到达的信号。
     fn schedule_ready(self: &Arc<Self>) {
         let mut ready = self.ready.lock().unwrap();
