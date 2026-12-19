@@ -17,7 +17,7 @@ fn envelope(event_type: &str, properties: serde_json::Value) -> PublicEventEnvel
 }
 
 #[test]
-fn elicitation_request_renames_fields_and_injects_session() {
+fn elicitation_request_renames_fields_without_injecting_session() {
     let event = envelope(
         "mcp/elicitation.requested",
         json!({
@@ -42,7 +42,6 @@ fn elicitation_request_renames_fields_and_injects_session() {
             "message": "请填写",
             "elicitationId": "el-1",
             "requestedSchema": {"type": "object"},
-            "sessionID": "s1",
         }),
     );
 }
@@ -99,7 +98,6 @@ fn elicitation_completed_keeps_two_fields_and_drops_the_rest() {
         json!({
             "serverName": "docs",
             "elicitationId": "el-3",
-            "sessionID": "s1",
         }),
     );
 }
@@ -110,7 +108,6 @@ fn tools_changed_exposes_server_only() {
         "mcp/tools.changed",
         json!({"server_name": "docs", "tool_count": 3}),
     );
-    event.session_id = None;
     event.workspace = Some("/w".into());
     let (sdk_type, properties) = tools_changed(&event)
         .unwrap()
@@ -118,4 +115,60 @@ fn tools_changed_exposes_server_only() {
         .into_parts();
     assert_eq!(sdk_type, "mcp.tools.changed");
     assert_eq!(properties, json!({"server": "docs"}));
+}
+
+#[test]
+fn form_requests_keep_schema_without_injecting_session() {
+    for schema in [json!({"type": "object"}), json!(false), json!(["a"])] {
+        let event = envelope(
+            "mcp/elicitation.requested",
+            json!({
+                "server_name": "docs",
+                "elicitation_id": "el-4",
+                "mode": "form",
+                "message": "请填写",
+                "requested_schema": schema,
+            }),
+        );
+        let (kind, properties) = elicitation_request(&event).unwrap().unwrap().into_parts();
+        assert_eq!(kind, "mcp.elicitation_request");
+        assert!(properties.get("sessionID").is_none());
+        assert_eq!(properties["requestedSchema"], schema);
+    }
+}
+
+#[test]
+fn routed_mcp_frames_decode_as_sdk_events_on_both_streams() {
+    use crate::plugin::sdk_event_adapter::conversions::convert;
+    use core_wire::events::event::Event;
+    use sdk_integration_contracts::services::sse_output::SseOutputFrame;
+
+    for event in [
+        envelope(
+            "mcp/elicitation.requested",
+            json!({"server_name":"docs","elicitation_id":"e","mode":"form","message":"confirm"}),
+        ),
+        envelope(
+            "mcp/elicitation.completed",
+            json!({"server_name":"docs","elicitation_id":"e"}),
+        ),
+        envelope("mcp/tools.changed", json!({"server_name":"docs"})),
+    ] {
+        for global in [false, true] {
+            let frame = convert(&SseOutputFrame::Data {
+                event: event.clone(),
+                fact_id: "journal:1".into(),
+                parent_session_id: None,
+                global,
+            })
+            .unwrap();
+            let payload = if global {
+                &frame.data["payload"]
+            } else {
+                &frame.data
+            };
+            assert!(payload["properties"].get("sessionID").is_none());
+            serde_json::from_value::<Event>(payload.clone()).unwrap();
+        }
+    }
 }
