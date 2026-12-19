@@ -7,7 +7,7 @@
 //! 迁移前写入的记录不带信封来源、载荷已是整形后的形状：翻译函数按来源判别后交回直通，
 //! wire 输出不变。
 
-use super::AdaptedEvent;
+use super::{AdaptedEvent, EventAdapter};
 use context_management_contracts::context::context_loopdetect::LoopDetectedSignal;
 use context_management_contracts::context::context_usage::ContextUsage;
 use context_management_contracts::message_facts_tags;
@@ -33,12 +33,54 @@ use context_management_contracts::session_facts_tags;
 use context_management_contracts::session_slug;
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::file_history::EventFileHistoryUpdatedProperties;
-use core_wire::events::message::EventMessageRemovedProperties;
-use core_wire::events::session::EventSessionRevertedProperties;
+use core_wire::events::message::{
+    EventMessageCreatedProperties, EventMessagePartUpdatedProperties,
+    EventMessageRemovedProperties, EventMessageUpdatedProperties, Part, TextPart, TextPartType,
+};
+use core_wire::events::session::{
+    EventSessionCompactedProperties, EventSessionCreatedProperties, EventSessionDeletedProperties,
+    EventSessionNextCompactionDeltaProperties, EventSessionNextCompactionEndedProperties,
+    EventSessionNextCompactionEndedPropertiesReason as EndReason,
+    EventSessionNextCompactionStartedProperties,
+    EventSessionNextCompactionStartedPropertiesReason as StartReason,
+    EventSessionRevertedProperties, EventSessionUpdatedProperties,
+};
 use core_wire::requests::prompt::PermissionModeInput;
+use core_wire::responses::session::Session;
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+// 消息的 SDK 名称已由 runtime 和 message 登记，这里只注册对应的领域名称。
+pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[
+    ("session-management/session/reverted", session_reverted),
+    (
+        "session-management/file-history/updated",
+        file_history_updated,
+    ),
+    ("session-management/session/updated", session_updated),
+    ("session-management/context/usage", context_usage),
+    ("session-management/compact/boundary", compact_boundary),
+    ("session-management/compaction/started", compaction_started),
+    ("session-management/compaction/delta", compaction_delta),
+    ("session-management/compaction/ended", compaction_ended),
+    ("session-management/loop/detected", loop_detected),
+    ("session-management/session/created", session_created),
+    ("session.created", session_created),
+    ("session-management/session/next/closed", session_closed),
+    ("session.deleted", session_closed),
+    ("session-management/session/next/deleted", session_deleted),
+    ("session.next.deleted", session_deleted),
+    ("session-management/message/created", message_created),
+    (
+        "session-management/message/body-updated",
+        message_body_updated,
+    ),
+    ("session-management/message/text-part", message_text_part),
+    ("session-management/message/removed", message_removed),
+    ("session-management/session/compacted", session_compacted),
+    ("session.compacted", session_compacted),
+];
 
 /// 发布这批信封的插件来源；旧闭包记录的合成信封没有来源。
 const SOURCE: &str = "session-management";
@@ -233,9 +275,7 @@ fn compact_summary_message_id(operation_id: &str) -> String {
 }
 
 /// `session-management/session/reverted` → `session.reverted`：目标消息、轮内检查点与可选快照。
-pub(super) fn session_reverted(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_reverted(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -257,7 +297,7 @@ pub(super) fn session_reverted(
 
 /// `session-management/file-history/updated` → `file_history.updated`：载荷只有会话 ID
 /// （可选文件历史明细不发布）。
-pub(super) fn file_history_updated(
+fn file_history_updated(
     event: &PublicEventEnvelope,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
@@ -276,9 +316,7 @@ pub(super) fn file_history_updated(
 ///
 /// 目录标签缺席说明发布时会话没有登记过事实：旧投影在此整条不发，这里按不可翻译跳过
 /// 记录（重试也不可能得到不同的结果）。
-pub(super) fn session_updated(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_updated(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -299,11 +337,8 @@ pub(super) fn session_updated(
         fact(event, session_facts_tags::PARENT_SESSION_ID),
         fact(event, session_facts_tags::PARENT_TYPE),
         &payload.changed_entries,
-    );
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.updated",
-        json!({ "sessionID": session_id, "info": info }),
-    )))
+    )?;
+    AdaptedEvent::new(EventSessionUpdatedProperties { session_id, info }).map(Some)
 }
 
 /// `session-management/context/usage` → `session.updated` 的用量增量：`info` 是给客户端
@@ -316,9 +351,7 @@ pub(super) fn session_updated(
 /// `directory` 只在会话登记过工作目录时带上：客户端用它把这次测量绑定到当前工作区，缺了就
 /// 丢弃整条测量——用量是会话级的，跨工作区的样本会让侧栏显示错误的占用。父会话与形态随
 /// 标签一并带上，客户端合并这条 `session.updated` 时不会把父子关系覆盖成未知。
-pub(super) fn context_usage(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn context_usage(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -353,9 +386,7 @@ pub(super) fn context_usage(
 
 /// `session-management/compact/boundary` → `compact_boundary`：不在 core-wire 契约里，
 /// 按固定格式发 `{sessionID, trigger, preTokens, messageSummarized, preservedSegment}`。
-pub(super) fn compact_boundary(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn compact_boundary(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -374,87 +405,66 @@ pub(super) fn compact_boundary(
 }
 
 /// `session-management/compaction/started` → `session.next.compaction.started`。
-pub(super) fn compaction_started(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn compaction_started(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
     let payload: CompactionStarted = payload(event)?;
-    let session_id = session_id(event)?;
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.next.compaction.started",
-        json!({
-            "timestamp": time_ms(event),
-            "sessionID": session_id,
-            "messageID": compact_summary_message_id(&payload.operation_id),
-            "reason": trigger_text(payload.trigger),
-        }),
-    )))
+    AdaptedEvent::new(EventSessionNextCompactionStartedProperties {
+        timestamp: time_ms(event),
+        session_id: session_id(event)?,
+        message_id: compact_summary_message_id(&payload.operation_id),
+        reason: match payload.trigger {
+            CompactTrigger::Manual => StartReason::Manual,
+            CompactTrigger::Auto | CompactTrigger::Reactive => StartReason::Auto,
+        },
+    })
+    .map(Some)
 }
 
 /// `session-management/compaction/delta` → `session.next.compaction.delta`：摘要增量正文。
-pub(super) fn compaction_delta(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn compaction_delta(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
     let payload: CompactionDelta = payload(event)?;
-    let session_id = session_id(event)?;
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.next.compaction.delta",
-        json!({
-            "timestamp": time_ms(event),
-            "sessionID": session_id,
-            "messageID": compact_summary_message_id(&payload.operation_id),
-            "text": payload.text,
-        }),
-    )))
+    AdaptedEvent::new(EventSessionNextCompactionDeltaProperties {
+        timestamp: time_ms(event),
+        session_id: session_id(event)?,
+        message_id: compact_summary_message_id(&payload.operation_id),
+        text: payload.text,
+    })
+    .map(Some)
 }
 
 /// `session-management/compaction/ended` → `session.next.compaction.ended`：终态带摘要正文
 /// 与近期轨迹，可选字段（preTokens / postTokens / summaryText / error）没有就不写。
-pub(super) fn compaction_ended(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn compaction_ended(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
     let payload: CompactionEnded = payload(event)?;
-    let session_id = session_id(event)?;
-    let mut properties = json!({
-        "timestamp": time_ms(event),
-        "sessionID": session_id,
-        "messageID": compact_summary_message_id(&payload.operation_id),
-        // wire 的 reason 只有 auto / manual，按触发来源区分；
-        // 失败与中止的明细走可选的 `error`。
-        "reason": trigger_text(payload.trigger),
-        "text": payload.summary_text.as_deref().unwrap_or_default(),
-        "recent": payload.recent.as_deref().unwrap_or_default(),
-    });
-    if let Some(pre_tokens) = payload.pre_tokens {
-        properties["preTokens"] = json!(pre_tokens as f64);
-    }
-    if let Some(post_tokens) = payload.post_tokens {
-        properties["postTokens"] = json!(post_tokens as f64);
-    }
-    if let Some(summary_text) = &payload.summary_text {
-        properties["summaryText"] = json!(summary_text);
-    }
-    if let Some(error) = &payload.error {
-        properties["error"] = json!(error);
-    }
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.next.compaction.ended",
-        properties,
-    )))
+    AdaptedEvent::new(EventSessionNextCompactionEndedProperties {
+        timestamp: time_ms(event),
+        session_id: session_id(event)?,
+        message_id: compact_summary_message_id(&payload.operation_id),
+        reason: match payload.trigger {
+            CompactTrigger::Manual => EndReason::Manual,
+            CompactTrigger::Auto | CompactTrigger::Reactive => EndReason::Auto,
+        },
+        text: payload.summary_text.clone().unwrap_or_default(),
+        recent: payload.recent.unwrap_or_default(),
+        pre_tokens: payload.pre_tokens.map(|count| count as f64),
+        post_tokens: payload.post_tokens.map(|count| count as f64),
+        compression_count: None,
+        summary_text: payload.summary_text,
+        error: payload.error,
+    })
+    .map(Some)
 }
 
 /// `session-management/loop/detected` → `loop.detected`：命中摘要与重试次数。
-pub(super) fn loop_detected(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn loop_detected(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -475,9 +485,7 @@ pub(super) fn loop_detected(
 
 /// `session-management/session/created` → `session.created`：目录、父子关系与请求标题
 /// 都在载荷里，创建/更新时刻取信封时间。
-pub(super) fn session_created(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_created(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -493,19 +501,14 @@ pub(super) fn session_created(
         payload.parent_session_id.as_ref().map(|parent| parent.as_str()),
         parent_type_text(Some(payload.parent_type)).as_deref(),
         &[],
-    );
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.created",
-        json!({ "sessionID": session_id, "info": info }),
-    )))
+    )?;
+    AdaptedEvent::new(EventSessionCreatedProperties { session_id, info }).map(Some)
 }
 
 /// `session-management/session/next/closed` → `session.deleted`：会话关闭后不再可用，
 /// 沿用 `session.deleted` 兼容既有客户端。目录、创建时刻、标题与父子关系是发布方在
 /// 构造信封前取好的外层标签事实；标签缺席（会话没登记过）时退回载荷目录与信封时间。
-pub(super) fn session_closed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_closed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -539,18 +542,13 @@ pub(super) fn session_closed(
         parent.as_deref(),
         parent_type.as_deref(),
         &[],
-    );
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.deleted",
-        json!({ "sessionID": session_id, "info": info }),
-    )))
+    )?;
+    AdaptedEvent::new(EventSessionDeletedProperties { session_id, info }).map(Some)
 }
 
 /// `session-management/session/next/deleted` → `session.next.deleted`：通知型事件，
 /// 只带会话标识。
-pub(super) fn session_deleted(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_deleted(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -565,9 +563,7 @@ pub(super) fn session_deleted(
 /// `session-management/message/created` → `message.created`：消息结构与父消息事实
 /// （外层标签）整形为 SDK 的消息结构。不可对外表达的消息（静默、system、无可显示
 /// 附件）跳过记录。
-pub(super) fn message_created(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn message_created(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -576,6 +572,14 @@ pub(super) fn message_created(
     let parent_id = fact(event, message_facts_tags::PARENT_MESSAGE_ID);
     let info = message_info(&payload.message, &session_id, parent_id, time_ms(event))
         .ok_or(SseOutputError::InvalidEnvelope)?;
+    // 用户消息的 parentID 和空父标识只能由兼容格式保留。
+    if info["role"] == "assistant" && parent_id.is_some() {
+        return AdaptedEvent::new(EventMessageCreatedProperties {
+            session_id,
+            info: serde_json::from_value(info).map_err(|_| SseOutputError::ConversionFailed)?,
+        })
+        .map(Some);
+    }
     Ok(Some(AdaptedEvent::from_parts(
         "message.created",
         json!({ "sessionID": session_id, "info": info }),
@@ -584,7 +588,7 @@ pub(super) fn message_created(
 
 /// `session-management/message/body-updated` → `message.updated`：会话写入产生的整条
 /// 消息刷新，与 `message.created` 同一结构、同一父消息事实。
-pub(super) fn message_body_updated(
+fn message_body_updated(
     event: &PublicEventEnvelope,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
@@ -595,6 +599,14 @@ pub(super) fn message_body_updated(
     let parent_id = fact(event, message_facts_tags::PARENT_MESSAGE_ID);
     let info = message_info(&payload.message, &session_id, parent_id, time_ms(event))
         .ok_or(SseOutputError::InvalidEnvelope)?;
+    // 用户消息的 parentID 和空父标识只能由兼容格式保留。
+    if info["role"] == "assistant" && parent_id.is_some() {
+        return AdaptedEvent::new(EventMessageUpdatedProperties {
+            session_id,
+            info: serde_json::from_value(info).map_err(|_| SseOutputError::ConversionFailed)?,
+        })
+        .map(Some);
+    }
     Ok(Some(AdaptedEvent::from_parts(
         "message.updated",
         json!({ "sessionID": session_id, "info": info }),
@@ -603,33 +615,38 @@ pub(super) fn message_body_updated(
 
 /// `session-management/message/text-part` → `message.part.updated`：用户输入的
 /// 可持久化文本片段，片段标识与历史查询一致。
-pub(super) fn message_text_part(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn message_text_part(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
     let payload: MessageTextPart = payload(event)?;
     let session_id = session_id(event)?;
-    let message_id = payload.message_id.0.clone();
-    let part = json!({
-        "id": format!("{message_id}-{}", payload.index),
-        "sessionID": session_id,
-        "messageID": message_id,
-        "type": "text",
-        "text": payload.text,
+    let message_id = payload.message_id.0;
+    let part = Part::TextPart(TextPart {
+        id: format!("{message_id}-{}", payload.index),
+        session_id: session_id.clone(),
+        message_id,
+        field_type: TextPartType::Text,
+        text: payload.text,
+        synthetic: None,
+        ignored: None,
+        time: None,
+        metadata: None,
     });
-    Ok(Some(AdaptedEvent::from_parts(
-        "message.part.updated",
-        json!({ "sessionID": session_id, "part": part, "time": time_ms(event) }),
-    )))
+    AdaptedEvent::new(EventMessagePartUpdatedProperties {
+        session_id,
+        part,
+        time: time_ms(event),
+        task_id: None,
+        agent_id: None,
+        background_query: None,
+    })
+    .map(Some)
 }
 
 /// `session-management/message/removed` → `message.removed`：会话标识、消息标识与
 /// 可选的消息结构。载荷里的可选 `info` 转不出来时只发标识，不丢整条通知。
-pub(super) fn message_removed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn message_removed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
@@ -650,21 +667,19 @@ pub(super) fn message_removed(
 
 /// `session-management/session/compacted` → `session.compacted`：core-wire 只认
 /// `sessionID` 与 `trigger`，其余统计项可选、没有就不写。
-pub(super) fn session_compacted(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_compacted(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_session_management(event) {
         return Ok(None);
     }
     let payload: SessionCompacted = payload(event)?;
-    let session_id = session_id(event)?;
-    Ok(Some(AdaptedEvent::from_parts(
-        "session.compacted",
-        json!({
-            "sessionID": session_id,
-            "trigger": trigger_text(payload.trigger),
-        }),
-    )))
+    AdaptedEvent::new(EventSessionCompactedProperties {
+        session_id: session_id(event)?,
+        trigger: Some(trigger_text(payload.trigger).to_owned()),
+        pre_compact_token_count: None,
+        post_compact_token_count: None,
+        compression_count: None,
+    })
+    .map(Some)
 }
 
 /// `session.updated` 元数据增量的 `info`：`core-wire` 定义的会话结构。
@@ -680,7 +695,7 @@ fn session_info(
     parent_session_id: Option<&str>,
     parent_type: Option<&str>,
     changed: &[MetaChangedEntry],
-) -> Value {
+) -> Result<Session, SseOutputError> {
     let mut info = json!({
         "id": session_id,
         "slug": session_slug(session_id),
@@ -703,9 +718,6 @@ fn session_info(
             info["parentType"] = json!(parent_type);
         }
     }
-    if changed.is_empty() {
-        return info;
-    }
     let mut metadata = serde_json::Map::new();
     for entry in changed {
         // 墓碑（`value` 为 `None`）表示该键已被删除：合并型客户端要的是「没有这个键」。
@@ -721,7 +733,7 @@ fn session_info(
     if !metadata.is_empty() {
         info["metadata"] = Value::Object(metadata);
     }
-    info
+    serde_json::from_value(info).map_err(|_| SseOutputError::InvalidEnvelope)
 }
 
 /// 把一条变更镜像到已有的顶层字段。只处理能落到既有字段上的键：

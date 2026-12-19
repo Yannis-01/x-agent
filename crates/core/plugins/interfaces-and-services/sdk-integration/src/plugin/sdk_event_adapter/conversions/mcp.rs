@@ -1,29 +1,42 @@
 //! MCP 问询与工具目录事件的 SDK 帧翻译。
 //!
 //! 账本保存领域事件名（如 `mcp/elicitation.requested`）与业务载荷（snake_case），
-//! 这里读侧改出对外名与形状（驼峰、剔除会话与内部字段），并按旧直通口径注入
-//! `sessionID`。
+//! SDK 属性类型未声明 `sessionID`，因此保留原有 JSON 映射，按需带上信封中的会话标识。
 
-use super::AdaptedEvent;
+use super::{AdaptedEvent, EventAdapter};
 use core_contracts::sse_event::PublicEventEnvelope;
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde_json::{Value, json};
 
-/// SDK 的 `mcp.elicitation_request`：字段改驼峰，剔除会话；可选字段缺省不输出。
-pub(super) fn elicitation_request(
+pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[
+    ("mcp/elicitation.requested", elicitation_request),
+    ("mcp/elicitation.completed", elicitation_completed),
+    ("mcp/tools.changed", tools_changed),
+];
+
+/// SDK 的 `mcp.elicitation_request`：字段改驼峰，可选字段缺省不输出。
+fn elicitation_request(
     event: &PublicEventEnvelope,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let Some(source) = event.properties.as_object() else {
         return Err(SseOutputError::InvalidEnvelope);
     };
-    let field = |key: &str| source.get(key).cloned().ok_or(SseOutputError::InvalidEnvelope);
+    let field = |key: &str| {
+        source
+            .get(key)
+            .cloned()
+            .ok_or(SseOutputError::InvalidEnvelope)
+    };
     let mut payload = json!({
         "serverName": field("server_name")?,
         "mode": field("mode")?,
         "message": field("message")?,
         "elicitationId": field("elicitation_id")?,
     });
-    if let Some(schema) = source.get("requested_schema").filter(|value| !value.is_null()) {
+    if let Some(schema) = source
+        .get("requested_schema")
+        .filter(|value| !value.is_null())
+    {
         payload["requestedSchema"] = schema.clone();
     }
     if let Some(url) = source.get("url").filter(|value| !value.is_null()) {
@@ -35,14 +48,19 @@ pub(super) fn elicitation_request(
     )))
 }
 
-/// SDK 的 `mcp.elicitation_complete`：只保留服务器与问询标识，结果与内容不外发。
-pub(super) fn elicitation_completed(
+/// SDK 的 `mcp.elicitation_complete`：结果与内容不外发。
+fn elicitation_completed(
     event: &PublicEventEnvelope,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let Some(source) = event.properties.as_object() else {
         return Err(SseOutputError::InvalidEnvelope);
     };
-    let field = |key: &str| source.get(key).cloned().ok_or(SseOutputError::InvalidEnvelope);
+    let field = |key: &str| {
+        source
+            .get(key)
+            .cloned()
+            .ok_or(SseOutputError::InvalidEnvelope)
+    };
     let payload = json!({
         "serverName": field("server_name")?,
         "elicitationId": field("elicitation_id")?,
@@ -53,10 +71,8 @@ pub(super) fn elicitation_completed(
     )))
 }
 
-/// SDK 的 `mcp.tools.changed`：对外只有 `server` 一个字段，工具数量不外发。
-pub(super) fn tools_changed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+/// SDK 的 `mcp.tools.changed`：工具数量不外发。
+fn tools_changed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let Some(source) = event.properties.as_object() else {
         return Err(SseOutputError::InvalidEnvelope);
     };

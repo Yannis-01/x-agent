@@ -18,7 +18,7 @@
 | 发送范围 | `EventDelivery::Instance`（只按信封路由）/ `Global`（全局流一份，每个实例流也各一份） | `core-runtime-services` 的 `public_events` |
 | 注册器 | `EventMapping::<E>::envelope(delivery)`（Args 是 Value 信封）或 `envelope_typed(delivery)`（Args 是 typed 信封）。**注册＝声明**，不写投影、不写路由 | 同上；映射经 `PublicEventMappingService` 在插件激活时登记 |
 | 发布键 | `{信封编号}:{接收者}`。同一条事实重发只落一次账 | 发布器实现：sdk-integration `plugin/public_events.rs` |
-| 账本与 wire | 账本存信封本体；对外名字和形状**只**在 `sdk-integration/…/sdk_event_adapter/conversions/mod.rs` 的表里登记，SSE 发送前翻译 | conversions 目录 |
+| 账本与 wire | 账本保存信封。在 `sdk_event_adapter/conversions/` 下各领域文件的 `ADAPTERS` 中登记事件名和转换函数，`mod.rs` 汇总并检查重名，SSE 发送前转换 | conversions 目录 |
 
 ## 三、单个事件的迁移配方（四步）
 
@@ -49,7 +49,7 @@ EventMapping::<TodoUpdated>::envelope_typed(EventDelivery::Instance).into()
 
 4. **对外格式搬进翻译表**：原来闭包里的整形函数（改名、改字段名、拼外层字段）迁到
 `crates/core/plugins/interfaces-and-services/sdk-integration/src/plugin/sdk_event_adapter/conversions/`
-下的对应文件并登记进 `mod.rs` 的表。**映射和插件里不许再出现对外格式。**
+下的对应领域文件，在该文件的 `ADAPTERS` 中登记事件名和转换函数。只有新增领域时，才需要在 `mod.rs` 中声明模块并汇总它的 `ADAPTERS`。**映射和插件里不许再出现对外格式。**
 
 ## 四、四个旧入口怎么接
 
