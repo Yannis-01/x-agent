@@ -76,6 +76,11 @@ pub enum ProviderMutation {
         fields: Document,
         add: bool,
     },
+    RenameModel {
+        previous: String,
+        id: String,
+        fields: Document,
+    },
     DeleteModel(String),
 }
 
@@ -112,7 +117,7 @@ fn set_model_list(provider: &mut Document, field: &str, ids: BTreeSet<String>) {
 fn configure_model(
     provider: &mut Document,
     id: &str,
-    fields: Document,
+    mut fields: Document,
     add: bool,
     known: impl FnOnce(&str) -> bool,
 ) -> Result<(), StoreError> {
@@ -128,6 +133,19 @@ fn configure_model(
     }
     if !add && !exists {
         return Err(StoreError::NotFound);
+    }
+    // Legacy clients rename by deleting the old model and then adding the new one.
+    // Treat a name equal to a previously deleted ID as the old default name.
+    if add
+        && nonblank(&fields, "name").is_some_and(|name| {
+            let name = name.trim();
+            name != id
+                && !configured.contains(name)
+                && !model_in_slot(provider, name)
+                && model_list(provider, "excludedModels").any(|excluded| excluded == name)
+        })
+    {
+        fields.insert("name".into(), id.to_owned().into());
     }
     configured.insert(id.to_owned());
     set_model_list(provider, "configuredModels", configured);
@@ -159,6 +177,64 @@ fn model_in_slot(provider: &Document, id: &str) -> bool {
     MODEL_SLOTS
         .iter()
         .any(|slot| field(provider, slot) == Some(id))
+}
+
+fn rename_model(
+    provider: &mut Document,
+    previous: &str,
+    id: &str,
+    fields: Document,
+    known: impl Fn(&str) -> bool,
+) -> Result<(), StoreError> {
+    if !valid_identifier(previous) || !valid_identifier(id) {
+        return Err(StoreError::InvalidRequest);
+    }
+    let exists = |candidate: &str| {
+        model_in_slot(provider, candidate)
+            || model_list(provider, "configuredModels").any(|model| model == candidate)
+            || known(candidate)
+    };
+    if !exists(previous) {
+        return Err(StoreError::NotFound);
+    }
+    if exists(id) {
+        return Err(StoreError::AlreadyExists);
+    }
+
+    let mut renamed = provider.clone();
+    for map in ["modelCapabilities", "modelDefaults"] {
+        if renamed.contains_key(map) {
+            let rows = table_mut(&mut renamed, map)?;
+            if rows.contains_key(id) {
+                return Err(StoreError::AlreadyExists);
+            }
+            if let Some(row) = rows.remove(previous) {
+                rows.insert(id.to_owned(), row);
+            }
+        }
+    }
+    let row = table_mut(table_mut(&mut renamed, "modelCapabilities")?, id)?;
+    if nonblank(row, "name").is_none_or(|name| name.trim() == previous) {
+        row.insert("name".into(), id.to_owned().into());
+    }
+    for slot in MODEL_SLOTS {
+        if field(&renamed, slot) == Some(previous) {
+            renamed.insert(slot.into(), id.to_owned().into());
+        }
+    }
+    let configured = model_list(&renamed, "configuredModels")
+        .filter(|model| *model != previous)
+        .map(str::to_owned)
+        .collect();
+    set_model_list(&mut renamed, "configuredModels", configured);
+    let mut excluded: BTreeSet<_> = model_list(&renamed, "excludedModels")
+        .map(str::to_owned)
+        .collect();
+    excluded.insert(previous.to_owned());
+    set_model_list(&mut renamed, "excludedModels", excluded);
+    configure_model(&mut renamed, id, fields, false, |_| true)?;
+    *provider = renamed;
+    Ok(())
 }
 
 fn delete_model(
@@ -625,7 +701,7 @@ pub fn apply(
     provider_id: &str,
     mutation: ProviderMutation,
     valid_base_url: impl Fn(&str) -> bool,
-    known_model: impl FnOnce(&str) -> bool,
+    known_model: impl Fn(&str) -> bool,
 ) -> Result<(), StoreError> {
     if !valid_identifier(provider_id) || provider_id.contains(['/', '\\']) {
         return Err(StoreError::InvalidRequest);
@@ -721,6 +797,18 @@ pub fn apply(
                 }
                 ProviderMutation::ConfigureModel { id, fields, add } => {
                     configure_model(provider, &id, fields, add, known_model)?
+                }
+                ProviderMutation::RenameModel {
+                    previous,
+                    id,
+                    fields,
+                } => {
+                    rename_model(provider, &previous, &id, fields, known_model)?;
+                    if field(user, "provider") == Some(provider_id)
+                        && field(user, "model") == Some(previous.as_str())
+                    {
+                        user.insert("model".into(), id.into());
+                    }
                 }
                 ProviderMutation::DeleteModel(id) => delete_model(provider, &id, known_model)?,
                 ProviderMutation::SetModelRow(id, patch) => {

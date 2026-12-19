@@ -66,6 +66,169 @@ fn model_display_name_is_optional_and_uses_the_selected_provider() {
 }
 
 #[test]
+fn renaming_a_model_migrates_all_provider_references_and_its_default_name() {
+    let mut user = document(
+        r#"{
+        "provider":"lab","model":"old",
+        "enterprise":{"providers":{"lab":{
+            "mainModel":"old","smallModel":"old","deepModel":"other","vlModel":"old",
+            "configuredModels":["old","other"],"excludedModels":["earlier","new"],
+            "modelCapabilities":{"old":{"name":"old","contextWindow":32000,"extra":true},
+                                 "other":{"name":"Other"}},
+            "modelDefaults":{"old":{"temperature":0.2},"other":{"temperature":0.5}}
+        }}}
+    }"#,
+    );
+    apply(
+        &mut user,
+        None,
+        "lab",
+        ProviderMutation::RenameModel {
+            previous: "old".into(),
+            id: "new".into(),
+            fields: document(r#"{"maxOutputTokens":4096}"#),
+        },
+        valid_url,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(field(&user, "model"), Some("new"));
+    assert_eq!(
+        serde_json::to_value(&user["enterprise"]["providers"]["lab"]).unwrap(),
+        json!({
+            "mainModel":"new","smallModel":"new","deepModel":"other","vlModel":"new",
+            "configuredModels":["new","other"],"excludedModels":["earlier","old"],
+            "modelCapabilities":{"new":{"name":"new","contextWindow":32000,
+                                         "maxOutputTokens":4096,"extra":true},
+                                 "other":{"name":"Other"}},
+            "modelDefaults":{"new":{"temperature":0.2},"other":{"temperature":0.5}}
+        })
+    );
+}
+
+#[test]
+fn legacy_delete_then_add_updates_the_default_name_and_preserves_custom_names() {
+    for (old_name, expected) in [("glm-5.3", "zhipu/glm-5.3"), ("GLM custom", "GLM custom")] {
+        let mut user: Document = serde_json::from_value(json!({
+            "enterprise":{"providers":{"zhipu":{
+                "mainModel":"glm-5.3",
+                "configuredModels":["glm-5.3"],
+                "modelCapabilities":{"glm-5.3":{"name":old_name}}
+            }}}
+        }))
+        .unwrap();
+        apply(
+            &mut user,
+            None,
+            "zhipu",
+            ProviderMutation::DeleteModel("glm-5.3".into()),
+            valid_url,
+            |_| false,
+        )
+        .unwrap();
+        apply(
+            &mut user,
+            None,
+            "zhipu",
+            ProviderMutation::ConfigureModel {
+                id: "zhipu/glm-5.3".into(),
+                fields: serde_json::from_value(json!({"name":old_name})).unwrap(),
+                add: true,
+            },
+            valid_url,
+            |_| false,
+        )
+        .unwrap();
+        let provider = &user["enterprise"]["providers"]["zhipu"];
+        assert_eq!(
+            provider["modelCapabilities"]["zhipu/glm-5.3"]["name"].as_str(),
+            Some(expected)
+        );
+        assert_eq!(provider["mainModel"].as_str(), Some("zhipu/glm-5.3"));
+        assert_eq!(
+            model_list(provider.as_object().unwrap(), "excludedModels").collect::<Vec<_>>(),
+            ["glm-5.3"]
+        );
+    }
+}
+
+#[test]
+fn explicit_model_edit_can_keep_a_display_name_that_matches_an_excluded_id() {
+    let mut provider = document(
+        r#"{
+        "mainModel":"new","excludedModels":["old"],"modelCapabilities":{"new":{"name":"new"}}
+    }"#,
+    );
+    configure_model(
+        &mut provider,
+        "new",
+        document(r#"{"name":"old"}"#),
+        false,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(
+        provider["modelCapabilities"]["new"]["name"].as_str(),
+        Some("old")
+    );
+}
+
+#[test]
+fn renaming_a_discovered_model_preserves_its_custom_display_name() {
+    let mut provider = document(
+        r#"{
+        "mainModel":"other",
+        "modelCapabilities":{"old":{"name":"Friendly model"}}
+    }"#,
+    );
+    rename_model(&mut provider, "old", "new", Document::new(), |id| {
+        id == "old"
+    })
+    .unwrap();
+    assert_eq!(field(&provider, "mainModel"), Some("other"));
+    assert_eq!(
+        provider["modelCapabilities"]["new"]["name"].as_str(),
+        Some("Friendly model")
+    );
+    assert_eq!(
+        model_list(&provider, "configuredModels").collect::<Vec<_>>(),
+        ["new"]
+    );
+    assert_eq!(
+        model_list(&provider, "excludedModels").collect::<Vec<_>>(),
+        ["old"]
+    );
+}
+
+#[test]
+fn rejected_renames_preserve_the_previous_configuration() {
+    let original = document(
+        r#"{
+        "mainModel":"old","configuredModels":["old","other"],
+        "modelCapabilities":{"old":{"contextWindow":32},"metadata-only":{"name":"Reserved"}}
+    }"#,
+    );
+    for (target, fields, expected) in [
+        ("other", Document::new(), StoreError::AlreadyExists),
+        ("discovered", Document::new(), StoreError::AlreadyExists),
+        ("metadata-only", Document::new(), StoreError::AlreadyExists),
+        (
+            "new",
+            document(r#"{"maxOutputTokens":64}"#),
+            StoreError::InvalidRequest,
+        ),
+    ] {
+        let mut provider = original.clone();
+        assert_eq!(
+            rename_model(&mut provider, "old", target, fields, |id| id
+                == "discovered"),
+            Err(expected)
+        );
+        assert_eq!(provider, original);
+    }
+}
+
+#[test]
 fn provider_candidate_reason_reflects_registered_profiles() {
     let user = document(
         r#"{"enterprise":{"providers":{"lab":{
