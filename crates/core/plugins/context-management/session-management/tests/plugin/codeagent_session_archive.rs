@@ -1034,17 +1034,18 @@ async fn cleanup_skips_a_live_session_even_if_its_transcript_is_old() {
 
 #[tokio::test]
 async fn cleanup_waits_for_last_background_writer_and_leaves_other_sessions_independent() {
-    use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
     let active = create_with_message(&mounted.root).await;
     let other = create_with_message(&mounted.root).await;
-    let directories = mounted
-        .root
-        .service_snapshot::<SessionDirectoryLookup>()
-        .unwrap();
+    let archive_service = mounted.root.get::<SessionArchiveService>().unwrap();
     let mut jobs = (0..32)
-        .map(|_| directories.protect_from_cleanup(&active).unwrap())
+        .map(|_| {
+            archive_service
+                .call(|archive, _| archive.api.protect_from_cleanup(&active))
+                .unwrap()
+                .unwrap()
+        })
         .collect::<Vec<_>>();
     for id in [&active, &other] {
         close(&mounted.root, id).await;
@@ -1059,6 +1060,15 @@ async fn cleanup_waits_for_last_background_writer_and_leaves_other_sessions_inde
         Err(SessionError::NotFound)
     ));
     jobs.truncate(1);
+    // 归档组件换代后，旧作业仍由同一会话实例保护。
+    mounted.archive_fiber().dispose().await.unwrap();
+    let replacement = mounted
+        .root
+        .plugin(SessionArchivePlugin, SessionArchiveConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(replacement.ready().await.unwrap().state, FiberState::Active);
+    let archive = mounted.archive();
     let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
     assert_eq!((result.messages, result.errors), (0, 0));
     drop(jobs);

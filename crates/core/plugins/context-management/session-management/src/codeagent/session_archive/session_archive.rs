@@ -113,6 +113,11 @@ impl SessionArchive {
 }
 
 impl SessionArchiveApi for SessionArchive {
+    fn protect_from_cleanup(&self, session_id: &SessionId) -> Option<Box<dyn Send + Sync>> {
+        let guard = self.gate.as_ref()?.opening(session_id).ok()?;
+        Some(Box::new(guard))
+    }
+
     fn archive_session<'a>(
         &'a self,
         session_id: &'a SessionId,

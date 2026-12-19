@@ -64,9 +64,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optim
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_recap::ContextRecapPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBackupPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::{
-    SessionDirectoryLookup, SessionPlugin,
-};
+use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
     SessionArchiveConfig, SessionArchivePlugin,
 };
@@ -275,6 +273,15 @@ pub(super) async fn mount(
     }
     // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
     let jobs_context = runtime.context();
+    // 归档插件可随依赖变化重新挂载。派发时向当前代次申请保护，缺席时拒绝启动任务。
+    let archive_context = jobs_context.clone();
+    state.host.job_activity.protect_sessions(move |session| {
+        let archive = archive_context.get::<SessionArchiveService>().ok()?;
+        archive
+            .call(|service, _| service.api.protect_from_cleanup(session))
+            .ok()
+            .flatten()
+    });
     let task_jobs = runtime
         .mount_service::<_, TaskJobsService>(
             TaskJobsPlugin,
@@ -731,16 +738,6 @@ pub(super) async fn mount_context(
             (),
         )
         .await?;
-    let directories = runtime
-        .context()
-        .get::<SessionDirectoryLookup>()
-        .map_err(io::Error::other)?;
-    state.host.job_activity.protect_sessions(move |session| {
-        directories
-            .call(|owner, _| owner.protect_from_cleanup(session))
-            .ok()
-            .flatten()
-    });
     // 工作目录切换由 session-meta-cwd 插件提供：它依赖会话与转录服务，
     // 而会话路由把它声明为必选依赖，所以必须在路由挂载之前发布。
     runtime

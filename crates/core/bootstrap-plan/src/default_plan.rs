@@ -54,7 +54,6 @@ use codeagent_plugin_sandbox_isolation::executor::ExecutorService;
 use codeagent_plugin_sandbox_isolation::wasm_host::WasiHostService;
 use codeagent_plugin_sandbox_isolation::worker_host::WorkerHostService;
 use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_tool_ask_user::AskUserQuestionService;
 use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
@@ -267,7 +266,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(service::<SessionMetaService>(Batch::Domain).requires(TranscriptService::NAME));
     plan.push(
         service::<SessionService>(Batch::Domain)
-            .provides(SessionDirectoryLookup::NAME)
             .requires(TranscriptService::NAME)
             .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME)
@@ -342,7 +340,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         service::<SessionWorktreeService>(Batch::Domain)
             .requires(SessionService::NAME)
-            .requires(SessionDirectoryLookup::NAME)
             .requires(SessionMetaService::NAME)
             .requires(GitService::NAME)
             .requires(WorkspaceService::NAME)

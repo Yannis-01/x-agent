@@ -13,7 +13,7 @@
 //! 在场时声明这个配置项，`SettingsProvider` 在场时按周期读取它；两者都缺席时清理始终关闭。
 
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
@@ -21,19 +21,45 @@ use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaTagService, SessionMetaTitleService, SessionService,
 };
 use cordis_plugin_sdk::{
-    InjectSpec, Plugin, PluginRunContext, ResourceError, Service, ServiceLookupError,
+    Event, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    ResourceError, Service, ServiceLookupError,
 };
 
 use crate::codeagent::session_archive::SessionArchive;
 use crate::codeagent::session_archive::cleanup::{
     self, CLEANUP_INTERVAL, CLEANUP_PERIOD_KEY, CleanupPeriodSource, GlobalCleanupPeriod,
 };
+use crate::codeagent::session_gate::ArchiveGate;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_archive";
 
 /// `session-archive` 的 Cordis 入口。
 pub struct SessionArchivePlugin;
+
+/// 归档组件挂载时只接收与其 SessionService 同一代次的清理门闩。
+struct ArchiveGateQuery;
+
+impl Event for ArchiveGateQuery {
+    const NAME: &'static str = "session-management/session/archive-gate";
+    type Args = Weak<SessionService>;
+    type Output = ArchiveGate;
+}
+
+pub(super) fn bind_archive_gate(
+    ctx: &PluginRunContext,
+    sessions: &Arc<SessionService>,
+    gate: ArchiveGate,
+) -> Result<(), ResourceError> {
+    let owner = Arc::downgrade(sessions);
+    ctx.on(
+        Listener::<ArchiveGateQuery>::responder_sync(move |_, sessions| {
+            Ok(owner.ptr_eq(&sessions).then(|| gate.clone()))
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
+}
 
 /// 插件配置。
 #[derive(Clone, Debug, Default)]
@@ -48,6 +74,8 @@ pub enum SessionArchivePluginError {
     /// 必需服务在装配期间被撤回或不可解析。
     #[error("session archive dependency unavailable: {0}")]
     Lookup(#[from] ServiceLookupError),
+    #[error("session archive gate query failed: {0}")]
+    GateQuery(String),
     /// 服务发布失败。
     #[error("session archive resource registration failed: {0}")]
     Resource(#[from] ResourceError),
@@ -76,7 +104,6 @@ impl Plugin for SessionArchivePlugin {
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>()
-            .optional::<super::session::SessionDirectoryLookup>()
             .require::<SessionMetaTagService>()
             .optional::<SessionMetaTitleService>()
             .optional::<ConfigSchemaRegistry>()
@@ -88,15 +115,23 @@ impl Plugin for SessionArchivePlugin {
         context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), SessionArchivePluginError> {
+        let sessions = context.service_snapshot::<SessionService>()?;
+        let gate = context
+            .context()
+            .query_sync_with::<ArchiveGateQuery>(
+                EventRouting::GlobalOnly,
+                Arc::downgrade(&sessions),
+                |_| true,
+            )
+            .map_err(|err| SessionArchivePluginError::GateQuery(err.to_string()))?;
         let mut archive = SessionArchive::new(
-            context.service_snapshot::<SessionService>()?,
+            sessions,
             context.service_snapshot::<SessionMetaTagService>()?,
         );
         archive.recovery=context.service_snapshot::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>().ok();
-        let archive = match context.service_snapshot::<super::session::SessionDirectoryLookup>() {
-            Ok(owner) => archive.with_gate(owner.archive_gate()),
-            Err(_) => archive,
-        };
+        if let Some(gate) = gate {
+            archive = archive.with_gate(gate);
+        }
         // 标题服务可选：没有它时删除前不等待标题生成。
         let archive = match context.service_snapshot::<SessionMetaTitleService>() {
             Ok(titles) => archive.with_titles(titles),

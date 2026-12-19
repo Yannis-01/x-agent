@@ -15,10 +15,10 @@ use crate::codeagent::session_worktree::{
     SessionWorktreeState,
 };
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
-use crate::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
@@ -43,16 +43,43 @@ use hook_management_contracts::{
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tool_execution_contracts::{PreToolDecision, ToolBeforeEvent, ToolBeforeRequest};
 
 const LOG_TARGET: &str = "codeagent_session_worktree";
+
+/// 装配时取得本代会话专用的临时切换操作，避免普通 cd 的数据迁移。
+type SwitchWorktreeCwd =
+    Arc<dyn Fn(&SessionId, PathBuf) -> Result<PathBuf, SessionError> + Send + Sync>;
+struct WorktreeCwdQuery;
+
+impl Event for WorktreeCwdQuery {
+    const NAME: &'static str = "session-management/session/worktree-cwd";
+    type Args = Weak<SessionService>;
+    type Output = SwitchWorktreeCwd;
+}
+
+pub(super) fn bind_worktree_cwd(
+    ctx: &PluginRunContext,
+    sessions: &Arc<SessionService>,
+    switch: impl Fn(&SessionId, PathBuf) -> Result<PathBuf, SessionError> + Send + Sync + 'static,
+) -> Result<(), ResourceError> {
+    let owner = Arc::downgrade(sessions);
+    let switch: SwitchWorktreeCwd = Arc::new(switch);
+    ctx.on(
+        Listener::<WorktreeCwdQuery>::responder_sync(move |_, sessions| {
+            Ok(owner.ptr_eq(&sessions).then(|| switch.clone()))
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
+}
 
 struct CordisWorktreeHost {
     ctx: Context,
     root: Context,
     generation: GenerationCancellation,
-    directories: Option<ServiceRef<SessionDirectoryLookup>>,
+    worktree_cwd: Option<(ServiceRef<SessionService>, SwitchWorktreeCwd)>,
     settings: Option<Arc<SettingsProvider>>,
 }
 
@@ -82,11 +109,11 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         session_id: &SessionId,
         target: &Path,
     ) -> Option<Result<PathBuf, WorktreeError>> {
-        let directories = self.directories.as_ref()?;
+        let (sessions, switch) = self.worktree_cwd.as_ref()?;
         Some(
-            directories
-                .call(|lookup, _| lookup.change_worktree_cwd(session_id, target.to_owned()))
-                .map_err(|_| WorktreeError::Io("session directory service unavailable".into()))
+            sessions
+                .call(|_, _| switch(session_id, target.to_owned()))
+                .map_err(|_| WorktreeError::Io("session service unavailable".into()))
                 .and_then(|result| {
                     result.map_err(|_| WorktreeError::Io("session cwd switch failed".into()))
                 }),
@@ -212,8 +239,10 @@ impl SessionWorktreeHost for CordisWorktreeHost {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWorktreePluginError {
-    #[error("session directory service unavailable")]
+    #[error("session service unavailable")]
     Lookup(#[from] ServiceLookupError),
+    #[error("session worktree cwd query failed: {0}")]
+    CwdQuery(String),
     #[error("session worktree has no owning fiber")]
     MissingOwner,
     #[error("session worktree resource error: {0}")]
@@ -264,7 +293,6 @@ impl Plugin for SessionWorktree {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .optional::<SessionService>()
-            .optional::<SessionDirectoryLookup>()
             .optional::<SessionMetaService>()
             .optional::<GitService>()
             .optional::<WorkspaceService>()
@@ -289,15 +317,27 @@ impl Plugin for SessionWorktree {
             .entry(owner.id())
             .or_default()
             .clone();
+        let worktree_cwd = match context.get::<SessionService>() {
+            Ok(sessions) => {
+                let owner = sessions.trace(context.context().clone());
+                context
+                    .context()
+                    .query_sync_with::<WorktreeCwdQuery>(
+                        EventRouting::GlobalOnly,
+                        Arc::downgrade(owner.original()),
+                        |_| true,
+                    )
+                    .map_err(|err| SessionWorktreePluginError::CwdQuery(err.to_string()))?
+                    .map(|switch| (sessions, switch))
+            }
+            Err(ServiceLookupError::Missing { .. }) => None,
+            Err(err) => return Err(err.into()),
+        };
         let host = Arc::new(CordisWorktreeHost {
             ctx: context.context().clone(),
             root: context.context().root(),
             generation: context.cancellation(),
-            directories: match context.get::<SessionDirectoryLookup>() {
-                Ok(directories) => Some(directories),
-                Err(ServiceLookupError::Missing { .. }) => None,
-                Err(err) => return Err(err.into()),
-            },
+            worktree_cwd,
             settings: register_settings(&context),
         });
         let manager = Arc::new(SessionWorktreeManager::with_state(host, state));

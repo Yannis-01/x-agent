@@ -135,38 +135,6 @@ fn session_model_route(
     }
 }
 
-/// 协调会话清理保护与 worktree 的临时目录切换。
-pub struct SessionDirectoryLookup(Session);
-
-impl Service for SessionDirectoryLookup {
-    const NAME: &'static str = "session-directory-lookup";
-}
-
-impl SessionDirectoryLookup {
-    /// 后台写者与会话打开共用准入门。清理已开始时，调用方不能再启动作业。
-    pub fn protect_from_cleanup(&self, id: &SessionId) -> Option<Box<dyn Send + Sync>> {
-        self.0
-            .inner
-            .archive_gate
-            .opening(id)
-            .ok()
-            .map(|g| Box::new(g) as Box<dyn Send + Sync>)
-    }
-
-    pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
-        self.0.inner.archive_gate.clone()
-    }
-
-    /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
-    pub(crate) fn change_worktree_cwd(
-        &self,
-        session_id: &SessionId,
-        target_dir: std::path::PathBuf,
-    ) -> Result<std::path::PathBuf, SessionError> {
-        self.0.change_worktree_cwd(session_id, target_dir)
-    }
-}
-
 impl Plugin for SessionPlugin {
     type Config = SessionConfig;
     type Input = SessionConfig;
@@ -246,7 +214,6 @@ impl Plugin for SessionPlugin {
             (*pending).clone(),
         );
 
-        ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let route_sessions = session.clone();
         let route_store = ctx.get::<SqliteStore>().ok();
         ctx.provide(Arc::new(SessionModelRoutes(Arc::new(
@@ -260,8 +227,16 @@ impl Plugin for SessionPlugin {
         let active = Arc::new(ActiveSessionService::default());
         ctx.provide(Arc::clone(&active))?;
         let sessions = Arc::new(SessionService {
-            api: Box::new(session),
+            api: Box::new(session.clone()),
         });
+        super::session_archive::bind_archive_gate(
+            &ctx,
+            &sessions,
+            session.inner.archive_gate.clone(),
+        )?;
+        super::session_worktree::bind_worktree_cwd(&ctx, &sessions, move |id, target| {
+            session.change_worktree_cwd(id, target)
+        })?;
         // 传输适配器在场时先登记本插件会话与上下文事件的公开投影，再开放会话入口；
         // 适配器缺席不影响会话服务。
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
