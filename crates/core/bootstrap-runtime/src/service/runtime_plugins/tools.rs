@@ -39,7 +39,14 @@ use cordis_rs::{Plugin, Service};
 use core_contracts::{ModelRef, PluginId, SessionId};
 use mcp_contracts::McpService;
 use shell_contracts::{ShellExecutorService, ShellKind};
-use std::{io, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsString,
+    io,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tool_execution_contracts::{ToolRegistrationOptions, ToolRegistrationOwner, ToolSourceId};
 
 /// KIA interception is a base-service port. Core ships a pass-through provider
@@ -609,13 +616,36 @@ fn find_powershell() -> Option<std::ffi::OsString> {
     }
 }
 
-fn find_rg() -> Option<std::ffi::OsString> {
-    let program = if cfg!(windows) { "rg.exe" } else { "rg" };
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|path| path.is_absolute())
-        .map(|path| path.join(program))
-        .find(|path| path.is_file())
-        .map(|path| path.into_os_string())
+/// The ripgrep executable name on the running platform.
+const RG_PROGRAM: &str = if cfg!(windows) { "rg.exe" } else { "rg" };
+
+/// Choose the ripgrep the search tools run. The copy shipped next to this
+/// executable wins so that a release always uses the ripgrep it was bundled
+/// with; a development checkout without one falls back to `PATH`.
+fn select_rg(
+    exe_dir: Option<&Path>,
+    path_entries: impl IntoIterator<Item = PathBuf>,
+) -> Option<OsString> {
+    let bundled = exe_dir
+        .map(|dir| dir.join(RG_PROGRAM))
+        .filter(|path| path.is_file());
+    bundled.map(|path| path.into_os_string()).or_else(|| {
+        path_entries
+            .into_iter()
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(RG_PROGRAM))
+            .find(|path| path.is_file())
+            .map(|path| path.into_os_string())
+    })
+}
+
+fn find_rg() -> Option<OsString> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path_entries =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+    select_rg(exe_dir.as_deref(), path_entries)
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime, assembly: ToolAssembly) -> io::Result<()> {

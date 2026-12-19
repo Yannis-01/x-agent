@@ -368,6 +368,50 @@ time.sleep(20)
             with self.assertRaises(ReleaseError):
                 package(path, assets, self.metadata())
 
+    def test_bundled_ripgrep_is_accepted_and_marked_executable(self):
+        import stat
+        from release_assets import executable_names, ripgrep_name, vendored_ripgrep
+        with tempfile.TemporaryDirectory() as temporary:
+            for target in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"):
+                entry = ripgrep_name(target)
+                # The executables must carry the names of the archive's own target.
+                resources = {name: data for name, data in self.assets().items() if not name.startswith("bin/")}
+                assets = {**resources, entry: vendored_ripgrep(target),
+                          **{name: b"fixture" for name in executable_names(target)}}
+                identity = {**self.metadata(), "target": target}
+                archive = Path(temporary, target + ".zip")
+                package(archive, assets, identity)
+                with self.subTest(target=target), zipfile.ZipFile(archive) as bundle:
+                    self.assertEqual(inspect_archive(archive)["files"][entry], sha256(assets[entry]).hexdigest())
+                    self.assertEqual(bundle.getinfo(entry).external_attr >> 16, stat.S_IFREG | 0o755)
+
+    def test_bundled_ripgrep_must_match_the_vendored_copy(self):
+        from release_assets import ripgrep_name
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary, "unsigned.zip")
+            assets = {**self.assets(), ripgrep_name(self.metadata()["target"]): b"a different ripgrep"}
+            with self.assertRaises(ReleaseError):
+                package(path, assets, self.metadata())
+            self.assertFalse(path.exists())
+
+    def test_a_release_without_bundled_ripgrep_stays_valid(self):
+        # Archives published before ripgrep was bundled must still verify.
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary, "legacy.zip")
+            package(archive, self.assets(), self.metadata())
+            self.assertNotIn("bin/rg.exe", inspect_archive(archive)["files"])
+
+    def test_a_tui_package_does_not_carry_ripgrep(self):
+        from release_assets import ripgrep_name, vendored_ripgrep
+        with tempfile.TemporaryDirectory() as temporary:
+            target = self.metadata()["target"]
+            entry, tui = tui_executable_names(target)
+            assets = {entry: b"native core", tui: b"native tui",
+                      ripgrep_name(target): vendored_ripgrep(target)}
+            identity = {**self.metadata(), "tui_revision": "a" * 40}
+            with self.assertRaises(ReleaseError):
+                package(Path(temporary, "tui.zip"), assets, identity)
+
     def test_signed_expiration_is_checked_on_signature_request_and_verification(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
