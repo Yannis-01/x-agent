@@ -642,7 +642,8 @@ impl Journal {
                 let Ok(view) = sessions.api.get_session_messages(sid, None) else {
                     continue;
                 };
-                let mute = core_runtime_services::recovery::is_notification(&sub);
+                let mute = core_runtime_services::recovery::is_notification(&sub)
+                    || input.is_mute.unwrap_or(false);
                 let existing = view.messages.iter().find_map(|msg| match msg {
                     Message::Attachment(a) if a.head.id.0 == sub => Some(a),
                     _ => None,

@@ -248,6 +248,7 @@ async fn creating_a_goal_submits_the_objective_and_a_muted_context_attachment() 
     assert_eq!(submitted.len(), 1);
     let request = &submitted[0];
     assert_eq!(request.prompt.text, "迁移到 Y");
+    assert_eq!(request.is_mute, Some(true));
     assert_eq!(request.steer, Some(false));
     assert_eq!(
         request.agent_options,

@@ -20,6 +20,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         &self,
         prompt: Prompt,
         kind: QueueKind,
+        is_mute: Option<bool>,
         limits: LoopLimits,
         requested: Option<&AgentOptions>,
         publish: impl FnOnce() -> Result<(), AgentError>,
@@ -50,8 +51,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             .as_ref()
             .map(|key| key.submission_id.clone())
             .unwrap_or_else(|| SubmissionId::new(format!("{instance_id}-s{sequence}")));
-        let is_mute = claim.is_some()
-            && core_runtime_services::recovery::is_notification(submission_id.as_str());
+        // 调用方可以声明静音；任务通知继续按原有提交标识静音。
+        let is_mute = is_mute == Some(true)
+            || (claim.is_some()
+                && core_runtime_services::recovery::is_notification(submission_id.as_str()));
         let data = Arc::new(PromptData {
             source: if is_mute {
                 WorkSource::Internal
@@ -183,6 +186,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 agent_options: data.options.clone(),
                 steer: Some(data.kind == QueueKind::Steer),
                 limits: data.limits.clone(),
+                is_mute: Some(data.is_mute),
             },
             &id,
             data.is_mute,

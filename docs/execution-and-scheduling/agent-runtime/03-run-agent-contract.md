@@ -13,6 +13,8 @@ pub struct RunAgentRequest {
     pub agent_options: AgentOptions,
     /// 是否插队；`Some(false)` 表示排队，`None` 按插队处理。
     pub steer: Option<bool>,
+    /// 是否静音；`Some(true)` 时消息照常落盘并交给模型，但不广播消息事件。
+    pub is_mute: Option<bool>,
 }
 
 pub struct Prompt {
@@ -28,6 +30,7 @@ pub struct Prompt {
 | `prompt` | 是 | 本次模型输入。`parts` 默认空，只做透传，不做解析与存储；非文本片段由 `parts` 承载，`text` 由 text part 合并 |
 | `agent_options` | 是 | 构造 `AgentContext` 的实例属性。实例已存在时必须与既有配置一致 |
 | `steer` | 否（`None` 按插队） | 调度语义：实例正在运行时，`Some(false)` 进入排队队列（等当前 Run 结束），其余进入插队队列（注入当前 Run）。实例空闲时两者都以新 Run 执行 |
+| `is_mute` | 否（`None` 按不静音） | 写入会话的消息是否静音：`Some(true)` 时消息照常落盘并交给模型，但不广播消息事件；`None` 与 `Some(false)` 等价 |
 
 `runAgent` 只有这四个参数，没有第二层运行级参数结构。调用方幂等键与链路追踪都不进 Runtime：重复调用按新输入处理，观测标识由适配层在 Runtime 之外处理。
 
