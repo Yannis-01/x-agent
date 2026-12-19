@@ -4,7 +4,10 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::service::ContextService;
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::service::compact::CompactService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
@@ -41,6 +44,9 @@ impl Plugin for CompactPlugin {
             .optional::<core_runtime_services::event_scopes::EventScopesService>()
             .optional::<core_runtime_services::recovery::WorkspaceReviewService>()
             .optional::<ContextService>()
+            .optional::<ContextTokenMeterService>()
+            .optional::<SessionMetaService>()
+            .optional::<ToolCatalogService>()
             .optional::<HttpServerService>()
     }
 

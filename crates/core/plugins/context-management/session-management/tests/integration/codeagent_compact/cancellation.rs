@@ -19,7 +19,13 @@ impl CompactEngine for PendingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<context_management_contracts::session::MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.called.store(true, Ordering::SeqCst);
         Box::pin(std::future::pending())
     }

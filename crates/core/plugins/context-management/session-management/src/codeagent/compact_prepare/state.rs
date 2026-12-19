@@ -6,8 +6,8 @@ use std::time::Instant;
 use std::time::Duration;
 
 use context_management_contracts::session::MessageId;
-use context_management_contracts::session_management::compact::CompactError;
 use context_management_contracts::session_management::compact::compact_prepare::PrefixFingerprint;
+use context_management_contracts::session_management::compact::{CompactError, CompactSummary};
 use core_contracts::{CancellationToken, ModelRef, SessionId};
 
 /// 预备作用域的状态。
@@ -18,6 +18,7 @@ pub(crate) enum ScopeState {
     /// 摘要已生成，可以交付。
     Ready {
         summary_text: String,
+        summary_output_tokens: u64,
         completed_at: Instant,
     },
 }
@@ -128,7 +129,7 @@ impl PrepareStore {
         &mut self,
         session_id: &SessionId,
         generation: u64,
-        outcome: Result<String, CompactError>,
+        outcome: Result<CompactSummary, CompactError>,
         cooldown: Duration,
     ) -> bool {
         let Some(scope) = self.scopes.get_mut(session_id) else {
@@ -138,9 +139,10 @@ impl PrepareStore {
             return false;
         }
         match outcome {
-            Ok(summary_text) => {
+            Ok(summary) => {
                 scope.state = ScopeState::Ready {
-                    summary_text,
+                    summary_text: summary.text,
+                    summary_output_tokens: summary.output_tokens,
                     completed_at: Instant::now(),
                 };
             }

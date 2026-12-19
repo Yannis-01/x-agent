@@ -597,6 +597,138 @@ fn get_token_stops_at_a_compact_boundary_and_estimates_everything() {
     assert_eq!(tokens, 1_100);
 }
 
+/// 给消息头设置 RFC 3339 时间戳，用于区分替换前后的旧锚点与新锚点。
+fn with_timestamp(mut message: Message, timestamp: &str) -> Message {
+    message.head_mut().timestamp = timestamp.to_owned();
+    message
+}
+
+/// 在合成摘要消息的 meta 里写入 usage 锚点记录。
+fn summary_with_usage(
+    id: &str,
+    timestamp: &str,
+    anchor_input: u64,
+    delta: Option<i64>,
+    anchor_only: bool,
+) -> Message {
+    let mut message = with_timestamp(text_message(id, Message::User, &"s".repeat(400)), timestamp);
+    let meta = &mut message.head_mut().meta;
+    meta.insert(
+        "usageAnchor".to_owned(),
+        serde_json::json!({
+            "input_tokens": anchor_input,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }),
+    );
+    if let Some(delta) = delta {
+        meta.insert("usageDelta".to_owned(), serde_json::json!(delta));
+        meta.insert("usageDeltaUntil".to_owned(), serde_json::json!(timestamp));
+    }
+    if anchor_only {
+        meta.insert("usageAnchorOnly".to_owned(), serde_json::json!(true));
+    }
+    message
+}
+
+#[test]
+fn compact_summary_usage_anchor_is_read_as_last_usage_and_token_base() {
+    let boundary = compact_boundary("boundary");
+    let summary = summary_with_usage("summary", "2026-01-01T00:01:00Z", 500, None, true);
+    let messages = [boundary, summary];
+
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), true)
+            .unwrap(),
+        500
+    );
+    assert_eq!(
+        fallback_meter()
+            .get_last_api_usage(&session(), &messages)
+            .unwrap()
+            .map(|usage| usage.input_tokens),
+        Some(500)
+    );
+}
+
+#[test]
+fn tail_anchor_is_adjusted_by_compact_delta_only_for_old_anchors() {
+    let boundary = compact_boundary("boundary");
+    let summary = summary_with_usage("summary", "2026-01-01T00:01:00Z", 500, Some(-300), false);
+    let old_anchor = with_timestamp(
+        assistant_message("old", usage(1_000, 50), false, false),
+        "2026-01-01T00:00:00Z",
+    );
+    let messages = [boundary.clone(), summary.clone(), old_anchor.clone()];
+
+    // 旧尾部锚点：输入 1000 - 300 = 700，输出 50 保持不变。
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), true)
+            .unwrap(),
+        700
+    );
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), false)
+            .unwrap(),
+        750
+    );
+    let adjusted = fallback_meter()
+        .get_last_api_usage(&session(), &messages)
+        .unwrap()
+        .expect("adjusted old anchor");
+    assert_eq!(adjusted.input_tokens, 700);
+    assert_eq!(adjusted.output_tokens, 50);
+
+    // 替换之后新产生的助手回复使用新上下文测出的真实 usage，不再叠加旧修正量。
+    let new_anchor = with_timestamp(
+        assistant_message("new", usage(1_200, 60), false, false),
+        "2026-01-01T00:02:00Z",
+    );
+    let messages = [boundary, summary, old_anchor, new_anchor];
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), true)
+            .unwrap(),
+        1_200
+    );
+    assert_eq!(
+        fallback_meter()
+            .get_last_api_usage(&session(), &messages)
+            .unwrap()
+            .map(|usage| usage.input_tokens),
+        Some(1_200)
+    );
+}
+
+#[test]
+fn anchor_only_compact_summary_ignores_tail_usage_anchors() {
+    let boundary = compact_boundary("boundary");
+    let summary = summary_with_usage("summary", "2026-01-01T00:01:00Z", 500, None, true);
+    let tail = with_timestamp(
+        assistant_message("tail", usage(1_000, 50), false, false),
+        "2026-01-01T00:00:00Z",
+    );
+    let messages = [boundary, summary, tail];
+    // 摘要锚点 500 + 尾部空内容消息的追加估算 0。
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), true)
+            .unwrap(),
+        500
+    );
+    assert_eq!(
+        fallback_meter()
+            .get_last_api_usage(&session(), &messages)
+            .unwrap()
+            .map(|usage| usage.input_tokens),
+        Some(500)
+    );
+}
+
 #[test]
 fn estimate_breakdown_reports_the_anchor() {
     let sample = usage(100, 50);

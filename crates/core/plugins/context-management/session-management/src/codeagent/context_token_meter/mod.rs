@@ -20,6 +20,7 @@ mod breakdown;
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod context_token_meter;
 pub mod estimation;
+pub(crate) mod replacement;
 mod stats;
 mod tokenizer;
 

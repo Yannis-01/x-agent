@@ -21,7 +21,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactEngine, CompactError, CompactStrategy, CompactTrigger,
+    CompactDirection, CompactEngine, CompactError, CompactStrategy, CompactSummary, CompactTrigger,
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{
@@ -63,7 +63,7 @@ pub(crate) trait SummaryClient: Send + Sync {
         model: &'a ModelRef,
         system_prompt: &'a str,
         transcript: &'a str,
-    ) -> BoxFuture<'a, Result<String, CompactError>>;
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>>;
 }
 
 /// 摘要引擎：持有模型客户端与进程级计时缓冲。
@@ -101,13 +101,16 @@ impl CompactLlm {
         model: &ModelRef,
         system_prompt: &str,
         transcript: &str,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         match self
             .client
             .summarize(session_id, model, system_prompt, transcript)
             .await
         {
-            Ok(raw) => validate_summary(&raw),
+            Ok(reply) => Ok(CompactSummary {
+                text: validate_summary(&reply.text)?,
+                output_tokens: reply.output_tokens,
+            }),
             Err(error) => Err(error),
         }
     }
@@ -121,20 +124,20 @@ impl CompactLlm {
         session_id: &core_contracts::SessionId,
         model: &ModelRef,
         plan: &PromptPlan,
-    ) -> Option<String> {
+    ) -> Option<(String, u64)> {
         let window = recent_user_query_window(&plan.messages, RECENT_INTERACTION_TRACE_ROUNDS)?;
         let transcript = prompt::build_trace_transcript(&plan.messages[window]);
         if transcript.trim().is_empty() {
             return None;
         }
         let instructions = prompt::trace_prompt(plan.instructions.as_deref());
-        let raw = self
+        let reply = self
             .client
             .summarize(session_id, model, &instructions, &transcript)
             .await
             .ok()?;
-        let trace = prompt::extract_raw_summary(&raw);
-        (!trace.trim().is_empty()).then_some(trace)
+        let trace = prompt::extract_raw_summary(&reply.text);
+        (!trace.trim().is_empty()).then_some((trace, reply.output_tokens))
     }
 }
 
@@ -191,7 +194,7 @@ impl CompactLlm {
         system: &[SystemBlock],
         plan: &PromptPlan,
         handle: &mut CompactTimingHandle,
-    ) -> (Result<String, CompactError>, u64) {
+    ) -> (Result<CompactSummary, CompactError>, u64) {
         let mut summary_instructions = plan.summary_instructions.clone();
         let mut transcript = plan.transcript.clone();
         let mut attempt_started = Instant::now();
@@ -247,7 +250,7 @@ impl CompactEngine for CompactLlm {
         instructions: Option<String>,
         direction: Option<CompactDirection>,
         message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>> {
         Box::pin(async move {
             // 部分压缩的区间已由 compact 主流程切好，引擎不需要再解释消息 ID。
             let _ = message_id;
@@ -295,7 +298,10 @@ impl CompactEngine for CompactLlm {
                 .record_step(&mut handle, "llm_summary", elapsed, outcome.is_ok());
             self.timing.end(handle);
             let outcome = outcome.map(|summary| match trace {
-                Some(trace) => prompt::merge_trace(&summary, &trace),
+                Some((trace, trace_tokens)) => CompactSummary {
+                    text: prompt::merge_trace(&summary.text, &trace),
+                    output_tokens: summary.output_tokens.saturating_add(trace_tokens),
+                },
                 None => summary,
             });
             log_summary(session_id, &outcome);
@@ -365,12 +371,16 @@ fn recovery_phase_name(phase: RecoveryPhase) -> &'static str {
     }
 }
 
-fn log_summary(session_id: &core_contracts::SessionId, outcome: &Result<String, CompactError>) {
+fn log_summary(
+    session_id: &core_contracts::SessionId,
+    outcome: &Result<CompactSummary, CompactError>,
+) {
     match outcome {
-        Ok(summary) => tracing::info!(
+        Ok(reply) => tracing::info!(
             target: LOG_TARGET,
             session_id = %session_id,
-            summary_chars = summary.chars().count(),
+            summary_chars = reply.text.chars().count(),
+            output_tokens = reply.output_tokens,
             "compact_llm_summary_generated"
         ),
         Err(error) => tracing::warn!(
@@ -383,7 +393,11 @@ fn log_summary(session_id: &core_contracts::SessionId, outcome: &Result<String, 
 }
 
 /// 第 12 节轨迹调用结束（或先于摘要结束）时记录耗时；降级（`None`）不是失败。
-fn log_trace(session_id: &core_contracts::SessionId, started: Instant, trace: &Option<String>) {
+fn log_trace(
+    session_id: &core_contracts::SessionId,
+    started: Instant,
+    trace: &Option<(String, u64)>,
+) {
     tracing::info!(
         target: LOG_TARGET,
         session_id = %session_id,
@@ -426,7 +440,7 @@ impl SummaryClient for RuntimeSummaryClient {
         model: &'a ModelRef,
         system_prompt: &'a str,
         transcript: &'a str,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>> {
         let run = self.run.clone();
         let session_id = session_id.clone();
         let model = model.clone();
@@ -489,6 +503,7 @@ impl SummaryClient for RuntimeSummaryClient {
                     // 摘要调用最长等待 SUMMARY_MODEL_TIMEOUT：开始、首块与终态各记一条，
                     // 只记长度与耗时，不记提示词、转录与回复正文。
                     let started = Instant::now();
+                    let mut usage_output_tokens = 0_u64;
                     tracing::info!(
                         target: LOG_TARGET,
                         session_id = %session_id,
@@ -502,6 +517,11 @@ impl SummaryClient for RuntimeSummaryClient {
                     while let Some(chunk) = chunks.next().await {
                         match chunk {
                             Chunk::Finish(Ok(reply)) => {
+                                let output_tokens = if reply.usage.output_tokens > 0 {
+                                    reply.usage.output_tokens
+                                } else {
+                                    usage_output_tokens
+                                };
                                 let mut text = String::new();
                                 for block in reply.content {
                                     match block {
@@ -522,9 +542,10 @@ impl SummaryClient for RuntimeSummaryClient {
                                     elapsed_ms = elapsed_ms(started),
                                     first_chunk_ms,
                                     text_chars = text.chars().count(),
+                                    output_tokens,
                                     "compact_llm_model_call_finished"
                                 );
-                                return Ok(text);
+                                return Ok(CompactSummary { text, output_tokens });
                             }
                             Chunk::Finish(Err(failure)) => {
                                 tracing::warn!(
@@ -539,6 +560,9 @@ impl SummaryClient for RuntimeSummaryClient {
                                     failure.category,
                                     first_chunk_ms.is_some(),
                                 ));
+                            }
+                            Chunk::Usage(usage) => {
+                                usage_output_tokens = usage.output_tokens;
                             }
                             _ => {
                                 if first_chunk_ms.is_none() {

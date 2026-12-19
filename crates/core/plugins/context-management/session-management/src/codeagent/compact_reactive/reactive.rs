@@ -19,8 +19,8 @@ use context_management_contracts::session::{MessageExt, MessageId, MessageView};
 use context_management_contracts::session_management::compact::compact::CompactManualRequestedArgs;
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest,
-    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
-    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
+    CompactResultOrigin, CompactSummary, CompactTrigger, CompactionCommitted, CompactionDelta,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -332,8 +332,8 @@ impl CompactReactive {
         self.publish_started(&session_id, &operation_id);
         let summary = self.generate_summary(args, &resolved.model).await;
         match summary {
-            Ok(raw_summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
-                Box::new(self.manual_result(operation_id, raw_summary, anchor)),
+            Ok(summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
+                Box::new(self.manual_result(operation_id, summary, anchor)),
             )),
             Err(error) => {
                 let aborted = matches!(error, CompactError::Aborted);
@@ -621,7 +621,7 @@ impl CompactReactive {
         &self,
         args: &CompactManualRequestedArgs,
         model: &ModelRef,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         let session_id = &args.session_id;
         let compact = self.run.get::<CompactService>().map_err(|_| {
             tracing::warn!(
@@ -656,9 +656,10 @@ impl CompactReactive {
     fn manual_result(
         &self,
         operation_id: String,
-        raw_summary: String,
+        summary: CompactSummary,
         anchor: MessageId,
     ) -> CompactionResult {
+        let raw_summary = summary.text;
         CompactionResult {
             boundary_marker: boundary_message(&operation_id),
             summary_messages: vec![summary_message(&operation_id, &raw_summary)],
@@ -668,6 +669,7 @@ impl CompactReactive {
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
+            summary_output_tokens: summary.output_tokens,
             trigger: CompactTrigger::Manual,
             messages_summarized: 0,
             direction: None,

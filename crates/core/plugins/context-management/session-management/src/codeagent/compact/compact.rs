@@ -19,9 +19,9 @@ use context_management_contracts::session_management::compact::compact_prepare::
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactApi, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
     CompactManualRequestedArgs, CompactManualRequestedDecision, CompactRequest,
-    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
-    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted, PostCompactDecision,
-    PreCompactDecision, PreCompactPayload,
+    CompactResultOrigin, CompactSummary, CompactTrigger, CompactionCommitted, CompactionDelta,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
+    PostCompactDecision, PreCompactDecision, PreCompactPayload,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactCompletedEvent, CompactManualRequestedEvent, CompactPostCompactEvent,
@@ -40,6 +40,7 @@ use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 
 mod post_compact;
 mod publish;
+mod usage;
 
 const LOG_TARGET: &str = "codeagent_compact";
 const COMMIT_RETRIES: usize = 40;
@@ -134,7 +135,7 @@ impl Compact {
             return Err(CompactError::NotEnoughMessages);
         }
         let (start, end) = compaction_range(&view.messages, direction, message_id.as_ref())?;
-        let candidate = self
+        let mut candidate = self
             .select_candidate(
                 session_id,
                 &view,
@@ -152,6 +153,19 @@ impl Compact {
                 (start, end),
             )
             .await?;
+        // 候选结果先按替换区间补齐 token 计数并写入摘要 usage 锚点，post/compact 的载荷
+        // 因此能看到非零的三项计数字段；post/compact 替换结果后按替换后的结果重算。
+        if let Ok(candidate_end) = replace_end(&view.messages, start, end, &candidate) {
+            self.account_result(
+                session_id,
+                &view.messages,
+                start,
+                candidate_end,
+                &mut candidate,
+                &model,
+            )
+            .await;
+        }
         // 候选结果已出、尚未落库：`post/compact` 可以丢弃，也可以直接替换这份结果。
         let post_decision = self
             .run
@@ -180,21 +194,29 @@ impl Compact {
             return Err(CompactError::Aborted);
         }
         let autocontinue = post_decision.autocontinue_enabled;
-        let result = post_decision.result_override.unwrap_or(candidate);
+        let overridden = post_decision.result_override.is_some();
+        let mut result = post_decision.result_override.unwrap_or(candidate);
         // 提交区间是请求区间，或收窄到结果记录的替换终点：摘要只覆盖到生成时的最后一条消息，
         // 生成期间追加的消息落在区间之外、原样保留。锚点已不在区间时按区间错误结束，不静默
         // 扩大到最新终点。被压缩条数与是否保留尾段都按提交区间计算。
         let end = replace_end(&view.messages, start, end, &result)?;
+        if overridden {
+            self.account_result(session_id, &view.messages, start, end, &mut result, &model)
+                .await;
+        }
         let range = MessageRange {
             start: view.messages[start].head().id.clone(),
             end: view.messages[end].head().id.clone(),
         };
         // 边界事件的载荷信息：触发来源、压缩前 token 数、被压缩条数与是否保留尾段。
         let trigger_for_boundary = result.trigger;
-        let pre_tokens = self
-            .pre_compact_tokens(session_id)
-            .await
-            .unwrap_or(result.pre_compact_token_count);
+        let pre_tokens = if result.pre_compact_token_count > 0 {
+            result.pre_compact_token_count
+        } else {
+            self.pre_compact_tokens(session_id)
+                .await
+                .unwrap_or(result.pre_compact_token_count)
+        };
         let preserved_segment = view.messages.len() > end + 1;
         let messages_summarized = range_size(start, end);
         // 本次压缩实际使用的操作标识：以结果里的边界消息为准。预备摘要与手动接管的结果由
@@ -721,11 +743,11 @@ impl Compact {
             deadline: scope.deadline,
             cancellation: scope.cancellation.clone(),
         };
-        let raw_summary = self.run_engine(session_id, engine_request).await?;
+        let summary = self.run_engine(session_id, engine_request).await?;
         check_request(scope.deadline, &scope.cancellation)?;
         Ok(CompactionResult {
             boundary_marker: boundary_message(scope.operation_id),
-            summary_messages: vec![summary_message(scope.operation_id, &raw_summary)],
+            summary_messages: vec![summary_message(scope.operation_id, &summary.text)],
             attachments: Vec::new(),
             hook_results: Vec::new(),
             // 摘要只覆盖生成时的区间终点，之后追加的消息保留。
@@ -733,10 +755,11 @@ impl Compact {
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
+            summary_output_tokens: summary.output_tokens,
             trigger: scope.trigger,
             messages_summarized: range_size(start, end),
             direction: scope.direction,
-            raw_summary,
+            raw_summary: summary.text,
             // 引擎路径没有生成时的会话快照，票据留空即不核对修订号。
             commit_ticket: None,
             origin: CompactResultOrigin::Engine,
@@ -909,7 +932,7 @@ impl CompactApi for Compact {
         &'a self,
         session_id: &'a SessionId,
         request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>> {
         let span = tracing::info_span!(
             target: LOG_TARGET,
             "generate_summary",
@@ -937,7 +960,7 @@ impl Compact {
         &self,
         session_id: &SessionId,
         request: CompactRequest,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         check_request(request.deadline, &request.cancellation)?;
         tracing::info!(target: LOG_TARGET, "compaction_summary_started");
         let started = Instant::now();
@@ -955,7 +978,7 @@ impl Compact {
         &self,
         session_id: &SessionId,
         options: CompactRequest,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         self.ensure_session_open(session_id).await?;
         let engine = self.engine.get().ok_or_else(|| {
             tracing::warn!(target: LOG_TARGET, "compaction_engine_unavailable");
@@ -1039,7 +1062,7 @@ impl Compact {
         check_request(options.deadline, &options.cancellation)?;
         let summary = summary?;
 
-        if summary.trim().is_empty() {
+        if summary.text.trim().is_empty() {
             tracing::warn!(target: LOG_TARGET, "compaction_summary_empty");
             return Err(CompactError::ValidationFailed("empty summary".to_string()));
         }

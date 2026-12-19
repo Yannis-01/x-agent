@@ -93,6 +93,8 @@ impl MissReason {
 /// 校验链通过：预备摘要与以新生成的操作标识构造的边界、摘要消息。
 pub(crate) struct PreparedHit {
     pub summary_text: String,
+    /// 生成预备摘要时摘要模型消耗的输出 token；0 表示未知。
+    pub summary_output_tokens: u64,
     /// 以操作标识构造的边界消息与摘要消息。
     pub boundary_marker: Message,
     pub summary_messages: Vec<Message>,
@@ -122,6 +124,7 @@ pub(crate) fn validate(
     }
     let ScopeState::Ready {
         summary_text,
+        summary_output_tokens,
         completed_at,
     } = &scope.state
     else {
@@ -146,6 +149,7 @@ pub(crate) fn validate(
     let operation_id = uuid::Uuid::new_v4().to_string();
     Ok(PreparedHit {
         summary_text: summary_text.clone(),
+        summary_output_tokens: *summary_output_tokens,
         boundary_marker: boundary_message(&operation_id),
         summary_messages: vec![summary_message(&operation_id, summary_text)],
         replace_until: scope.anchor.clone(),
@@ -294,6 +298,7 @@ pub(crate) fn prepared_result(hit: PreparedHit, trigger: CompactTrigger) -> Comp
         pre_compact_token_count: 0,
         post_compact_token_count: 0,
         true_post_compact_token_count: 0,
+        summary_output_tokens: hit.summary_output_tokens,
         trigger,
         messages_summarized: 0,
         direction: None,

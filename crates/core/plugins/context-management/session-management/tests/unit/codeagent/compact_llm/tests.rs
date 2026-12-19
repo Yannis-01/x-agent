@@ -8,7 +8,7 @@ use context_management_contracts::QuerySource;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::session::{MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactError, CompactTrigger,
+    CompactDirection, CompactError, CompactSummary, CompactTrigger,
 };
 use core_contracts::{ModelRef, SessionId};
 use futures_util::FutureExt;
@@ -82,6 +82,8 @@ struct FakeClient {
     summary_gate: Mutex<Option<CancellationToken>>,
     /// 设置后，第 12 节的轨迹调用一直等到令牌取消才返回。
     trace_gate: Mutex<Option<CancellationToken>>,
+    /// 每次模型调用返回的输出 token，用于验证 CompactSummary 累计。
+    output_tokens: u64,
 }
 
 impl FakeClient {
@@ -162,7 +164,7 @@ impl SummaryClient for FakeClient {
         model: &'a ModelRef,
         system_prompt: &'a str,
         transcript: &'a str,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>> {
         self.calls
             .lock()
             .unwrap()
@@ -174,7 +176,11 @@ impl SummaryClient for FakeClient {
                 .unwrap()
                 .clone()
                 // 默认让 pass 2 降级，既有用例只断言 pass 1 的摘要正文。
-                .unwrap_or_else(|| Err(CompactError::Engine("no trace in this test".to_owned())));
+                .unwrap_or_else(|| Err(CompactError::Engine("no trace in this test".to_owned())))
+                .map(|text| CompactSummary {
+                    text,
+                    output_tokens: self.output_tokens,
+                });
             let gate = self.trace_gate.lock().unwrap().clone();
             return Box::pin(async move {
                 if let Some(gate) = gate {
@@ -189,7 +195,11 @@ impl SummaryClient for FakeClient {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Err(CompactError::Engine("fake client exhausted".to_owned())));
+            .unwrap_or_else(|| Err(CompactError::Engine("fake client exhausted".to_owned())))
+            .map(|text| CompactSummary {
+                text,
+                output_tokens: self.output_tokens,
+            });
         let gate = self.summary_gate.lock().unwrap().clone();
         Box::pin(async move {
             if let Some(gate) = gate {
@@ -202,6 +212,31 @@ impl SummaryClient for FakeClient {
 
 fn engine(client: Arc<FakeClient>) -> CompactLlm {
     CompactLlm::with_client(client)
+}
+
+#[test]
+fn engine_returns_pass_and_trace_output_tokens() {
+    let client = FakeClient {
+        output_tokens: 13,
+        ..Default::default()
+    };
+    client
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Ok("<summary>done</summary>".to_owned()));
+    *client.trace.lock().unwrap() = Some(Ok("<summary>trace</summary>".to_owned()));
+    let summary = futures_executor::block_on(engine(Arc::new(client)).compact(
+        &SessionId::from("session"),
+        &request(conversation()),
+        None,
+        None,
+        None,
+    ))
+    .expect("summary with usage");
+    assert!(summary.text.contains("done"));
+    assert!(summary.text.contains("trace"));
+    assert_eq!(summary.output_tokens, 26);
 }
 
 fn compact(
@@ -218,6 +253,7 @@ fn compact(
         direction,
         message_id.map(|id| MessageId(id.to_owned())),
     ))
+    .map(|summary| summary.text)
 }
 
 #[test]
