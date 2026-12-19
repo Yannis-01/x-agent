@@ -263,8 +263,11 @@ impl Service for EventScopesService {
 pub fn normalize_workspace(value: &str) -> Result<String, String> {
     let value = value.trim().replace('\\', "/");
     // 规范化路径（`\\?\` 与 `\\?\UNC\`）与普通绝对路径指向同一目录，键必须一致。
-    let value = if value.len() >= 8 && value[..8].eq_ignore_ascii_case("//?/unc/") {
-        format!("\\\\{}", value[8..].replace('/', "\\"))
+    let unc_rest = value
+        .split_at_checked(8)
+        .and_then(|(prefix, rest)| prefix.eq_ignore_ascii_case("//?/unc/").then_some(rest));
+    let value = if let Some(rest) = unc_rest {
+        format!("\\\\{}", rest.replace('/', "\\"))
     } else if let Some(rest) = value.strip_prefix("//?/") {
         rest.to_owned()
     } else {

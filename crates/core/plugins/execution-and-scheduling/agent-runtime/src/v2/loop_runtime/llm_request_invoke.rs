@@ -243,7 +243,14 @@ async fn request_model(
         // 等待展示钩子后重新检查取消状态，避免提交已取消的回复。
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
-            parts.fail("model stream cancelled before publication completed");
+            // 公开回复事件用明确的 abort 收尾；内部诊断仍保留精确的取消位置。
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                session_id = %ctx.input.session_id,
+                run_id = %ctx.run_id(),
+                "model stream cancelled before publication completed"
+            );
+            parts.abort();
             return Err((
                 LoopErrorReason::Cancelled,
                 "model stream cancelled before publication completed".into(),

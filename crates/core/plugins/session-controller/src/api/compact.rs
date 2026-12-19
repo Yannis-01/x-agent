@@ -1,8 +1,9 @@
-//! 登记和领取压缩命令共用的意图校验。
+//! Session Controller 对手动 Compact 命令的参数校验和意图摘要。
+
 use core_wire::requests::session::SessionSummarizeBody;
 use sha2::{Digest, Sha256};
 
-/// 只使用稳定的业务参数，省略 auto 和显式 false 表达同一手动意图。
+/// 只使用稳定的业务参数，省略 `auto` 和显式 `false` 表达同一手动意图。
 pub fn compact_intent(body: &SessionSummarizeBody) -> String {
     let fields = (
         &body.provider_id,

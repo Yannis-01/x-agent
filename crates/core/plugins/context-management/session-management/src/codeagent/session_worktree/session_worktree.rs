@@ -41,15 +41,6 @@ pub trait SessionWorktreeHost: Send + Sync {
     }
     fn git(&self) -> Option<Arc<GitService>>;
     fn sessions(&self) -> Option<Arc<SessionService>>;
-    /// The bundled session plugin switches the workspace without relocating the transcript.
-    /// Hosts with only a SessionApi can use its own cwd implementation by returning None.
-    fn change_worktree_cwd(
-        &self,
-        _session_id: &SessionId,
-        _target: &Path,
-    ) -> Option<Result<PathBuf, WorktreeError>> {
-        None
-    }
     fn metas(&self) -> Option<Arc<SessionMetaService>>;
     fn settings(&self) -> Option<Arc<SettingsProvider>>;
     fn is_directory_trusted<'a>(&'a self, directory: &'a Path) -> BoxFuture<'a, bool>;
@@ -226,14 +217,11 @@ impl SessionWorktreeManager {
 
     fn switch_cwd(&self, session_id: &SessionId, target: &Path) -> Result<PathBuf, WorktreeError> {
         validate_directory(target)?;
-        if let Some(result) = self.host.change_worktree_cwd(session_id, target) {
-            return result;
-        }
         self.host
             .sessions()
             .ok_or_else(|| WorktreeError::Io("session service unavailable".into()))?
             .api
-            .change_cwd(session_id, target.to_owned())
+            .change_current_cwd(session_id, target.to_owned())
             .map_err(|_| WorktreeError::Io("session cwd switch failed".into()))
     }
 
@@ -269,16 +257,18 @@ impl SessionWorktreeManager {
         self.host.metas()
     }
 
-    async fn persist_meta(&self, persisted: &PersistedWorktreeSession) {
+    async fn persist_meta(
+        &self,
+        persisted: &PersistedWorktreeSession,
+    ) -> Result<(), WorktreeError> {
         let Some(metas) = self.persistent_meta(&persisted.session_id) else {
-            return;
+            return Ok(());
         };
-        let Ok(value) = serde_json::to_value(StoredWorktreeRecord::from(persisted)) else {
-            return;
-        };
-        let _ = metas
+        let value = serde_json::to_value(StoredWorktreeRecord::from(persisted))
+            .map_err(|_| WorktreeError::Io("worktree metadata serialization failed".into()))?;
+        metas
             .api
-            .set_session_meta_detached(SetSessionMetaParams {
+            .set_session_meta(SetSessionMetaParams {
                 session_id: persisted.session_id.clone(),
                 plugin_name: WORKTREE_PLUGIN_NAME.to_owned(),
                 name: WORKTREE_META_KEY.to_owned(),
@@ -287,16 +277,18 @@ impl SessionWorktreeManager {
                 expected_revision: None,
                 expected_metadata_projection_revision: None,
             })
-            .await;
+            .await
+            .map_err(|_| WorktreeError::Io("session worktree metadata write failed".into()))?;
+        Ok(())
     }
 
     async fn delete_meta(&self, session_id: &SessionId) {
         let Some(metas) = self.persistent_meta(session_id) else {
             return;
         };
-        let _ = metas
+        if metas
             .api
-            .delete_session_meta_key_detached(DeleteSessionMetaParams {
+            .delete_session_meta_key(DeleteSessionMetaParams {
                 session_id: session_id.clone(),
                 plugin_name: WORKTREE_PLUGIN_NAME.to_owned(),
                 name: WORKTREE_META_KEY.to_owned(),
@@ -304,7 +296,11 @@ impl SessionWorktreeManager {
                 expected_revision: None,
                 expected_metadata_projection_revision: None,
             })
-            .await;
+            .await
+            .is_err()
+        {
+            tracing::warn!(target: LOG_TARGET, "session_worktree_metadata_delete_failed");
+        }
     }
 
     async fn load_persisted_meta(
@@ -556,7 +552,10 @@ impl SessionWorktreeManager {
         propagate_worktree_assets(&asset_source_root, &persisted.worktree_path, &settings)?;
 
         let previous = self.switch_cwd(session_id, &persisted.worktree_path)?;
-        self.persist_meta(&persisted).await;
+        if let Err(error) = self.persist_meta(&persisted).await {
+            let _ = self.switch_cwd(session_id, &previous);
+            return Err(error);
+        }
         self.set_active(persisted.clone());
         self.emit_cwd_switch_if_changed(session_id, previous, persisted.worktree_path.clone())
             .await;

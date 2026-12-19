@@ -217,3 +217,6 @@ fn a_relative_path_entry_is_ignored() {
     let chosen = select_rg(None, [std::path::PathBuf::from(".")]);
     assert_eq!(chosen, None);
 }
+
+#[path = "language_service.rs"]
+mod language_service;

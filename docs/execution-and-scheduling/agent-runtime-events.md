@@ -582,7 +582,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 | `agent-runtime/agent.completed`          | `session.completed`     | `outcome` 转换为原因：完成、失败、中止                     |
 | `agent-runtime/agent.completed`          | `session.error`         | 显式中止或有错误信息时发布                             |
 | `agent-runtime/loop.llm_reply_started`   | `message.created`       | 助手消息头，正文为空                                   |
-| `agent-runtime/loop.llm_reply_completed` | `message.updated`       | 仅当 `outcome` 是被放弃或失败时发布，`finish` 为失败并带原因     |
+| `agent-runtime/loop.llm_reply_completed` | `message.updated`       | 仅当 `outcome` 是被放弃或失败时发布，`finish` 为失败并带原因；`reply_aborted` 标签映射为 `MessageAbortedError_001` |
 | `agent-runtime/loop.llm_block_received`  | `message.part.updated`  | `LlmBlock` 转换为 wire 的内容块结构                   |
 | `agent-runtime/loop.llm_chunk_received`  | `message.part.delta`    | `LlmChunkField` 转换为 wire 的字段名                |
 | `agent-runtime/loop.tool_call_completed` | `message.part.updated`  | 结果为完成、失败、被拒绝或被取消时，把工具内容块更新为对应状态；被跳过和结果未知时不发布 |
@@ -594,6 +594,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 - **一个内部事件对应多条 SSE 事件时，注册多条映射。** `agent.status_changed` 和 `agent.completed` 各注册两条，每条映射只产生一种 SSE 事件。
 - **节流设置不变。** `session.state_changed` 保留现有的最小发射间隔；`session.idle` 和 `session.error` 不节流。
 - **显式中止由 `abort_requested` 标识。** `session.error` 的 `result` 为 `aborted`，`error.name` 为 `MessageAbortedError`，`error.error_code` 为 `MessageAbortedError_001`，`error.data.message` 为 `Request was aborted.`。
+- **回复中止通过信封标签区分。** 运行中止时 `loop.llm_reply_completed` 的信封 `meta.tags.reply_aborted` 为 `"true"`；映射为 `message.updated` 时 `info.error` 使用 `{ "message": "Request was aborted.", "code": "MessageAbortedError_001" }`，不把内部取消文案暴露给客户端。
 - **运行错误取最后一条 Loop 错误。** 错误列表为空时取实例级故障，`session.error` 的 `result` 为 `error`，`final` 为 `true`。
 - **工具内容块的状态来自工具调用事件。** 模型输出完一次工具调用时，`llm_block_received` 把这个内容块发布为运行中；调用结束后，映射层按 `tool_call_completed` 里的 `block` 定位同一个内容块，用 `result` 生成完成或出错状态。
 - **转换逻辑是纯函数。** 领域载荷到 wire 结构的转换写成不依赖总线状态的函数，放在独立模块里；`startup.rs` 只负责注册映射。

@@ -442,16 +442,20 @@ impl SessionMetaCwd {
 
     /// 会话落盘后的第一条消息（`session-management/message/created`）：补写被跳过的 cwd 记录。
     ///
-    /// 与创建钩子同样按值比对，已有相同记录时什么都不写，因此每轮只会多一次内存投影读。
+    /// 记录的是会话真实工作目录（`get_session_cwd`），不是 worktree 的临时运行时目录；按值比对，
+    /// 已有相同记录时什么都不写。
     pub async fn on_session_message(&self, session_id: &SessionId) {
         self.record_current_cwd(session_id).await;
     }
 
-    /// 串行地把会话当前的工作目录按值比对写入 session-meta。
+    /// 串行地把会话的真实工作目录按值比对写入 session-meta。
+    ///
+    /// 使用 `get_session_cwd` 而不是 `get_cwd`：`cd` 更新真实目录，`change_current_cwd`（worktree
+    /// 临时切换）只改运行时当前目录，不应把 worktree 路径写成持久 `cwd` 事实。
     async fn record_current_cwd(&self, session_id: &SessionId) {
         let lock = self.session_lock(session_id);
         let _serial = lock.lock().await;
-        let Ok(directory) = self.session.api.get_cwd(session_id) else {
+        let Ok(directory) = self.session.api.get_session_cwd(session_id) else {
             return;
         };
         if self.persistence_disabled(session_id).unwrap_or(false) {

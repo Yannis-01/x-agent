@@ -39,7 +39,7 @@ fn callback_output(value: Value, delay: u64) -> Arc<dyn RustHookCallback> {
 }
 
 #[tokio::test]
-async fn hook_execution_and_output_notifications_are_emitted() {
+async fn hook_execution_notification_is_emitted_and_pretooluse_publishes_no_output() {
     struct ObserverPlugin {
         ec: Arc<AtomicUsize>,
         oc: Arc<AtomicUsize>,
@@ -132,7 +132,8 @@ async fn hook_execution_and_output_notifications_are_emitted() {
     .await;
     let _ = service.0.invoke(request("PreToolUse")).await.unwrap();
     assert_eq!(exec_count.load(Ordering::SeqCst), 1);
-    assert_eq!(out_count.load(Ordering::SeqCst), 1);
+    // 对齐 CodeAgentCLI：PreToolUse 的输出由 hook_execution 承担，不发布 hook_output。
+    assert_eq!(out_count.load(Ordering::SeqCst), 0);
     fiber.dispose().await.unwrap();
 }
 

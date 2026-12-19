@@ -293,10 +293,9 @@ pub(super) async fn mount(
                     },
                 )
                 .await?;
-            let service = runtime
-                .service::<language_service_contracts::LanguageServiceSlot>()
-                .map_err(io::Error::other)?;
-            Arc::clone(&service.0)
+            // 只把句柄交给工具：宿主每次重新挂载都会发布新的服务，工具在每次
+            // 调用时按句柄重新解析，不会停在装配时看到的那一版上。
+            language_service_contracts::LanguageServiceHandle::new(runtime.context())
         } else {
             return Err(io::Error::other(
                 "the language service host requires the subprocess executor",

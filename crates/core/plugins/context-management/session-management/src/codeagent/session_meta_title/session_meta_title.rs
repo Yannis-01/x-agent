@@ -25,6 +25,10 @@
 //! 没有退避时每个轮次都会重发一次注定失败的调用。标题调用经 [`ThinkingControl`] 先关闭模型
 //! 思考：思考 token 同样占用输出预算，不关思考会把预算花在推理上、正文为空导致生成失败。
 //!
+//! 候选要过 [`title_candidate`] 的格式关：空串、超长、带 markdown 标记与照抄对话描述本身的回复
+//! 都不算标题（模型在作答或复述，落盘后看起来就像没有生成标题），这时补一次带更硬约束的请求，
+//! 仍不合格则按失败处理并退避。
+//!
 //! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
 use context_management_contracts::session::MessageExt;
@@ -39,6 +43,7 @@ use tokio::sync::Notify;
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_recap::Language;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::{
     MetaChangeDecision, MetaChangePayload, MetaChangeSource, MetaError, MetaValue,
@@ -51,11 +56,12 @@ use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
     ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::services::{LlmRuntime, ModelProviderService};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use model_selection_contracts::services::ModelSelector;
 use tracing::Level;
 
+use crate::codeagent::context_recap::config::GlobalLanguageGate;
 use crate::codeagent::model_thinking::ThinkingControl;
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
 
@@ -89,10 +95,25 @@ pub const PLACEHOLDER_TITLE_PREFIXES: [&str; 5] = [
     "untitled:",
 ];
 
-/// 标题生成的系统提示词：3-7 词、贴合用户的主要请求、与用户使用同一种语言。
+/// 标题生成的系统提示词：3-7 词、贴合用户的主要请求。
+///
+/// 只写「生成标题」时模型会把用户消息当成待回答的提问：短消息被原样抄成标题、长消息被写成一段
+/// 解答，落盘后看起来就像「没有生成标题」。因此这里明确禁止照抄与作答，并要求输出 JSON 对象。
 const TITLE_PROMPT: &str = "You will generate a short title (3-7 words) for the provided \
-    conversation. Ensure it is concise, relevant, and reflects the user's primary request. Use the \
-    same language as the user.";
+    conversation. Ensure it is concise, relevant, and reflects the user's primary request.";
+
+/// 标题生成要求的输出格式：一个只带 `title` 字段的 JSON 对象。
+const TITLE_OUTPUT_FORMAT: &str = " Output a single JSON object like {\"title\": \"...\"} and \
+    nothing else: one line, no markdown, no explanation, never repeat or quote the user's message \
+    verbatim, and never answer the user's question.";
+
+/// 没有偏好语言时的语言约束：与用户使用同一种语言。
+const TITLE_LANGUAGE_FOLLOW_USER: &str = " Use the same language as the user.";
+
+/// 候选被判定不可用时，第二次请求追加在描述后面的补充约束。
+const TITLE_RETRY_REMINDER: &str = "\n\n(Reminder: output only a single-line JSON object like \
+    {\"title\": \"3-7 word title\"} in the requested language. Do not repeat or quote the user's \
+    message, do not answer it, no explanations, no markdown.)";
 
 /// 送给模型的描述上限（字符数）：超出时多条消息取尾部，单条消息取头部。
 const TITLE_INPUT_MAX_CHARS: usize = 1000;
@@ -109,6 +130,12 @@ const TITLE_OUTPUT_MAX_TOKENS: u64 = 512;
 ///
 /// 失败不落盘，`AiTitlePresent` 门控不会跳过，没有退避时每个轮次都会重发一次注定失败的调用。
 const TITLE_RETRY_BACKOFF: Duration = Duration::from_secs(300);
+
+/// 标题候选的字符上限：3-7 个词的标题远小于它，超出说明模型在解释而不是在给标题。
+const TITLE_CANDIDATE_MAX_CHARS: usize = 64;
+
+/// 标题候选里不允许出现的内容：markdown 强调、标题符号与代码围栏都说明回复是解释而不是标题。
+const TITLE_CANDIDATE_FORBIDDEN: [char; 3] = ['*', '#', '`'];
 
 /// 单次标题生成的时限：超时按没有候选处理，不阻塞调用方。
 const TITLE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,6 +217,8 @@ pub struct SessionMetaTitle {
     idle: Arc<Notify>,
     /// 选模服务：小模型按用户/部署的模型选择解析（`ModelSelection`），与轮次共用同一套选择。
     model_selector: Option<Arc<ModelSelector>>,
+    /// 偏好语言（配置总表 `language`）：在场时标题按该语言生成，缺席时沿用用户消息的语言。
+    language: Option<Arc<dyn GlobalLanguageGate>>,
 }
 
 /// 一次 AI 标题生成的独占凭证：drop 时把会话从在途集合里移除。
@@ -238,6 +267,7 @@ impl SessionMetaTitle {
             retry_backoff: TITLE_RETRY_BACKOFF,
             idle: Arc::default(),
             model_selector: None,
+            language: None,
         }
     }
 
@@ -255,6 +285,14 @@ impl SessionMetaTitle {
     /// 「用哪个模型」，目录负责把模型解析成可调用的 Provider。
     pub fn with_model_selector(mut self, selector: Arc<ModelSelector>) -> Self {
         self.model_selector = Some(selector);
+        self
+    }
+
+    /// 接入偏好语言（配置总表 `language`）：标题按该语言生成。
+    ///
+    /// 端口缺席时不做语言约束，提示词要求「与用户使用同一种语言」。
+    pub fn with_global_language_gate(mut self, gate: Arc<dyn GlobalLanguageGate>) -> Self {
+        self.language = Some(gate);
         self
     }
 
@@ -658,17 +696,82 @@ impl SessionMetaTitle {
             );
             return ModelAttempt::unavailable();
         };
-        let messages = [
-            KernelMessage::System(TITLE_PROMPT.to_owned()),
-            KernelMessage::User(description.to_owned()),
-        ];
-        // 标题只要一段短文本，思考会白占输出预算：先请求关闭思考，模型不支持时按
-        // [`ThinkingControl::ALL`] 降级。其余失败不换控制重试。
-        let mut attempt = 0_usize;
-        let action = loop {
-            let control = ThinkingControl::ALL[attempt];
+        // 偏好语言（配置总表 `language`）在场时按它出标题；读不到就沿用用户消息的语言。
+        let language = match self.language.as_ref() {
+            Some(gate) => gate.language(session_id).await,
+            None => None,
+        };
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            language = language.as_ref().map(|language| language.0.as_str()),
+            "session_meta_title_language"
+        );
+        // 候选不合格时补一次带更硬约束的请求：模型偶尔会把用户消息抄成标题或写成一段解答，
+        // 这类候选落盘后看起来就像「没有生成标题」。
+        let mut reminded = false;
+        loop {
+            let messages = title_messages(description, language.as_ref(), reminded);
+            let text = match self
+                .title_reply(&provider, &model, session_id, &messages, signal)
+                .await
+            {
+                ReplyOutcome::Text(text) => text,
+                ReplyOutcome::NotText => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        "session_meta_title_reply_unusable"
+                    );
+                    return ModelAttempt::with_model(model);
+                }
+                ReplyOutcome::Cancelled => return ModelAttempt::with_model(model),
+                ReplyOutcome::Failed => {
+                    self.defer_retry(session_id);
+                    return ModelAttempt::with_model(model).failed();
+                }
+            };
+            match title_text(&text).and_then(|body| title_candidate(&body, description)) {
+                Ok(candidate) => return ModelAttempt::with_model(model).candidate(candidate),
+                Err(reason) if !reminded => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        reason,
+                        "session_meta_title_candidate_rejected"
+                    );
+                    reminded = true;
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        model = %model.model_id,
+                        reason,
+                        "session_meta_title_candidate_rejected"
+                    );
+                    self.defer_retry(session_id);
+                    return ModelAttempt::with_model(model).failed();
+                }
+            }
+        }
+    }
+
+    /// 发一次标题请求，返回模型正文或失败形态。
+    ///
+    /// 标题只要一段短文本，思考会白占输出预算：先请求关闭思考，模型不支持时按
+    /// [`ThinkingControl::ALL`] 降级。其余失败不换控制重试。
+    async fn title_reply(
+        &self,
+        provider: &ModelProviderService,
+        model: &ModelRef,
+        session_id: &SessionId,
+        messages: &[KernelMessage],
+        signal: &CancellationToken,
+    ) -> ReplyOutcome {
+        for (attempt, control) in ThinkingControl::ALL.iter().copied().enumerate() {
             let request = KernelModelRequest {
-                messages: &messages,
+                messages,
                 remaining_tokens: TITLE_OUTPUT_MAX_TOKENS,
                 remaining_cost_micros: 0,
             };
@@ -682,7 +785,7 @@ impl SessionMetaTitle {
                         session_id = session_id.as_str(),
                         "session_meta_title_generation_cancelled"
                     );
-                    return ModelAttempt::with_model(model);
+                    return ReplyOutcome::Cancelled;
                 }
                 reply = tokio::time::timeout(
                     self.call_timeout,
@@ -690,7 +793,12 @@ impl SessionMetaTitle {
                 ) => reply,
             };
             match reply {
-                Ok(Ok(reply)) => break reply.action,
+                Ok(Ok(reply)) => {
+                    return match reply.action {
+                        ModelAction::Final(text) => ReplyOutcome::Text(text),
+                        ModelAction::TextTool(_) => ReplyOutcome::NotText,
+                    };
+                }
                 Ok(Err(failure))
                     if attempt + 1_usize < ThinkingControl::ALL.len()
                         && failure.category == ErrorCategory::Validation =>
@@ -702,7 +810,6 @@ impl SessionMetaTitle {
                         control = control.name(),
                         "session_meta_title_thinking_control_rejected"
                     );
-                    attempt += 1_usize;
                 }
                 Ok(Err(failure)) => {
                     if expected_operational_failure(failure.category) {
@@ -724,8 +831,7 @@ impl SessionMetaTitle {
                             "session_meta_title_model_failed"
                         );
                     }
-                    self.defer_retry(session_id);
-                    return ModelAttempt::with_model(model).failed();
+                    return ReplyOutcome::Failed;
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -734,21 +840,11 @@ impl SessionMetaTitle {
                         model = %model.model_id,
                         "session_meta_title_model_timed_out"
                     );
-                    self.defer_retry(session_id);
-                    return ModelAttempt::with_model(model).failed();
+                    return ReplyOutcome::Failed;
                 }
             }
-        };
-        let candidate = title_candidate(action);
-        let Some(candidate) = candidate else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = session_id.as_str(),
-                "session_meta_title_reply_unusable"
-            );
-            return ModelAttempt::with_model(model);
-        };
-        ModelAttempt::with_model(model).candidate(candidate)
+        }
+        ReplyOutcome::Failed
     }
 
     /// 标题调用的上下文：以本插件为调用主体，不属于任何轮次，只尝试一次，并带上会话标识。
@@ -1013,6 +1109,19 @@ impl ModelAttempt {
     }
 }
 
+/// 一次标题请求的结果形态。
+#[derive(Debug)]
+enum ReplyOutcome {
+    /// 模型给出了正文。
+    Text(String),
+    /// 模型回复的不是文本（例如工具调用），不能当标题。
+    NotText,
+    /// 轮次已取消，本次调用作废。
+    Cancelled,
+    /// 调用失败或超时。
+    Failed,
+}
+
 /// 一次标题生成的经过与结果，用来记录可观测信息。
 #[derive(Debug)]
 enum Generation {
@@ -1130,15 +1239,82 @@ fn character_index(text: &str, position: usize) -> usize {
         .map_or(text.len(), |(index, _)| index)
 }
 
-/// 把模型回复整理成标题候选：去掉首尾成对引号，把空白压缩成单空格。非文本回复或整理后
-/// 为空时返回 `None`。
-fn title_candidate(action: ModelAction) -> Option<String> {
-    let ModelAction::Final(text) = action else {
-        return None;
+/// 一次标题请求的消息：系统提示词（含输出格式与语言约束）+ 对话描述；`reminded` 为真时在
+/// 描述后追加更硬的格式约束。
+fn title_messages(
+    description: &str,
+    language: Option<&Language>,
+    reminded: bool,
+) -> Vec<KernelMessage> {
+    let language = match language {
+        Some(language) => format!(" Write the title in {}.", language.0),
+        None => TITLE_LANGUAGE_FOLLOW_USER.to_owned(),
     };
+    let user = if reminded {
+        format!("{description}{TITLE_RETRY_REMINDER}")
+    } else {
+        description.to_owned()
+    };
+    vec![
+        KernelMessage::System(format!("{TITLE_PROMPT}{language}{TITLE_OUTPUT_FORMAT}")),
+        KernelMessage::User(user),
+    ]
+}
+
+/// 从模型回复里取出标题正文：按 `{"title": "..."}` 解析，模型没按格式时把整段回复当正文，
+/// 交给 [`title_candidate`] 的格式关判定。解析失败、`title` 不是字符串或为空都返回拒绝原因。
+fn title_text(reply: &str) -> Result<String, &'static str> {
+    let trimmed = reply.trim();
+    let body = strip_code_fence(trimmed);
+    if !body.starts_with('{') {
+        // 模型没有按 JSON 输出：仍按裸文本处理，由格式关决定是否可用。
+        return Ok(body.to_owned());
+    }
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| "invalid_json")?;
+    match value.get("title") {
+        Some(serde_json::Value::String(title)) => Ok(title.clone()),
+        Some(_) => Err("title_not_a_string"),
+        None => Err("missing_title"),
+    }
+}
+
+/// 去掉包住 JSON 的三反引号代码围栏（含 ```json 标注）；没有围栏时原样返回。
+fn strip_code_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    let rest = rest.split_once('\n').map_or(rest, |(_, body)| body);
+    rest.strip_suffix("```").map_or(rest, str::trim)
+}
+
+/// 把模型回复整理成标题候选并检查格式：去掉首尾成对引号、把空白压缩成单空格，然后拒绝
+/// 空串、超长、带 markdown 标记以及照抄对话描述本身的回复，返回拒绝原因。
+///
+/// 这些形态都说明模型在作答或复述，而不是给标题；落盘后显示出来就像「没有生成标题」。
+fn title_candidate(text: &str, description: &str) -> Result<String, &'static str> {
     let text = unquote(text.trim()).trim();
     let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!title.is_empty()).then_some(title)
+    if title.is_empty() {
+        return Err("empty");
+    }
+    if title.chars().count() > TITLE_CANDIDATE_MAX_CHARS {
+        return Err("too_long");
+    }
+    if title.contains(TITLE_CANDIDATE_FORBIDDEN) {
+        return Err("markup");
+    }
+    if squashed(&title) == squashed(description) {
+        return Err("echo");
+    }
+    Ok(title)
+}
+
+/// 去掉全部空白并统一小写，用来判断两条文本是不是同一句话。
+fn squashed(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// 去掉一首一尾成对的引号（ASCII 引号与中文引号）；没有成对引号时原样返回。
