@@ -1,5 +1,5 @@
 //! 不依赖压缩命令的 Prompt 专项 E2E。
-use super::{Host, json};
+use super::{Host, json, model};
 
 /// 首次提交和回到 Idle 后的再次提交都只发状态事件，公开队列始终为空。
 #[test]
@@ -40,14 +40,19 @@ fn permission_wait_resumes_the_same_run() -> std::io::Result<()> {
     })
 }
 
-/// 未定向中断保留已领未写的插队输入，不能被后到的 NextRun 越过。
+/// 未定向中断保留已领未写的插队输入，不能被后到的不同配置输入越过。
 #[test]
 fn abort_requeues_unwritten_steer_before_next_run() -> std::io::Result<()> {
     Host::run(async |mut host| {
         let (old, held) = host.start_prompt("abort-in-flight").await;
         let steer = host.submit("restore-steer", Some(false)).await;
         host.snapshot(&[&steer]).await;
-        let next = host.prompt("restore-next").await;
+        let next = host
+            .submit_body(json!({
+                "parts":[{"type":"text","text":"restore-next"}],"model":model(),
+                "queued":true,"append_system_prompt":"different configuration"
+            }))
+            .await;
         host.snapshot(&[&steer, &next]).await;
         let view = host.request("GET", "queue", json!(null), 200).await;
         assert_eq!(view["items"][0]["status"], "running");
@@ -72,22 +77,30 @@ fn abort_requeues_unwritten_steer_before_next_run() -> std::io::Result<()> {
     })
 }
 
-/// 省略 queued 与显式 false 都在下一 Turn 注入，不拆成两个 Run 或两次确认。
+/// 忙时 TUI 发送的 1+1 和省略 queued、显式 false 的输入一起进入同一 Run 的下一 Turn。
 #[test]
 fn steers_are_consumed_once_in_the_same_run() -> std::io::Result<()> {
     Host::run(async |mut host| {
         let (run, turn) = host.start_prompt("steer-root").await;
-        let one = host.submit("steer-alpha", None).await;
+        let one = host
+            .submit_body(json!({
+                "parts":[{"type":"text","text":"1+1"}],
+                "queued":true,"input_type":"prompt","shell_mode":false
+            }))
+            .await;
         host.snapshot(&[&one]).await;
-        let two = host.submit("steer-beta", Some(false)).await;
+        let two = host.submit("steer-alpha", None).await;
         host.snapshot(&[&one, &two]).await;
+        let three = host.submit("steer-beta", Some(false)).await;
+        host.snapshot(&[&one, &two, &three]).await;
         let view = host.request("GET", "queue", json!(null), 200).await;
         assert_eq!(view["items"][0]["status"], "running");
         assert_eq!(view["items"][1]["status"], "running");
+        assert_eq!(view["items"][2]["status"], "running");
         turn.tool("Glob", json!({"pattern":"queue-fixture-*.txt"}));
-        let reply = host.inspect_turn(&["steer-alpha", "steer-beta"], &[]).await;
-        host.batch(&[&one, &two], &["steer-alpha", "steer-beta"])
-            .await;
+        let texts = ["1+1", "steer-alpha", "steer-beta"];
+        let reply = host.inspect_turn(&texts, &[]).await;
+        host.batch(&[&one, &two, &three], &texts).await;
         host.snapshot(&[]).await;
         assert_eq!(host.status("busy").await.unwrap(), run);
         reply.send(None).unwrap();
@@ -100,7 +113,12 @@ fn steers_are_consumed_once_in_the_same_run() -> std::io::Result<()> {
 fn steer_cannot_skip_a_next_run_prompt() -> std::io::Result<()> {
     Host::run(async |mut host| {
         let (old, turn) = host.start_prompt("barrier-root").await;
-        let next = host.prompt("barrier-next").await;
+        let next = host
+            .submit_body(json!({
+                "parts":[{"type":"text","text":"barrier-next"}],"model":model(),
+                "input_type":"command","queued":true
+            }))
+            .await;
         host.snapshot(&[&next]).await;
         let later = host.submit("barrier-later", Some(false)).await;
         host.snapshot(&[&next, &later]).await;

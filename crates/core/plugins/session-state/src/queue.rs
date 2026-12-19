@@ -1,5 +1,5 @@
 //! 调度和领取共用同一套前缀判断，不跨越任一阻挡项。
-use crate::state::Slot;
+use crate::state::{ActiveRun, Slot};
 use agent_runtime_contracts::execution_and_scheduling::RuntimeConfig;
 use core_contracts::CancellationToken;
 use session_state_contracts::*;
@@ -42,9 +42,9 @@ impl Work {
     }
 
     /// 仅拼接相同主体和配置的可注入项。
-    fn compatible(&self, head: &Self, key: &str) -> bool {
+    fn compatible(&self, principal: &PrincipalKey, key: &str) -> bool {
         self.status == WorkStatus::Pending
-            && self.req.principal == head.req.principal
+            && &self.req.principal == principal
             && matches!(&self.req.payload, WorkPayload::Prompt { mode: PromptMode::Steer, key: next, .. } if key == next)
     }
 
@@ -114,12 +114,7 @@ impl Slot {
     /// 返回可领取区间，运行中只略过连续已领取的输入。
     pub fn claim_prefix(&self) -> Option<std::ops::Range<usize>> {
         self.ensure_open().ok()?;
-        if self.finishing
-            || self
-                .run_abort
-                .as_ref()
-                .is_some_and(|(_, token)| token.is_cancelled())
-        {
+        if self.finishing {
             return None;
         }
         let start = if self.status == SessionStatus::Idle {
@@ -134,6 +129,12 @@ impl Slot {
                 .count()
         };
         let head = self.works.get(start)?;
+        if self.status != SessionStatus::Idle {
+            let run = self.active_run.as_ref()?;
+            if run.cancel.is_cancelled() || !head.compatible(&run.principal, &run.key) {
+                return None;
+            }
+        }
         if head.status != WorkStatus::Pending {
             return None;
         }
@@ -146,7 +147,7 @@ impl Slot {
                 .works
                 .iter()
                 .skip(start + 1)
-                .take_while(|w| w.compatible(head, key))
+                .take_while(|w| w.compatible(&head.req.principal, key))
                 .count(),
             _ if self.status == SessionStatus::Idle => 0,
             _ => return None,
@@ -196,8 +197,14 @@ impl Slot {
             .generation
             .checked_add(1)
             .ok_or(StateError::Unavailable)?;
-        if first.kind == WorkKind::Prompt && self.status == SessionStatus::Idle {
-            self.run_abort = Some((first.principal.clone(), cancel.clone()));
+        if self.status == SessionStatus::Idle
+            && let WorkPayload::Prompt { key, .. } = &first.payload
+        {
+            self.active_run = Some(ActiveRun {
+                principal: first.principal.clone(),
+                key: key.clone(),
+                cancel: cancel.clone(),
+            });
             self.status = SessionStatus::Busy;
         }
         let mut result = Vec::with_capacity(prefix.len());

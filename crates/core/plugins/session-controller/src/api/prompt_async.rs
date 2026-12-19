@@ -27,8 +27,8 @@ use core_contracts::{ModelRef as SessionModelRef, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
-    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestModel, PromptAsyncRequestPartsItem,
-    SessionPromptAsyncQuery,
+    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestInputType, PromptAsyncRequestModel,
+    PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use model_selection_contracts::TranscriptModelWriter;
@@ -354,7 +354,13 @@ async fn submit_prompt(
     apply_definition(generation, session_id, &mut options)?;
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    request.steer = prompt_request.queued.map(|queued| !queued);
+    // 普通 Prompt 统一入队，由 SessionState 决定能否插入当前 Run。仅显式命令沿用旧映射。
+    if matches!(
+        prompt_request.input_type,
+        Some(PromptAsyncRequestInputType::Command)
+    ) {
+        request.steer = prompt_request.queued.map(|queued| !queued);
+    }
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
     use cordis_plugin_sdk::ServiceLookupError;
     use core_runtime_services::llm::profiles::SessionProfiles;
