@@ -26,13 +26,13 @@ thiserror.version = "2"
 tokio.version = "1"
 tokio.features = ["macros", "rt", "sync", "time"]
 tool-execution-contracts.workspace = true
+codeagent-plugin-tool-runtime.path = "../tool-runtime"
 
 [dev-dependencies]
 agent-event-journal = { path = "../../../../common/event-journal" }
 codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
 codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 codeagent-plugin-observability-service.path = "../../observability/observability-service"
-codeagent-plugin-tool-runtime.path = "../tool-runtime"
 observability-service-contracts.workspace = true
 tempfile.version = "3"
 tokio.version = "1"
