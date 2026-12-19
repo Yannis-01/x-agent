@@ -179,6 +179,8 @@ const AGENT_RUNTIME_SOURCE: &str = "agent-runtime";
 
 /// 回复事件外层 meta 里携带父消息标识的标签；发布方在构造信封前取好放进标签。
 const REPLY_PARENT_TAG: &str = "reply_parent";
+/// 回复事件外层 meta 里标记这次尝试因运行中止而结束的标签。
+const REPLY_ABORTED_TAG: &str = "reply_aborted";
 
 /// 这条记录是否来自 agent-runtime 的信封路径；旧闭包时代的记录没有来源。
 fn from_agent_runtime(event: &PublicEventEnvelope) -> bool {
@@ -193,6 +195,16 @@ fn reply_parent(event: &PublicEventEnvelope) -> Option<String> {
         .as_ref()?
         .get(REPLY_PARENT_TAG)
         .cloned()
+}
+
+/// 这次回复是否因运行中止而结束；老记录没有标签时按普通失败读取。
+fn reply_aborted(event: &PublicEventEnvelope) -> bool {
+    event
+        .meta
+        .tags
+        .as_ref()
+        .and_then(|tags| tags.get(REPLY_ABORTED_TAG))
+        .is_some_and(|value| value == "true")
 }
 
 /// `agent-runtime/agent.status_changed` → `session.state_changed`；忙碌对应 wire 里的 `running`。
@@ -380,10 +392,18 @@ fn reply_completed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, 
         return Ok(None);
     }
     let payload: ev::LlmReplyCompleted = payload(event)?;
-    let error = match &payload.outcome {
-        ev::LlmReplyOutcome::Completed => return Err(SseOutputError::InvalidEnvelope),
-        ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
-        ev::LlmReplyOutcome::Failed { error } => error.clone(),
+    let error = if reply_aborted(event) && payload.outcome != ev::LlmReplyOutcome::Completed {
+        serde_json::json!({
+            "message": "Request was aborted.",
+            "code": "MessageAbortedError_001",
+        })
+    } else {
+        let message = match &payload.outcome {
+            ev::LlmReplyOutcome::Completed => return Err(SseOutputError::InvalidEnvelope),
+            ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
+            ev::LlmReplyOutcome::Failed { error } => error.clone(),
+        };
+        serde_json::json!({ "message": message })
     };
     let session_id = payload.session_id.to_string();
     let info = serde_json::json!({
@@ -396,7 +416,7 @@ fn reply_completed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, 
         "modelID": payload.model_id,
         "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
         "finish": "failed",
-        "error": { "message": error },
+        "error": error,
     });
     let properties = serde_json::json!({ "sessionID": session_id, "info": info });
     Ok(Some(AdaptedEvent::from_parts(

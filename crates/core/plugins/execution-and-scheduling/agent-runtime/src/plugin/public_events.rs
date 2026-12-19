@@ -25,6 +25,9 @@ use std::{
 /// 回复父消息的信封外层标签名；读侧翻译按同名取值（`conversions/runtime.rs`）。
 pub(crate) const REPLY_PARENT_TAG: &str = "reply_parent";
 
+/// 回复被用户/运行中止的信封外层标签名；读侧据此输出稳定的中止错误。
+pub(crate) const REPLY_ABORTED_TAG: &str = "reply_aborted";
+
 /// 在插件激活时登记运行时事件的公开注册器；传输适配器缺席时由调用方跳过。
 pub(crate) fn register(
     context: &PluginRunContext,
