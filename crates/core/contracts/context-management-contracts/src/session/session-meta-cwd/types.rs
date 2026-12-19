@@ -29,7 +29,7 @@ pub enum CwdError {
     NotTrusted(PathBuf),
     /// 会话不存在。
     NotFound,
-    /// 转录迁移失败：会话工作目录保持原值，无半迁移状态。
+    /// 迁移或作用域改绑失败：会话工作目录保持原值（或已回滚到原值），无半迁移状态。
     Migration(String),
 }
 

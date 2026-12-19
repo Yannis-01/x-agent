@@ -42,6 +42,8 @@ mod server_lifecycle;
 mod session_archive_http;
 #[path = "integration/session_close_delete_cleanup.rs"]
 mod session_close_delete_cleanup;
+#[path = "integration/session_cwd_events_blackbox.rs"]
+mod session_cwd_events_blackbox;
 #[path = "integration/session_fork.rs"]
 mod session_fork;
 #[path = "integration/session_permission_mode_http.rs"]

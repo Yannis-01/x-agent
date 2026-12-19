@@ -27,6 +27,8 @@ mod context_persist;
 mod context_recovery;
 #[path = "plugin/http.rs"]
 mod http;
+#[path = "plugin/session_cwd_directory_tag.rs"]
+mod session_cwd_directory_tag;
 #[path = "plugin/session_data_dir.rs"]
 mod session_data_dir;
 #[path = "plugin/session_export.rs"]

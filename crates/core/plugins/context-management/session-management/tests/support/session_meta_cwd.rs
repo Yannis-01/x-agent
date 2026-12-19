@@ -685,6 +685,7 @@ impl CwdEventSink for RecordingEvents {
 #[derive(Clone, Default)]
 pub struct RecordingScope {
     switches: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 impl RecordingScope {
@@ -699,14 +700,39 @@ impl RecordingScope {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// 让之后的改绑失败并返回 `reason`。
+    pub fn fail_switch(&self, reason: &str) {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason.to_owned());
+    }
+
+    /// 撤掉失败注入。
+    pub fn clear_failure(&self) {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 }
 
 impl CwdScopeSwitch for RecordingScope {
-    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) {
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) -> Result<(), String> {
         self.switches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((session_id.clone(), directory.to_path_buf()));
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
     }
 }
 

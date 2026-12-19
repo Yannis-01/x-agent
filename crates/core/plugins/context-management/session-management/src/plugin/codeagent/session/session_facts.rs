@@ -113,6 +113,15 @@ impl SessionFactsCache {
         });
     }
 
+    /// 工作目录切换：只更新已登记会话的目录，关闭 / 删除通知的显示标签随之更新。
+    pub(crate) fn set_directory(&self, session_id: &str, directory: &std::path::Path) {
+        self.with(|sessions| {
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.cwd = directory.to_path_buf();
+            }
+        });
+    }
+
     /// 助手消息的父消息：开始这一轮的用户输入或工具结果。
     pub(crate) fn parent_for_assistant(&self, session_id: &str) -> Option<String> {
         self.get(session_id)?.last_user_message_id
@@ -230,6 +239,30 @@ pub(crate) fn observe_meta_title(
                     cache.set_title(envelope.session_id().as_str(), &envelope.properties.title);
                     Ok(())
                 }
+            },
+        )
+        .options(ListenerOptions::global()),
+    )
+    .map(|_| ())
+    .map_err(std::io::Error::other)
+}
+
+/// 目录观察器：`session/cwd_change` 同步刷新登记表的目录，关闭 / 删除通知据此带出新目录。
+pub(crate) fn observe_cwd_changes(
+    ctx: &cordis_plugin_sdk::PluginRunContext,
+    cache: Arc<SessionFactsCache>,
+) -> std::io::Result<()> {
+    use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+    use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+    use cordis_plugin_sdk::ListenerOptions;
+    ctx.on(
+        cordis_plugin_sdk::Listener::<SessionCwdChangeEvent>::observer_sync(
+            move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
+                cache.set_directory(
+                    envelope.session_id().as_str(),
+                    envelope.properties.directory.as_path(),
+                );
+                Ok(())
             },
         )
         .options(ListenerOptions::global()),

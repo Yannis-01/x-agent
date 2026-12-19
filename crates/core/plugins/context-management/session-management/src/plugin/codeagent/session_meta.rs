@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::BoxFuture;
@@ -26,6 +27,7 @@ use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePostEvent, SessionMetaChangePreEvent, SessionMetaCreateEvent,
     SessionMetaResumeEvent, SessionMetaService, SessionMetaUpdatedEvent,
 };
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionInfoGetEvent, SessionStateRestoredEvent,
 };
@@ -36,6 +38,7 @@ use context_management_contracts::session::session_meta::{
     MetaChangeAppliedPayload, MetaChangeDecision, MetaChangePayload, MetaCreatePayload,
     MetaResumePayload, SessionMetaUpdatedPayload,
 };
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
@@ -139,6 +142,19 @@ impl Plugin for SessionMetaPlugin {
             },
         )
         .options(ListenerOptions::global()))?;
+        // 目录切换同步刷新目录事实：metadata 更新事件在构造信封前读取目录标签，必须和切换
+        // 完成后的当前目录一致；观察者同步落表，避免异步尾延迟让这次切换之后的写事件仍带旧目录。
+        let cwd_facts = Arc::clone(&facts);
+        ctx.on(Listener::<SessionCwdChangeEvent>::observer_sync(
+            move |_ctx, envelope: EventEnvelope<SessionCwdChangePayload>| {
+                cwd_facts.record_directory(
+                    &envelope.session_id(),
+                    envelope.properties.directory.as_path(),
+                );
+                Ok(())
+            },
+        )
+        .options(ListenerOptions::global()))?;
         // 会话对象的元数据支撑字段：会话端点在返回前派发 `post/session/get`，这里就地补齐
         // `firstPrompt` / `customTitle` / `gitBranch`。字段表与取值口径在
         // `codeagent::session_meta::session_info`。
@@ -227,6 +243,16 @@ impl SessionFactsIndex {
 
     fn insert(&self, session_id: SessionId, entry: SessionFactsEntry) {
         self.with(|sessions| sessions.insert(session_id, entry));
+    }
+
+    /// 目录切换：只更新已登记会话的目录，创建时刻与父子关系保持不变。
+    fn record_directory(&self, session_id: &SessionId, directory: &Path) {
+        let directory = directory.to_string_lossy().into_owned();
+        self.with(|sessions| {
+            if let Some(entry) = sessions.get_mut(session_id) {
+                entry.directory = directory;
+            }
+        });
     }
 
     /// 组装会话事实标签；会话没有登记过时返回空表（信封不带目录，读侧跳过这条增量）。
