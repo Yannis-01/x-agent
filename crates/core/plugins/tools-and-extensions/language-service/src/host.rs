@@ -418,12 +418,20 @@ impl Host {
 }
 
 impl LanguageService for Host {
-    /// 是否有服务器可以处理这类文件。按需启动意味着没有运行中的服务器也是正常
-    /// 状态，所以这里只看路由表：目录已登记且有服务器认领就算已连接。
+    /// 是否有服务器可以处理 `path`。文件按扩展名查路由；目录没有扩展名，
+    /// 只要它已登记且路由表里有服务器，工作区查询就能按需启动一台。
     fn is_connected<'a>(&'a self, path: &'a Path) -> LanguageFuture<'a, bool> {
-        Box::pin(
-            async move { self.directory_of(path).await.is_some() && self.route(path).is_some() },
-        )
+        Box::pin(async move {
+            if self.directory_of(path).await.is_none() {
+                return false;
+            }
+            // 目录不以扩展名区分语言：有任一服务器可用就算已连接。
+            let is_directory = path.is_dir() || (path.extension().is_none() && !path.is_file());
+            if is_directory {
+                return !self.shared.routes.is_empty();
+            }
+            self.route(path).is_some()
+        })
     }
 
     fn definition<'a>(

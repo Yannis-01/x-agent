@@ -628,3 +628,19 @@ async fn a_workspace_symbol_query_starts_a_server_when_none_is_running() {
     assert_eq!(symbols.len(), 1);
     assert_eq!(symbols[0].name, "target");
 }
+
+/// `workspaceSymbol` 不带文件路径，工具在调用前用工作目录本身做连通性检查。
+/// 目录没有扩展名，不能按文件的方式查路由，否则工作区查询永远进不到真正的
+/// 服务器调用。
+#[tokio::test]
+async fn a_registered_directory_counts_as_connected_for_workspace_queries() {
+    let rig = Rig::new(&[known("p", "s", "rs")], Limits::default());
+    rig.host.register(&rig.dir).await;
+    // 登记的目录本身没有扩展名。
+    assert!(rig.dir.extension().is_none());
+    assert!(
+        rig.host.is_connected(&rig.dir).await,
+        "a registered directory with a routed server must be connected"
+    );
+    assert!(!rig.host.is_connected(&rig.file("notes.txt")).await);
+}

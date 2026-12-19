@@ -70,7 +70,7 @@ impl Plugin for LanguageServicePlugin {
     ) -> Result<(), Self::ApplyError> {
         let enabled = enabled_builtin_plugins(&context, &config.directory).await;
         let servers = builtin_servers(&enabled);
-        tracing::debug!(
+        tracing::info!(
             target: crate::LOG_TARGET,
             enabled_plugins = enabled.len(),
             servers = servers.len(),
@@ -135,7 +135,7 @@ async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -
     let service = match context.service_snapshot::<PluginManagementService>() {
         Ok(service) => service,
         Err(_) => {
-            tracing::debug!(
+            tracing::info!(
                 target: crate::LOG_TARGET,
                 "language service host found no plugin management service"
             );
@@ -151,7 +151,7 @@ async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -
     match service.list(Some(directory), &filter).await {
         Ok(plugins) => plugins.into_iter().map(|plugin| plugin.name).collect(),
         Err(error) => {
-            tracing::debug!(target: crate::LOG_TARGET, error = ?error, "language service host could not list enabled plugins");
+            tracing::info!(target: crate::LOG_TARGET, error = ?error, "language service host could not list enabled plugins");
             Vec::new()
         }
     }

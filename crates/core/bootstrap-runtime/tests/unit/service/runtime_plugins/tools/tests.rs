@@ -178,3 +178,6 @@ async fn sdv_catalog_survives_meter_retirement() {
     wait_retired(&meter).await;
     assert_eq!(window(), None, "the reader must not hold the retired meter");
 }
+
+#[path = "language_service.rs"]
+mod language_service;
