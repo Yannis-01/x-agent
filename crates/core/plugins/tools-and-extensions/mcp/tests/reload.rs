@@ -310,8 +310,8 @@ async fn reload_honours_the_scope_and_reports_invalid_configuration() {
         &harness,
         json!({
             "test": stdio_server::server_config(),
-            // 没有 `type`，这台服务器的配置不合法。
-            "broken": { "command": "a-server" }
+            // 既没有 `type` 也没有 `command`，无法确定传输方式：这台服务器的配置不合法。
+            "broken": { "url": "http://127.0.0.1:1/mcp" }
         }),
     );
     write_state(

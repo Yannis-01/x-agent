@@ -149,6 +149,27 @@ fn merge_reports_invalid_entries_that_have_no_valid_twin() {
 }
 
 #[test]
+fn an_entry_with_a_command_but_no_type_is_a_stdio_server() {
+    // 常见的 `.mcp.json` 写法不写 `type`，其余字段与显式写成 `stdio` 的条目相同。
+    let fields = json!({
+        "command": "uvx",
+        "args": ["mcp-server-time"],
+        "env": { "TOKEN": "secret" }
+    });
+    let mut explicit = fields.clone();
+    explicit["type"] = json!("stdio");
+    let parsed = parse_server(&fields).unwrap();
+    assert_eq!(parsed.transport, parse_server(&explicit).unwrap().transport);
+
+    // 既没有 `type` 也没有 `command` 时无法确定传输方式，仍然报告为配置有误。
+    let error = parse_server(&json!({ "url": "http://127.0.0.1:1/mcp" })).unwrap_err();
+    assert!(
+        error.contains("must be one of stdio, http or sse"),
+        "{error}"
+    );
+}
+
+#[test]
 fn project_file_keeps_unrelated_content_and_round_trips_servers() {
     let original = r#"{
   "mcpServers": { "keep": { "type": "stdio", "command": "keep" } },
