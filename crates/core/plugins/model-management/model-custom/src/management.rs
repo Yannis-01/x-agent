@@ -41,7 +41,6 @@ pub struct ProviderManagementPolicy {
     pub valid_base_url: fn(&str) -> bool,
     pub has_environment_credential: fn(&str) -> bool,
     pub profile_available: fn(&str) -> bool,
-    pub protect_credential: fn(&str) -> io::Result<String>,
 }
 
 #[derive(Debug)]
@@ -497,7 +496,6 @@ impl ProviderManagement {
             provider_id,
             mutation,
             self.policy.valid_base_url,
-            self.policy.protect_credential,
             |model| {
                 catalog.is_some_and(|catalog| {
                     catalog.providers().iter().any(|provider| {

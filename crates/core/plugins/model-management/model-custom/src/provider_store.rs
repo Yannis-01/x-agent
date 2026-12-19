@@ -2,10 +2,7 @@
 
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsValue};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -226,7 +223,6 @@ pub enum StoreError {
     AlreadyExists,
     NotFound,
     LegacyReadOnly,
-    CredentialUnavailable,
 }
 
 impl StoreError {
@@ -240,7 +236,6 @@ impl StoreError {
             Self::AlreadyExists => "provider_already_exists",
             Self::NotFound => "provider_not_found",
             Self::LegacyReadOnly => LEGACY_READ_ONLY,
-            Self::CredentialUnavailable => "provider_credential_unavailable",
         }
     }
 
@@ -254,7 +249,6 @@ impl StoreError {
             Self::AlreadyExists => "Provider already exists",
             Self::NotFound => "Provider does not exist",
             Self::LegacyReadOnly => "Migrate the legacy provider before editing it",
-            Self::CredentialUnavailable => "Protected credential storage is unavailable",
         }
     }
 }
@@ -631,7 +625,6 @@ pub fn apply(
     provider_id: &str,
     mutation: ProviderMutation,
     valid_base_url: impl Fn(&str) -> bool,
-    protect: impl Fn(&str) -> io::Result<String>,
     known_model: impl FnOnce(&str) -> bool,
 ) -> Result<(), StoreError> {
     if !valid_identifier(provider_id) || provider_id.contains(['/', '\\']) {
@@ -681,7 +674,7 @@ pub fn apply(
                 );
             }
             let provider = table_mut(providers, provider_id)?;
-            edit(provider, patch, valid_base_url, protect)?;
+            edit(provider, patch, valid_base_url)?;
             if let Some(name) = name {
                 provider.insert("name".into(), name.into());
             }
@@ -694,7 +687,7 @@ pub fn apply(
                 return Err(StoreError::InvalidRequest);
             }
             let mut provider = Document::new();
-            edit(&mut provider, patch, valid_base_url, protect)?;
+            edit(&mut provider, patch, valid_base_url)?;
             providers.insert(provider_id.to_owned(), SettingsValue::Object(provider));
         }
         ProviderMutation::Remove => {
@@ -706,7 +699,7 @@ pub fn apply(
                 .and_then(SettingsValue::as_object_mut)
                 .ok_or(StoreError::InvalidDocument)?;
             match mutation {
-                ProviderMutation::Edit(patch) => edit(provider, patch, valid_base_url, protect)?,
+                ProviderMutation::Edit(patch) => edit(provider, patch, valid_base_url)?,
                 ProviderMutation::SetModel(model) => {
                     if !valid_identifier(&model) {
                         return Err(StoreError::InvalidRequest);
@@ -717,7 +710,7 @@ pub fn apply(
                     provider.remove("mainModel");
                 }
                 ProviderMutation::SetCredential(credential) => {
-                    credential_update(provider, credential, protect)?;
+                    credential_update(provider, credential)?;
                 }
                 ProviderMutation::ClearCredential | ProviderMutation::ClearAllCredentials => {
                     provider.remove("apiKey");
@@ -770,7 +763,6 @@ fn edit(
     provider: &mut Document,
     patch: ProviderPatch,
     valid_base_url: impl Fn(&str) -> bool,
-    protect: impl Fn(&str) -> io::Result<String>,
 ) -> Result<(), StoreError> {
     if let Some(url) = patch.api_base_url {
         if !valid_base_url(&url) {
@@ -804,13 +796,12 @@ fn edit(
         }
         None => {}
     }
-    credential_update(provider, patch.credential_ref, protect)
+    credential_update(provider, patch.credential_ref)
 }
 
 fn credential_update(
     provider: &mut Document,
     credential: Option<ProviderCredential>,
-    protect: impl Fn(&str) -> io::Result<String>,
 ) -> Result<(), StoreError> {
     let Some(credential) = credential else {
         return Ok(());
@@ -822,9 +813,8 @@ fn credential_update(
     if value.chars().any(char::is_control) {
         return Err(StoreError::InvalidRequest);
     }
-    let protected = protect(value).map_err(|_| StoreError::CredentialUnavailable)?;
-    provider.remove("apiKey");
-    provider.insert("encryptedApiKey".into(), protected.into());
+    provider.remove("encryptedApiKey");
+    provider.insert("apiKey".into(), value.to_owned().into());
     Ok(())
 }
 

@@ -17,7 +17,6 @@ fn empty_deployment_needs_no_gateway_and_keeps_the_initial_choice_unset() {
             valid_base_url: |_| true,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!(),
         },
     )
     .unwrap();
@@ -127,7 +126,6 @@ fn failed_publication_reconciles_under_the_file_lock_and_keeps_the_original_erro
             valid_base_url: |_| true,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!("selecting a model does not change credentials"),
         },
     )
     .unwrap();
@@ -202,7 +200,6 @@ fn startup_overrides_shadow_whole_providers_without_leaking_into_user_writes() {
             valid_base_url: |_| true,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!(),
         },
         doc(json!({"model":"additional"})),
         doc(

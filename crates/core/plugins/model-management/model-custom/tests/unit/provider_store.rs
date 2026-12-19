@@ -28,7 +28,6 @@ fn offline_catalog_lists_configured_ids_without_opening_a_gateway() {
             valid_base_url: valid_url,
             has_environment_credential: |_| false,
             profile_available: |_| true,
-            protect_credential: |_| unreachable!(),
         },
     )
     .unwrap();
@@ -139,7 +138,6 @@ fn project_legacy_and_builtin_are_rejected_before_draft_or_credential_changes() 
                 id,
                 ProviderMutation::SetCredential(Some(credential)),
                 valid_url,
-                |_| panic!("denied mutation must not use the protector"),
                 |_| false,
             ),
             Err(error)
@@ -149,8 +147,36 @@ fn project_legacy_and_builtin_are_rejected_before_draft_or_credential_changes() 
 }
 
 #[test]
-fn credentials_are_protected_and_masking_does_not_replace_them() {
-    let mut user = document(r#"{"enterprise":{"providers":{"lab":{"apiKey":"old-fixture"}}}}"#);
+fn configuring_a_new_provider_writes_the_key_in_plaintext() {
+    let mut user = Document::new();
+    let patch = serde_json::from_value(json!({
+        "apiBaseUrl": "https://provider.example/v1",
+        "credential_ref": "fixture-key"
+    }))
+    .unwrap();
+    apply(
+        &mut user,
+        None,
+        "lab",
+        ProviderMutation::Configure {
+            create: true,
+            patch,
+            name: None,
+            models: BTreeMap::new(),
+        },
+        valid_url,
+        |_| false,
+    )
+    .unwrap();
+    let row = &user["enterprise"]["providers"]["lab"];
+    assert_eq!(row["apiKey"].as_str(), Some("fixture-key"));
+    assert!(row.get("encryptedApiKey").is_none());
+}
+
+#[test]
+fn replacing_a_credential_writes_plaintext_and_removes_the_legacy_ciphertext() {
+    let mut user =
+        document(r#"{"enterprise":{"providers":{"lab":{"encryptedApiKey":"old-fixture"}}}}"#);
     let original = user.clone();
     let masked = serde_json::from_value(json!("******")).unwrap();
     apply(
@@ -159,7 +185,6 @@ fn credentials_are_protected_and_masking_does_not_replace_them() {
         "lab",
         ProviderMutation::SetCredential(Some(masked)),
         valid_url,
-        |_| panic!("masked credential must not reach the protector"),
         |_| false,
     )
     .unwrap();
@@ -172,16 +197,12 @@ fn credentials_are_protected_and_masking_does_not_replace_them() {
         "lab",
         ProviderMutation::SetCredential(Some(replacement)),
         valid_url,
-        |value| {
-            assert_eq!(value, "fixture-key");
-            Ok("protected-fixture".into())
-        },
         |_| false,
     )
     .unwrap();
     let row = &user["enterprise"]["providers"]["lab"];
-    assert!(row.get("apiKey").is_none());
-    assert_eq!(row["encryptedApiKey"].as_str(), Some("protected-fixture"));
+    assert_eq!(row["apiKey"].as_str(), Some("fixture-key"));
+    assert!(row.get("encryptedApiKey").is_none());
 }
 
 #[test]
@@ -199,7 +220,6 @@ fn model_row_edits_preserve_model_id_and_unrelated_fields() {
         "lab",
         ProviderMutation::SetModelRow("org/model".into(), patch),
         valid_url,
-        |_| unreachable!(),
         |_| false,
     )
     .unwrap();
@@ -215,7 +235,6 @@ fn model_row_edits_preserve_model_id_and_unrelated_fields() {
         "lab",
         ProviderMutation::RemoveModelRow("org/model".into()),
         valid_url,
-        |_| unreachable!(),
         |_| false,
     )
     .unwrap();
