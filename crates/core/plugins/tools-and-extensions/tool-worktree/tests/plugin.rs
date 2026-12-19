@@ -57,7 +57,7 @@ async fn mount_dependencies() -> (Runtime, Arc<ToolAuthority>, FiberHandle, Fibe
         .spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
         .await
         .unwrap();
-    let sw_handle = ctx.plugin(SessionWorktree, ()).await.unwrap();
+    let sw_handle = ctx.plugin(SessionWorktree, None).await.unwrap();
     (runtime, authority, tr_handle, sw_handle)
 }
 

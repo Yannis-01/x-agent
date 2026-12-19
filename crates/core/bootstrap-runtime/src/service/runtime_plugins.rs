@@ -657,9 +657,10 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
+    let session_plugin = SessionPlugin::default();
     runtime
         .mount_service::<_, SessionService>(
-            SessionPlugin,
+            session_plugin.clone(),
             SessionConfig {
                 config_home: config_home.clone(),
                 ..SessionConfig::from_env()
@@ -782,7 +783,7 @@ pub(super) async fn mount_context(
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
     runtime
         .mount_service::<_, SessionArchiveService>(
-            SessionArchivePlugin,
+            SessionArchivePlugin(session_plugin.clone()),
             SessionArchiveConfig::default(),
         )
         .await?;
@@ -797,7 +798,7 @@ pub(super) async fn mount_context(
         )));
     }
     runtime
-        .mount_service::<_, SessionWorktreeService>(SessionWorktree, ())
+        .mount_service::<_, SessionWorktreeService>(SessionWorktree, Some(session_plugin))
         .await?;
     // 上下文提示与压缩段由默认装配声明驱动：顺序只来自 `default_plan.rs` 中的条目，
     // 动作表按插件 ID 索引，不写顺序。

@@ -384,7 +384,7 @@ async fn enter_and_exit_worktree_tools_work_end_to_end_via_runtime() {
     ctx.plugin(GitPlugin, GitPluginConfig::default())
         .await
         .unwrap();
-    ctx.plugin(SessionWorktree, ()).await.unwrap();
+    ctx.plugin(SessionWorktree, None).await.unwrap();
     ctx.plugin(
         WorktreeToolPlugin,
         WorktreeToolConfig {

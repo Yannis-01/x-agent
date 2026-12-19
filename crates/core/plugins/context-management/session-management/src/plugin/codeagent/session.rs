@@ -13,12 +13,12 @@
 
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
-use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
+use crate::codeagent::session::{Session, SessionInner};
 use crate::codeagent::transcript::PendingInits;
 use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
@@ -74,7 +74,23 @@ pub enum SessionPluginError {
 }
 
 /// `session` 插件的 Cordis 入口。
-pub struct SessionPlugin;
+#[derive(Clone, Default)]
+pub struct SessionPlugin {
+    // 每套装配独立创建，依赖重挂时只保留当前发布的弱引用。
+    current: Arc<Mutex<(Weak<SessionService>, Weak<SessionInner>)>>,
+}
+
+impl SessionPlugin {
+    pub(super) fn resolve(&self, service: &Arc<SessionService>) -> Option<Session> {
+        let (owner, inner) = &*self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if !owner.ptr_eq(&Arc::downgrade(service)) {
+            return None;
+        }
+        Some(Session {
+            inner: inner.upgrade()?,
+        })
+    }
+}
 
 fn route_unavailable() -> CoreError {
     CoreError::Unavailable {
@@ -229,14 +245,8 @@ impl Plugin for SessionPlugin {
         let sessions = Arc::new(SessionService {
             api: Box::new(session.clone()),
         });
-        super::session_archive::bind_archive_gate(
-            &ctx,
-            &sessions,
-            session.inner.archive_gate.clone(),
-        )?;
-        super::session_worktree::bind_worktree_cwd(&ctx, &sessions, move |id, target| {
-            session.change_worktree_cwd(id, target)
-        })?;
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) =
+            (Arc::downgrade(&sessions), Arc::downgrade(&session.inner));
         // 传输适配器在场时先登记本插件会话与上下文事件的公开投影，再开放会话入口；
         // 适配器缺席不影响会话服务。
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {

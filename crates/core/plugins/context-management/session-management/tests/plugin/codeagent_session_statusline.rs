@@ -101,7 +101,7 @@ impl Mounted {
             .unwrap(),
         );
         fibers.push(
-            root.plugin(SessionPlugin, support::test_config(dir))
+            root.plugin(SessionPlugin::default(), support::test_config(dir))
                 .await
                 .unwrap(),
         );

@@ -137,7 +137,7 @@ async fn live_session_visibility_resolves_the_session_service() {
         .unwrap();
     runtime
         .mount_service::<_, SessionService>(
-            SessionPlugin,
+            SessionPlugin::default(),
             SessionConfig {
                 config_home,
                 brand: "fixture".into(),

@@ -133,7 +133,7 @@ pub async fn boot_with_settings(
         fibers.push(root.plugin(SettingsPlugin, Some(paths)).await.unwrap());
     }
     fibers.push(
-        root.plugin(SessionPlugin, support::test_config(home))
+        root.plugin(SessionPlugin::default(), support::test_config(home))
             .await
             .unwrap(),
     );

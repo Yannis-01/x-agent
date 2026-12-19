@@ -1184,7 +1184,7 @@ impl SessionMount for SessionLoader {
             );
             mount!(
                 context_management_contracts::session::service::SessionService::NAME,
-                codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin,
+                codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin::default(),
                 codeagent_plugin_session_management::codeagent::session::config::SessionConfig {
                     config_home: config_home.clone(),
                     ..codeagent_plugin_session_management::codeagent::session::config::SessionConfig::from_env()
