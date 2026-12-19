@@ -171,6 +171,14 @@ impl SessionApi for MultiCwdSession {
         session_id: &SessionId,
         target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
+        self.change_current_cwd(session_id, target_dir)
+    }
+
+    fn change_current_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
         if self.reject_switch.load(Ordering::Relaxed) {
             return Err(SessionError::NotFound);
         }
@@ -608,6 +616,32 @@ async fn unreadable_worktree_metadata_is_distinct_from_no_checkout() {
         worktrees.api.active_worktree(&id).await,
         Err(WorktreeError::Io(_))
     ));
+}
+
+#[tokio::test]
+async fn meta_write_failure_rolls_back_the_cwd_switch() {
+    let repo = init_test_repo();
+    let (runtime, sessions, meta, _routes, worktrees, events) =
+        boot_worktree_stack(repo.path().to_owned(), None).await;
+    let id = SessionId::from("sess-1");
+    meta.fail_writes(true);
+    assert!(matches!(
+        worktrees
+            .api
+            .create_worktree_session(&id, Some("meta-fail".into()))
+            .await,
+        Err(WorktreeError::Io(_))
+    ));
+    assert_eq!(sessions.get_cwd(&id).unwrap(), repo.path());
+    assert!(worktrees.api.active_worktree(&id).await.unwrap().is_none());
+    assert!(events.enters.lock().unwrap().is_empty());
+    assert!(
+        meta.get_session_meta(&id, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(runtime);
 }
 
 #[tokio::test]

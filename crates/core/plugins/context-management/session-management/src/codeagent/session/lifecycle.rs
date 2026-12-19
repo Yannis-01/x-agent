@@ -608,7 +608,8 @@ impl Session {
     /// 目录。调用方（session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上
     /// 的实际位置。
     ///
-    /// worktree 的临时切换走 `change_worktree_cwd`（只改当前工作目录，不动真实工作目录）。
+    /// worktree 的临时切换走 `change_current_cwd`（只改当前工作目录，不动真实工作目录、创建目录与
+    /// 数据目录）。
     /// 会话未登记返回 `Err(NotFound)`；变更前没有登记目录时按设计的缺省规则取
     /// process.cwd()（AR-SE-10）。
     pub(super) fn change_cwd(
@@ -627,9 +628,10 @@ impl Session {
         Ok(previous)
     }
 
-    /// 临时切换本会话的工作目录（worktree 进出走这里）：只改当前工作目录，真实工作目录
-    /// `session_cwd` 与数据目录都不动。转录与文件历史没有迁移，仍从原项目目录读取。
-    pub(crate) fn change_worktree_cwd(
+    /// 临时切换本会话的当前工作目录（运行时目录，worktree 进出走这里）：只改 `workspace.cwd`，真实
+    /// 工作目录 `session_cwd`、创建目录 `original_cwd` 与数据目录 `session_project_dir` 都不动。转录
+    /// 与文件历史没有迁移，仍从原项目目录读取。
+    pub(crate) fn change_current_cwd(
         &self,
         session_id: &SessionId,
         target_dir: PathBuf,

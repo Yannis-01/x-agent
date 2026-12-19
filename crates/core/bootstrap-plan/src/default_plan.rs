@@ -343,7 +343,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         service::<SessionWorktreeService>(Batch::Domain)
             .requires(SessionService::NAME)
-            .requires(SessionDirectoryLookup::NAME)
             .requires(SessionMetaService::NAME)
             .requires(GitService::NAME)
             .requires(WorkspaceService::NAME)

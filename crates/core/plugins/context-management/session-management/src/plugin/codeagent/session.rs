@@ -137,7 +137,7 @@ fn session_model_route(
     }
 }
 
-/// 协调会话清理保护与 worktree 的临时目录切换。
+/// 协调会话清理保护与归档互斥。
 pub struct SessionDirectoryLookup(Session);
 
 impl Service for SessionDirectoryLookup {
@@ -157,15 +157,6 @@ impl SessionDirectoryLookup {
 
     pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
         self.0.inner.archive_gate.clone()
-    }
-
-    /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
-    pub(crate) fn change_worktree_cwd(
-        &self,
-        session_id: &SessionId,
-        target_dir: std::path::PathBuf,
-    ) -> Result<std::path::PathBuf, SessionError> {
-        self.0.change_worktree_cwd(session_id, target_dir)
     }
 }
 
