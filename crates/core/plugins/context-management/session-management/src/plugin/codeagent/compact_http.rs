@@ -3,7 +3,7 @@
 mod tasks;
 
 use axum::extract::Extension;
-use context_management_contracts::session::{MessageExt, SessionError};
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{Context, ServiceRef};
 use core_runtime_services::{
     event_scopes::EventScopesService, http_server::RequestPrincipal,
@@ -115,14 +115,15 @@ impl CompactHttp {
         }
         let sid = SessionId::from(session);
         let lookup = sid.clone();
-        self.sessions
-            .call_async(move |service, _| async move { service.api.get_session(&lookup).await })
+        let exists = self
+            .sessions
+            .call_async(move |service, _| async move { service.api.session_exists(&lookup).await })
             .await
             .map_err(|_| unavailable())?
-            .map_err(|error| match error {
-                SessionError::NotFound => failure(404, "not_found", "session not found"),
-                _ => unavailable(),
-            })?;
+            .map_err(|_| failure(500, "internal", "session read failed"))?;
+        if !exists {
+            return Err(failure(404, "not_found", "session not found"));
+        }
         self.check_workspace(&sid)?;
         self.dispatch(sid, user, body, v1).await
     }
@@ -311,15 +312,20 @@ fn compaction_failure(failure: CompactionFailure) -> Box<ErrorResponse> {
         CompactionFailure::Aborted { .. } => {
             Box::new(problem("conflict", "compaction was cancelled", false).with_status(409u16))
         }
-        CompactionFailure::Failed { error, .. } if error.contains("SessionNotFound") => {
-            Box::new(problem("not_found", "session not found", false).with_status(404u16))
-        }
-        CompactionFailure::Failed { error, .. }
-            if error.contains("NotEnoughMessages") || error.contains("ValidationFailed") =>
-        {
-            Box::new(problem("validation", &error, false).with_status(400u16))
-        }
-        CompactionFailure::Failed { error, .. } if error.contains("RevisionConflict") => Box::new(
+        // 分类走类型化标识，不再对 `Debug` 全文做子串匹配。
+        CompactionFailure::Failed {
+            kind: "session_not_found",
+            ..
+        } => Box::new(problem("not_found", "session not found", false).with_status(404u16)),
+        CompactionFailure::Failed {
+            kind: "not_enough_messages" | "validation_failed",
+            error,
+            ..
+        } => Box::new(problem("validation", &error, false).with_status(400u16)),
+        CompactionFailure::Failed {
+            kind: "revision_conflict",
+            ..
+        } => Box::new(
             problem("conflict", "session changed while compacting", true).with_status(409u16),
         ),
         CompactionFailure::Failed { error, .. } => Box::new(

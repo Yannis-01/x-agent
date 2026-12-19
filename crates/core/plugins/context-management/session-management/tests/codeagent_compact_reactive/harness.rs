@@ -99,10 +99,12 @@ pub(crate) fn failure(result: FakeResult, operation_id: &str) -> CompactionFailu
             operation_id: operation_id.to_owned(),
         },
         FakeResult::TooLarge => CompactionFailure::Failed {
+            kind: "prompt_too_long",
             error: PROMPT_TOO_LONG.to_owned(),
             operation_id: operation_id.to_owned(),
         },
         _ => CompactionFailure::Failed {
+            kind: "engine",
             error: ERROR_MARKER.to_owned(),
             operation_id: operation_id.to_owned(),
         },

@@ -27,6 +27,7 @@ use context_management_contracts::session_management::service::compact::{
     CompactCompletedEvent, CompactManualRequestedEvent, CompactPostCompactEvent,
     CompactPreCompactEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
 };
+use context_management_contracts::session_management::transcript::OperationId;
 use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::{CancellationToken, ModelRef, SessionId};
 use sha2::{Digest, Sha256};
@@ -59,35 +60,33 @@ impl Compact {
         }
     }
 
-    /// 服务重启后，旧会话只存在于转录里；压缩前先按需恢复并登记会话。
+    /// 压缩前确认会话存在，并在需要时恢复登记。
+    ///
+    /// 存在性走会话端口：不存在的会话直接 `SessionNotFound`，不再靠「读消息失败再 open」的
+    /// 补丁推断。服务重启后旧会话只存在于转录里，判定为存在但未登记时再 `open` 一次（幂等），
+    /// 后续按消息视图压缩才有登记条目可用。
     async fn ensure_session_open(&self, session_id: &SessionId) -> Result<(), CompactError> {
         let session = self.run.get::<SessionService>().map_err(|error| {
             CompactError::Engine(format!("session service unavailable: {error}"))
         })?;
         let sid = session_id.clone();
-        let read = session
-            .call_async(
-                move |service, _| async move { service.api.get_session_messages(&sid, None) },
-            )
+        let exists = session
+            .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
             .await
-            .map_err(|error| CompactError::Engine(format!("session read failed: {error}")))?;
-        match read {
-            Ok(_) => Ok(()),
-            Err(SessionError::NotFound) => {
-                let sid = session_id.clone();
-                session
-                    .call_async(move |service, _| async move {
-                        service.api.open_session(&sid, None, None).await
-                    })
-                    .await
-                    .map_err(|error| {
-                        CompactError::Engine(format!("session restore failed: {error}"))
-                    })?
-                    .map_err(map_session_error)?;
-                Ok(())
-            }
-            Err(error) => Err(map_session_error(error)),
+            .map_err(|error| CompactError::Engine(format!("session read failed: {error}")))?
+            .map_err(map_session_error)?;
+        if !exists {
+            return Err(CompactError::SessionNotFound);
         }
+        let sid = session_id.clone();
+        session
+            .call_async(move |service, _| async move {
+                service.api.open_session(&sid, None, None).await
+            })
+            .await
+            .map_err(|error| CompactError::Engine(format!("session restore failed: {error}")))?
+            .map_err(map_session_error)?;
+        Ok(())
     }
 
     async fn session_messages(&self, session_id: &SessionId) -> Result<MessageView, CompactError> {
@@ -826,6 +825,11 @@ impl CompactApi for Compact {
         Box::pin(
             async move {
                 tracing::info!(target: LOG_TARGET, "compaction_requested");
+                // 会话不存在时先失败：`compact/manual-requested` 与 `compaction/started|ended`
+                // 都不该为一个不存在的会话发布，隐藏的 `open` 副作用也不该发生。
+                if let Err(error) = self.ensure_session_open(session_id).await {
+                    return Err(compaction_failure(error, operation_id));
+                }
                 let manual = trigger == CompactTrigger::Manual;
                 // 手动入口（/compact、HTTP summarize）自己不发布 compaction/started|ended，
                 // 由主流程在这里补上；auto 路径在 compact-auto 里成套发布，避免重复。
@@ -895,13 +899,7 @@ impl CompactApi for Compact {
                     Err(_) => operation_id.clone(),
                 };
                 self.publish_completed(session_id, &completed_operation_id, trigger, &outcome);
-                outcome.map_err(|error| match error {
-                    CompactError::Aborted => CompactionFailure::Aborted { operation_id },
-                    error => CompactionFailure::Failed {
-                        error: format!("{error:?}"),
-                        operation_id,
-                    },
-                })
+                outcome.map_err(|error| compaction_failure(error, operation_id))
             }
             .instrument(span),
         )
@@ -1254,8 +1252,23 @@ fn format_compact_summary(raw: &str) -> String {
 
 fn map_session_error(error: SessionError) -> CompactError {
     match error {
-        SessionError::NotFound => CompactError::Engine("SessionNotFound".to_owned()),
+        SessionError::NotFound => CompactError::SessionNotFound,
         error => CompactError::Engine(format!("session unavailable: {error:?}")),
+    }
+}
+
+/// 压缩错误 → 对外失败：中止与失败分开，其余统一带上本次操作标识。
+///
+/// 分类标识与可诊断正文分开携带：传输层与自动压缩按 `kind` 判断类别，`error` 保留 `Debug`
+/// 全文供排障，不再让两边各自对正文做子串匹配。
+fn compaction_failure(error: CompactError, operation_id: OperationId) -> CompactionFailure {
+    match error {
+        CompactError::Aborted => CompactionFailure::Aborted { operation_id },
+        error => CompactionFailure::Failed {
+            kind: compact_error_kind(&error),
+            error: format!("{error:?}"),
+            operation_id,
+        },
     }
 }
 
@@ -1300,6 +1313,11 @@ pub fn compaction_policy_fingerprint() -> PrefixFingerprint {
 }
 
 /// 压缩错误在日志里的种类：只取变体名，`Engine(String)` 的正文不进日志。
+/// 压缩失败正文里「会话不存在」的稳定标识。
+///
+/// 自动压缩与传输层按它分类（不计入熔断、映射 404），不依赖 `Debug` 文案。
+pub(crate) const SESSION_NOT_FOUND_KIND: &str = "session_not_found";
+
 pub(crate) fn compact_error_kind(error: &CompactError) -> &'static str {
     match error {
         CompactError::Aborted => "aborted",
@@ -1311,5 +1329,6 @@ pub(crate) fn compact_error_kind(error: &CompactError) -> &'static str {
         CompactError::RevisionConflict => "revision_conflict",
         CompactError::CommitTicketMismatch => "commit_ticket_mismatch",
         CompactError::ValidationFailed(_) => "validation_failed",
+        CompactError::SessionNotFound => SESSION_NOT_FOUND_KIND,
     }
 }

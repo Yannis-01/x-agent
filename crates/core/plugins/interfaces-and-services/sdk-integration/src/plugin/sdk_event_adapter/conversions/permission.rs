@@ -2,7 +2,7 @@
 //!
 //! 新格式的请求事件带 `request_id`，模式和规则事件带 `revision`；没有这些键的载荷是升级前写入的
 //! SDK 格式记录，由调用方原样输出。带适配器的事件只输出 SDK 契约里声明的字段。
-use super::AdaptedEvent;
+use super::{AdaptedEvent, EventAdapter};
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::permission::{
     EventPermissionAskedProperties, EventPermissionAskedPropertiesTool,
@@ -12,6 +12,22 @@ use core_wire::events::permission::{
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+// 旧记录使用 SDK 名称，新记录使用领域名称，审批结果共用 replied。
+pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[
+    ("permission.asked", asked),
+    ("permission.replied", replied),
+    ("permission.timeout", timeout),
+    ("permission.mode_changed", mode_changed),
+    ("permission.rules_updated", rules_updated),
+    ("permission/session.mode_changed", mode_changed),
+    ("permission/rules.updated", rules_updated),
+    ("permission-approval/request.asked", asked),
+    ("permission-approval/request.timed_out", timeout),
+    ("permission-approval/request.resolved", replied),
+    ("permission-approval/request.effect_resolved", replied),
+];
+
 fn source(event: &PublicEventEnvelope) -> Result<&Map<String, Value>, SseOutputError> {
     event
         .properties
@@ -70,7 +86,7 @@ fn optional_object(
     }
 }
 /// SDK 的 `permission.timeout`：请求标识和原因。请求标识兼容新格式的 `request_id` 和两种历史写法。
-pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     let request_id = ["request_id", "requestId", "requestID"]
         .into_iter()
@@ -89,7 +105,7 @@ pub(super) fn timeout(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
     .map(Some)
 }
 /// SDK 的 `permission.asked`：请求标识、工具名、匹配模式、“始终允许”规则、工具参数和工具定位。
-pub(super) fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     if !source.contains_key("request_id") {
         return Ok(None);
@@ -119,7 +135,7 @@ pub(super) fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>,
 /// 来源有两种：请求结束事件，以及其后的长期授权结果事件。用户选择“始终允许”时，结束事件不带实际
 /// 生效的回复，要等长期授权结果确定后由结果事件给出；批准一次和拒绝没有长期授权，实际生效的回复
 /// 就是用户的回复。
-pub(super) fn replied(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn replied(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     if !source.contains_key("request_id") {
         return Ok(None);
@@ -157,9 +173,7 @@ pub(super) fn replied(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent
     .map(Some)
 }
 /// SDK 的 `permission.mode_changed`：切换后的模式。事件只在切换成功后发出，模式一定可用。
-pub(super) fn mode_changed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn mode_changed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     if !source.contains_key("revision") {
         return Ok(None);
@@ -174,9 +188,7 @@ pub(super) fn mode_changed(
     .map(Some)
 }
 /// SDK 的 `permission.rules_updated`：按来源分组的允许、拒绝和询问规则。
-pub(super) fn rules_updated(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn rules_updated(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     if !source.contains_key("revision") {
         return Ok(None);

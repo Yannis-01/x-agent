@@ -76,7 +76,7 @@ impl SessionMeta {
         expected_metadata_projection_revision: Option<u64>,
         detached: bool,
     ) -> Result<MetaReceipt, MetaError> {
-        let admission = self.admission(&session_id, detached)?;
+        let admission = self.admission(&session_id, detached).await?;
         let admitted = self
             .admit(
                 &session_id,
@@ -116,15 +116,37 @@ impl SessionMeta {
     /// 写入的准入；拿不到准入时返回 `NotActive`（尚未追加任何事实）。
     ///
     /// 已登记且未在关闭的会话取得许可。已登记但正在关闭的会话一律拒绝：它的删除或关闭流程
-    /// 正在排空在途写入，不能再接受新的写入。未登记的会话只有离线写入才继续。
-    fn admission(&self, session_id: &SessionId, detached: bool) -> Result<Admission, MetaError> {
+    /// 正在排空在途写入，不能再接受新的写入。未登记的会话只有离线写入才继续，且必须先由
+    /// 转录端口确认会话存在（见 [`Self::ensure_exists`]）。
+    async fn admission(&self, session_id: &SessionId, detached: bool) -> Result<Admission, MetaError> {
         match self.inner.gate.try_permit(session_id) {
             Some(permit) => Ok(Admission::Registered(permit)),
             None if detached && !self.inner.gate.is_registered(session_id) => {
+                self.ensure_exists(session_id).await?;
                 Ok(Admission::Detached)
             }
             None => Err(MetaError::NotActive {
                 session_id: session_id.as_str().to_owned(),
+            }),
+        }
+    }
+
+    /// 离线写入的存在性判定：会话没有在本进程登记时，必须能从转录端口确认它存在。
+    ///
+    /// 重启后尚未加载的会话、只存在于兼容插槽的历史会话都算存在（由转录端口完成导入）。既没
+    /// 有登记也没有转录的 ID 不能写入：否则会给一个不存在的会话留下 `MetadataChanged` 事实与
+    /// `session_meta_checkpoint` 行，而错误还会被报成持久化失败而不是「会话不可写」。
+    ///
+    /// 判定失败（转录后端故障）按持久化失败返回，不当作「会话不存在」。
+    async fn ensure_exists(&self, session_id: &SessionId) -> Result<(), MetaError> {
+        match self.inner.transcript.api.session_exists(session_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(MetaError::NotActive {
+                session_id: session_id.as_str().to_owned(),
+            }),
+            Err(error) => Err(MetaError::Persist {
+                name: "session_exists".to_owned(),
+                reason: format!("{error:?}"),
             }),
         }
     }

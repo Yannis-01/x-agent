@@ -367,3 +367,39 @@ fn ending_a_compaction_releases_its_token() {
         .expect("a new run begins its compaction");
     assert!(!next.is_cancelled());
 }
+
+/// 会话不存在不是压缩失败：不计入熔断，否则拼错或已删除的 ID 会被永久熔断。
+#[test]
+fn a_missing_session_does_not_open_the_circuit_breaker() {
+    let operation_id = "op-1".to_owned();
+    let outcome = Err(CompactionFailure::Failed {
+        kind: SESSION_NOT_FOUND_KIND,
+        error: "SessionNotFound".to_owned(),
+        operation_id,
+    });
+
+    let (reason, error, record) = classify_outcome(outcome);
+
+    assert_eq!(reason, CompactionEndReason::Auto);
+    assert_eq!(
+        error.as_deref(),
+        Some("SessionNotFound"),
+        "诊断正文原样带给调用方"
+    );
+    assert_eq!(record, None, "会话不存在不计入熔断计数");
+}
+
+/// 其它失败按原样计一次失败（保持既有熔断语义）。
+#[test]
+fn other_failures_still_count_towards_the_breaker() {
+    let operation_id = "op-2".to_owned();
+    let outcome = Err(CompactionFailure::Failed {
+        kind: "engine",
+        error: "Engine(\"engine\")".to_owned(),
+        operation_id,
+    });
+
+    let (_, _, record) = classify_outcome(outcome);
+
+    assert_eq!(record, Some(false));
+}

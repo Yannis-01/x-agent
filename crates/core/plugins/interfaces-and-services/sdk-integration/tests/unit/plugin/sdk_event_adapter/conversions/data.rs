@@ -1,17 +1,18 @@
 use super::*;
-use crate::plugin::sdk_event_adapter::conversions::permission;
+use crate::plugin::sdk_event_adapter::conversions::EVENT_ADAPTERS;
 
 #[test]
 fn renamed_event_uses_the_sdk_type_in_the_sse_name_and_payload() {
     let event = PublicEventEnvelope::new(
         "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
-        "example.approval_expired",
+        "permission-approval/request.timed_out",
         "2026-12-08T02:08:00.407Z",
         json!({"requestID": "r", "reason": "deadline"}),
     )
     .with_visibility(EnvelopeVisibility::Public);
+    let adapter = EVENT_ADAPTERS.get(event.r#type.as_str()).copied();
     for global in [false, true] {
-        let frame = convert(&event, "journal:1", None, global, Some(permission::timeout)).unwrap();
+        let frame = convert(&event, "journal:1", None, global, adapter).unwrap();
         assert_eq!(frame.event, "permission.timeout");
         let payload = if global {
             &frame.data["payload"]

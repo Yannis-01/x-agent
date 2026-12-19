@@ -10,10 +10,12 @@ use std::io;
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::SessionId;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session_media::{
     MediaError, MediaFilter, MediaMeta, SessionMediaApi,
 };
 use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::ServiceRef;
 use core_openapi::v2::session::{
     SessionMediaItem, SessionMediaListQuery, SessionMediaListResponse,
 };
@@ -31,29 +33,63 @@ pub(super) fn register(
     http: &HttpRegistrar,
     media: SessionMedia,
 ) -> io::Result<()> {
+    // 会话服务可选：它在场时先按会话存在性给 404，缺席时退化为媒体存储自己的文件系统判据。
+    let sessions = context.get::<SessionService>().ok();
     http.register(context, Method::GET, LIST_ROUTE, {
         let media = media.clone();
+        let sessions = sessions.clone();
         move |Path(session_id): Path<String>, Query(query): Query<SessionMediaListQuery>| {
             let media = media.clone();
-            async move { list_media(media, session_id, query).await }
+            let sessions = sessions.clone();
+            async move { list_media(media, sessions, session_id, query).await }
         }
     })?;
     http.register(context, Method::GET, GET_ROUTE, {
         let media = media.clone();
+        let sessions = sessions.clone();
         move |Path((session_id, media_type, media_id)): Path<(String, String, String)>| {
             let media = media.clone();
-            async move { get_media(media, session_id, media_type, media_id).await }
+            let sessions = sessions.clone();
+            async move { get_media(media, sessions, session_id, media_type, media_id).await }
         }
     })?;
     Ok(())
 }
 
+/// 会话不存在时返回 404：媒体是会话的附属资源，孤儿会话目录不能让列表看起来「存在但为空」。
+///
+/// 会话服务缺席或判定失败时不拦（媒体存储自己的文件系统判据仍在），避免把服务故障变成 404。
+async fn reject_absent_session(
+    sessions: Option<&ServiceRef<SessionService>>,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    let Some(sessions) = sessions else {
+        return Ok(());
+    };
+    let sid = session_id.clone();
+    let exists = sessions
+        .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(true);
+    if exists {
+        return Ok(());
+    }
+    Err(ApiError::not_found(
+        "session.not_found",
+        "session not found",
+    ))
+}
+
 async fn list_media(
     media: SessionMedia,
+    sessions: Option<ServiceRef<SessionService>>,
     session_id: String,
     query: SessionMediaListQuery,
 ) -> Result<Json<SessionMediaListResponse>, ApiError> {
     check_session_id(&session_id)?;
+    reject_absent_session(sessions.as_ref(), &SessionId::from(session_id.clone())).await?;
     let media_type = match query.media_type.as_deref() {
         Some(value) => Some(parse_media_type(value).map_err(media_error)?),
         None => None,
@@ -87,11 +123,13 @@ async fn list_media(
 
 async fn get_media(
     media: SessionMedia,
+    sessions: Option<ServiceRef<SessionService>>,
     session_id: String,
     media_type: String,
     media_id: String,
 ) -> Result<Json<SessionMediaItem>, ApiError> {
     check_session_id(&session_id)?;
+    reject_absent_session(sessions.as_ref(), &SessionId::from(session_id.clone())).await?;
     let path = format!("session-media://{session_id}/{media_type}/{media_id}");
     let meta = media
         .get_media(&SessionId::from(session_id), &path)

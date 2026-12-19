@@ -234,6 +234,7 @@ impl CompactApi for UnusedCompact {
     ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
         Box::pin(async {
             Err(CompactionFailure::Failed {
+                kind: "engine",
                 error: "a context query must not start a compaction".to_owned(),
                 operation_id: "op".to_owned(),
             })

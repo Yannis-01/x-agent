@@ -78,6 +78,8 @@ impl Session {
             );
         }
         self.validate_create(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())?;
+        self.ensure_unused(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())
+            .await?;
         let (entry, init) = self.plan_create(parts).await?;
         let context = entry.context.clone();
         let parent_type = entry.parent_type.unwrap_or_default();
@@ -196,6 +198,31 @@ impl Session {
             session_cwd: cwd.to_path_buf(),
             parent_session_id,
         }
+    }
+
+    /// ⓪ 创建前确认请求的 ID 尚未被占用：磁盘上已有转录的 ID 不能当新会话创建。
+    ///
+    /// `validate_create` 只看进程内注册表，而同一份转录可能在重启前落盘、或由兼容插槽承接：
+    /// 放行后 `materialize` 会把 init 追加到既有转录末尾，旧消息、旧标题与旧元数据一起被沿用，
+    /// 既不幂等也没报错。这里用会话端口的存在性判定补上这一步。
+    ///
+    /// `dispose_session_id` 等于请求 ID 是「销毁旧会话并复用 ID」的切换场景：旧会话正在被销毁，
+    /// 不按已存在拒绝。
+    async fn ensure_unused(
+        &self,
+        session_id: Option<&SessionId>,
+        dispose_session_id: Option<&SessionId>,
+    ) -> Result<(), SessionError> {
+        let Some(requested) = session_id else {
+            return Ok(());
+        };
+        if dispose_session_id == Some(requested) {
+            return Ok(());
+        }
+        if self.session_exists(requested).await? {
+            return Err(already_registered());
+        }
+        Ok(())
     }
 
     /// ① 校验入参：空 ID 与已登记的 ID 都拒绝，且不留下任何登记。

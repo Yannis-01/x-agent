@@ -5,11 +5,13 @@
 //! 禁止未知字段，`UserMessage` 根本没有 `parentID`，而 `parentID` 只接受字符串，因此这类载荷会让
 //! 整帧解码失败，客户端只能丢弃。适配器按角色改写 `info`，保证输出的每一帧都能被 SDK 解码。
 
-use super::AdaptedEvent;
+use super::{AdaptedEvent, EventAdapter};
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::message::EventMessageRemovedProperties;
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde_json::{Map, Value};
+
+pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[("message.removed", removed)];
 
 fn source(event: &PublicEventEnvelope) -> Result<&Map<String, Value>, SseOutputError> {
     event
@@ -28,7 +30,7 @@ fn text<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a str, SseOut
 /// SDK 的 `message.removed`：会话标识、消息标识与可选的消息结构。
 ///
 /// 消息标识是删除通知的必需字段；`info` 只是可选的展示信息，没有可用的线上结构时只发标识。
-pub(super) fn removed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn removed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let source = source(event)?;
     let session_id = event
         .session_id

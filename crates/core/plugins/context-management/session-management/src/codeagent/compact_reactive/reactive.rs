@@ -510,11 +510,13 @@ impl CompactReactive {
                 .await
                 .unwrap_or_else(|_| {
                     Err(CompactionFailure::Failed {
+                        kind: "engine",
                         error: SERVICE_UNAVAILABLE.to_owned(),
                         operation_id: operation_id.clone(),
                     })
                 }),
             Err(_) => Err(CompactionFailure::Failed {
+                kind: "engine",
                 error: SERVICE_UNAVAILABLE.to_owned(),
                 operation_id: operation_id.clone(),
             }),

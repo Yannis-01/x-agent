@@ -155,14 +155,30 @@ impl Fixture {
         Self::with_events(messages, Arc::new(NoopFileBackupEvents))
     }
 
+    /// 装配一个**未登记**会话的实例：会话服务按「不存在」回答，用于验证写路径的存在性闸门。
+    fn new_unregistered(messages: Vec<Message>) -> Self {
+        Self::build(messages, Arc::new(NoopFileBackupEvents), false)
+    }
+
     /// 装配时注入自定义事件端口（用于断言 `file-history/updated` 的发布时机）。
     fn with_events(messages: Vec<Message>, events: Arc<dyn FileBackupEvents>) -> Self {
+        Self::build(messages, events, true)
+    }
+
+    /// 装配实现：`register` 为假时不给会话服务登记该会话。
+    fn build(
+        messages: Vec<Message>,
+        events: Arc<dyn FileBackupEvents>,
+        register: bool,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let store =
             FileHistoryStore::open(&temp.path().join("file-history.db")).expect("open store");
         let fake = Arc::new(support::FakeSession::new());
         let session = SessionId::from(SESSION);
-        fake.register(&session);
+        if register {
+            fake.register(&session);
+        }
         fake.set_messages(messages);
         let session_service = Arc::new(SessionService {
             api: Box::new((*fake).clone()),
@@ -1626,4 +1642,32 @@ fn a_result_without_a_reported_file_change_records_nothing() {
     futures_executor::block_on(fixture.backup.on_tool_result(&result)).expect("tool result");
 
     assert!(fixture.rows().is_empty(), "没有上报文件变更时不应落库");
+}
+
+/// 会话不存在时写路径整条跳过：不建备份目录、不落历史行、不登记可逆变更、不发事件。
+///
+/// `PostToolUse` / `tool.execute.result` 的会话 ID 来自事件载荷，已删除或从未存在的 ID 也会
+/// 走到这里；备份是会话的附属资源，为它造目录与记录会留下无人清理的孤儿。
+#[test]
+fn post_tool_use_for_an_unknown_session_writes_nothing() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new_unregistered(single_turn_messages("toolu_unknown"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_unknown",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("未知会话按跳过处理，不把旁路失败成错误");
+
+    assert!(fixture.rows().is_empty(), "不落历史行");
+    assert!(
+        !fixture.session_dir().exists(),
+        "不为不存在的会话创建备份目录"
+    );
+    assert!(fixture.history.effects().is_empty(), "不登记可逆变更");
 }

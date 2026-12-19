@@ -40,6 +40,7 @@ use super::config::{
     token_warning_state,
 };
 use super::state::{AutoCompactTrackingState, InFlightCompaction};
+use crate::codeagent::compact::{SESSION_NOT_FOUND_KIND, compact_error_kind};
 use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
@@ -84,6 +85,16 @@ impl CompactAuto {
 
     /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
     async fn on_turn_start(&self, payload: AutoTurnStart) {
+        // 会话不存在时整轮跳过：告警事件与跟踪状态都不该为一个不存在的会话产生，否则该 ID
+        // 会留下永不回收的条目，并在连续失败后攒出一个打不开的熔断器。
+        if !self.session_exists(&payload.session_id).await {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_skipped_unknown_session"
+            );
+            return;
+        }
         let Some((tokens, window)) = self.measure(&payload, payload.model_window) else {
             return;
         };
@@ -162,6 +173,39 @@ impl CompactAuto {
 
     fn should_skip(&self, payload: &AutoTurnStart, config: &AutoCompactConfig) -> bool {
         config.disabled || recursion_guard(&payload.query_source)
+    }
+
+    /// 会话是否存在：自动压缩是可选的优化，判定不出来（服务缺席或转录后端故障）时按不存在跳过，
+    /// 不产生任何副作用，也不让轮次失败。
+    async fn session_exists(&self, session_id: &SessionId) -> bool {
+        let Ok(session) = self.run.get::<SessionService>() else {
+            return false;
+        };
+        let sid = session_id.clone();
+        match session
+            .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
+            .await
+        {
+            Ok(Ok(exists)) => exists,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "compact_auto_session_exists_failed"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = %error,
+                    "compact_auto_session_service_unavailable"
+                );
+                false
+            }
+        }
     }
 
     /// 本轮允许触发时开始一次压缩，返回这次压缩的请求令牌；不允许或已有在途压缩时返回 `None`。
@@ -260,6 +304,8 @@ impl CompactAuto {
         {
             Ok(outcome) => outcome,
             Err(error) => Err(CompactionFailure::Failed {
+                // 压缩服务本身取不到：按引擎类失败计入熔断。
+                kind: "engine",
                 error: error.to_string(),
                 operation_id: operation_id.clone(),
             }),
@@ -693,6 +739,10 @@ fn classify_outcome(
         Err(CompactionFailure::Aborted { .. }) => {
             // abort 不计入熔断计数。
             (CompactionEndReason::Aborted, None, None)
+        }
+        Err(CompactionFailure::Failed { kind, error, .. }) if kind == SESSION_NOT_FOUND_KIND => {
+            // 会话不存在不是压缩失败：不计入熔断，否则拼错或已删除的 ID 会被永久熔断。
+            (CompactionEndReason::Auto, Some(error), None)
         }
         Err(CompactionFailure::Failed { error, .. }) => {
             (CompactionEndReason::Auto, Some(error), Some(false))

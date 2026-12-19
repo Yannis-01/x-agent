@@ -4,7 +4,8 @@
 //! - 工作区信任：`LocalService` 打开的进程工作区由宿主选定，批处理按已信任处理；
 //! - 权限：允许放行、工具输入改写与上下文注入；不允许 hook 扩大会话环境变量；
 //! - 会话环境变量：Core 目前没有会话环境变量载体，返回空映射而不是伪造变量；
-//! - JavaScript 匹配器、回调、HTTP 目的地授权：本进程不提供，保持拒绝。
+//! - HTTP 目的地授权：只放行本机回环地址，其余目的地拒绝；
+//! - JavaScript 匹配器、回调：本进程不提供，保持拒绝。
 use hook_management_contracts::{
     CallbackOutput, CallbackRef, ExecuteCodeAgentHookRequest, HookError, HookFuture, HookGrants,
     HookHandler, HookHost, HookInvocation, HookRawOutput, HookResult, PromptRequest, PromptRunner,
@@ -79,10 +80,17 @@ impl HookHost for CoreHookHost {
         &'a self,
         _call: &'a HookInvocation,
         _url: &'a str,
-        _addresses: &'a [std::net::IpAddr],
+        addresses: &'a [std::net::IpAddr],
     ) -> HookFuture<'a, ()> {
-        // 本进程不提供 HTTP 目的地审批，保持契约默认的拒绝语义。
-        Box::pin(async { Err(HookError::Denied("HTTP destination not approved".into())) })
+        // Hook 配置来自用户自己的 settings，与 command 型 hook 同一信任级别；本机回环
+        // 地址用于本地验证服务，放行。非回环目的地拒绝，避免把会话数据发往外部。
+        Box::pin(async move {
+            if !addresses.is_empty() && addresses.iter().all(|ip| ip.is_loopback()) {
+                Ok(())
+            } else {
+                Err(HookError::Denied("HTTP destination not approved".into()))
+            }
+        })
     }
 
     fn authorize<'a>(&'a self, _call: &'a HookInvocation) -> HookFuture<'a, HookGrants> {
