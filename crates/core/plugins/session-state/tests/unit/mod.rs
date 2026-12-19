@@ -99,11 +99,11 @@ fn consume_is_atomic_and_precedes_snapshot() {
     }
     let events = events.lock().unwrap();
     assert!(
-        matches!(&events[..],[Notice::Consumed(c),Notice::Snapshot(s)] if s.queue.is_empty() && c.items.iter().map(|i|i.submission_id.as_str()).collect::<Vec<_>>()==["P1","P2"])
+        matches!(&events[..],[Notice::Consumed(c),Notice::Snapshot(s)] if s.queue.is_empty() && c.items.iter().map(|i|i.submission_id.as_str()).collect::<Vec<_>>()==["P2"])
     );
 }
 
-/// 原位退回不刷新快照；拒绝输入直接释放只清理展示。
+/// 立即启动项退回等待时首次公开，重领后拒绝只清理展示。
 #[test]
 fn rejected_and_retried_inputs_never_emit_consumed() {
     let (state, events) = observed();
@@ -112,6 +112,10 @@ fn rejected_and_retried_inputs_never_emit_consumed() {
     let work = state.acquire(claim("P")).unwrap().pop().unwrap();
     events.lock().unwrap().clear();
     state.requeue(work.work_token).unwrap();
+    assert!(matches!(&events.lock().unwrap()[..],
+        [Notice::Snapshot(s), ..] if s.queue.len() == 1 && s.queue[0].submission_id == "P"
+    ));
+    events.lock().unwrap().clear();
     state
         .transition_status(&sid, SessionStatus::Busy, SessionStatus::Idle)
         .unwrap();
@@ -150,11 +154,6 @@ fn listener_can_reenter_after_commit() {
     state.enqueue(prompt("P")).unwrap();
     assert!(matches!(
         &events.lock().unwrap()[..],
-        [
-            Notice::Snapshot(_),
-            Notice::Ready(_),
-            Notice::Status(_),
-            Notice::Snapshot(_)
-        ]
+        [Notice::Ready(_), Notice::Status(_)]
     ));
 }

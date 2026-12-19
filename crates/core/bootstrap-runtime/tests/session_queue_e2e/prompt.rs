@@ -1,6 +1,25 @@
 //! 不依赖压缩命令的 Prompt 专项 E2E。
 use super::{Host, json};
 
+/// 首次提交和回到 Idle 后的再次提交都只发状态事件，公开队列始终为空。
+#[test]
+fn idle_prompts_start_without_queue_events() -> std::io::Result<()> {
+    Host::run(async |mut host| {
+        let mut previous = None;
+        for (index, text) in ["idle-first", "idle-again"].into_iter().enumerate() {
+            let run = host.start_next_run(text).await;
+            assert_ne!(previous.as_ref(), Some(&run));
+            assert_eq!(host.status("busy").await.unwrap(), run);
+            let view = host.request("GET", "queue", json!(null), 200).await;
+            assert_eq!(view["items"], json!([]));
+            host.answer(text).await;
+            host.states(&["busy", "idle"].repeat(index + 1)).await;
+            previous = Some(run);
+        }
+        host.shutdown().await;
+    })
+}
+
 /// 权限等待不结束 Run；拒绝工具后恢复同一 Run，模型回复后才允许 Idle。
 #[test]
 fn permission_wait_resumes_the_same_run() -> std::io::Result<()> {

@@ -2,6 +2,7 @@
 use axum::{Json, Router, routing::post};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap_runtime::LocalService;
+use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
@@ -143,23 +144,37 @@ impl Host {
         self.submit(text, Some(true)).await
     }
 
-    /// 区分默认、明确插队和明确等待新 Run，所有输入都要拿到队列回执。
+    /// 在已有 Run 或命令阻挡时提交，核对真实等待项的队列标识。
     pub async fn submit(&self, text: &str, queued: Option<bool>) -> String {
         let mut body = json!({"parts":[{"type":"text","text":text}],"model":model()});
         if let Some(queued) = queued {
             body["queued"] = json!(queued);
         }
-        self.submit_body(body).await
-    }
-
-    /// 所有 Prompt 模式都必须通过同一路由取得队列标识。
-    async fn submit_body(&self, body: Value) -> String {
         let result = self.request("POST", "prompt_async", body, 202).await;
         assert_eq!(result["status"], "queued", "{result}");
         result["commandUuid"]
             .as_str()
             .expect("queued ID")
             .to_owned()
+    }
+
+    /// 空闲会话立即返回真实 Run 和消息标识，不签发排队回执。
+    pub async fn start_body(&self, body: Value) -> String {
+        let result = self.request("POST", "prompt_async", body, 202).await;
+        let receipt: AcceptedPromptResponse = serde_json::from_value(result).unwrap();
+        assert_eq!(receipt.status, AcceptedPromptResponseStatus::Started);
+        assert!(receipt.command_uuid.is_none());
+        assert!(!receipt.message_id.is_empty());
+        assert!(!receipt.prompt_id.is_empty());
+        receipt.prompt_id
+    }
+
+    /// 显式要求新 Run 时，空闲首项仍能直接启动。
+    pub async fn start_next_run(&self, text: &str) -> String {
+        self.start_body(json!({
+            "parts":[{"type":"text","text":text}],"model":model(),"queued":true
+        }))
+        .await
     }
 
     /// 删除尚未领取的客户项。

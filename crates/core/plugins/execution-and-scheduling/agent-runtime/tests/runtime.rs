@@ -35,8 +35,9 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
     )
 }
 
+/// 首次提交立即返回实际 Run，仍可按提交标识等待结果。
 #[tokio::test]
-async fn queued_run_uses_context_and_model_services() {
+async fn idle_run_uses_context_and_model_services() {
     let model = TestModel(|_| {
         Ok(prepared(|call| {
             assert_eq!(call.system[0].text, "system from context");
@@ -66,10 +67,9 @@ async fn queued_run_uses_context_and_model_services() {
         .run_agent(request("queued-session", "hello"))
         .await
         .unwrap();
-    assert!(matches!(
-        receipt.disposition,
-        RunDisposition::Queued { position: 1 }
-    ));
+    let RunDisposition::Started { run_id } = receipt.disposition else {
+        panic!("idle prompt must start immediately");
+    };
     let result = runtime
         .api
         .wait_submission(&"queued-session".into(), &receipt.submission_id)
@@ -78,6 +78,7 @@ async fn queued_run_uses_context_and_model_services() {
     let SubmissionOutcome::Executed(report) = result.outcome else {
         panic!("expected an executed run");
     };
+    assert_eq!(run_id, report.run_id);
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.reply.as_deref(), Some("from runtime API"));
     assert_eq!(report.usage.model_requests, 1);
@@ -1026,13 +1027,15 @@ async fn run_completion_and_status_are_emitted_through_ctx() {
     );
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "events")).await.unwrap();
-    assert!(matches!(
-        receipt.disposition,
-        RunDisposition::Queued { position: 1 }
-    ));
     let handle = runtime.get(&"s".into()).unwrap();
     let control = calls.recv().await.unwrap();
     let run_id = control.input.run_id.clone();
+    assert_eq!(
+        receipt.disposition,
+        RunDisposition::Started {
+            run_id: run_id.clone()
+        }
+    );
     control.complete();
     handle.wait(receipt.submission_id).await.unwrap();
 
@@ -1190,18 +1193,8 @@ async fn queue_changes_publish_internal_events() {
     followup.steer = Some(false);
     let queued = runtime.run_agent(followup).await.unwrap();
 
-    // 首项先进入快照，确认后移出。仅领取后续输入不能引起消费。
-    let snapshots = snapshots.lock().unwrap().clone();
-    assert_eq!(
-        snapshots[0].queue[0].submission_id,
-        first.submission_id.as_str()
-    );
-    assert!(snapshots[1].queue.is_empty());
-    let recorded = &snapshots[2..];
-    assert_eq!(
-        consumed.lock().unwrap().remove(0).items[0].submission_id,
-        first.submission_id.as_str()
-    );
+    // 立即启动的首项不产生队列事件，只有后两条等待输入进入快照。
+    let recorded = snapshots.lock().unwrap().clone();
     assert_eq!(recorded.len(), 2);
     assert_eq!(
         recorded[0]
@@ -1574,10 +1567,7 @@ async fn steer_input_is_injected_into_the_next_turn() {
     queued.steer = Some(false);
     let followup = runtime.api.run_agent(queued).await.unwrap();
     assert_eq!(followup.disposition, RunDisposition::Queued { position: 3 });
-    assert_eq!(
-        *batches.lock().unwrap(),
-        vec![vec![first.submission_id.to_string()]]
-    );
+    assert!(batches.lock().unwrap().is_empty());
     release.notify_one();
 
     let report = runtime
@@ -1605,7 +1595,6 @@ async fn steer_input_is_injected_into_the_next_turn() {
     assert_eq!(
         *batches.lock().unwrap(),
         vec![
-            vec![first.submission_id.to_string()],
             vec![
                 earlier.submission_id.to_string(),
                 steered.submission_id.to_string()

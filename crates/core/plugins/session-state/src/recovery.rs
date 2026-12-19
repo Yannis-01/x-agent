@@ -46,11 +46,13 @@ impl Store {
             }
             let principal = req.principal.clone();
             let client = req.source == WorkSource::Client && req.display.is_some();
-            let command = matches!(req.kind, WorkKind::Command(_));
             s.works.push_back(Work::pending(req));
-            let immediate = command
-                && s.claim_prefix()
-                    .is_some_and(|p| p.start == s.works.len() - 1);
+            // 只在受理时判定。排队后成为队首的输入仍需保留原排位和消费通知。
+            let immediate =
+                s.status == SessionStatus::Idle && s.works.len() == 1 && s.claim_prefix().is_some();
+            if immediate && client && s.works[0].req.kind == WorkKind::Prompt {
+                s.works[0].immediate_prompt = true;
+            }
             let position = (client && !immediate).then(|| {
                 s.works
                     .iter()

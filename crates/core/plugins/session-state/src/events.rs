@@ -44,6 +44,7 @@ impl Work {
     pub fn visible(&self) -> bool {
         self.req.source == WorkSource::Client
             && self.req.display.is_some()
+            && !self.immediate_prompt
             && !self.consumed
             && !self.notified
     }
@@ -132,7 +133,7 @@ impl Slot {
         for work in self
             .works
             .iter()
-            .filter(|w| w.req.source == WorkSource::Client)
+            .filter(|w| w.req.source == WorkSource::Client && !w.immediate_prompt)
         {
             clients
                 .entry(work.req.principal.clone())
