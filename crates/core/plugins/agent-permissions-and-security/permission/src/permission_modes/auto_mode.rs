@@ -1,4 +1,5 @@
-//! auto 模式：规则为询问时调用分类器判断；分类器不可用时只读操作放行、写操作拒绝。
+//! auto 模式：规则为询问时调用分类器判断；分类器不可用时只读操作放行，
+//! 写操作在交互场景转人工确认、在非交互场景拒绝。
 //! 目录范围检查不改写分类器的结论。
 //! auto 模式下危险的允许规则由规则判断暂时停用；分类器拒绝达到阈值后改为询问用户。
 use super::*;
@@ -20,7 +21,7 @@ pub enum AutoClassify {
 }
 
 /// auto 模式使用的分类器。
-/// 插件挂载了模型服务时，默认使用 `ModelAutoClassifier`；没有分类器时按“不可用”处理。
+/// 插件挂载了模型服务时，默认使用 `ModelAutoClassifier`；没有分类器或调用失败时按“不可用”处理。
 pub trait AutoClassifier: Send + Sync {
     /// 判断本次调用是否安全。
     fn classify<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, AutoClassify>;
@@ -31,9 +32,21 @@ const MAX_CONSECUTIVE_DENIALS: u32 = 3;
 /// 累计被分类器拒绝多少次后改为询问用户。
 const MAX_TOTAL_DENIALS: u32 = 20;
 
+/// 分类器不可用时只读操作放行的理由。
+pub const CLASSIFIER_UNAVAILABLE_READ_ONLY: &str =
+    "auto mode classifier unavailable: read-only operation allowed";
+/// 分类器不可用时写操作转人工确认的理由。
+pub const CLASSIFIER_UNAVAILABLE_ASK: &str =
+    "auto mode classifier unavailable: asking the user instead";
+/// 分类器不可用时写操作被拒绝的理由。
+pub const CLASSIFIER_UNAVAILABLE_DENY: &str =
+    "auto mode classifier unavailable: write operation denied";
+
 /// auto 模式。
 pub struct AutoMode {
     classifier: Option<Arc<dyn AutoClassifier>>,
+    // 交互式启动时，分类器不可用的写操作交给用户确认；非交互启动时直接拒绝。
+    interactive: bool,
     // TODO(拒绝计数存放位置)：设计稿要求把计数保存在会话权限记录的模式状态里；
     // 模式判断接口目前只返回判断结果，暂时按会话 ID 保存在模式对象里，进程重启后清零。
     denials: Mutex<BTreeMap<String, (u32, u32)>>,
@@ -44,8 +57,37 @@ impl AutoMode {
     pub fn new(classifier: Option<Arc<dyn AutoClassifier>>) -> Self {
         Self {
             classifier,
+            interactive: true,
             denials: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// 设置启动方式；非交互启动时分类器不可用的写操作直接拒绝。
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    /// 分类器不可用时的结论：只读操作放行；写操作在交互场景交给用户确认，否则拒绝。
+    /// 拒绝和转人工确认都计入拒绝计数，避免分类器持续故障时被反复调用。
+    fn unavailable(&self, eval: &Evaluation) -> Result<VoteWithReason, PermissionError> {
+        if is_read_only(eval) {
+            return Ok(mode_vote(
+                DecisionVote::Allow,
+                CLASSIFIER_UNAVAILABLE_READ_ONLY,
+            ));
+        }
+        let (consecutive, total) = self.record_denial(&eval.session.session_id)?;
+        if consecutive >= MAX_CONSECUTIVE_DENIALS || total >= MAX_TOTAL_DENIALS {
+            return Ok(mode_vote(
+                DecisionVote::Ask,
+                "auto mode denial limit reached: asking the user instead, stop retrying",
+            ));
+        }
+        if self.interactive {
+            return Ok(mode_vote(DecisionVote::Ask, CLASSIFIER_UNAVAILABLE_ASK));
+        }
+        Ok(mode_vote(DecisionVote::Deny, CLASSIFIER_UNAVAILABLE_DENY))
     }
 
     fn reset_consecutive(&self, session_id: &str) {
@@ -91,20 +133,15 @@ impl PermissionMode for AutoMode {
                     "auto mode keeps the rule result",
                 ));
             }
-            let Some(classifier) = &self.classifier else {
-                return Ok(if is_read_only(eval) {
-                    mode_vote(
-                        DecisionVote::Allow,
-                        "auto mode classifier unavailable: read-only operation allowed",
-                    )
-                } else {
-                    mode_vote(
-                        DecisionVote::Deny,
-                        "auto mode classifier unavailable: write operation denied",
-                    )
-                });
+            let verdict = match &self.classifier {
+                None => return self.unavailable(eval),
+                Some(classifier) => match classifier.classify(eval).await {
+                    Ok(verdict) => verdict,
+                    // 分类器调用失败与没有分类器走同一个降级分支。
+                    Err(_) => return self.unavailable(eval),
+                },
             };
-            match classifier.classify(eval).await? {
+            match verdict {
                 AutoClassify::Allow => {
                     self.reset_consecutive(&eval.session.session_id);
                     Ok(mode_vote(

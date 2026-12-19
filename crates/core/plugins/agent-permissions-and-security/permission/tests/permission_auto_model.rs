@@ -20,13 +20,17 @@ use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, Session
 use model_selection_contracts::services::ModelSelector;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use support::permission_evaluate::{evaluate_request, request, runtime, set_mode};
+use support::permission_evaluate::{
+    evaluate_request, mount_launch_mode, request, runtime, set_mode,
+};
 
 type Reply = Result<&'static str, ErrorCategory>;
 const ALLOW: Reply = Ok(r#"{"decision":"allow"}"#);
 const DENY: Reply = Ok(r#"{"decision":"deny"}"#);
 const ASK: Reply = Ok(r#"{"decision":"ask"}"#);
-const NO_CLASSIFIER: &str = "auto mode classifier unavailable: write operation denied";
+const UNAVAILABLE_READ_ONLY: &str = "auto mode classifier unavailable: read-only operation allowed";
+const UNAVAILABLE_ASK: &str = "auto mode classifier unavailable: asking the user instead";
+const UNAVAILABLE_DENY: &str = "auto mode classifier unavailable: write operation denied";
 
 /// 按顺序给出回复的模型端口，并记下每次收到的系统提示、用户内容和调用主体。
 #[derive(Clone)]
@@ -159,6 +163,17 @@ async fn mount_model(root: &Context, provider: ScriptedProvider) -> FiberHandle 
 
 async fn mount_permission(root: &Context) -> FiberHandle {
     root.spawn(PreparedPlugin::prepare(PermissionEvaluatePlugin, Default::default()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// 按给定的启动方式挂载权限插件。
+async fn mount_permission_with(root: &Context, interactive: bool) -> FiberHandle {
+    let config = codeagent_plugin_permission::PermissionConfig {
+        interactive,
+        ..Default::default()
+    };
+    root.spawn(PreparedPlugin::prepare(PermissionEvaluatePlugin, config).unwrap())
         .await
         .unwrap()
 }
@@ -328,25 +343,90 @@ async fn auto_mode_decides_by_the_mounted_model_service() {
     assert_eq!(provider.calls().len(), 6);
 }
 
-/// 模型调用失败时这次判断返回错误，不会当成允许，也不会悄悄改成只读放行。
+/// 模型调用失败与没有分类器走同一个降级分支：交互场景下写操作交给用户确认，
+/// 只读操作放行；不会当成允许，也不会让权限判断整体报错。
 #[tokio::test]
-async fn auto_mode_reports_model_failures() {
+async fn auto_mode_degrades_when_the_model_fails() {
     let runtime = runtime();
     let root = runtime.context();
     let provider = ScriptedProvider::new(&[
         Err(ErrorCategory::Unavailable),
         Err(ErrorCategory::ResourceExhausted),
+        Ok(r#"{"decision":"allow"}"#),
         Ok("完全看不懂"),
     ]);
     mount_model(&root, provider.clone()).await;
     mount_selection(&root, "scripted", "classifier").await;
     mount_permission(&root).await;
 
-    assert_eq!(code(&decide(&root).await), "error");
-    assert_eq!(code(&decide(&root).await), "error");
+    // 前两次模型调用失败：写操作转人工确认，理由说明分类器不可用。
+    let first = decide(&root).await;
+    assert_eq!(code(&first), "ask");
+    assert!(
+        reasons(&first).contains(UNAVAILABLE_ASK),
+        "{}",
+        reasons(&first)
+    );
+    let second = decide(&root).await;
+    assert_eq!(code(&second), "ask");
+    // 模型恢复正常后按它的回复判断。
+    assert_eq!(code(&decide(&root).await), "allow");
     // 模型给出了无法解析的内容：交给用户确认。
     assert_eq!(code(&decide(&root).await), "ask");
-    assert_eq!(provider.calls().len(), 3);
+    assert_eq!(provider.calls().len(), 4);
+}
+
+/// 模型调用失败时，只读操作照常放行，不依赖分类器的结论。
+#[tokio::test]
+async fn auto_mode_allows_read_only_operations_when_the_model_fails() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let provider = ScriptedProvider::new(&[Err(ErrorCategory::Timeout)]);
+    mount_model(&root, provider.clone()).await;
+    mount_selection(&root, "scripted", "classifier").await;
+    mount_permission(&root).await;
+
+    set_mode(&root, "auto").await;
+    let read = request(
+        "Read",
+        json!({ "file_path": "readme.md", "isReadOnly": true }),
+    );
+    let allowed = evaluate_request(&root, Default::default(), read).await;
+    assert_eq!(code(&allowed), "allow");
+    assert!(
+        reasons(&allowed).contains(UNAVAILABLE_READ_ONLY),
+        "{}",
+        reasons(&allowed)
+    );
+    // 规则没有结论时仍会先尝试分类器；失败后才按只读放行。
+    assert_eq!(provider.calls().len(), 1, "{:?}", provider.calls());
+}
+
+/// 非交互启动时分类器不可用的写操作直接拒绝，分类码是 `auto_classifier_no_verdict`。
+#[tokio::test]
+async fn auto_mode_denies_writes_without_interaction_when_the_model_fails() {
+    let runtime = runtime();
+    let root = runtime.context();
+    mount_launch_mode(&root, core_runtime_services::LaunchMode::NonInteractiveCli).await;
+    let provider = ScriptedProvider::new(&[Err(ErrorCategory::Unavailable)]);
+    mount_model(&root, provider.clone()).await;
+    mount_selection(&root, "scripted", "classifier").await;
+    mount_permission(&root).await;
+
+    let denied = decide(&root).await;
+    assert_eq!(code(&denied), "deny");
+    assert!(
+        reasons(&denied).contains(UNAVAILABLE_DENY),
+        "{}",
+        reasons(&denied)
+    );
+    let Ok(PermissionDecision::Deny {
+        code: Some(code), ..
+    }) = &denied
+    else {
+        panic!("a write operation without a classifier must be denied: {denied:?}")
+    };
+    assert_eq!(code, "auto_classifier_no_verdict");
 }
 
 /// 规则已经拒绝的操作不会交给模型。
@@ -368,9 +448,9 @@ async fn auto_mode_does_not_call_the_model_for_operations_denied_by_rules() {
     assert!(provider.calls().is_empty(), "{:?}", provider.calls());
 }
 
-/// 旧模型服务存在时，auto 模式也只接受对话运行时。
+/// 旧模型服务存在时，auto 模式也只接受对话运行时：交互场景下写操作转人工确认。
 #[tokio::test]
-async fn auto_mode_without_llm_runtime_denies_writes() {
+async fn auto_mode_without_llm_runtime_asks_for_writes() {
     let runtime = runtime();
     let root = runtime.context();
     root.spawn(PreparedPlugin::prepare(ModelProviderPlugin::new(), LegacyProviderProbe).unwrap())
@@ -379,9 +459,9 @@ async fn auto_mode_without_llm_runtime_denies_writes() {
     mount_permission(&root).await;
 
     let written = decide(&root).await;
-    assert_eq!(code(&written), "deny");
+    assert_eq!(code(&written), "ask");
     assert!(
-        reasons(&written).contains(NO_CLASSIFIER),
+        reasons(&written).contains(UNAVAILABLE_ASK),
         "{}",
         reasons(&written)
     );
@@ -411,7 +491,7 @@ async fn auto_mode_uses_a_model_service_mounted_later() {
     assert_eq!(provider.calls().len(), 1);
 }
 
-/// 模型服务被卸载后写操作回到拒绝；新的模型服务挂载后 auto 模式改用它，权限插件不需要人工重启。
+/// 模型服务被卸载后写操作回到转人工确认；新的模型服务挂载后 auto 模式改用它，权限插件不需要人工重启。
 #[tokio::test]
 async fn auto_mode_follows_model_service_replacements() {
     let runtime = runtime();
@@ -425,9 +505,9 @@ async fn auto_mode_follows_model_service_replacements() {
     model.dispose().await.unwrap();
     settle(&permission).await;
     let without_model = decide(&root).await;
-    assert_eq!(code(&without_model), "deny");
+    assert_eq!(code(&without_model), "ask");
     assert!(
-        reasons(&without_model).contains(NO_CLASSIFIER),
+        reasons(&without_model).contains(UNAVAILABLE_ASK),
         "{}",
         reasons(&without_model)
     );
@@ -439,7 +519,7 @@ async fn auto_mode_follows_model_service_replacements() {
     let replaced = decide(&root).await;
     assert_eq!(code(&replaced), "deny");
     assert!(
-        !reasons(&replaced).contains(NO_CLASSIFIER),
+        !reasons(&replaced).contains(UNAVAILABLE_ASK),
         "{}",
         reasons(&replaced)
     );

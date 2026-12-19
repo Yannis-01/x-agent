@@ -332,8 +332,9 @@ impl EvaluatePermission {
 }
 
 /// 按拒绝来源映射稳定分类码。auto 模式分类器的两种拒绝在来源上仍属于模式层，
-/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中的投票原因保持一致。
+/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中导出的常量保持一致。
 fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
+    use crate::permission_modes::CLASSIFIER_UNAVAILABLE_DENY;
     use permission_contracts::denial_code;
     match source {
         DecisionSource::SystemWhitelist | DecisionSource::Rules => denial_code::RULE,
@@ -343,8 +344,10 @@ fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
                 .iter()
                 .find_map(|reason| reason.strip_prefix("mode: "));
             match mode_text {
-                Some("auto mode classifier denied the operation") => denial_code::AUTO_CLASSIFIER,
-                Some("auto mode classifier unavailable: write operation denied") => {
+                Some(text) if text == "auto mode classifier denied the operation" => {
+                    denial_code::AUTO_CLASSIFIER
+                }
+                Some(text) if text == CLASSIFIER_UNAVAILABLE_DENY => {
                     denial_code::AUTO_CLASSIFIER_UNAVAILABLE
                 }
                 _ => denial_code::MODE,
