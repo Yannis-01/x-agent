@@ -3,6 +3,7 @@
 //! 已取出但未写入的后缀要先于本轮后来到达的输入重试。
 
 use super::super::AcceptedInput;
+use core_runtime_services::http_server::RequestPrincipal;
 #[cfg(test)]
 use agent_runtime_contracts::execution_and_scheduling::SubmissionId;
 use std::collections::VecDeque;
@@ -52,6 +53,22 @@ impl SteerQueue {
         self.queue.drain(..).collect()
     }
 
+    /// 按提交标识移除尚未交给附件收集器的输入。
+    pub(in crate::v2) fn remove_for(
+        &mut self,
+        id: &str,
+        principal: &str,
+    ) -> Option<AcceptedInput> {
+        let index = self
+            .queue
+            .iter()
+            .position(|input| {
+                input.submission_id.as_str() == id
+                    && principal_key(&input.principal) == principal
+            })?;
+        self.queue.remove(index)
+    }
+
     /// 按受理顺序遍历尚未注入的输入；只读快照用。
     pub(in crate::v2) fn iter(&self) -> impl Iterator<Item = &AcceptedInput> {
         self.queue.iter()
@@ -63,5 +80,13 @@ impl SteerQueue {
         self.queue
             .iter()
             .any(|input| &input.submission_id == submission_id)
+    }
+}
+
+/// 把 Runtime 内部主体映射为 State 队列使用的稳定键。
+fn principal_key(principal: &Option<RequestPrincipal>) -> String {
+    match principal {
+        Some(RequestPrincipal::Device { owner_id }) => format!("device:{owner_id}"),
+        _ => "launcher".into(),
     }
 }

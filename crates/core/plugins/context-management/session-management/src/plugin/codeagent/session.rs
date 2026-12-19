@@ -233,6 +233,10 @@ impl Plugin for SessionPlugin {
         // 会话显示事实（标题、创建时刻、目录、父消息）登记表：发射侧构造信封前取好
         // 写进外层标签，读侧翻译据此补齐 `info`；标题观察器（public_events）共享同一份。
         let facts = session_facts::SessionFactsCache::new();
+        // 目录切换同步刷新显示事实里的目录，关闭 / 删除通知据此带上当前目录。
+        session_facts::observe_cwd_changes(&ctx, Arc::clone(&facts)).map_err(|error| {
+            SessionPluginError::Setup(format!("cwd facts observer registration failed: {error:?}"))
+        })?;
         let session = Session::new(
             Arc::clone(&transcript),
             meta,

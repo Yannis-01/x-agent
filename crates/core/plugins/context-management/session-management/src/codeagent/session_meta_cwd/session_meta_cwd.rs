@@ -1,9 +1,10 @@
 //! `session-meta-cwd` 的核心：`cd` 切换会话的工作目录。
 //!
 //! `cd` 的流程按 AR-CW-01..05：同一会话串行排队 → 目标目录校验（纯盘符规范化、消解 `.`/`..`、
-//! 同目录幂等）→ 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta → 发
-//! `session-management/session/cwd_change`。迁移失败时会话保持原目录、**不调** `change_cwd`，因此不存在"目录已改、
-//! 转录没搬"的中间状态；session-meta 写入失败时把目录与转录一起回滚到原处。
+//! 同目录幂等）→ 信任判断 → 转录 `flush` 与迁移 → `session.change_cwd` → 把新目录写入 session-meta →
+//! 改绑事件作用域 → 发 `session-management/session/cwd_change`。迁移失败时会话保持原目录、**不调**
+//! `change_cwd`，因此不存在"目录已改、转录没搬"的中间状态；session-meta 写入失败或作用域改绑失败时
+//! 把目录、转录与已写入的 cwd 元数据一起回滚到原处，保持原绑定并允许重试。
 //!
 //! 发布的事件只陈述"会话的工作目录已切换"，不针对任何消费方：需要响应的插件自行订阅
 //! `session-management/session/cwd_change`，并发布各自领域的事件。
@@ -24,7 +25,7 @@
 //! - [`DirectoryTrust`]：目标目录是否已受用户信任（生产实现是 `workspace_management` 的
 //!   `WorkspaceService`；缺席或查询失败按未受信任处理）；
 //! - [`CwdScopeSwitch`]：`cd` 成功后把会话的事件作用域改绑到新目录（生产实现读宿主的事件作用域
-//!   注册表；缺席时 `cd` 不改绑）。
+//!   注册表；缺席时 `cd` 不改绑）；改绑失败是 `cd` 失败，业务层回滚目录、转录与元数据。
 //!
 //! 信任判断（AR-CW-04）：目录校验之后、幂等判定与任何副作用之前判定目标目录是否受信任。未受信任
 //! 且调用方没有声明 `trust=true` 时返回 [`CwdError::NotTrusted`]（HTTP 403），不 flush、不迁移、
@@ -87,9 +88,11 @@ pub trait CwdClock: Send + Sync {
 /// 本插件只声明"会话换到了新工作区"这个动作，改绑怎么落地由宿主决定：生产实现读宿主的
 /// `EventScopeRegistry`，测试用记录型假件。宿主没有作用域注册表（例如没有传输适配器）时不注入，
 /// `cd` 照常完成、不改绑。
+///
+/// 返回 `Err` 表示改绑失败且原绑定保持有效；业务层据此回滚目录、转录与元数据并让 `cd` 返回错误。
 pub trait CwdScopeSwitch: Send + Sync {
-    /// 把 `session_id` 的事件作用域从原工作区改绑到 `directory`。
-    fn switch_workspace(&self, session_id: &SessionId, directory: &Path);
+    /// 把 `session_id` 的事件作用域从原工作区改绑到 `directory`；失败时保持原绑定。
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) -> Result<(), String>;
 }
 
 /// 生产时钟。
@@ -238,13 +241,25 @@ impl SessionMetaCwd {
         };
         // 目录已切换：把新目录记入 session-meta。写入失败时把目录与转录一起回滚，不留"目录已改、
         // 记录仍是旧值"的状态。
-        if let Err(error) = self.record_switch(session_id, &directory).await {
-            return Err(self.roll_back_switch(session_id, &current, error).await);
-        }
+        let wrote_metadata = match self.record_switch(session_id, &directory).await {
+            Ok(wrote) => wrote,
+            Err(error) => return Err(self.roll_back_switch(session_id, &current, error).await),
+        };
         // 目录已切换（含 session-meta 记录）：把会话的事件作用域改绑到新目录，之后发布的目录变更
-        // 事件与后续事件都归属新工作区。改绑失败不影响 `cd`——目录已经切好，由实现方记日志。
+        // 事件与后续事件都归属新工作区。改绑失败是切换失败：回滚目录、转录与元数据，保持原绑定，
+        // 不发事件，让调用方可以重试。
         if let Some(scope) = &self.scope {
-            scope.switch_workspace(session_id, &directory);
+            if let Err(error) = scope.switch_workspace(session_id, &directory) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = %error,
+                    "session_cwd_scope_switch_failed"
+                );
+                return Err(self
+                    .roll_back_scope_switch(session_id, &current, wrote_metadata, error)
+                    .await);
+            }
         }
         // 目录已切换（含 session-meta 记录）：对外发布工作目录变更事件，由各订阅方按需响应。
         self.events.directory_changed(
@@ -365,16 +380,16 @@ impl SessionMetaCwd {
         &self,
         session_id: &SessionId,
         directory: &Path,
-    ) -> Result<(), MetaError> {
+    ) -> Result<bool, MetaError> {
         if self.persistence_disabled(session_id).unwrap_or(false) {
-            return Ok(());
+            return Ok(false);
         }
         // 会话还没有落盘：`cd` 不写元数据事实（否则会把空会话的文件建出来）。新目录已经记在
         // 待落盘的 init 落点与注册表里，落盘后的第一条消息按当前目录补写这条记录。
         if self.defer_if_unmaterialized(session_id) {
-            return Ok(());
+            return Ok(false);
         }
-        self.write_cwd(session_id, directory).await
+        self.write_cwd(session_id, directory).await.map(|()| true)
     }
 
     /// 元数据里已有的工作目录：键不存在、值不是字符串或读取失败时都按「未知」返回 `None`，
@@ -477,6 +492,56 @@ impl SessionMetaCwd {
     ) -> CwdError {
         const SUMMARY: &str = "session cwd meta write failed";
         let failure = CwdError::Migration(format!("{SUMMARY}: {cause:?}"));
+        self.restore_switch_after_failure(
+            session_id,
+            previous_directory,
+            failure,
+            SUMMARY,
+            "session_cwd_meta_rollback_directory_failed",
+        )
+        .await
+    }
+
+    /// 作用域改绑失败后的回滚：按需恢复 cwd 元数据，再把目录与转录改回原目录。
+    async fn roll_back_scope_switch(
+        &self,
+        session_id: &SessionId,
+        previous_directory: &Path,
+        wrote_metadata: bool,
+        cause: String,
+    ) -> CwdError {
+        const SUMMARY: &str = "session scope rebind failed";
+        let mut failure = CwdError::Migration(format!("{SUMMARY}: {cause}"));
+        if wrote_metadata && let Err(error) = self.write_cwd(session_id, previous_directory).await {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                error = ?error,
+                "session_cwd_scope_meta_rollback_failed"
+            );
+            failure = CwdError::Migration(format!(
+                "{SUMMARY} and session-meta could not be restored: {error:?}"
+            ));
+        }
+        self.restore_switch_after_failure(
+            session_id,
+            previous_directory,
+            failure,
+            SUMMARY,
+            "session_cwd_scope_rollback_directory_failed",
+        )
+        .await
+    }
+
+    /// 失败回滚的公共收尾：先改回会话目录，再把转录搬回原处。
+    async fn restore_switch_after_failure(
+        &self,
+        session_id: &SessionId,
+        previous_directory: &Path,
+        failure: CwdError,
+        summary: &str,
+        directory_rollback_log: &str,
+    ) -> CwdError {
         if let Err(error) = self
             .session
             .api
@@ -485,13 +550,14 @@ impl SessionMetaCwd {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                "session_cwd_meta_rollback_directory_failed"
+                event = directory_rollback_log,
+                "session_cwd_rollback_directory_failed"
             );
             return CwdError::Migration(format!(
-                "{SUMMARY} and the directory could not be restored: {error:?}"
+                "{summary} and the directory could not be restored: {error:?}"
             ));
         }
-        self.relocate_back(session_id, previous_directory, failure, SUMMARY)
+        self.relocate_back(session_id, previous_directory, failure, summary)
             .await
     }
 
