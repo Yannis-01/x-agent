@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, StoreError,
-    TranscriptApi, TranscriptError, TranscriptStoreBackend, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, OperationId, ReadChunk,
+    ReadParams, ReadStreamParams, StoreError, TranscriptApi, TranscriptError,
+    TranscriptStoreBackend, TranscriptTarget,
 };
 use context_management_contracts::{BoxFuture, CancellationToken};
 use serde_json::{Value, json};
@@ -25,7 +27,6 @@ const AGENT: &str = "a1b2c3";
 struct ReadCall {
     target: String,
     to: Option<Revision>,
-    keep_dead_branches: bool,
     limit: Option<u32>,
 }
 
@@ -85,7 +86,6 @@ impl TranscriptApi for FakeTranscript {
             self.reads.lock().unwrap().push(ReadCall {
                 target: key,
                 to: params.range.to,
-                keep_dead_branches: params.opts.keep_dead_branches,
                 limit: params.limit,
             });
             if self.unavailable {
@@ -101,6 +101,15 @@ impl TranscriptApi for FakeTranscript {
                 .cloned()
                 .collect())
         })
+    }
+
+    fn read_events_stream<'a>(
+        &'a self,
+        _target: &'a TranscriptTarget,
+        _params: ReadStreamParams,
+        _chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
     }
 
     fn flush<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<(), TranscriptError>> {
@@ -265,7 +274,6 @@ async fn export_writes_every_record_in_file_order_and_reports_the_source_revisio
         [ReadCall {
             target: "session".to_owned(),
             to: None,
-            keep_dead_branches: true,
             limit: None,
         }]
     );

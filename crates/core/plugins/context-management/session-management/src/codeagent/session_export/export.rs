@@ -12,13 +12,14 @@ use std::time::Instant;
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::{Message, MessageBlock};
 use context_management_contracts::transcript::transcript::{
-    EntryRecord, ReadOptions, ReadParams, ReadRange, TranscriptError, TranscriptTarget,
+    EntryRecord, ReadParams, ReadRange, TranscriptError, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use serde_json::Value;
 
 use crate::codeagent::session::codec::{self, InitInfo, Projected};
 use crate::codeagent::session::queries::resolve_title;
+use crate::codeagent::session::replay::{ReplayOptions, replay_view};
 use crate::codeagent::session_meta::flatten_by_name;
 
 use super::publish::StagedFile;
@@ -49,12 +50,6 @@ fn read_params(revision: ExportRevision) -> ReadParams {
                 ExportRevision::Exact(revision) => Some(revision),
             },
             limit: None,
-        },
-        opts: ReadOptions {
-            // 回退死分支与压缩前的历史都属于「完整历史」。
-            keep_dead_branches: true,
-            keep_pre_compact: true,
-            ..ReadOptions::default()
         },
         ..ReadParams::default()
     }
@@ -260,20 +255,30 @@ impl SessionExport {
         })
     }
 
-    /// 读取一个目标的原始历史；没有后端可路由说明会话没有转录，按未找到处理。
+    /// 读取一个目标的完整历史；没有后端可路由说明会话没有转录，按未找到处理。
+    ///
+    /// 导出要的是「写过什么」：回退死分支与压缩前的历史都属于完整历史，因此按历史视图重放。
     async fn read(
         &self,
         target: &TranscriptTarget,
         params: &ReadParams,
     ) -> Result<Vec<EntryRecord>, ExportError> {
-        self.transcript
+        let records = self
+            .transcript
             .api
             .read_events(target, params)
             .await
             .map_err(|error| match error {
                 TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
                 other => ExportError::Transcript(other),
-            })
+            })?;
+        Ok(replay_view(
+            &records,
+            &ReplayOptions {
+                keep_dead_branches: true,
+                keep_pre_compact: true,
+            },
+        ))
     }
 
     /// 缺省文件名依据的标题：元数据回退链，缺失时退回首条用户消息。

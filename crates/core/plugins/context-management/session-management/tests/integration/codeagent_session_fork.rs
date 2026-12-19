@@ -42,7 +42,7 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    ReadOptions, ReadParams, TranscriptApi, TranscriptTarget,
+    ReadParams, TranscriptApi, TranscriptTarget,
 };
 use core_contracts::SessionId;
 
@@ -224,13 +224,7 @@ fn transcript_path(outcome: &ForkOutcome) -> &Path {
 
 /// 把会话的历史视图（含回退死分支）读成条目，用于断言文件里到底复制了什么。
 async fn history_uuids(h: &Harness, session_id: &SessionId) -> HashSet<String> {
-    let params = ReadParams {
-        opts: ReadOptions {
-            keep_dead_branches: true,
-            ..ReadOptions::default()
-        },
-        ..ReadParams::default()
-    };
+    let params = ReadParams::default();
     let records = h
         .transcript_api()
         .read_events(&TranscriptTarget::Session(session_id.clone()), &params)

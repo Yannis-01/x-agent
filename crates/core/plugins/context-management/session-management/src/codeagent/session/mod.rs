@@ -38,6 +38,7 @@ pub mod message_log;
 pub(crate) mod pre_compact;
 pub mod queries;
 pub mod registry;
+pub mod replay;
 pub mod search;
 mod session;
 pub mod view;
