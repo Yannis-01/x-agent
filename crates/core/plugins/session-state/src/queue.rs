@@ -83,10 +83,13 @@ impl Slot {
                     return Err(StateError::QueueFull);
                 }
             }
-            (WorkKind::Command(name), WorkPayload::Command { intent })
-                if name == "compact" && !intent.is_empty() =>
-            {
-                if req.owner != "compact" || req.source != WorkSource::Client {
+            (WorkKind::Command(name), WorkPayload::Command { intent }) => {
+                // 受信入口绑定命令和执行插件；领取时再按入队记录逐项匹配。
+                if name.trim().is_empty() || req.owner.trim().is_empty() || intent.trim().is_empty()
+                {
+                    return Err(StateError::InvalidInput);
+                }
+                if req.source != WorkSource::Client {
                     return Err(StateError::Forbidden);
                 }
                 if self

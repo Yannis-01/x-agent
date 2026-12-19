@@ -58,6 +58,27 @@ fn invalid_enqueues_leave_the_queue_unchanged() {
         ),
         (
             EnqueueRequest {
+                kind: WorkKind::Command(" ".into()),
+                ..command()
+            },
+            InvalidInput,
+        ),
+        (
+            EnqueueRequest {
+                owner: " ".into(),
+                ..command()
+            },
+            InvalidInput,
+        ),
+        (
+            EnqueueRequest {
+                payload: WorkPayload::Command { intent: " ".into() },
+                ..command()
+            },
+            InvalidInput,
+        ),
+        (
+            EnqueueRequest {
                 source: WorkSource::Internal,
                 display: None,
                 ..command()
@@ -79,6 +100,43 @@ fn invalid_enqueues_leave_the_queue_unchanged() {
         assert_eq!(state.list(&sid).unwrap(), before);
     }
     assert!(events.lock().unwrap().is_empty());
+}
+
+/// 命令名与执行插件可以不同；跨命令仍然互斥，只有入队绑定的执行者能领取。
+#[test]
+fn command_admission_preserves_owner_without_a_business_allowlist() {
+    let (state, _) = observed();
+    let sid = SessionId::from("sid");
+    state
+        .enqueue(EnqueueRequest {
+            owner: "reporting".into(),
+            kind: WorkKind::Command("export".into()),
+            id: "E".into(),
+            ..command()
+        })
+        .unwrap();
+    assert_eq!(
+        state.enqueue(command()),
+        Err(StateError::CommandAlreadyQueued)
+    );
+    let request = |owner: &str| AcquireRequest {
+        owner: owner.into(),
+        target: AcquireTarget::Command {
+            name: "export".into(),
+            intent: "digest".into(),
+        },
+        ..claim("C")
+    };
+    assert_eq!(
+        state.acquire(request("export")).unwrap_err(),
+        StateError::NotReady
+    );
+    let item = state.acquire(request("reporting")).unwrap().pop().unwrap();
+    state.consume(&[&item.work_token]).unwrap();
+    state.abort(&sid).unwrap();
+    assert!(item.cancellation_token.is_cancelled());
+    state.release(item.work_token).unwrap();
+    state.enqueue(command()).unwrap();
 }
 
 /// 审批等待时仍能分批插队；配置不符、过期候选和命令后的输入不得抢占。

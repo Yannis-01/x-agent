@@ -11,6 +11,10 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 - State 不把内部通知投影给客户端。可见条目变化发布 `agent-runtime/queue.snapshot`，已接管的客户输入发布 `agent-runtime/queue.consumed`。这两种事件保留原有信封来源供 SDK 转换。命令首次就绪也发 consumed，用来唤醒客户端；这时命令仍是 Pending。
 - `Idle` 只表示没有活动 Run，不能用来判断命令是否正在压缩。命令占用由 Running 记录表达。Runtime 检查配置上限，State 对每个来源另按 Runtime 默认值限制未确认输入数（当前为 64）。
 
+## 命令与执行插件
+
+命令白名单和执行插件的绑定由受信入口负责。Controller 的 HTTP 入队接口目前只开放 `compact`，不接受客户端指定执行插件。State 不按业务名称筛选命令；它要求命令来自客户端，且命令名、执行插件和意图摘要均非空白。命令名与插件名可以不同。每个会话的所有命令共用一个互斥名额，领取时必须匹配登记的执行插件、主体、命令名和意图摘要。
+
 ## 手动压缩
 
 1. 向 `POST /api/v2/session/{sessionID}/queue` 提交 `kind: "command"`、`name: "compact"` 和 `arguments`（原 summarize 请求体）。202 返回 `commandUuid` 和可见排位。每个会话最多一个未完成命令。
