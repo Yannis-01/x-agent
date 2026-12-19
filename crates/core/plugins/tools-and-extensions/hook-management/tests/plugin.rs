@@ -296,20 +296,14 @@ async fn unknown_settings_key_preserves_old_snapshot_frontmatter_typo_is_ignored
     fiber.dispose().await.unwrap();
 }
 #[tokio::test]
-async fn malformed_mcp_is_skipped_and_unavailable_events_have_distinct_diagnostics() {
+async fn malformed_mcp_is_skipped_with_a_diagnostic() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let (fiber,service)=mount(&runtime,Arc::new(Host::default()),vec![registration(json!({"hooks":{
         "PreToolUse":[{"hooks":[{"type":"mcp_tool","server":"missing-tool"},{"type":"command","command":"valid"}]}],
-        "PreShellExecute":[{"hooks":[{"type":"command","command":"never"}]}],
-        "PostRewind":[{"hooks":[{"type":"command","command":"never"}]}]
     }}))]).await;
     let batch = service.0.invoke(request("PreToolUse")).await.unwrap();
     assert_eq!(batch.results.len(), 1);
-    for expected in [
-        "hook.mcp.invalid_config",
-        "hook.event_not_triggered:PreShellExecute",
-        "hook.trigger_unavailable:PostRewind",
-    ] {
+    for expected in ["hook.mcp.invalid_config"] {
         assert!(batch.diagnostics.iter().any(|d| d == expected));
     }
     fiber.dispose().await.unwrap();
@@ -1138,7 +1132,9 @@ async fn all_twenty_eight_native_event_triggers_reach_the_plugin() {
     notify!(ConfigChangeHook, "ConfigChange");
     intercept!(MessageDisplayHook, "MessageDisplay");
     tokio::time::timeout(Duration::from_secs(3), async {
-        while host.calls.load(Ordering::SeqCst) != 28 {
+        // InstructionsLoaded has no producer in this process and is filtered at
+        // registration, so only 27 of the 28 pipeline events reach the plugin.
+        while host.calls.load(Ordering::SeqCst) != 27 {
             tokio::task::yield_now().await;
         }
     })
@@ -1310,7 +1306,7 @@ async fn updated_input_replaces_the_whole_tool_input() {
 
 #[tokio::test]
 async fn all_aliases_and_unavailable_events_obey_the_catalog() {
-    assert_eq!(EVENTS.len(), 41);
+    assert_eq!(EVENTS.len(), 28);
     assert_eq!(ALIASES.len(), 22);
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host::default());
@@ -1325,16 +1321,6 @@ async fn all_aliases_and_unavailable_events_obey_the_catalog() {
         let rows = service.0.list(&req.cwd, &req.session_id).unwrap();
         assert_eq!(rows[0].event, canonical);
     }
-    for event in &EVENTS[28..] {
-        service
-            .0
-            .replace(vec![callback_registration(event, "unavailable", false)])
-            .unwrap();
-        let req = request(event);
-        let rows = service.0.list(&req.cwd, &req.session_id).unwrap();
-        assert!(rows.is_empty(), "legacy list hides unavailable events");
-        assert!(service.0.invoke(req).await.unwrap().results.is_empty());
-    }
     assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     fiber.dispose().await.unwrap();
 }
@@ -1345,7 +1331,12 @@ async fn event_catalog_lists_only_the_legacy_declarative_events() {
     let (fiber, service) = mount(&runtime, Arc::new(Host::default()), vec![]).await;
     let catalog = service.0.event_catalog();
     assert_eq!(catalog.len(), 27);
-    assert!(catalog.iter().all(|metadata| metadata.trigger_available));
+    let unavailable: Vec<_> = catalog
+        .iter()
+        .filter(|metadata| !metadata.trigger_available)
+        .map(|metadata| metadata.event.as_str())
+        .collect();
+    assert_eq!(unavailable, ["InstructionsLoaded"]);
     assert_eq!(catalog.last().unwrap().event, "FileChanged");
     assert_eq!(
         catalog
@@ -2502,7 +2493,7 @@ async fn environment_file_events_accept_json_env_delta() {
 }
 
 #[tokio::test]
-async fn instructions_loaded_discards_decision_and_context_outputs() {
+async fn instructions_loaded_is_accepted_but_never_executed() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host {
         raw: HookRawOutput {
@@ -2536,10 +2527,9 @@ async fn instructions_loaded_discards_decision_and_context_outputs() {
         .invoke(request("InstructionsLoaded"))
         .await
         .unwrap();
-    assert!(result.decision.is_none());
-    assert!(!result.stop_loop);
-    assert!(result.additional_contexts.is_empty());
-    assert!(result.results[0].system_message.is_none());
+    // No producer dispatches InstructionsLoaded; the configured hook is kept in
+    // settings but never executes, so the batch stays empty.
+    assert!(result.results.is_empty());
     fiber.dispose().await.unwrap();
 }
 

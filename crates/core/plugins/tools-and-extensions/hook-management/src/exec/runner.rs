@@ -1979,8 +1979,8 @@ impl CodeAgentHooks for HooksHandle {
                         .unwrap_or_else(|| entry.origin.id.clone())
                 }),
                 unavailable_reason: (!registry::trigger_available(&entry.event)).then(|| {
-                    if matches!(entry.event.as_str(), "PostRewind" | "PostShellExecute")
-                        || entry.origin.dialect != HookDialect::CodeAgent
+                    if entry.origin.dialect != HookDialect::CodeAgent
+                        || EVENTS.contains(&entry.event.as_str())
                     {
                         "hook.trigger_unavailable".into()
                     } else {
