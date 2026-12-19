@@ -573,3 +573,108 @@ fn subagents_switch_reads_the_environment_at_call_time() {
     }
     unsafe { std::env::remove_var(ENV_EXPORT_SUBAGENTS) };
 }
+
+/// 接线引用判定端口后，正文按真实可用性标注引用。
+#[tokio::test]
+async fn export_marks_reference_availability_from_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let attachment = support::attachment_message(
+        "file",
+        json!({
+            "url": "https://example.invalid/report.pdf",
+            "name": "report.pdf",
+        }),
+    );
+    let input = codec::message_entry(&attachment, Path::new("/w"));
+    let (export, _reads) = exporter(FakeTranscript {
+        main: vec![EntryRecord {
+            revision: 1_u64,
+            entry: with_entry_envelope(
+                &SessionId::from(SESSION),
+                entry_value(EntryInput::TranscriptMessage(Box::new(input))),
+            ),
+            operation_id: None,
+            created_at: 0_u64,
+        }],
+        ..Default::default()
+    });
+
+    let receipt = export
+        .export(request(Some(dir.path()), Some("refs")), None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&receipt.file_path).unwrap();
+    // 没有接线判定端口时保持未验证，标注与三态文本一致。
+    assert!(
+        text.ends_with("## References\n- [attachment] report.pdf (https://example.invalid/report.pdf) [unverified]\n"),
+        "{text}"
+    );
+}
+
+/// 接线引用判定端口（真实会话媒体存储）后，正文按媒体是否还在标注 `[present]` / `[missing]`。
+#[tokio::test]
+async fn export_marks_reference_availability_from_the_session_media_store() {
+    use crate::codeagent::session_export::ManagedReferences;
+    use crate::codeagent::session_media::SessionMedia;
+    use context_management_contracts::session::service::SessionMediaService;
+    use context_management_contracts::session::session_media::{MediaType, SessionMediaApi};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("projects").join("p").join(SESSION);
+    std::fs::create_dir_all(&project).unwrap();
+    let media = SessionMedia::new(home.path()).unwrap();
+    let session = SessionId::from(SESSION);
+    let path = media
+        .to_media(&session, MediaType::Plain, Some("attachment"), b"payload")
+        .await
+        .unwrap();
+    let absolute = media
+        .get_media_absolute_path(&session, &path.0)
+        .await
+        .unwrap();
+    let probe = std::sync::Arc::new(ManagedReferences::new(std::sync::Arc::new(
+        SessionMediaService {
+            api: Box::new(media),
+        },
+    )));
+
+    let attachment =
+        support::attachment_message("file", json!({ "url": path.0, "name": "report.bin" }));
+    let input = codec::message_entry(&attachment, Path::new("/w"));
+    let (export, _reads) = exporter(FakeTranscript {
+        main: vec![EntryRecord {
+            revision: 1_u64,
+            entry: with_entry_envelope(
+                &SessionId::from(SESSION),
+                entry_value(EntryInput::TranscriptMessage(Box::new(input))),
+            ),
+            operation_id: None,
+            created_at: 0_u64,
+        }],
+        ..Default::default()
+    });
+    let export = export.with_references(probe);
+    let dir = tempfile::tempdir().unwrap();
+
+    let receipt = export
+        .export(request(Some(dir.path()), Some("present")), None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&receipt.file_path).unwrap();
+    assert!(
+        text.ends_with(&format!("({}) [present]\n", path.0)),
+        "{text}"
+    );
+
+    // 移除媒体文件后同一引用变为缺失。
+    std::fs::remove_file(&absolute).unwrap();
+    let receipt = export
+        .export(request(Some(dir.path()), Some("missing")), None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&receipt.file_path).unwrap();
+    assert!(
+        text.ends_with(&format!("({}) [missing]\n", path.0)),
+        "{text}"
+    );
+}
