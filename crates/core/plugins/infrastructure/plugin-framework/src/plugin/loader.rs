@@ -1,20 +1,73 @@
 //! Prelinked business plugins share the host Loader's configuration tree.
 use cordis_plugin_sdk::{
-    Context, FiberHandle, Plugin, PluginRunContext, PreparedPlugin,
+    Context, FiberFailure, FiberHandle, Plugin, PluginRunContext, PreparedPlugin,
     loader::{
-        ConfigNode, ModuleCatalog, ModuleError, ModuleExports, PluginModule, PreparedModule,
-        TreeLoader,
+        ConfigNode, ConfigTreeError, ModuleCatalog, ModuleError, ModuleExports, PluginModule,
+        PreparedModule, TreeLoader,
     },
 };
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    io,
+    error::Error,
+    fmt, io,
     sync::{Arc, Mutex},
 };
 
 type Factory = Arc<dyn Fn() -> PreparedModule + Send + Sync>;
 type Register = Box<dyn Fn(&str, PluginModule) -> io::Result<()> + Send + Sync>;
+
+/// A host-side diagnostic carried by io::Error::get_ref(). Callers may group by
+/// code(). The plugin cause and the tree error are for trusted diagnostics only.
+#[non_exhaustive]
+pub enum BuiltinLoadError {
+    Preparation(Box<dyn Error + Send + Sync>),
+    Activation {
+        failure: Arc<FiberFailure>,
+        tree: ConfigTreeError,
+    },
+    Tree(ConfigTreeError),
+}
+
+impl BuiltinLoadError {
+    /// Stable across plugin types, languages and individual error messages.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Preparation(_) => "cordis.prepare",
+            Self::Activation { .. } => "cordis.activate",
+            Self::Tree(_) => "cordis.load",
+        }
+    }
+}
+
+impl fmt::Display for BuiltinLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Preparation(_) => "内置插件准备失败",
+            Self::Activation { .. } => "内置插件激活失败",
+            Self::Tree(_) => "内置插件加载失败",
+        };
+        write!(f, "{message} ({})", self.code())
+    }
+}
+
+impl fmt::Debug for BuiltinLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BuiltinLoadError")
+            .field(&self.code())
+            .finish()
+    }
+}
+
+impl Error for BuiltinLoadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Preparation(error) => error.as_ref(),
+            Self::Activation { failure, .. } => failure.cause.as_ref(),
+            Self::Tree(error) => error,
+        })
+    }
+}
 
 /// Trusted host control for auxiliary entries in the same business-plugin tree.
 #[derive(Clone)]
@@ -135,8 +188,9 @@ impl BuiltinLoader {
             }
             self.remove_locked(id).await?;
         }
-        let startup_error: Arc<Mutex<Option<String>>> = Arc::default();
-        let diagnostic = startup_error.clone();
+        // Replaying the factory after this edit must not retain later failures.
+        let startup_error: Arc<Mutex<Option<Arc<FiberFailure>>>> = Arc::default();
+        let diagnostic = Arc::downgrade(&startup_error);
         let factory: Factory = Arc::new(move || {
             let prepared = prepared.clone();
             let diagnostic = diagnostic.clone();
@@ -147,8 +201,9 @@ impl BuiltinLoader {
                         .fiber
                         .as_ref()
                         .and_then(|fiber| fiber.failure.as_ref())
+                        && let Some(slot) = diagnostic.upgrade()
                     {
-                        *diagnostic.lock().unwrap() = Some(failure.cause.to_string());
+                        *slot.lock().unwrap() = Some(failure.clone());
                     }
                     Ok(entry)
                 })
@@ -210,8 +265,11 @@ impl BuiltinLoader {
             }
             let cause = startup_error.lock().unwrap().take();
             return Err(io::Error::other(match cause {
-                Some(cause) => format!("{error}: {cause}"),
-                None => error.to_string(),
+                Some(failure) => BuiltinLoadError::Activation {
+                    failure,
+                    tree: error,
+                },
+                None => BuiltinLoadError::Tree(error),
             }));
         }
         self.fiber(id)

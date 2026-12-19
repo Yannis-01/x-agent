@@ -8,7 +8,7 @@ use std::{io, sync::Arc};
 
 mod loader;
 use loader::BuiltinLoader;
-pub use loader::BuiltinLoader as BuiltinPluginHost;
+pub use loader::{BuiltinLoadError, BuiltinLoader as BuiltinPluginHost};
 
 // 宿主在业务插件之前建立事件归属，避免 SSE 传输组件拥有业务 Namespace 的生命周期。
 mod event_scopes;
@@ -142,7 +142,8 @@ impl BuiltinRuntime {
                     .ok_or_else(|| io::Error::other("Core primitive scope is retired"))
             })
             .transpose()?;
-        let prepared = PreparedPlugin::prepare(plugin, config).map_err(io::Error::other)?;
+        let prepared = PreparedPlugin::prepare(plugin, config)
+            .map_err(|error| io::Error::other(BuiltinLoadError::Preparation(Box::new(error))))?;
         self.ensure_loader().await?;
         let handle = self
             .loader
