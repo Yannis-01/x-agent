@@ -175,7 +175,6 @@ struct Options {
 
 /// 装配好的真实栈，以及记录路由的假 HTTP 服务。
 struct Mounted {
-    session_plugin: SessionPlugin,
     // 运行时随装配结果一起存活到测试结束。
     _runtime: Runtime,
     root: Context,
@@ -271,9 +270,8 @@ impl Mounted {
             .await
             .unwrap(),
         );
-        let session_plugin = SessionPlugin::default();
         fibers.push(
-            root.plugin(session_plugin.clone(), support::test_config(dir))
+            root.plugin(SessionPlugin, support::test_config(dir))
                 .await
                 .unwrap(),
         );
@@ -284,7 +282,7 @@ impl Mounted {
         if !options.without_archive {
             fibers.push(
                 root.plugin(
-                    SessionArchivePlugin(session_plugin.clone()),
+                    SessionArchivePlugin,
                     SessionArchiveConfig {
                         cleanup_interval: options.cleanup_interval,
                     },
@@ -298,7 +296,6 @@ impl Mounted {
             );
         }
         Self {
-            session_plugin,
             _runtime: runtime,
             root,
             backend,
@@ -770,92 +767,10 @@ async fn the_plugin_publishes_its_service_without_http() {
 }
 
 #[tokio::test]
-async fn sibling_plugins_follow_the_republished_session() {
-    use codeagent_plugin_session_management::codeagent::session_worktree::SessionWorktree;
-
-    let dir = tempfile::tempdir().unwrap();
-    let mounted = Mounted::start(dir.path()).await;
-    let root = &mounted.root;
-    let worktree = root
-        .plugin(SessionWorktree, Some(mounted.session_plugin.clone()))
-        .await
-        .unwrap();
-    let original = root.service_snapshot::<SessionService>().unwrap();
-    let session = root.registry().fibers_of::<SessionPlugin>().pop().unwrap();
-    session.dispose().await.unwrap();
-    let replacement = root
-        .plugin(
-            mounted.session_plugin.clone(),
-            support::test_config(dir.path()),
-        )
-        .await
-        .unwrap();
-    for fiber in [replacement, mounted.archive_fiber(), worktree] {
-        assert_eq!(fiber.ready().await.unwrap().state, FiberState::Active);
-    }
-    let current = root.service_snapshot::<SessionService>().unwrap();
-    assert!(!Arc::ptr_eq(&original, &current));
-    let id = create_with_message(root).await;
-    let archive = mounted.archive();
-    let guard = archive.api.protect_from_cleanup(&id).unwrap();
-    close(root, &id).await;
-    mounted.backend.touch(&id, UPDATED_AT_MS);
-    let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
-    assert_eq!((result.messages, result.errors), (0, 0));
-    drop(guard);
-    let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
-    assert_eq!((result.messages, result.errors), (1, 0));
-}
-
-#[tokio::test]
-async fn sibling_plugins_reject_a_session_from_another_runtime() {
-    use codeagent_plugin_session_management::codeagent::session_worktree::SessionWorktree;
-    use cordis_plugin_sdk::LifecycleError;
-    use cordis_plugin_sdk::sdk::PluginError;
-
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let other = Mounted::start(first.path()).await;
-    let local = Mounted::start_with(
-        second.path(),
-        Options {
-            without_archive: true,
-            ..Default::default()
-        },
-    )
-    .await;
-    let archive = local
-        .root
-        .plugin(
-            SessionArchivePlugin(other.session_plugin.clone()),
-            SessionArchiveConfig::default(),
-        )
-        .await;
-    let worktree = local
-        .root
-        .plugin(SessionWorktree, Some(other.session_plugin.clone()))
-        .await;
-    for result in [archive, worktree] {
-        let Err(PluginError::Lifecycle(LifecycleError::ActivationFailed(failure))) = result else {
-            panic!("expected activation failure for a different session instance");
-        };
-        assert!(
-            failure
-                .cause
-                .to_string()
-                .contains("different session instance")
-        );
-    }
-}
-
-#[tokio::test]
 async fn the_plugin_waits_for_its_required_services() {
     let (runtime, root) = support::runtime();
     let fiber = root
-        .plugin(
-            SessionArchivePlugin(SessionPlugin::default()),
-            SessionArchiveConfig::default(),
-        )
+        .plugin(SessionArchivePlugin, SessionArchiveConfig::default())
         .await
         .unwrap();
 
@@ -1119,18 +1034,17 @@ async fn cleanup_skips_a_live_session_even_if_its_transcript_is_old() {
 
 #[tokio::test]
 async fn cleanup_waits_for_last_background_writer_and_leaves_other_sessions_independent() {
+    use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
     let dir = tempfile::tempdir().unwrap();
     let mounted = Mounted::start(dir.path()).await;
     let active = create_with_message(&mounted.root).await;
     let other = create_with_message(&mounted.root).await;
-    let archive_service = mounted.root.get::<SessionArchiveService>().unwrap();
+    let directories = mounted
+        .root
+        .service_snapshot::<SessionDirectoryLookup>()
+        .unwrap();
     let mut jobs = (0..32)
-        .map(|_| {
-            archive_service
-                .call(|archive, _| archive.api.protect_from_cleanup(&active))
-                .unwrap()
-                .unwrap()
-        })
+        .map(|_| directories.protect_from_cleanup(&active).unwrap())
         .collect::<Vec<_>>();
     for id in [&active, &other] {
         close(&mounted.root, id).await;
@@ -1145,18 +1059,6 @@ async fn cleanup_waits_for_last_background_writer_and_leaves_other_sessions_inde
         Err(SessionError::NotFound)
     ));
     jobs.truncate(1);
-    // 归档组件换代后，旧作业仍由同一会话实例保护。
-    mounted.archive_fiber().dispose().await.unwrap();
-    let replacement = mounted
-        .root
-        .plugin(
-            SessionArchivePlugin(mounted.session_plugin.clone()),
-            SessionArchiveConfig::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(replacement.ready().await.unwrap().state, FiberState::Active);
-    let archive = mounted.archive();
     let result = archive.api.cleanup_expired_sessions(Duration::ZERO).await;
     assert_eq!((result.messages, result.errors), (0, 0));
     drop(jobs);

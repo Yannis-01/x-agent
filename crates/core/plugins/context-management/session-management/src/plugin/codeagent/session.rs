@@ -13,12 +13,12 @@
 
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
+use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
-use crate::codeagent::session::{Session, SessionInner};
 use crate::codeagent::transcript::PendingInits;
 use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
@@ -74,23 +74,7 @@ pub enum SessionPluginError {
 }
 
 /// `session` 插件的 Cordis 入口。
-#[derive(Clone, Default)]
-pub struct SessionPlugin {
-    // 每套装配独立创建，依赖重挂时只保留当前发布的弱引用。
-    current: Arc<Mutex<(Weak<SessionService>, Weak<SessionInner>)>>,
-}
-
-impl SessionPlugin {
-    pub(super) fn resolve(&self, service: &Arc<SessionService>) -> Option<Session> {
-        let (owner, inner) = &*self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if !owner.ptr_eq(&Arc::downgrade(service)) {
-            return None;
-        }
-        Some(Session {
-            inner: inner.upgrade()?,
-        })
-    }
-}
+pub struct SessionPlugin;
 
 fn route_unavailable() -> CoreError {
     CoreError::Unavailable {
@@ -148,6 +132,38 @@ fn session_model_route(
         ModelWorkspaceMatch::Missing | ModelWorkspaceMatch::Ambiguous => {
             Err(CoreError::PermissionDenied)
         }
+    }
+}
+
+/// 协调会话清理保护与 worktree 的临时目录切换。
+pub struct SessionDirectoryLookup(Session);
+
+impl Service for SessionDirectoryLookup {
+    const NAME: &'static str = "session-directory-lookup";
+}
+
+impl SessionDirectoryLookup {
+    /// 后台写者与会话打开共用准入门。清理已开始时，调用方不能再启动作业。
+    pub fn protect_from_cleanup(&self, id: &SessionId) -> Option<Box<dyn Send + Sync>> {
+        self.0
+            .inner
+            .archive_gate
+            .opening(id)
+            .ok()
+            .map(|g| Box::new(g) as Box<dyn Send + Sync>)
+    }
+
+    pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
+        self.0.inner.archive_gate.clone()
+    }
+
+    /// 仅供同一插件包内的 worktree 生命周期使用，不执行普通 `cd` 的项目数据迁移。
+    pub(crate) fn change_worktree_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, SessionError> {
+        self.0.change_worktree_cwd(session_id, target_dir)
     }
 }
 
@@ -230,6 +246,7 @@ impl Plugin for SessionPlugin {
             (*pending).clone(),
         );
 
+        ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let route_sessions = session.clone();
         let route_store = ctx.get::<SqliteStore>().ok();
         ctx.provide(Arc::new(SessionModelRoutes(Arc::new(
@@ -243,10 +260,8 @@ impl Plugin for SessionPlugin {
         let active = Arc::new(ActiveSessionService::default());
         ctx.provide(Arc::clone(&active))?;
         let sessions = Arc::new(SessionService {
-            api: Box::new(session.clone()),
+            api: Box::new(session),
         });
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) =
-            (Arc::downgrade(&sessions), Arc::downgrade(&session.inner));
         // 传输适配器在场时先登记本插件会话与上下文事件的公开投影，再开放会话入口；
         // 适配器缺席不影响会话服务。
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {

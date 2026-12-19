@@ -64,7 +64,7 @@ async fn records(scenario: Scenario) -> Vec<Value> {
         }
     );
     mount!(
-        SessionPlugin::default(),
+        SessionPlugin,
         SessionConfig {
             config_home: dir.to_owned(),
             ..SessionConfig::from_env()

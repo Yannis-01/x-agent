@@ -6,10 +6,8 @@
 #[path = "session_worktree_http.rs"]
 mod session_worktree_http;
 
-use super::session::SessionPlugin;
 use crate::codeagent::event_envelope::envelope_for;
 use crate::codeagent::event_envelope::unpack;
-use crate::codeagent::session::Session;
 use crate::codeagent::session_worktree::config::register_fields;
 use crate::codeagent::session_worktree::guard::evaluate_tool_before;
 use crate::codeagent::session_worktree::{
@@ -17,6 +15,7 @@ use crate::codeagent::session_worktree::{
     SessionWorktreeState,
 };
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
+use crate::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
@@ -53,7 +52,7 @@ struct CordisWorktreeHost {
     ctx: Context,
     root: Context,
     generation: GenerationCancellation,
-    worktree_cwd: Option<(ServiceRef<SessionService>, Session)>,
+    directories: Option<ServiceRef<SessionDirectoryLookup>>,
     settings: Option<Arc<SettingsProvider>>,
 }
 
@@ -83,11 +82,11 @@ impl SessionWorktreeHost for CordisWorktreeHost {
         session_id: &SessionId,
         target: &Path,
     ) -> Option<Result<PathBuf, WorktreeError>> {
-        let (sessions, session) = self.worktree_cwd.as_ref()?;
+        let directories = self.directories.as_ref()?;
         Some(
-            sessions
-                .call(|_, _| session.change_worktree_cwd(session_id, target.to_owned()))
-                .map_err(|_| WorktreeError::Io("session service unavailable".into()))
+            directories
+                .call(|lookup, _| lookup.change_worktree_cwd(session_id, target.to_owned()))
+                .map_err(|_| WorktreeError::Io("session directory service unavailable".into()))
                 .and_then(|result| {
                     result.map_err(|_| WorktreeError::Io("session cwd switch failed".into()))
                 }),
@@ -213,10 +212,8 @@ impl SessionWorktreeHost for CordisWorktreeHost {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWorktreePluginError {
-    #[error("session service unavailable")]
+    #[error("session directory service unavailable")]
     Lookup(#[from] ServiceLookupError),
-    #[error("worktree bound to a different session instance")]
-    SessionMismatch,
     #[error("session worktree has no owning fiber")]
     MissingOwner,
     #[error("session worktree resource error: {0}")]
@@ -229,7 +226,6 @@ pub enum SessionWorktreePluginError {
 /// preparation can also be installed in another runtime, with a distinct Fiber.
 #[derive(Default)]
 pub struct SessionWorktreeInput {
-    owner: Option<SessionPlugin>,
     sessions: Mutex<HashMap<FiberId, Arc<SessionWorktreeState>>>,
 }
 
@@ -252,7 +248,7 @@ fn register_settings(context: &PluginRunContext) -> Option<Arc<SettingsProvider>
 }
 
 impl Plugin for SessionWorktree {
-    type Config = Option<SessionPlugin>;
+    type Config = ();
     type Input = SessionWorktreeInput;
     type PrepareError = Infallible;
     type ApplyError = SessionWorktreePluginError;
@@ -261,20 +257,15 @@ impl Plugin for SessionWorktree {
         SessionWorktreeService::NAME
     }
 
-    fn prepare(&self, owner: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(SessionWorktreeInput {
-            owner,
-            ..Default::default()
-        })
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(SessionWorktreeInput::default())
     }
 
-    fn inject(&self, input: &Self::Input) -> InjectSpec {
-        let spec = if input.owner.is_some() {
-            InjectSpec::none().require::<SessionService>()
-        } else {
-            InjectSpec::none().optional::<SessionService>()
-        };
-        spec.optional::<SessionMetaService>()
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+            .optional::<SessionService>()
+            .optional::<SessionDirectoryLookup>()
+            .optional::<SessionMetaService>()
             .optional::<GitService>()
             .optional::<WorkspaceService>()
             .optional::<ConfigSchemaRegistry>()
@@ -298,20 +289,15 @@ impl Plugin for SessionWorktree {
             .entry(owner.id())
             .or_default()
             .clone();
-        let worktree_cwd = if let Some(owner) = &input.owner {
-            let sessions = context.get::<SessionService>()?;
-            let session = owner
-                .resolve(sessions.trace(context.context().clone()).original())
-                .ok_or(SessionWorktreePluginError::SessionMismatch)?;
-            Some((sessions, session))
-        } else {
-            None
-        };
         let host = Arc::new(CordisWorktreeHost {
             ctx: context.context().clone(),
             root: context.context().root(),
             generation: context.cancellation(),
-            worktree_cwd,
+            directories: match context.get::<SessionDirectoryLookup>() {
+                Ok(directories) => Some(directories),
+                Err(ServiceLookupError::Missing { .. }) => None,
+                Err(err) => return Err(err.into()),
+            },
             settings: register_settings(&context),
         });
         let manager = Arc::new(SessionWorktreeManager::with_state(host, state));

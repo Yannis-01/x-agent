@@ -1017,7 +1017,7 @@ impl SessionWorktreeApi for SessionWorktreeHandle {
     }
 }
 
-/// 仅作 `ctx.plugin(SessionWorktree, None)` 的插件标记；业务一律通过
+/// 仅作 `ctx.plugin(SessionWorktree, ())` 的插件标记；业务一律通过
 /// `SessionWorktreeService` 获取，标记类型不实现 `SessionWorktreeApi`。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SessionWorktree;

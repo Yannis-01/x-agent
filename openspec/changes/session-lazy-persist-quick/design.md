@@ -42,7 +42,7 @@
 | `relocate(session_id, working_directory) -> bool` | `cd` 之后更新落点目录，返回是否命中 |
 
 `PendingInits` 以 Cordis 服务 `codeagent.transcript.pending-init` 发布（`Service` 实现在
-`plugin/codeagent/transcript.rs`，业务模块不引 SDK）。
+`plugin/codeagent/transcript.rs`，业务模块不引 SDK，与 `SessionDirectoryLookup` 同形）。
 `Transcript` 把握同一份状态（字段 `pending: PendingInits`，`PendingInits` 克隆共享），并提供
 `Transcript::pending_inits()` 让装配与测试拿到同一实例。
 

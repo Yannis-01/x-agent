@@ -23,7 +23,6 @@ use super::test_config;
 
 /// 已挂载的真实插件栈；持有 `fibers` 即保持插件运行。
 pub struct Stack {
-    pub session_plugin: SessionPlugin,
     pub runtime: Runtime,
     pub fibers: Vec<FiberHandle>,
     pub http: Option<RecordedRoutes>,
@@ -106,15 +105,13 @@ pub async fn mount_stack(
             .await
             .unwrap(),
     );
-    let session_plugin = SessionPlugin::default();
     fibers.push(
         context
-            .spawn(PreparedPlugin::prepare(session_plugin.clone(), test_config(dir)).unwrap())
+            .spawn(PreparedPlugin::prepare(SessionPlugin, test_config(dir)).unwrap())
             .await
             .unwrap(),
     );
     Stack {
-        session_plugin,
         runtime,
         fibers,
         http,

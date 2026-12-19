@@ -59,7 +59,7 @@ async fn mount_stack(
         .unwrap(),
     );
     fibers.push(
-        root.plugin(SessionPlugin::default(), support::test_config(root_dir))
+        root.plugin(SessionPlugin, support::test_config(root_dir))
             .await
             .unwrap(),
     );

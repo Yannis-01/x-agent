@@ -95,7 +95,7 @@ async fn run_v2(session: &str, input: &str, reply: &str) -> V2Run {
         .expect("mount session meta");
     builtin
         .mount_service::<_, SessionService>(
-            SessionPlugin::default(),
+            SessionPlugin,
             SessionConfig {
                 config_home,
                 brand: "fixture".into(),

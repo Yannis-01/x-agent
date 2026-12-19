@@ -220,9 +220,8 @@ pub(super) async fn mount_all_with_http(
             .await
             .unwrap(),
     );
-    let session_plugin = SessionPlugin::default();
     fibers.push(
-        ctx.spawn(PreparedPlugin::prepare(session_plugin.clone(), config).unwrap())
+        ctx.spawn(PreparedPlugin::prepare(SessionPlugin, config).unwrap())
             .await
             .unwrap(),
     );
@@ -233,11 +232,7 @@ pub(super) async fn mount_all_with_http(
     );
     fibers.push(
         ctx.spawn(
-            PreparedPlugin::prepare(
-                SessionArchivePlugin(session_plugin),
-                SessionArchiveConfig::default(),
-            )
-            .unwrap(),
+            PreparedPlugin::prepare(SessionArchivePlugin, SessionArchiveConfig::default()).unwrap(),
         )
         .await
         .unwrap(),

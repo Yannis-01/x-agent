@@ -24,7 +24,6 @@ use cordis_plugin_sdk::{
     InjectSpec, Plugin, PluginRunContext, ResourceError, Service, ServiceLookupError,
 };
 
-use super::session::SessionPlugin;
 use crate::codeagent::session_archive::SessionArchive;
 use crate::codeagent::session_archive::cleanup::{
     self, CLEANUP_INTERVAL, CLEANUP_PERIOD_KEY, CleanupPeriodSource, GlobalCleanupPeriod,
@@ -34,7 +33,7 @@ use crate::codeagent::session_archive::cleanup::{
 const LOG_TARGET: &str = "codeagent_session_archive";
 
 /// `session-archive` 的 Cordis 入口。
-pub struct SessionArchivePlugin(pub SessionPlugin);
+pub struct SessionArchivePlugin;
 
 /// 插件配置。
 #[derive(Clone, Debug, Default)]
@@ -49,8 +48,6 @@ pub enum SessionArchivePluginError {
     /// 必需服务在装配期间被撤回或不可解析。
     #[error("session archive dependency unavailable: {0}")]
     Lookup(#[from] ServiceLookupError),
-    #[error("session archive bound to a different session instance")]
-    SessionMismatch,
     /// 服务发布失败。
     #[error("session archive resource registration failed: {0}")]
     Resource(#[from] ResourceError),
@@ -79,6 +76,7 @@ impl Plugin for SessionArchivePlugin {
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>()
+            .optional::<super::session::SessionDirectoryLookup>()
             .require::<SessionMetaTagService>()
             .optional::<SessionMetaTitleService>()
             .optional::<ConfigSchemaRegistry>()
@@ -90,17 +88,15 @@ impl Plugin for SessionArchivePlugin {
         context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), SessionArchivePluginError> {
-        let sessions = context.service_snapshot::<SessionService>()?;
-        let session = self
-            .0
-            .resolve(&sessions)
-            .ok_or(SessionArchivePluginError::SessionMismatch)?;
         let mut archive = SessionArchive::new(
-            sessions,
+            context.service_snapshot::<SessionService>()?,
             context.service_snapshot::<SessionMetaTagService>()?,
-        )
-        .with_gate(session.inner.archive_gate.clone());
+        );
         archive.recovery=context.service_snapshot::<agent_runtime_contracts::services::execution_and_scheduling::AgentRecoveryService>().ok();
+        let archive = match context.service_snapshot::<super::session::SessionDirectoryLookup>() {
+            Ok(owner) => archive.with_gate(owner.archive_gate()),
+            Err(_) => archive,
+        };
         // 标题服务可选：没有它时删除前不等待标题生成。
         let archive = match context.service_snapshot::<SessionMetaTitleService>() {
             Ok(titles) => archive.with_titles(titles),

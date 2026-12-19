@@ -83,7 +83,7 @@ async fn mount(root_dir: &Path) -> (Stack, support::http::RecordedRoutes) {
         .unwrap(),
     );
     fibers.push(
-        root.plugin(SessionPlugin::default(), support::test_config(root_dir))
+        root.plugin(SessionPlugin, support::test_config(root_dir))
             .await
             .unwrap(),
     );

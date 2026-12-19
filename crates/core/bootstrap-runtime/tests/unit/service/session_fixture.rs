@@ -62,7 +62,7 @@ pub(super) async fn create() -> LiveSession {
         .unwrap();
     runtime
         .mount_service::<_, SessionService>(
-            SessionPlugin::default(),
+            SessionPlugin,
             SessionConfig {
                 config_home,
                 brand: "fixture".into(),

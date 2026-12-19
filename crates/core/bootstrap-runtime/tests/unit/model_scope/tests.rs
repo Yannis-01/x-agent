@@ -18,7 +18,7 @@ use cordis_rs::FiberState;
 use core_contracts::{ModelRouteScope, PluginId};
 use std::path::Path;
 
-async fn mount_session_stack(runtime: &mut BuiltinRuntime, data_dir: &Path) -> SessionPlugin {
+async fn mount_session_stack(runtime: &mut BuiltinRuntime, data_dir: &Path) {
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await
@@ -42,10 +42,9 @@ async fn mount_session_stack(runtime: &mut BuiltinRuntime, data_dir: &Path) -> S
         )
         .await
         .unwrap();
-    let session_plugin = SessionPlugin::default();
     runtime
         .mount_service::<_, SessionService>(
-            session_plugin.clone(),
+            SessionPlugin,
             SessionConfig {
                 config_home: data_dir.join(".cac"),
                 ..SessionConfig::from_env()
@@ -53,7 +52,6 @@ async fn mount_session_stack(runtime: &mut BuiltinRuntime, data_dir: &Path) -> S
         )
         .await
         .unwrap();
-    session_plugin
 }
 
 async fn create_session(runtime: &BuiltinRuntime, directory: &Path) {
@@ -293,7 +291,7 @@ async fn session_project_follows_cd_but_keeps_the_parent_of_a_temporary_worktree
         session_location(&runtime.context(), &id).await,
         Err(ModelSelectionError::Unavailable)
     ));
-    let session_plugin = mount_session_stack(&mut runtime, data.path()).await;
+    mount_session_stack(&mut runtime, data.path()).await;
     create_session(&runtime, data.path()).await;
     let project = data.path().join("next");
     let tree = data.path().join("temporary");
@@ -319,7 +317,7 @@ async fn session_project_follows_cd_but_keeps_the_parent_of_a_temporary_worktree
     );
 
     runtime
-        .mount_service::<_, SessionWorktreeService>(SessionWorktree, Some(session_plugin))
+        .mount_service::<_, SessionWorktreeService>(SessionWorktree, ())
         .await
         .unwrap();
     cd(&tree);

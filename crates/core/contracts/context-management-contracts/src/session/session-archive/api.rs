@@ -7,12 +7,6 @@ use std::time::Duration;
 
 /// session-archive 的业务接口，提供会话的归档与删除。
 pub trait SessionArchiveApi: Send + Sync {
-    /// 后台任务派发前申请保护，持有至最后一次写入完成。清理已独占或无法提供保护时返回
-    /// `None`，调用方应拒绝派发。保护随返回值释放，可由多个任务同时持有。
-    fn protect_from_cleanup(&self, _session_id: &SessionId) -> Option<Box<dyn Send + Sync>> {
-        None
-    }
-
     /// 归档或取消归档会话。归档为标签语义：写入 `archived` 保留字标签，列表默认过滤、`include_archived` 时可见；取消归档即移除标签，不删除任何数据。
     /// # 参数
     /// - `session_id`：目标会话 ID。

@@ -43,5 +43,4 @@ mod session;
 pub mod view;
 mod worktrees;
 
-pub(crate) use session::SessionInner;
 pub use session::{Clock, Random, Session};

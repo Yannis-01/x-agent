@@ -429,7 +429,7 @@ async fn boot_worktree_stack(
     root.plugin(GitPlugin, GitPluginConfig::default())
         .await
         .unwrap();
-    root.plugin(SessionWorktree, None).await.unwrap();
+    root.plugin(SessionWorktree, ()).await.unwrap();
 
     let sw_svc = root
         .reflect()
@@ -451,11 +451,9 @@ async fn temporary_cwd_keeps_session_data_in_the_original_project_across_resume(
             .await
             .unwrap(),
     );
-    stack.fibers.push(
-        root.plugin(SessionWorktree, Some(stack.session_plugin.clone()))
-            .await
-            .unwrap(),
-    );
+    stack
+        .fibers
+        .push(root.plugin(SessionWorktree, ()).await.unwrap());
     let sessions = stack.service::<SessionService>();
     let worktrees = stack.service::<SessionWorktreeService>();
     let parent = SessionId::from("11111111-1111-4111-8111-111111111111");
@@ -553,7 +551,7 @@ async fn unreadable_worktree_metadata_is_distinct_from_no_checkout() {
         stack
             .runtime
             .context()
-            .plugin(SessionWorktree, Some(stack.session_plugin.clone()))
+            .plugin(SessionWorktree, ())
             .await
             .unwrap(),
     );
@@ -1330,7 +1328,7 @@ async fn cloned_preparation_does_not_share_worktrees_across_installations() {
     let (runtime, _, _, _, _, _) = boot_worktree_stack(repo.path().to_owned(), None).await;
     let root = runtime.context();
     worktree_fiber(&root).dispose().await.unwrap();
-    let prepared = PreparedPlugin::prepare(SessionWorktree, None).unwrap();
+    let prepared = PreparedPlugin::prepare(SessionWorktree, ()).unwrap();
     let first = root.spawn(prepared.clone()).await.unwrap();
     let session = SessionId::from("sess-1");
     enter_for_guard_test(&root, &session).await;
@@ -1379,7 +1377,7 @@ async fn conflicting_schema_keeps_guard_but_ignores_another_owners_settings() {
         json!({"worktree": {"baseBranch":"absent-branch"}}).to_string(),
     )
     .unwrap();
-    let fiber = root.plugin(SessionWorktree, None).await.unwrap();
+    let fiber = root.plugin(SessionWorktree, ()).await.unwrap();
     assert_eq!(fiber.settle().await.unwrap().state, FiberState::Active);
     let session = SessionId::from("sess-1");
     enter_for_guard_test(&root, &session).await;
