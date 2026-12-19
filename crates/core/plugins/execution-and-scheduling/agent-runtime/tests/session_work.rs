@@ -138,6 +138,53 @@ async fn state_abort_interrupts_only_the_current_loop_and_waits_for_cleanup() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 已领取但仍停留在 Runtime 插队缓冲区的输入可以撤回，不能误报为已消费。
+#[tokio::test]
+async fn cancel_unconfirmed_steer_removes_local_buffered_input() {
+    let fixture = support::context_test_context().await;
+    let (runtime, mut calls) =
+        support::controlled_loop::controlled(&fixture, RuntimeConfig::default());
+    let state = fixture
+        .host
+        .context()
+        .lease::<SessionStateService>()
+        .unwrap();
+    let sid = SessionId::from("session");
+
+    let first = runtime.run_agent(request("first")).await.unwrap();
+    let active = calls.recv().await.unwrap();
+    let steer = runtime.run_agent(request("steer")).await.unwrap();
+    assert!(matches!(steer.disposition, RunDisposition::Queued { .. }));
+
+    let outcome = runtime
+        .cancel_unconfirmed_prompt(&sid, steer.submission_id.as_str(), "launcher")
+        .unwrap();
+    assert_eq!(outcome, RuntimeCancelPromptResult::Removed);
+    assert!(!state
+        .api
+        .list(&sid)
+        .unwrap()
+        .items
+        .iter()
+        .any(|item| item.id == steer.submission_id.as_str()));
+    let report = runtime
+        .get(&sid)
+        .unwrap()
+        .wait(steer.submission_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, SubmissionOutcome::CancelledBeforeStart);
+
+    active.complete();
+    runtime
+        .get(&sid)
+        .unwrap()
+        .wait(first.submission_id.clone())
+        .await
+        .unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 尚未领取的首项也有 waiter，撤销后再次结算不会覆盖终态。
 #[tokio::test]
 async fn pending_first_prompt_has_a_waiter_before_it_owns_a_run() {

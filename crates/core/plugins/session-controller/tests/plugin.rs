@@ -49,9 +49,9 @@ use model_selection_contracts::{
     TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
 };
 use session_state_contracts::{
-    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, RuntimeQueueApi,
-    RuntimeQueueService, RuntimeStatusView, SessionStatus, WorkDisplay, WorkKind, WorkPayload,
-    WorkSource,
+    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, RuntimeCancelPromptResult,
+    RuntimeQueueApi, RuntimeQueueService, RuntimeStatusView, SessionStatus, WorkDisplay, WorkKind,
+    WorkPayload, WorkSource,
 };
 use std::{
     convert::Infallible,
@@ -243,6 +243,15 @@ impl RuntimeQueueApi for FakeRuntime {
             status,
             active_run: (status == SessionStatus::Busy).then(|| "observed-run".into()),
         })
+    }
+
+    fn cancel_unconfirmed_prompt(
+        &self,
+        _sid: &SessionId,
+        _id: &str,
+        _principal: &str,
+    ) -> Result<RuntimeCancelPromptResult, AgentError> {
+        Ok(RuntimeCancelPromptResult::NotFound)
     }
 
     /// 测试替身没有等待者。

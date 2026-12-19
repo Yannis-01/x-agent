@@ -209,6 +209,36 @@ impl Queue {
         let runtime = generation.controls()?;
         let mut results = Vec::with_capacity(command_uuids.len());
         for command_uuid in command_uuids {
+            let runtime_outcome = runtime
+                .call(|runtime, _| {
+                    runtime
+                        .api
+                        .cancel_unconfirmed_prompt(&self.sid, &command_uuid, &self.principal)
+                })
+                .map_err(|_| Box::new(runtime_unavailable()))?
+                .map_err(agent_error)?;
+            if matches!(
+                runtime_outcome,
+                session_state_contracts::RuntimeCancelPromptResult::Removed
+            ) {
+                results.push(PreemptCancelResult {
+                    command_uuid,
+                    removed: true,
+                    reason: None,
+                });
+                continue;
+            }
+            if matches!(
+                runtime_outcome,
+                session_state_contracts::RuntimeCancelPromptResult::Consumed
+            ) {
+                results.push(PreemptCancelResult {
+                    command_uuid,
+                    removed: false,
+                    reason: Some(PreemptCancelResultReason::Consumed),
+                });
+                continue;
+            }
             let outcome = self
                 .state
                 .call(|state, _| {
