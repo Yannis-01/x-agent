@@ -6,7 +6,8 @@
 //!
 //! - `cd`：per-session 串行排队 → 目录校验（纯盘符规范化、同目录幂等）→ 信任判断（AR-CW-04：
 //!   未受信任且调用方未声明 `trust=true` 时返回 `NotTrusted`）→ 转录 flush 与迁移 →
-//!   `change_cwd` → 写入 session-meta → 发 `session/cwd_change`；迁移失败保持原目录。
+//!   `change_cwd` → 写入 session-meta → 改绑事件作用域 → 发 `session/cwd_change`；迁移失败保持
+//!   原目录。
 //!
 //! 消费的服务：`SessionService`、`TranscriptService`、`SessionMetaService`；目标目录的信任判定
 //! 取自 `workspace_management` 的 `WorkspaceService`（经
@@ -20,5 +21,5 @@
 mod session_meta_cwd;
 
 pub use session_meta_cwd::{
-    CWD_FIELD, CwdClock, CwdEventSink, PLUGIN_NAME, SessionMetaCwd, SystemClock,
+    CWD_FIELD, CwdClock, CwdEventSink, CwdScopeSwitch, PLUGIN_NAME, SessionMetaCwd, SystemClock,
 };

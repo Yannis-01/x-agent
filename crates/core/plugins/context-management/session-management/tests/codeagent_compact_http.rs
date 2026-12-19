@@ -32,8 +32,13 @@ use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{PluginRunContext, ResourceError};
 use core_contracts::{ModelRef, SessionId};
+use core_runtime_services::http_server::RequestPrincipal;
 use http_body_util::BodyExt;
 use model_access_contracts::inference::ToolSchema;
+use session_state_contracts::{
+    EnqueueRequest, SessionStateService, WorkDisplay, WorkKind, WorkPayload, WorkSource,
+    compact::compact_intent,
+};
 use tower::ServiceExt;
 
 struct FakeContext;
@@ -138,8 +143,14 @@ impl CompactEngine for FakeEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
-        Box::pin(async { Ok("summary text".to_owned()) })
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
+        Box::pin(async { Ok("summary text".to_owned().into()) })
     }
 }
 
@@ -201,6 +212,9 @@ async fn compact_plugin_registers_summarize_routes() {
     )
     .await
     .unwrap();
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     assert!(support::http::wait_for_routes(&routes, 2).await);
 
@@ -213,10 +227,12 @@ async fn compact_plugin_registers_summarize_routes() {
     let router = routes
         .router(Method::POST, "/api/v2/session/{session_id}/summarize")
         .expect("v2 summarize route");
+    enqueue_command(&root, r#"{"providerID":"provider","modelID":"model"}"#);
     let request = Request::builder()
         .method(axum::http::Method::POST)
         .uri("/api/v2/session/session/summarize")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .extension(RequestPrincipal::Launcher)
         .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
@@ -235,10 +251,12 @@ async fn compact_plugin_registers_summarize_routes() {
     let router = routes
         .router(Method::POST, "/api/v1/session/{session_id}/summarize")
         .expect("v1 summarize route");
+    enqueue_command(&root, r#"{"providerID":"provider","modelID":"model"}"#);
     let request = Request::builder()
         .method(axum::http::Method::POST)
         .uri("/api/v1/session/session/summarize")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .extension(RequestPrincipal::Launcher)
         .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
@@ -248,7 +266,10 @@ async fn compact_plugin_registers_summarize_routes() {
 }
 
 /// 永不返回的引擎：用来证明 v1 只受理、不等模型。
-struct HangingEngine;
+struct HangingEngine {
+    /// 确认压缩已真正进入引擎后才能发出中断。
+    entered: Arc<tokio::sync::Notify>,
+}
 
 impl CompactEngine for HangingEngine {
     fn compact<'a>(
@@ -258,7 +279,14 @@ impl CompactEngine for HangingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
+        self.entered.notify_one();
         Box::pin(std::future::pending())
     }
 }
@@ -277,10 +305,16 @@ impl CompactEngine for MarkedEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let marker = self.marker;
-        Box::pin(async move { Ok(marker.to_owned()) })
+        Box::pin(async move { Ok(marker.to_owned().into()) })
     }
 }
 
@@ -426,9 +460,160 @@ async fn mount_summarize_harness() -> (
     )
     .await
     .unwrap();
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     assert!(support::http::wait_for_routes(&routes, 2).await);
     (runtime, root, session, routes)
+}
+
+/// 模拟 Controller 登记命令，执行和断言均走原 HTTP 路由。
+fn enqueue_command(root: &cordis_plugin_sdk::Context, body: &str) {
+    let request = EnqueueRequest {
+        session_id: SessionId::from("session"),
+        id: format!("command-{}", uuid::Uuid::new_v4()),
+        owner: "compact".into(),
+        principal: "launcher".into(),
+        kind: WorkKind::Command("compact".into()),
+        source: WorkSource::Client,
+        payload: WorkPayload::Command {
+            intent: compact_intent(&serde_json::from_str(body).unwrap()),
+        },
+        display: Some(WorkDisplay {
+            text: "/compact".into(),
+        }),
+    };
+    root.get::<SessionStateService>()
+        .unwrap()
+        .call(|service, _| service.api.enqueue(request))
+        .unwrap()
+        .unwrap();
+}
+
+/// 使用窗口模型构造与执行请求一致的意图。
+fn queue_v2(root: &cordis_plugin_sdk::Context, auto: bool) {
+    let model = support::window_model::model_a();
+    enqueue_command(
+        root,
+        &serde_json::json!({
+            "providerID": model.provider_id, "modelID": model.model_id, "auto": auto,
+        })
+        .to_string(),
+    );
+}
+
+/// 未排队的外部压缩请求即使指定 auto 也不能执行。
+#[tokio::test]
+async fn summarize_requires_a_matching_ready_command() {
+    let (_runtime, root, _session, routes) = mount_summarize_harness().await;
+    let (status, _) = summarize_v2(&routes, true).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    queue_v2(&root, false);
+    let (status, _) = summarize_v2(&routes, true).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    let view = root
+        .get::<SessionStateService>()
+        .unwrap()
+        .call(|service, _| service.api.list(&SessionId::from("session")))
+        .unwrap()
+        .unwrap();
+    assert!(view.ready_command.is_some());
+}
+
+/// 身份和前序输入都应在领取前核实；拒绝请求不能让队列变化。
+#[tokio::test]
+async fn summarize_requires_owner_and_idle_session() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use session_state_contracts::{AcquireRequest, AcquireTarget, PromptMode, SessionStatus};
+    let (_runtime, root, _session, routes) = mount_summarize_harness().await;
+    let sid = SessionId::from("session");
+    let state = root.get::<SessionStateService>().unwrap();
+    state
+        .call(|svc, _| {
+            svc.api
+                .enqueue(EnqueueRequest {
+                    session_id: sid.clone(),
+                    id: "first".into(),
+                    owner: "agent_runtime".into(),
+                    principal: "launcher".into(),
+                    kind: WorkKind::Prompt,
+                    source: WorkSource::Client,
+                    payload: WorkPayload::Prompt {
+                        mode: PromptMode::NextRun,
+                        key: "model".into(),
+                        data: Arc::new(()),
+                    },
+                    display: Some(WorkDisplay {
+                        text: "hello".into(),
+                    }),
+                })
+                .unwrap();
+            let item = svc
+                .api
+                .acquire(AcquireRequest {
+                    session_id: sid.clone(),
+                    owner: "agent_runtime".into(),
+                    principal: "launcher".into(),
+                    target: AcquireTarget::StartPrompt {
+                        head: "first".into(),
+                        cancel: core_contracts::CancellationToken::new(),
+                    },
+                })
+                .unwrap()
+                .pop()
+                .unwrap();
+            svc.api.consume(&[&item.work_token]).unwrap();
+            svc.api.release(item.work_token).unwrap();
+        })
+        .unwrap();
+    let body = r#"{"providerID":"provider","modelID":"model"}"#;
+    enqueue_command(&root, body);
+    let router = routes
+        .router(
+            agent_plugin_http::Method::POST,
+            "/api/v2/session/{session_id}/summarize",
+        )
+        .unwrap();
+    let send = |principal: Option<RequestPrincipal>| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/v2/session/session/summarize")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        if let Some(principal) = principal {
+            request.extensions_mut().insert(principal);
+        }
+        router.clone().oneshot(request)
+    };
+    assert_eq!(send(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(Some(RequestPrincipal::Launcher))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    state
+        .call(|svc, _| {
+            svc.api
+                .transition_status(&sid, SessionStatus::Busy, SessionStatus::Idle)
+        })
+        .unwrap()
+        .unwrap();
+    let device = RequestPrincipal::Device {
+        owner_id: "other".into(),
+    };
+    assert_eq!(
+        send(Some(device)).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let view = state.call(|svc, _| svc.api.list(&sid)).unwrap().unwrap();
+    assert!(view.ready_command.is_some());
 }
 
 /// 调一次 v2 摘要接口，返回响应状态与 `summaryText`。
@@ -460,6 +645,7 @@ async fn summarize_v2(
         .method(axum::http::Method::POST)
         .uri("/api/v2/session/session/summarize")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .extension(RequestPrincipal::Launcher)
         .body(Body::from(body))
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
@@ -513,25 +699,34 @@ async fn v1_summarize_accepts_without_waiting_for_the_engine() {
     )
     .await
     .unwrap();
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     assert!(support::http::wait_for_routes(&routes, 2).await);
 
     root.get::<CompactService>()
         .unwrap()
-        .call(|service, _| service.api.register_engine(Box::new(HangingEngine)))
+        .call(|service, _| {
+            service.api.register_engine(Box::new(HangingEngine {
+                entered: Arc::default(),
+            }))
+        })
         .unwrap()
         .unwrap();
 
     let router = routes
         .router(Method::POST, "/api/v1/session/{session_id}/summarize")
         .expect("v1 summarize route");
+    enqueue_command(&root, r#"{"providerID":"provider","modelID":"model"}"#);
     let request = Request::builder()
         .method(axum::http::Method::POST)
         .uri("/api/v1/session/session/summarize")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .extension(RequestPrincipal::Launcher)
         .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
         .unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(2), router.oneshot(request))
+    let response = tokio::time::timeout(Duration::from_secs(2), router.clone().oneshot(request))
         .await
         .expect("v1 必须当场返回受理结果，不能等引擎")
         .unwrap();
@@ -540,6 +735,66 @@ async fn v1_summarize_accepts_without_waiting_for_the_engine() {
     assert_eq!(body.as_ref(), b"true");
     // 引擎还挂着，会话里没有压缩结果：v1 的 true 只代表受理。
     assert_eq!(session_state.messages_snapshot().len(), 2);
+    let duplicate = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v1/session/session/summarize")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .extension(RequestPrincipal::Launcher)
+        .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
+        .unwrap();
+    assert_eq!(
+        router.oneshot(duplicate).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    root.get::<SessionStateService>()
+        .unwrap()
+        .call(|svc, _| svc.api.abort(&session_id))
+        .unwrap()
+        .unwrap();
+}
+
+/// 手动压缩被响应式路径接管后，网络断开保持占用，取消必须能唤醒引擎并释放命令。
+#[tokio::test]
+async fn abort_reaches_reactive_takeover_after_disconnect() {
+    let _env = support::env_lock::env_lock();
+    let (_runtime, root, session, routes) = mount_summarize_harness().await;
+    support::window_model::mount_window_model(&root, 200_000).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let engine = HangingEngine {
+        entered: entered.clone(),
+    };
+    root.get::<CompactService>()
+        .unwrap()
+        .call(|service, _| service.api.register_engine(Box::new(engine)))
+        .unwrap()
+        .unwrap();
+    root.plugin(CompactReactivePlugin, ()).await.unwrap();
+    queue_v2(&root, false);
+    // SAFETY: 由本测试进程的环境锁保护，检查结果前恢复。
+    unsafe { std::env::set_var("CODEAGENT_FORCE_REACTIVE_ONLY", "1") };
+    let http = tokio::spawn(async move { summarize_v2(&routes, false).await });
+    let running = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+    // SAFETY: 仍持有同一环境锁。
+    unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };
+    running.expect("reactive engine started");
+    http.abort();
+    assert!(http.await.unwrap_err().is_cancelled());
+    let state = root.get::<SessionStateService>().unwrap();
+    let sid = SessionId::from("session");
+    let queue = || state.call(|svc, _| svc.api.list(&sid)).unwrap().unwrap();
+    assert_eq!(
+        queue().items[0].status,
+        session_state_contracts::WorkStatus::Running
+    );
+    state.call(|svc, _| svc.api.abort(&sid)).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !queue().items.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reactive takeover released its command");
+    assert_eq!(session.messages_snapshot().len(), 2);
 }
 
 /// 挂载只报告固定 token 数的计量服务；`tokens` 为 140000 时达到预备档位。
@@ -614,6 +869,7 @@ async fn v2_summary_is_found_after_prepared_summary_commit() {
 
     turn_start(&root);
     tokio::time::sleep(Duration::from_millis(60)).await;
+    queue_v2(&root, true);
     let (status, summary_text) = summarize_v2(&routes, true).await;
     // SAFETY: 本用例持有环境变量锁；断言前恢复，避免影响后续用例。
     unsafe { std::env::remove_var("CODEAGENT3_PREPARED_COMPACTION") };
@@ -710,6 +966,7 @@ async fn manual_summarize_waits_for_session_compacted_subscribers() {
     .await
     .unwrap();
 
+    queue_v2(&root, false);
     let (status, summary_text) = summarize_v2(&routes, false).await;
 
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -749,6 +1006,7 @@ async fn v2_summary_is_found_after_taken_over_manual_compaction() {
     // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
     unsafe { std::env::set_var("CODEAGENT_FORCE_REACTIVE_ONLY", "1") };
 
+    queue_v2(&root, false);
     let (status, summary_text) = summarize_v2(&routes, false).await;
     // SAFETY: 本用例持有环境变量锁；断言前恢复，避免影响后续用例。
     unsafe { std::env::remove_var("CODEAGENT_FORCE_REACTIVE_ONLY") };

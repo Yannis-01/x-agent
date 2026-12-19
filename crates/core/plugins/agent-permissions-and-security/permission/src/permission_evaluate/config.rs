@@ -3,7 +3,7 @@ use crate::contracts::permission::PermissionFuture;
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 /// 权限模块需要的那部分配置，对应配置里 permissions 开头的各项。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PermissionSettings {
     /// 默认权限模式：permissions.defaultMode。
     pub default_mode: Option<String>,
@@ -25,6 +25,24 @@ pub struct PermissionSettings {
     pub explainer_enabled: bool,
     /// 按配置分层的规则；为空时直接使用上面合并后的三组规则。
     pub rule_layers: Vec<super::read_permission_settings::PermissionRuleLayer>,
+}
+
+impl Default for PermissionSettings {
+    fn default() -> Self {
+        Self {
+            default_mode: None,
+            allow_rules: Vec::new(),
+            deny_rules: Vec::new(),
+            ask_rules: Vec::new(),
+            additional_directories: Vec::new(),
+            additional_directory_layers: Vec::new(),
+            permission_wait_timeout: None,
+            disable_bypass_permissions: false,
+            // 审批风险解释默认开启，只有配置显式关闭才停用。
+            explainer_enabled: true,
+            rule_layers: Vec::new(),
+        }
+    }
 }
 
 /// 某一层配置里的额外工作目录。

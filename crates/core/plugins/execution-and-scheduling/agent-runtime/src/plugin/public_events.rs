@@ -61,21 +61,22 @@ pub(crate) fn parent_for_assistant(session_id: &str) -> Option<String> {
 /// 会话消息观察器：用户输入与工具结果记为后续助手回复的父消息。
 fn observe_reply_parents(context: &PluginRunContext) -> std::io::Result<()> {
     context
-        .on(
-            Listener::<MessageCreatedEvent>::observer(
-                move |_, envelope: EventEnvelope<MessageCreatedPayload>| async move {
-                    // 工具结果是模型下一轮回复的输入：与用户消息一样作为助手回复的父消息。
-                    if matches!(envelope.properties.message, Message::User(_) | Message::Tool(_)) {
-                        note_reply_parent(
-                            envelope.session_id().as_str(),
-                            &envelope.properties.message.head().id.0,
-                        );
-                    }
-                    Ok(())
-                },
-            )
-            .options(ListenerOptions::global()),
+        .on(Listener::<MessageCreatedEvent>::observer(
+            move |_, envelope: EventEnvelope<MessageCreatedPayload>| async move {
+                // 工具结果是模型下一轮回复的输入：与用户消息一样作为助手回复的父消息。
+                if matches!(
+                    envelope.properties.message,
+                    Message::User(_) | Message::Tool(_)
+                ) {
+                    note_reply_parent(
+                        envelope.session_id().as_str(),
+                        &envelope.properties.message.head().id.0,
+                    );
+                }
+                Ok(())
+            },
         )
+        .options(ListenerOptions::global()))
         .map(|_| ())
         .map_err(std::io::Error::other)
 }
@@ -88,20 +89,11 @@ pub fn mappings() -> Vec<ErasedMapping> {
         EventMapping::<ev::LlmReplyStartedEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<ev::LlmReplyCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
         // 状态与结算：状态事件 + 空闲伴生、结算事件 + 失败伴生。
-        EventMapping::<ev::AgentStatusChangedEvent>::envelope_typed(EventDelivery::Instance)
-            .into(),
-        EventMapping::<crate::AgentIdleEvent>::envelope_typed(
-            EventDelivery::Instance,
-        )
-        .into(),
+        EventMapping::<ev::AgentStatusChangedEvent>::envelope_typed(EventDelivery::Instance).into(),
+        EventMapping::<crate::AgentIdleEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<ev::AgentCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
-        EventMapping::<crate::AgentFailedEvent>::envelope_typed(
-            EventDelivery::Instance,
-        )
-        .into(),
+        EventMapping::<crate::AgentFailedEvent>::envelope_typed(EventDelivery::Instance).into(),
         // 排队区：入队后的全量快照与一次出队取走的条目。
-        EventMapping::<crate::QueueSnapshotEvent>::envelope_typed(EventDelivery::Instance).into(),
-        EventMapping::<crate::QueueConsumedEvent>::envelope_typed(EventDelivery::Instance).into(),
         // 实时流与工具进度：8 条信封事件（注册器形态）。
         EventMapping::<ev::LlmChunkReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<ev::LlmBlockReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),

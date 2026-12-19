@@ -4,7 +4,7 @@
 //! 附件写入会话由上下文插件的注入入口统一完成；这里只负责出队与类型标注，
 //! Loop 完全不感知插队语义。
 
-use crate::v2::queue::AcceptedInput;
+use crate::v2::queue::PromptData;
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use context_management_contracts::{
@@ -17,6 +17,7 @@ use context_management_contracts::{
     },
 };
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
+use core_contracts::TurnId;
 use std::sync::Arc;
 
 /// 注册插队输入的收集监听器。
@@ -25,7 +26,7 @@ use std::sync::Arc;
 /// 多个插件代次各自持有自己的实例目录，只有拥有该会话的代次会取到输入。
 pub(in crate::v2) fn register<F>(ctx: PluginRunContext, take_steer: F) -> Result<(), AgentError>
 where
-    F: Fn(&SessionId) -> Vec<AcceptedInput> + Send + Sync + 'static,
+    F: Fn(&SessionId, &TurnId) -> Vec<Arc<PromptData>> + Send + Sync + 'static,
 {
     let take_steer = Arc::new(take_steer);
     ctx.on(
@@ -48,12 +49,12 @@ where
 /// 组装阶段请求已经定稿，轮次结束则是本轮已经组装完成的请求，都不应该把插队输入提前取走。
 fn drain<F>(take_steer: &F, payload: &mut AttachmentCollectPayload)
 where
-    F: Fn(&SessionId) -> Vec<AcceptedInput>,
+    F: Fn(&SessionId, &TurnId) -> Vec<Arc<PromptData>>,
 {
-    if !matches!(payload.phase, AttachmentCollectPhase::TurnStart { .. }) {
+    let AttachmentCollectPhase::TurnStart { turn_id } = &payload.phase else {
         return;
-    }
-    let inputs = take_steer(&payload.session_id);
+    };
+    let inputs = take_steer(&payload.session_id, turn_id);
     if inputs.is_empty() {
         return;
     }
@@ -64,7 +65,8 @@ where
         .collect();
     payload.attachments.extend(inputs.into_iter().map(|input| {
         // 插队正文在界面上显示为一条文本片段。
-        let mut attachment = AttachmentMessage::text(attachment_subtype::STEER, input.prompt.text);
+        let mut attachment =
+            AttachmentMessage::text(attachment_subtype::STEER, input.prompt.text.clone());
         attachment.head.id.0 = input.submission_id.to_string();
         // Runtime 自己产生的输入（任务通知）标记为 mute：消息照常落盘、仍在会话视图里，
         // 但会话服务不发布 `message/created`，客户端的消息流里不会出现这段文本。

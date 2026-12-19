@@ -5,41 +5,28 @@ use cac_llm_contracts::{
     ModelRequestStartedEvent, ModelRequestView,
 };
 use core_contracts::{CancellationToken, ModelRef};
-use model_access_contracts::inference::{AdapterCall, CallFailure, CallPurpose, EncodedRequest};
-
-/// 请求前 hook 通过后的实际请求。
-#[derive(Clone)]
-pub(crate) struct BeforeResolution {
-    pub(crate) request: ModelRequestView,
-    pub(crate) call: Option<AdapterCall>,
-    pub(crate) call_modified: bool,
-}
+use model_access_contracts::inference::{AdapterCall, CallFailure, CallPurpose};
 
 impl ModelHookBus {
-    /// 派发 `pre/model-request`，返回实际发送的请求与结构化载荷。
+    /// 派发 `pre/model-request`。未返回的字段沿用输入，是否改写由发送端在编码后判断。
     pub(crate) async fn before(
         &self,
         model: &ModelRef,
         purpose: CallPurpose,
         attempt: u32,
-        request: &EncodedRequest,
+        request: &ModelRequestView,
         call: Option<&AdapterCall>,
         cancellation: &CancellationToken,
-    ) -> Result<BeforeResolution, CallFailure> {
-        let original = BeforeResolution {
-            request: ModelRequestView::from_encoded(request),
-            call: call.cloned(),
-            call_modified: false,
-        };
+    ) -> Result<ModelRequestBeforeOutput, CallFailure> {
         if !self.has_listeners::<ModelRequestBeforeEvent>() {
-            return Ok(original);
+            return Ok(ModelRequestBeforeOutput::default());
         }
         let args = ModelRequestBeforeArgs {
             model: model.clone(),
             purpose,
             attempt,
-            request: original.request.clone(),
-            call: original.call.clone(),
+            request: request.clone(),
+            call: call.cloned(),
             cancellation: cancellation.clone(),
         };
         let output = self
@@ -61,14 +48,10 @@ impl ModelHookBus {
                 if output.abort {
                     return Err(aborted_failure());
                 }
-                Ok(BeforeResolution {
-                    request: output.request.unwrap_or(original.request),
-                    call: output.call.or(original.call),
-                    call_modified: true,
-                })
+                Ok(output)
             }
             // 单个订阅方故障不能中断模型调用，按原请求继续。
-            Err(_) => Ok(original),
+            Err(_) => Ok(ModelRequestBeforeOutput::default()),
         }
     }
 

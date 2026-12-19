@@ -20,6 +20,24 @@ pub enum CompactDirection {
     From,
 }
 
+/// 摘要引擎的产出：摘要正文与本次生成累计的模型输出 token。
+///
+/// `output_tokens` 为 0 表示模型未上报用量，由调用方按正文回退本地估算。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactSummary {
+    pub text: String,
+    pub output_tokens: u64,
+}
+
+impl From<String> for CompactSummary {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            output_tokens: 0,
+        }
+    }
+}
+
 /// 压缩结果的来源。
 ///
 /// 为何需要：预备摘要由预备插件在 `pre/compact` 事件链中途给出决策来交付，给出决策即结束
@@ -48,6 +66,8 @@ pub struct CompactionResult {
     pub pre_compact_token_count: u64,
     pub post_compact_token_count: u64,
     pub true_post_compact_token_count: u64,
+    /// 生成这条摘要时摘要模型消耗的输出 token（pass 1 + pass 2）；0 表示未知，记账时回退本地估算。
+    pub summary_output_tokens: u64,
     pub trigger: CompactTrigger,
     pub messages_summarized: u32,
     pub direction: Option<CompactDirection>,
@@ -96,6 +116,11 @@ pub enum CompactionFailure {
     /// 引擎错误、提交前校验不通过或修订仲裁重试后仍冲突。
     #[error("compaction failed: {error}")]
     Failed {
+        /// 稳定分类标识（`compact_error_kind` 的取值）。
+        ///
+        /// 传输层按它映射状态码、自动压缩按它决定是否计入熔断，不再从 `error` 的
+        /// `Debug` 全文里做子串匹配（文案一改就静默退化）。`error` 仍然保留可诊断细节。
+        kind: &'static str,
         error: String,
         operation_id: OperationId,
     },
@@ -118,6 +143,12 @@ pub enum CompactError {
     /// 只能由调用方重新生成摘要，不得静默改用最新修订提交。
     CommitTicketMismatch,
     ValidationFailed(String),
+    /// 目标会话不存在（从未创建、已被删除，或会话 ID 非法）。
+    ///
+    /// 为何需要独立变体：压缩入口在确认会话存在之前不发布任何 `compaction/*` 事件，调用方
+    /// 需要把「会话不存在」当 404 而不是通用的引擎失败。此前靠 `Engine("SessionNotFound")`
+    /// 的正文匹配传递，文案一改就静默退化为内部错误。
+    SessionNotFound,
 }
 
 pub struct CompactRequest {

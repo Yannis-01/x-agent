@@ -80,6 +80,7 @@ fn invalid_new_format_records_fail() {
     for bad in [
         json!({"workspace": "/w", "status": "restarting", "error": null}),
         json!({"workspace": "/w", "status": 3, "error": null}),
+        json!({"workspace": "/w", "status": {"failed": null}}),
         json!({"workspace": "/w", "error": null}),
         json!({"workspace": "/w", "status": "initialized", "error": 7}),
         json!("not an object"),

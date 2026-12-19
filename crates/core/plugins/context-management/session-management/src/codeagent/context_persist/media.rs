@@ -17,20 +17,22 @@
 //!
 //! # 错误归因
 //!
-//! 媒体服务的 `MediaError` 只有类别与类别文本，没有原始 OS errno；
-//! [`classify_media_error`] 按类别与文本做启发式归因：
+//! 媒体服务的 `MediaError::Io` 带原始 OS errno（`std::io::Error::raw_os_error()`）；
+//! [`classify_media_error`] 的判定顺序是 **先按 errno 码、再回退文本**：
 //!
 //! | 现象 | stage | errno | retryable |
 //! |---|---|---|---|
 //! | 会话目录/媒体根不存在（`NotFound`） | `mkdir` | ENOENT | true |
-//! | 写文件 IO 异常（`Io(..)`） | `write_file` | 文本命中 ENOSPC/EACCES/EROFS/EMFILE/EEXIST 时填对应码 | ENOSPC/EMFILE/EROFS 为 false，其余 true |
+//! | 写文件 IO 异常（`Io { errno: Some(code) }`） | `write_file` | [`errno_name_from_code`] 按平台映射 ENOSPC/EACCES/EROFS/EMFILE/EEXIST/ENOENT 时填对应码，未映射的码为空 | ENOSPC/EMFILE/EROFS 为 false，其余 true |
+//! | 写文件 IO 异常（`Io { errno: None }`，如 SQLite） | `write_file` | 文本命中 ENOSPC/EACCES/EROFS/EMFILE/EEXIST/ENOENT 时填对应码 | 同上 |
 //! | 请求形状非法（会话 ID / 子类型 / 路径 / ID） | `serialize` | 无 | true |
 //! | 策略拒绝 / 缓存未命中 | `write_file` | 无 | true |
 //!
-//! 错误到用户可读消息的映射见 [`error_message_for_errno`]。
+//! 「有 errno 就按码」是硬口径：码未映射到已知类别时回执的 `errno` 为空，**不再**用错误文本
+//! 猜类别——文本只作没有 errno 时的回退。errno 取值跨平台不同（POSIX 与 Win32 码不同），
+//! 映射由 [`errno_name_from_code`] 按平台给出，调用方不要把某个平台的数值当跨平台常量。
 //!
-//! `TODO(context-persist): MediaError::Io 只携带折叠后的类别文本，拿不到原始 OS errno，`
-//! `errno / retryable 只能按文本启发式归因；契约给 MediaError 带上原始 errno 后按码判定。`
+//! 错误到用户可读消息的映射见 [`error_message_for_errno`]。
 
 use context_management_contracts::SessionId;
 use context_management_contracts::context::context_persist::PersistToolResultError;
@@ -158,12 +160,16 @@ pub fn classify_media_error(error: &MediaError) -> PersistToolResultError {
             errno: Some("ENOENT".to_owned()),
             retryable: retryable_for_errno(Some("ENOENT")),
         },
-        MediaError::Io(message) => {
-            let errno = errno_from_io_message(message);
+        MediaError::Io { message, errno } => {
+            // 有 errno 就按码判定：码不认识是「未知」，不回退文本。
+            let name = match errno {
+                Some(code) => errno_name_from_code(*code),
+                None => errno_from_io_message(message),
+            };
             PersistToolResultError {
                 failure_stage: "write_file",
-                retryable: retryable_for_errno(errno),
-                errno: errno.map(str::to_owned),
+                retryable: retryable_for_errno(name),
+                errno: name.map(str::to_owned),
             }
         }
         MediaError::InvalidSessionId
@@ -190,9 +196,48 @@ pub fn retryable_for_errno(errno: Option<&str>) -> bool {
     !matches!(errno, Some("ENOSPC") | Some("EMFILE") | Some("EROFS"))
 }
 
+/// 原始 OS errno 到归因类别的映射：**按平台解释**，只覆盖本组件会为用户解释的几类。
+///
+/// POSIX 与 Win32 的取值域不同（同一数字在两边含义不同，例如 `13` 在 POSIX 是 `EACCES`、
+/// 在 Win32 是「数据无效」），所以两个平台各自一张表；未列出的码返回 `None`，由调用方按
+/// 「未知」处理，不拿文本再猜一次。
+#[cfg(unix)]
+pub fn errno_name_from_code(code: i32) -> Option<&'static str> {
+    match code {
+        2_i32 => Some("ENOENT"),
+        13_i32 => Some("EACCES"),
+        17_i32 => Some("EEXIST"),
+        24_i32 => Some("EMFILE"),
+        28_i32 => Some("ENOSPC"),
+        30_i32 => Some("EROFS"),
+        _ => None,
+    }
+}
+
+/// Windows 的 `raw_os_error()` 取的是 Win32 错误码：按 Win32 语义映射到同一组归因类别。
+#[cfg(windows)]
+pub fn errno_name_from_code(code: i32) -> Option<&'static str> {
+    match code {
+        2_i32 | 3_i32 => Some("ENOENT"),
+        4_i32 => Some("EMFILE"),
+        5_i32 => Some("EACCES"),
+        19_i32 => Some("EROFS"),
+        39_i32 | 112_i32 => Some("ENOSPC"),
+        80_i32 | 183_i32 => Some("EEXIST"),
+        _ => None,
+    }
+}
+
+/// 既不是 POSIX 也不是 Win32 的平台没有可解释的码域。
+#[cfg(not(any(unix, windows)))]
+pub fn errno_name_from_code(_code: i32) -> Option<&'static str> {
+    None
+}
+
 /// 从媒体服务的错误类别文本里猜出 errno 码。
 ///
 /// 文本来自 `io::ErrorKind` 的显示形式（如 `no space left on device`）或完整错误串。
+/// 只在 `MediaError::Io` 没有原始 errno 时使用（SQLite 等非 OS 失败）。
 pub fn errno_from_io_message(message: &str) -> Option<&'static str> {
     let lowered = message.to_ascii_lowercase();
     let contains_any = |needles: &[&str]| needles.iter().any(|needle| lowered.contains(needle));

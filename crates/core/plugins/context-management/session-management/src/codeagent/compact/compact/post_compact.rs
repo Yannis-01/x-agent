@@ -93,6 +93,7 @@ fn failed_candidate(scope: &CompactionScope<'_>) -> CompactionResult {
         pre_compact_token_count: 0_u64,
         post_compact_token_count: 0_u64,
         true_post_compact_token_count: 0_u64,
+        summary_output_tokens: 0_u64,
         trigger: scope.trigger,
         messages_summarized: 0_u32,
         direction: scope.direction,

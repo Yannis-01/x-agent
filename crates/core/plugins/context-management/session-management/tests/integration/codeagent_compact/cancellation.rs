@@ -19,7 +19,13 @@ impl CompactEngine for PendingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<context_management_contracts::session::MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.called.store(true, Ordering::SeqCst);
         Box::pin(std::future::pending())
     }
@@ -62,6 +68,7 @@ async fn cancelling_the_request_token_aborts_without_waiting_for_the_engine() {
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();

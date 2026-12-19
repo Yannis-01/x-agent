@@ -7,13 +7,12 @@
 
 use context_management_contracts::session::{Message, MessageExt, SessionError};
 use context_management_contracts::transcript::service::TranscriptService;
-use context_management_contracts::transcript::{
-    ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
-};
+use context_management_contracts::transcript::{ReadParams, TranscriptError, TranscriptTarget};
 use core_contracts::SessionId;
 
 use super::codec::{Projected, project};
 use super::ids::legacy_message_id;
+use super::replay::{ReplayOptions, replay_view};
 use super::session::map_session_error;
 
 /// 读压缩前的全量消息：`compact` op 不替换它覆盖的区间，压缩边界与摘要插在区间之后。
@@ -33,18 +32,32 @@ pub(crate) async fn pre_compact_messages(
         },
         None => TranscriptTarget::Session(session_id.clone()),
     };
-    let params = ReadParams {
-        opts: ReadOptions {
-            keep_pre_compact: true,
-            ..ReadOptions::default()
-        },
-        ..ReadParams::default()
-    };
+    let params = ReadParams::default();
     let records = match transcript.api.read_events(&target, &params).await {
         Ok(records) => records,
         Err(TranscriptError::BackendUnavailable { .. }) => return Err(SessionError::NotFound),
         Err(error) => return Err(map_session_error(error)),
     };
+    // 转录端口对不存在的会话返回空记录：空结果不能当作「存在但没有消息」，否则展示视角
+    // 会把已删除/从未存在的会话读成 200 空列表。判定失败（后端故障）原样返回。
+    if records.is_empty() {
+        let exists = transcript
+            .api
+            .session_exists(session_id)
+            .await
+            .map_err(map_session_error)?;
+        if !exists {
+            return Err(SessionError::NotFound);
+        }
+    }
+    // 展示视角固定「压缩不执行消息替换」：按压缩前的全量视图重放。
+    let records = replay_view(
+        &records,
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..ReplayOptions::default()
+        },
+    );
     let mut index = 0;
     let mut messages = Vec::with_capacity(records.len());
     for record in &records {
@@ -59,3 +72,7 @@ pub(crate) async fn pre_compact_messages(
     }
     Ok(messages)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session/display/tests.rs"]
+mod tests;

@@ -81,6 +81,12 @@ async fn normal_conversation_only_contains_its_own_messages() {
     let mut process = boot(home.path(), None).await;
     create_session(&process, &session_id, &workspace).await;
     mount_block_model(&process.root, &calls).await;
+    mount(
+        &mut process,
+        codeagent_plugin_session_state::SessionStatePlugin,
+        (),
+    )
+    .await;
     mount(&mut process, AgentRuntimePlugin, None).await;
 
     run_turn(&process, &session_id, "first").await;
@@ -164,6 +170,12 @@ async fn real_tool_execution_round_trips_without_lost_results() {
         }],
     ];
     mount_scripted_model(&process.root, &calls, script).await;
+    mount(
+        &mut process,
+        codeagent_plugin_session_state::SessionStatePlugin,
+        (),
+    )
+    .await;
     mount(&mut process, AgentRuntimePlugin, Some(authority)).await;
 
     run_turn(&process, &session_id, "use the tool").await;

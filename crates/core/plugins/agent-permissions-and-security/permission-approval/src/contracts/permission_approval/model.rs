@@ -143,6 +143,8 @@ pub struct AskRequestView {
     pub allowed_replies: Vec<ReplyChoice>,
     /// Original accepted user choice.
     pub requested_reply: Option<ReplyChoice>,
+    /// Feedback supplied with the reply; rejected operations surface it to the model.
+    pub reply_message: Option<String>,
     /// Actual long-term result; unknown has no effective choice.
     pub effective_reply: Option<ReplyChoice>,
     /// Whether Always was explicitly downgraded.

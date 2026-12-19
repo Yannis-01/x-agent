@@ -17,11 +17,13 @@
 //! - 已用时长计算到哪一刻，以及目标处于暂停的起始时刻；
 //! - 连续空转的轮数；
 //! - 当前这次 Run 已经按 Turn 累加的 token 数，Run 结算时用它校正用量；
-//! - 这次 Run 里模型请求暂停时给出的理由，Run 结算时用它决定是否验证这次暂停。
+//! - 这次 Run 里模型请求暂停时给出的理由，Run 结算时用它决定是否验证这次暂停；
+//! - 这次 Run 里模型成功声明完成时留下的版本记录，Run 结算时用它区分“本轮声明完成”和历史
+//!   上已经完成的目标。
 //!
 //! 这些记录属于会话里的当前这个目标。会话里新建或替换目标时，除了“本进程是否激活过”和
-//! “属于当前这次 Run 的记录”（已经累加的 token 数、模型请求暂停的理由）之外，其余记录都会
-//! 重置（见 [`SessionState::restart`]）。
+//! “属于当前这次 Run 的记录”（已经累加的 token 数、模型请求暂停的理由、模型声明完成的版本
+//! 记录）之外，其余记录都会重置（见 [`SessionState::restart`]）。
 //!
 //! 读到的目标是元数据里的目标加上还没有写入的那部分用量：用量是核算后的值，状态和其余字段
 //! 始终来自元数据。
@@ -81,6 +83,21 @@ enum IdleCount {
     Continues,
 }
 
+/// 模型在这次 Run 里成功声明完成时留下的记录。
+///
+/// 只记录写入成功后的目标标识和版本号：失败的 `update_goal(complete)` 调用不能让 Run 结算时
+/// 进入评估，否则会把“模型尝试声明”误当成“目标正在等待评估”。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletionDeclaration {
+    /// 声明完成时写入成功的目标标识。
+    pub goal_id: String,
+    /// 声明完成时写入成功的目标版本号。
+    ///
+    /// Run 结算前的用量校正可能再写一次目标，让版本号继续增加。核对时允许当前版本不小于
+    /// 这个值，而不是要求严格相等。
+    pub revision: u64,
+}
+
 /// goal 的业务接口。
 pub struct GoalService {
     store: GoalStore,
@@ -129,6 +146,9 @@ struct SessionState {
     ///
     /// 与 `run` 一样，它属于会话里正在进行的这次 Run，不属于某一个目标。
     pause_requested: Option<String>,
+    /// 这次 Run 里模型成功声明完成时留下的版本记录，Run 结算时读取一次（见
+    /// [`GoalService::completion_declared_in_run`]）。
+    completion_declared: Option<CompletionDeclaration>,
 }
 
 impl SessionState {
@@ -163,6 +183,8 @@ impl SessionState {
     ///   上一个目标上。Run 结算时用这个数防止把同一次 Run 的用量加两次（见
     ///   [`GoalService::run_tokens`]）：保留它，结算时才知道这次 Run 的用量已经全部记过，不会把
     ///   前半段的差额补到新目标上。
+    /// - 这次 Run 里模型成功声明完成的版本记录。一次 Run 可能在替换之前就开始了，但替换之后
+    ///   已经是另一个目标；旧目标的声明不能让新目标在结算时被评估。
     fn restart(&mut self, now_ms: u64) {
         self.unwritten_tokens = 0;
         self.unwritten_seconds = 0;
@@ -170,6 +192,7 @@ impl SessionState {
         self.paused_since_ms = None;
         self.paused_ms = 0;
         self.idle_rounds = 0;
+        self.completion_declared = None;
     }
 }
 
@@ -522,7 +545,10 @@ impl GoalService {
     ///
     /// 会话在本进程里没有任何记录时什么也不做，也不新建记录。
     pub(crate) fn forget_run(&self, session: &SessionId) {
-        self.with_existing_state(session, |state| state.run = None);
+        self.with_existing_state(session, |state| {
+            state.run = None;
+            state.completion_declared = None;
+        });
     }
 
     /// 读取会话的当前目标；没有目标时返回 `None`。
@@ -761,6 +787,8 @@ impl GoalService {
                         .as_ref()
                         .is_none_or(|(recorded, _)| recorded != run) =>
                 {
+                    // 换了一次 Run：上一次 Run 留下的完成声明也不能算到这一次上。
+                    state.completion_declared = None;
                     state.run = Some((run.clone(), tokens));
                 }
                 // 同一次 Run 的又一段用量。
@@ -848,6 +876,7 @@ impl GoalService {
                 .is_some_and(|(recorded, _)| recorded == run)
             {
                 state.run = None;
+                state.completion_declared = None;
             }
         });
     }
@@ -994,6 +1023,8 @@ impl GoalService {
             .await?;
         if let Some(reason) = pause_reason {
             self.set_pause_requested_in_run(session, &reason);
+        } else {
+            self.set_completion_declared_in_run(session, &goal.goal_id, goal.revision);
         }
         Ok(self.with_idle_rounds(session, goal))
     }
@@ -1098,6 +1129,35 @@ impl GoalService {
     pub fn set_pause_requested_in_run(&self, session: &SessionId, reason: &str) {
         self.with_state(session, |state| {
             state.pause_requested = Some(reason.to_owned());
+        });
+    }
+
+    /// 这次 Run 里模型成功声明完成时留下的版本记录；没有成功声明时返回 `None`。
+    ///
+    /// 读取即清除：续推监听器在 Run 结算时调用它一次。这样同一次声明不会被评估两次，后续普通
+    /// Run 也不会因为历史上目标已是 `complete` 而再次进入评估。
+    pub fn completion_declared_in_run(
+        &self,
+        session: &SessionId,
+    ) -> Option<CompletionDeclaration> {
+        self.with_state(session, |state| state.completion_declared.take())
+    }
+
+    /// 记下“这次 Run 里模型成功声明了完成”。
+    ///
+    /// 生产代码里只有 [`GoalService::mark_model_update`] 在声明完成写入成功之后调用它；测试基座
+    /// 直接调用它，相当于模型在这次 Run 里已经成功调用过 `update_goal(complete)`。
+    pub fn set_completion_declared_in_run(
+        &self,
+        session: &SessionId,
+        goal_id: &str,
+        revision: u64,
+    ) {
+        self.with_state(session, |state| {
+            state.completion_declared = Some(CompletionDeclaration {
+                goal_id: goal_id.to_owned(),
+                revision,
+            });
         });
     }
 

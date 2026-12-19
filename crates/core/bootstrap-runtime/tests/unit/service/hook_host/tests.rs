@@ -113,3 +113,46 @@ async fn without_an_injected_runner_the_handler_is_unavailable() {
         .expect_err("no runner is attached");
     assert!(error.to_string().contains("readonly agent"));
 }
+
+fn http_invocation() -> HookInvocation {
+    invocation(HookHandler::Http {
+        url: "http://127.0.0.1:18080/hook".into(),
+        method: None,
+        allowed_env_vars: None,
+        headers: Default::default(),
+    })
+}
+
+/// 本机回环目的地用于本地验证服务，与 command 型 hook 同一信任级别。
+#[tokio::test]
+async fn loopback_http_destination_is_approved() {
+    let host = CoreHookHost::new();
+    let call = http_invocation();
+    let outcome = host
+        .authorize_http(&call, "http://127.0.0.1:18080/hook", &[([127, 0, 0, 1]).into()])
+        .await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+/// 非回环目的地会把会话数据发往外部，继续拒绝。
+#[tokio::test]
+async fn external_http_destination_is_denied() {
+    let host = CoreHookHost::new();
+    let call = http_invocation();
+    let outcome = host
+        .authorize_http(&call, "http://10.0.0.1/hook", &[([10, 0, 0, 1]).into()])
+        .await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    let mixed = host
+        .authorize_http(
+            &call,
+            "http://example.com/hook",
+            &[[127, 0, 0, 1].into(), [10, 0, 0, 1].into()],
+        )
+        .await;
+    assert!(mixed.is_err(), "{mixed:?}");
+    let empty = host
+        .authorize_http(&call, "http://example.com/hook", &[])
+        .await;
+    assert!(empty.is_err(), "{empty:?}");
+}

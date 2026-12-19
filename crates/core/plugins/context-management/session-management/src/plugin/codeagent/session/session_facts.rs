@@ -222,19 +222,18 @@ pub(crate) fn observe_meta_title(
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use cordis_plugin_sdk::ListenerOptions;
     let title_cache = cache;
-    ctx.on(cordis_plugin_sdk::Listener::<SessionMetaUpdatedEvent>::observer(
-        move |_, envelope: EventEnvelope<SessionMetaUpdatedPayload>| {
-            let cache = Arc::clone(&title_cache);
-            async move {
-                cache.set_title(
-                    envelope.session_id().as_str(),
-                    &envelope.properties.title,
-                );
-                Ok(())
-            }
-        },
+    ctx.on(
+        cordis_plugin_sdk::Listener::<SessionMetaUpdatedEvent>::observer(
+            move |_, envelope: EventEnvelope<SessionMetaUpdatedPayload>| {
+                let cache = Arc::clone(&title_cache);
+                async move {
+                    cache.set_title(envelope.session_id().as_str(), &envelope.properties.title);
+                    Ok(())
+                }
+            },
+        )
+        .options(ListenerOptions::global()),
     )
-    .options(ListenerOptions::global()))
     .map(|_| ())
     .map_err(std::io::Error::other)
 }

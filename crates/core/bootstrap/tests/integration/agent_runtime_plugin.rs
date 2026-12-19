@@ -25,6 +25,13 @@ async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
         .mount_service::<_, ContextService>(TestContextPlugin, ())
         .await
         .unwrap();
+    builtin
+        .mount_service::<_, session_state_contracts::SessionStateService>(
+            codeagent_plugin_session_state::SessionStatePlugin,
+            (),
+        )
+        .await
+        .unwrap();
     let _runtime = builtin
         .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
@@ -59,6 +66,13 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         )
         .await
         .unwrap();
+    builtin
+        .mount_service::<_, session_state_contracts::SessionStateService>(
+            codeagent_plugin_session_state::SessionStatePlugin,
+            (),
+        )
+        .await
+        .unwrap();
     let runtime = builtin
         .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
@@ -72,10 +86,9 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         ))
         .await
         .unwrap();
-    assert!(
-        matches!(receipt.disposition, RunDisposition::Started { .. }),
-        "first input must start immediately"
-    );
+    let RunDisposition::Started { run_id } = receipt.disposition else {
+        panic!("idle prompt must start immediately");
+    };
     // 宿主只依赖契约接口即可领取终态，不需要实现类的实例句柄。
     let report = runtime
         .api
@@ -85,6 +98,7 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
     let SubmissionOutcome::Executed(run) = report.outcome else {
         panic!("the accepted input must be executed");
     };
+    assert_eq!(run.run_id, run_id);
     assert_eq!(run.reply.as_deref(), Some("echo: hello"));
 
     // 先退役 Runtime 再撤销模型服务；退役动作必须收敛 worker 并关闭受理门禁。

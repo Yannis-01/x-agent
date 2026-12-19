@@ -23,20 +23,13 @@ def _create(
     admission_timeout: float | httpx.Timeout | None,
     kwargs: dict[str, Any],
 ) -> AuthenticatedClient:
-    if not app_id or not api_key:
-        raise ValueError(
-            "appId and apiKey are required. Provide them either when creating the server or when calling server.client({ appId, apiKey })"
-        )
     base = base_url.rstrip("/")
     if not base.endswith(f"/api/{api}"):
         base += f"/api/{api}"
     headers = httpx.Headers(kwargs.pop("headers", {}))
-    headers.update(
-        {
-            "x-app-id": app_id,
-            "User-Agent": f"codeagent-sdk/{_sdk_version() or 'unknown'}",
-        }
-    )
+    if app_id:
+        headers["x-app-id"] = app_id
+    headers["User-Agent"] = f"codeagent-sdk/{_sdk_version() or 'unknown'}"
     client = AuthenticatedClient(
         base_url=base, token=token, headers=dict(headers), directory=directory, **kwargs
     )
@@ -70,8 +63,8 @@ def _create(
 def create_client(
     base_url: str,
     token: str,
-    app_id: str,
-    api_key: str,
+    app_id: str = "",
+    api_key: str = "",
     directory: str | None = None,
     *,
     admission_timeout: float | httpx.Timeout | None = None,

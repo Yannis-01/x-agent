@@ -43,6 +43,8 @@ pub enum PublicationFailure {
     Unavailable,
     /// 所属总线代次已退役。
     Retired,
+    /// 被写侧过滤器拦下，未落盘（宿主策略，不是故障）。
+    Filtered,
 }
 
 /// 生产 EventSink 的发布接缝：走宿主签发的作用域绑定（`binding.publish_input`

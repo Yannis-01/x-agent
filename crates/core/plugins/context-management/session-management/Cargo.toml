@@ -14,6 +14,9 @@
 
 [ "dependencies" ]
 
+[dependencies.session-state-contracts]
+workspace = true
+
 [ "dependencies"."environment-management-contracts" ]
 "workspace" = true
 
@@ -143,6 +146,9 @@
 
 [ "dev-dependencies" ]
 
+[dev-dependencies.codeagent-plugin-session-state]
+path = "../../session-state"
+
 [ "dev-dependencies"."codeagent-plugin-environment-management" ]
 "path" = "../../infrastructure/environment-management"
 "features" = ["test-support"]
@@ -152,6 +158,9 @@
 
 [ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../../execution-and-scheduling/agent-runtime"
+
+[ "dev-dependencies"."codeagent-plugin-plugin-framework" ]
+"path" = "../../infrastructure/plugin-framework"
 
 [ "dev-dependencies"."codeagent-plugin-git" ]
 "path" = "../../infrastructure/git"

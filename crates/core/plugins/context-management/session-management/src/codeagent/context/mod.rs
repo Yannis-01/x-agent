@@ -115,10 +115,12 @@ impl SessionPublicFactsIndex {
     }
 
     fn with<R>(&self, read: impl FnOnce(&mut HashMap<SessionId, SessionPublicFacts>) -> R) -> R {
-        read(&mut *self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+        read(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 }
 
@@ -218,11 +220,7 @@ impl Context {
 
     /// 登记会话公开事实（目录与父子关系）：发布 `session.updated` 用量增量时随信封带出。
     /// 创建/恢复事件的载荷给出这些事实；同一会话重复登记以最近一次为准。
-    pub(crate) fn register_public_facts(
-        &self,
-        session_id: &SessionId,
-        facts: SessionPublicFacts,
-    ) {
+    pub(crate) fn register_public_facts(&self, session_id: &SessionId, facts: SessionPublicFacts) {
         self.inner.public_facts.register(session_id, facts);
     }
 
@@ -250,7 +248,6 @@ impl Inner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
 
     fn system_prompt_overrides(&self) -> MutexGuard<'_, HashMap<SessionId, SystemPromptOverride>> {
         self.system_prompts

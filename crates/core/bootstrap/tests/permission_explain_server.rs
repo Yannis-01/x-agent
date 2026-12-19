@@ -132,9 +132,9 @@ async fn stop(running: Running) {
 
 /// SDV for the explain route on a fully started server.
 /// # Brief
-/// With the feature enabled in the top level of the settings file, an unknown request reports the
-/// fixed request_not_found reason without calling the model. The v2 route requires the bearer
-/// token and the v1 prefix has no such route.
+/// With the feature enabled by default, an unknown request reports the fixed request_not_found
+/// reason without calling the model. The v2 route requires the bearer token and the v1 prefix has
+/// no such route.
 #[tokio::test]
 async fn sdv_server_explain_auth_and_version() {
     let _serial = SERIAL
@@ -142,12 +142,7 @@ async fn sdv_server_explain_auth_and_version() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = tempfile::tempdir().unwrap();
     let (upstream_address, requests) = start_upstream().await;
-    let running = start(
-        directory.path(),
-        upstream_address,
-        r#"{"permissionExplainerEnabled":true}"#,
-    )
-    .await;
+    let running = start(directory.path(), upstream_address, "{}").await;
     let address = running.address;
 
     let (status, body) = request(address, EXPLAIN, Some(AUTH)).await;
@@ -165,19 +160,46 @@ async fn sdv_server_explain_auth_and_version() {
     stop(running).await;
 }
 
-/// SDV for the feature switch on a started server.
+/// SDV for the disabled feature switch on a started server.
 /// # Brief
-/// A missing switch, a false switch, and a switch nested under permissions all leave the feature
-/// off: the route reports the fixed disabled reason and never calls the model.
+/// Only an explicit false switch at the top level leaves the feature off: the route reports the
+/// fixed disabled reason and never calls the model.
 #[tokio::test]
 async fn sdv_server_explain_disabled_never_calls_model() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let directory = tempfile::tempdir().unwrap();
+    let (upstream_address, requests) = start_upstream().await;
+    let running = start(
+        directory.path(),
+        upstream_address,
+        r#"{"permissionExplainerEnabled":false}"#,
+    )
+    .await;
+    let (status, body) = request(running.address, EXPLAIN, Some(AUTH)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({"success": false, "error": "permission.explain.disabled"})
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    stop(running).await;
+}
+
+/// SDV for the default of the feature switch on a started server.
+/// # Brief
+/// Without the switch, and with a switch nested under permissions instead of the documented top
+/// level key, the feature stays on: an unknown request reports request_not_found and the model is
+/// never called.
+#[tokio::test]
+async fn sdv_server_explain_enabled_by_default() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for settings in [
         "{}",
-        r#"{"permissionExplainerEnabled":false}"#,
-        r#"{"permissions":{"permissionExplainerEnabled":true}}"#,
+        r#"{"permissions":{"permissionExplainerEnabled":false}}"#,
     ] {
         let directory = tempfile::tempdir().unwrap();
         let (upstream_address, requests) = start_upstream().await;
@@ -186,7 +208,7 @@ async fn sdv_server_explain_disabled_never_calls_model() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             body,
-            json!({"success": false, "error": "permission.explain.disabled"}),
+            json!({"success": false, "error": "permission.explain.request_not_found"}),
             "settings: {settings}"
         );
         assert!(requests.lock().unwrap().is_empty(), "settings: {settings}");

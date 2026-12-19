@@ -14,6 +14,8 @@ default = ["default-tool-lsp"]
 "container-tests" = ["dep:testcontainers"]
 
 [ "dependencies" ]
+session-state-contracts.workspace = true
+codeagent-plugin-session-state = { path = "../plugins/session-state" }
 
 core-bootstrap-plan = { path = "../bootstrap-plan" }
 core-bootstrap-agent-kernel = { path = "../bootstrap-agent-kernel" }

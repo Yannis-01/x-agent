@@ -22,8 +22,23 @@ use std::{
 /// 会话替身的宿主句柄；保持到进程结束，让依赖方持有的服务引用在测试期间一直有效。
 static HOSTS: Mutex<Vec<cordis_plugin_sdk::FiberHandle>> = Mutex::new(Vec::new());
 
-/// 只实现读取消息视图的会话替身；其余操作返回不支持。
-pub struct TestSessions { cwd: std::path::PathBuf }
+/// 会话替身追加过的消息；测试通过 [ppended_messages] 读取。
+static APPENDED: Mutex<Vec<Message>> = Mutex::new(Vec::new());
+
+/// 会话替身追加过的消息。
+pub fn appended_messages() -> Vec<Message> {
+    APPENDED.lock().unwrap().clone()
+}
+
+/// 清空已记录的追加消息。
+pub fn clear_appended() {
+    APPENDED.lock().unwrap().clear();
+}
+
+/// 只实现读取消息视图和追加消息的会话替身；其余操作返回不支持。
+pub struct TestSessions {
+    cwd: std::path::PathBuf,
+}
 
 fn unsupported() -> SessionError {
     SessionError::Internal("the fake session does not support this operation".into())
@@ -147,10 +162,18 @@ impl SessionApi for TestSessions {
     fn append_message<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _message: Message,
+        message: Message,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
-        Box::pin(async { Err(AppendMessageError::Write(unsupported_write())) })
+        APPENDED.lock().unwrap().push(message);
+        Box::pin(async {
+            Ok(AppendReceipt {
+                entry_seq: 0,
+                revision: 0,
+                receipt_id: String::new(),
+                uuid: String::new(),
+            })
+        })
     }
 
     fn replace_message<'a>(

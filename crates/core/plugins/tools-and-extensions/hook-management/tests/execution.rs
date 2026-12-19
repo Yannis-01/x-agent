@@ -258,7 +258,7 @@ async fn ending_session_cancels_background_delivery() {
     fiber.dispose().await.unwrap();
 }
 #[tokio::test]
-async fn global_disable_only_affects_settings_and_query_reports_unavailable_events() {
+async fn global_disable_only_affects_settings() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(
@@ -267,10 +267,6 @@ async fn global_disable_only_affects_settings_and_query_reports_unavailable_even
         vec![
             registration(definition(
                 "PreToolUse",
-                json!({"type":"command","command":"fixture"}),
-            )),
-            registration(definition(
-                "PostRewind",
                 json!({"type":"command","command":"fixture"}),
             )),
         ],

@@ -1277,15 +1277,19 @@ async fn lock_slots_are_reclaimed_after_close() {
 }
 
 /// 只登记转录、不开门闩：相当于服务重启后尚未加载，或已经关闭的会话。
-fn seed_unregistered(h: &Harness) {
-    h.backend.seed(&h.sid(), Vec::new());
+async fn seed_unregistered(h: &Harness) {
+    h.transcript
+        .api
+        .create_transcripts(&h.sid(), std::path::Path::new("/proj"), None)
+        .await
+        .expect("登记一个尚未落盘的转录");
 }
 
 /// 未登记会话上的离线写入：事实进入转录、投影行落表，换一个进程也能读到新值。
 #[tokio::test]
 async fn a_detached_write_reaches_a_session_that_is_not_registered() {
     let h = harness();
-    seed_unregistered(&h);
+    seed_unregistered(&h).await;
     let receipt = h
         .meta
         .set_detached(h.set_params("k", json!("v")))
@@ -1314,7 +1318,7 @@ async fn a_detached_write_reaches_a_session_that_is_not_registered() {
 #[tokio::test]
 async fn a_regular_write_still_requires_a_registered_session() {
     let h = harness();
-    seed_unregistered(&h);
+    seed_unregistered(&h).await;
 
     assert!(matches!(
         h.meta.set(h.set_params("k", json!(1))).await.unwrap_err(),
@@ -1364,7 +1368,7 @@ async fn a_detached_write_is_rejected_while_the_session_is_closing() {
 #[tokio::test]
 async fn concurrent_detached_writes_are_projected_in_transcript_order() {
     let h = harness();
-    seed_unregistered(&h);
+    seed_unregistered(&h).await;
 
     let (first, second) = tokio::join!(
         h.meta.set_detached(h.set_params("a", json!(1))),

@@ -7,11 +7,13 @@ use std::task::{Context, Poll, Waker};
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::{MessageBlock, MessageId};
+use context_management_contracts::transcript::chunked_entries_stream;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, OperationId,
-    ReadParams, RevertAnchor, RevertBoundaryInput, Revision, SessionInitEntryInput, StoreError,
-    TranscriptApi, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget, UserEntryInput, UserMessage,
+    AppendReceipt, BoxEntryStream, ChainEntryInput, DeleteReport, EntryInput, EntryRecord,
+    EntryValue, OperationId, ReadChunk, ReadDirection, ReadParams, ReadStreamParams, RevertAnchor,
+    RevertBoundaryInput, Revision, SessionInitEntryInput, StoreError, TranscriptApi,
+    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget, UserEntryInput, UserMessage,
 };
 use core_contracts::SessionId;
 
@@ -284,6 +286,10 @@ struct TestBackend {
     /// 每次 `delete_transcript` 的会话。
     deleted_sessions: Arc<Mutex<Vec<SessionId>>>,
     appended: Arc<Mutex<Vec<EntryValue>>>,
+    /// `read_events` 返回的固定记录，供流式读取的用例注入历史。
+    read_records: Arc<Mutex<Vec<EntryRecord>>>,
+    /// 每次 `read_events_stream` 的（是否反向，分块方式）：证明服务层转发了后端的流式实现。
+    stream_calls: Arc<Mutex<Vec<(bool, ReadChunk)>>>,
     /// 每次 `transcript_path` 的会话、工作目录与父会话。
     located: Arc<Mutex<LocatedCalls>>,
 }
@@ -306,6 +312,8 @@ impl TestBackend {
             relocated: Arc::default(),
             deleted_sessions: Arc::default(),
             appended: Arc::default(),
+            read_records: Arc::default(),
+            stream_calls: Arc::default(),
             located: Arc::default(),
         }
     }
@@ -359,7 +367,23 @@ impl TranscriptStoreBackend for TestBackend {
         _target: &'a TranscriptTarget,
         _params: &'a ReadParams,
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
-        Box::pin(ready(Ok(Vec::new())))
+        let records = self.read_records.lock().unwrap().clone();
+        Box::pin(ready(Ok(records)))
+    }
+
+    /// 覆盖缺省实现：服务层必须把共享句柄交给后端自己的流式读取。
+    fn read_events_stream<'a>(
+        self: Arc<Self>,
+        _target: &'a TranscriptTarget,
+        params: ReadStreamParams,
+        chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        self.stream_calls
+            .lock()
+            .unwrap()
+            .push((matches!(params.direction, ReadDirection::Backward), chunk));
+        let records = self.read_records.lock().unwrap().clone();
+        chunked_entries_stream(records, params.direction, chunk)
     }
 
     fn flush<'a>(
@@ -450,6 +474,45 @@ fn resolve<T>(mut future: BoxFuture<'_, T>) -> T {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("test backend should resolve immediately"),
     }
+}
+
+/// 同步收齐一条条目流；测试后端的读取立即就绪，挂起即视为流契约被破坏。
+fn collect_stream(
+    mut stream: BoxEntryStream<'_>,
+) -> Vec<Result<Vec<EntryRecord>, TranscriptError>> {
+    let mut context = Context::from_waker(Waker::noop());
+    let mut items = Vec::new();
+    loop {
+        match stream.as_mut().poll_next(&mut context) {
+            Poll::Ready(Some(item)) => items.push(item),
+            Poll::Ready(None) => return items,
+            Poll::Pending => panic!("test stream should resolve immediately"),
+        }
+    }
+}
+
+/// 一条只带修订号的记录：流式读取的用例只关心顺序与分块。
+fn record(revision: Revision) -> EntryRecord {
+    EntryRecord {
+        revision,
+        entry: serde_json::json!({ "revision": revision }),
+        operation_id: None,
+        created_at: 0,
+    }
+}
+
+/// 流上每项的修订序列。
+fn batches(items: Vec<Result<Vec<EntryRecord>, TranscriptError>>) -> Vec<Vec<u64>> {
+    items
+        .into_iter()
+        .map(|batch| {
+            batch
+                .expect("stream item")
+                .iter()
+                .map(|record| record.revision)
+                .collect()
+        })
+        .collect()
 }
 
 /// 链信息：只有 `cwd` 与时间戳在两个条目的断言里能区分开。
@@ -561,6 +624,94 @@ fn a_pending_session_answers_operations_without_touching_the_backend() {
         std::slice::from_ref(&session)
     );
     assert!(created.lock().unwrap().is_empty());
+}
+
+/// 服务层的流式读取沿用 `read_events` 的路由与分块：单后端时无需先登记选型，方向决定流出顺序。
+#[test]
+fn read_events_stream_routes_and_chunks_by_direction() {
+    let transcript = Transcript::new();
+    let backend = TestBackend::new("jsonl");
+    backend
+        .read_records
+        .lock()
+        .unwrap()
+        .extend([record(0), record(1), record(2)]);
+    let stream_calls = Arc::clone(&backend.stream_calls);
+    transcript.register_store(Box::new(backend)).unwrap();
+    let target = TranscriptTarget::Session(SessionId::from("session"));
+
+    let forward = collect_stream(transcript.read_events_stream(
+        &target,
+        ReadStreamParams::default(),
+        ReadChunk::Batch(2),
+    ));
+    assert_eq!(batches(forward), vec![vec![0, 1], vec![2]]);
+
+    // 反向：读取结果倒序后流出，每项一条。
+    let backward = collect_stream(transcript.read_events_stream(
+        &target,
+        ReadStreamParams {
+            direction: ReadDirection::Backward,
+            ..ReadStreamParams::default()
+        },
+        ReadChunk::Single,
+    ));
+    assert_eq!(batches(backward), vec![vec![2], vec![1], vec![0]]);
+    assert_eq!(
+        *stream_calls.lock().unwrap(),
+        vec![(false, ReadChunk::Batch(2)), (true, ReadChunk::Single)],
+        "服务层应转发到后端自己的流式实现",
+    );
+}
+
+/// 待落盘会话没有文件：流式读取按空流回答，不是路由缺失。
+#[test]
+fn read_events_stream_answers_pending_sessions_with_an_empty_stream() {
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(TestBackend::new("jsonl")))
+        .unwrap();
+    let session = SessionId::from("pending");
+    transcript.pending_inits().defer(
+        &session,
+        PathBuf::from("/project"),
+        None,
+        init_input("/project"),
+    );
+
+    let items = collect_stream(transcript.read_events_stream(
+        &TranscriptTarget::Session(session),
+        ReadStreamParams::default(),
+        ReadChunk::Batch(4),
+    ));
+    assert!(items.is_empty(), "待落盘会话按空流回答，got {items:?}");
+}
+
+/// 路由不到会话时以一个 `Err` 项结束，不用空流掩盖「读不到历史」。
+#[test]
+fn read_events_stream_reports_unroutable_sessions_as_a_single_error_item() {
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(TestBackend::new("jsonl")))
+        .unwrap();
+    transcript
+        .register_store(Box::new(TestBackend::new("sqlite")))
+        .unwrap();
+    let session = SessionId::from("unknown");
+
+    let items = collect_stream(transcript.read_events_stream(
+        &TranscriptTarget::Session(session.clone()),
+        ReadStreamParams::default(),
+        ReadChunk::Single,
+    ));
+    assert_eq!(items.len(), 1, "读取失败只产生一个错误项");
+    assert!(
+        matches!(
+            &items[0],
+            Err(TranscriptError::BackendUnavailable { session_id }) if session_id == session.as_str()
+        ),
+        "got {items:?}"
+    );
 }
 
 /// 多后端下待落盘会话还没有选型：删除不能因为「路由不到」失败，按「没有删除任何文件」返回。

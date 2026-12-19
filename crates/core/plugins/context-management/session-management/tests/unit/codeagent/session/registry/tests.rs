@@ -7,6 +7,7 @@ fn entry(session_id: &str, generation: u64) -> SessionEntry {
         context: SessionContext {
             session_id: SessionId::from(session_id),
             original_cwd: cwd.clone(),
+            session_cwd: cwd.clone(),
             session_project_dir: PathBuf::from("/projects/-proj"),
             workspace: context_management_contracts::session::SessionDirectory {
                 id: None,
@@ -34,6 +35,23 @@ fn workspace_cwd_falls_back_to_the_original_directory() {
 
     entry.context.original_cwd = std::path::PathBuf::new();
     assert_eq!(entry.workspace_cwd(), Path::new(""));
+}
+
+#[test]
+fn scope_cwd_prefers_the_real_directory_over_the_worktree_directory() {
+    // worktree 的临时切换只改 `workspace.cwd`：事件作用域仍绑在真实工作目录上。
+    let mut entry = entry("s", 1);
+    entry.context.session_cwd = PathBuf::from("/real");
+    entry.context.workspace.cwd = Some(PathBuf::from("/real/.agents/worktrees/w"));
+    assert_eq!(scope_cwd(&entry.context), Path::new("/real"));
+}
+
+#[test]
+fn scope_cwd_falls_back_to_the_workspace_directory_for_old_data() {
+    // 旧数据没有真实目录（空路径）时回退当前工作目录。
+    let mut entry = entry("s", 1);
+    entry.context.session_cwd = PathBuf::new();
+    assert_eq!(scope_cwd(&entry.context), Path::new("/proj"));
 }
 
 #[test]

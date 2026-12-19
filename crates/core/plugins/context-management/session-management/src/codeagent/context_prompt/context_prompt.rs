@@ -135,7 +135,9 @@ impl ContextPrompt {
     /// 设计里还有若干内置段没有登记，各自缺的是内容来源，不是段落管道：
     /// - `memory`：`PromptOpts` 没有 query 字段，检索端口在这里无法求值；仓内也没有「按会话取
     ///   记忆内容」的端口。接入要改 `PromptOpts` 或改用异步段。
-    /// - `language`：仓内没有全局语言配置字段（见 `context_recap` 的同名缺口），语言只能由调用方给。
+    /// - `language`：偏好语言键已由 `context-recap` 登记（配置总表 L169，全局偏好语言），但本段
+    ///   还缺「把偏好语言转成段文本」的规则与异步求值入口（`PromptOpts` 只带同步字段），
+    ///   因此这里仍不产出该段。
     /// - `output_style`：没有任何设置来源登记输出样式。
     /// - `mcp_instructions`：mcp 域只暴露服务器名与工具计数（`McpServerSummary`），不提供 server
     ///   instructions，`PromptOpts.mcp_clients` 因此只能传空。

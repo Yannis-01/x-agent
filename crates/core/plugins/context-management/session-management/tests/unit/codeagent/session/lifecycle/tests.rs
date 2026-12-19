@@ -79,19 +79,6 @@ fn init_on_disk(session_id: &SessionId, cwd: &str, workspace_id: Option<&Workspa
     })
 }
 
-#[test]
-fn workspace_requires_at_least_one_of_id_and_cwd() {
-    let error = new_workspace(None, None).unwrap_err();
-    assert!(matches!(error, SessionError::InvalidInput(_)));
-}
-
-#[test]
-fn a_cwd_only_workspace_is_valid() {
-    let workspace = new_workspace(Some(PathBuf::from("/proj")), None).unwrap();
-    assert_eq!(workspace.cwd.as_deref(), Some(Path::new("/proj")));
-    assert_eq!(workspace.id, None);
-}
-
 #[tokio::test]
 async fn create_with_a_cwd_registers_a_workspace_without_an_id() {
     let h = harness();
@@ -148,10 +135,14 @@ async fn create_with_a_cwd_and_a_workspace_id_fills_the_id() {
     );
 }
 
+/// 只给工作区标识：工作目录按设计缺省规则取 process.cwd()，标识只记录、不参与定位。
+///
+/// 依据：`详细设计-内核-上下文-会话管理.md` AR-SE-10「cwd 缺省回退 process.cwd()」；
+/// `系统设计-内核-上下文-会话-会话数据管理.md` §session.get「`workspace` …当前不参与定位」。
 #[tokio::test]
-async fn create_with_only_a_workspace_id_is_rejected() {
+async fn create_with_only_a_workspace_id_uses_the_process_cwd() {
     let h = harness();
-    let error = h
+    let handle = h
         .session
         .create_session(CreateSessionParams {
             session_id: Some(SessionId::from("ws")),
@@ -159,15 +150,25 @@ async fn create_with_only_a_workspace_id_is_rejected() {
             ..Default::default()
         })
         .await
-        .unwrap_err();
-    // 项目目录由 cwd 推导，工作区表尚未落地（`TODO(workspace-table)`）。
-    assert!(matches!(
-        error,
-        SessionError::InvalidInput(reason)
-            if reason == "cwd is required until the workspace table lands"
-    ));
-    assert_eq!(h.session.active_session_count(), 0);
-    assert!(h.backend.created().is_empty());
+        .unwrap();
+    let process_cwd = resolve_cwd(None).unwrap();
+    assert_eq!(
+        handle.context.workspace.id,
+        Some(WorkspaceId::from("team-a"))
+    );
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(process_cwd.as_path()),
+        "工作目录回退 process.cwd()"
+    );
+    assert_eq!(handle.context.original_cwd, process_cwd);
+    assert_eq!(
+        handle.context.session_project_dir,
+        h.session.config().session_project_dir(&process_cwd),
+        "项目目录由回退后的工作目录推导"
+    );
+    assert_eq!(h.session.get_cwd(&"ws".into()).unwrap(), process_cwd);
+    assert_eq!(h.session.get_create_cwd(&"ws".into()).unwrap(), process_cwd);
 }
 
 #[tokio::test]
@@ -197,6 +198,35 @@ async fn change_cwd_moves_the_workspace_cwd_and_keeps_the_created_directory() {
         test_config(h._dir.path()).session_project_dir(Path::new("/next")),
         "cd 之后项目目录跟着当前工作目录走"
     );
+}
+
+/// 真实工作目录（`session_cwd`）只在 `cd` 时改变：worktree 的临时切换只改当前工作目录。
+#[tokio::test]
+async fn only_cd_moves_the_real_directory() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    let real = |h: &Harness| {
+        h.session
+            .with_entry(&"s".into(), |entry| entry.context.session_cwd.clone())
+            .unwrap()
+    };
+    assert_eq!(real(&h), stored_cwd(&work), "创建时真实目录就是创建目录");
+
+    let temporary = directory(&h, "worktree");
+    h.session
+        .change_worktree_cwd(&"s".into(), temporary.clone())
+        .unwrap();
+    assert_eq!(
+        h.session.get_cwd(&"s".into()).unwrap(),
+        temporary,
+        "worktree 的临时切换改当前工作目录"
+    );
+    assert_eq!(real(&h), stored_cwd(&work), "worktree 切换不改真实目录");
+
+    let next = directory(&h, "next");
+    h.session.change_cwd(&"s".into(), next.clone()).unwrap();
+    assert_eq!(real(&h), next, "cd 把真实目录切到新目录");
 }
 
 /// 会话数据目录是 `session_project_dir/{session_id}`：它就是转录与子代理目录所在的项目目录下的
@@ -265,11 +295,12 @@ async fn session_data_dir_of_an_unregistered_session_is_not_found() {
     ));
 }
 
+/// 手工登记的「只有标识、没有目录」条目：读取链路按设计缺省规则回退 process.cwd()，
+/// 工作区标识只如实读出、不用于反查目录。
 #[tokio::test]
-async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
+async fn a_workspace_with_only_an_id_falls_back_to_the_process_cwd() {
     let h = harness();
     let sid = SessionId::from("ws");
-    // 创建路径当前拒绝只有工作区标识的入参，只有恢复会产出这种条目；这里直接登记一份。
     h.session.write_registry().unwrap().insert(SessionEntry {
         context: SessionContext {
             session_id: sid.clone(),
@@ -278,6 +309,7 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
                 cwd: None,
             },
             original_cwd: PathBuf::new(),
+            session_cwd: PathBuf::new(),
             session_project_dir: PathBuf::new(),
             parent_session_id: None,
         },
@@ -290,39 +322,33 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
         disposed: false,
         write_lock: Arc::default(),
     });
+    let process_cwd = resolve_cwd(None).unwrap();
     let workspace = h.session.get_workspace(&sid).unwrap();
     assert_eq!(workspace.id, Some(WorkspaceId::from("team-a")));
-    assert_eq!(workspace.cwd, None);
+    assert_eq!(
+        workspace.cwd, None,
+        "get_workspace 只如实读出登记值，不按标识反查目录"
+    );
     assert_eq!(
         h.session.get_workspace_id(&sid).unwrap(),
         Some(WorkspaceId::from("team-a"))
     );
-    // cwd 与创建时的工作目录都需按工作区表补全（`TODO(workspace-table)`），变更前没有旧值。
-    assert!(matches!(
-        h.session.get_cwd(&sid),
-        Err(SessionError::Internal(reason))
-            if reason == "workspace table lookup is not implemented"
-    ));
-    // 数据目录由当前工作目录推导，同样需按工作区表补全。
-    assert!(matches!(
-        h.session.get_session_data_dir(&sid),
-        Err(SessionError::Internal(reason))
-            if reason == "workspace table lookup is not implemented"
-    ));
-    assert!(matches!(
-        h.session.get_create_cwd(&sid),
-        Err(SessionError::Internal(reason))
-            if reason == "workspace table lookup is not implemented"
-    ));
-    assert!(matches!(
-        h.session.get_cwd(&sid),
-        Err(SessionError::Internal(reason))
-            if reason == "workspace table lookup is not implemented"
-    ));
-    assert!(matches!(
-        h.session.change_cwd(&sid, PathBuf::from("/next")),
-        Err(SessionError::InvalidInput(_))
-    ));
+    // 依据 AR-SE-10：登记目录缺席时回退 process.cwd()。
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), process_cwd);
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), process_cwd);
+    assert_eq!(
+        h.session.get_session_data_dir(&sid).unwrap(),
+        h.session
+            .config()
+            .session_project_dir(&process_cwd)
+            .join("ws")
+    );
+    assert_eq!(
+        h.session.change_cwd(&sid, PathBuf::from("/next")).unwrap(),
+        process_cwd,
+        "变更前的旧值同样回退 process.cwd()"
+    );
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/next"));
 }
 
 #[tokio::test]
@@ -420,6 +446,11 @@ async fn open_restores_the_current_directory_from_the_last_cwd_metadata_fact() {
         Some(Path::new("/last"))
     );
     assert_eq!(handle.context.original_cwd, Path::new("/proj"));
+    assert_eq!(
+        handle.context.session_cwd,
+        Path::new("/last"),
+        "真实工作目录取最后一次 cwd 事实，之后 worktree 进出不影响它"
+    );
     assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/last"));
     assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
     // 数据目录按磁盘事实推导：`cd` 把握手与会话目录迁到 `/last` 的项目目录。
@@ -497,6 +528,7 @@ async fn open_ignores_a_cwd_fact_from_another_plugin() {
     assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/proj"));
 }
 
+/// 转录只记录工作区标识、没有任何目录：按设计缺省规则回退 process.cwd()，标识只恢复不定位。
 #[tokio::test]
 async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
     let h = harness();
@@ -506,29 +538,28 @@ async fn open_restores_a_workspace_id_without_a_recorded_cwd() {
         vec![init_on_disk(&sid, "", Some(&WorkspaceId::from("team-a")))],
     );
     let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    let process_cwd = resolve_cwd(None).unwrap();
     assert_eq!(
         handle.context.workspace.id,
         Some(WorkspaceId::from("team-a"))
     );
-    assert_eq!(handle.context.workspace.cwd, None);
-    // 只有工作区标识时创建时的工作目录与项目目录为空路径（`TODO(workspace-table)`）。
-    assert!(handle.context.original_cwd.as_os_str().is_empty());
-    assert!(handle.context.session_project_dir.as_os_str().is_empty());
+    // 依据 AR-SE-10：创建目录与当前目录都回退 process.cwd()，项目目录由它推导。
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(process_cwd.as_path())
+    );
+    assert_eq!(handle.context.original_cwd, process_cwd);
+    assert_eq!(
+        handle.context.session_project_dir,
+        h.session.config().session_project_dir(&process_cwd)
+    );
     assert!(h.sink.events.lock().unwrap().iter().any(|event| matches!(
         event,
         crate::support::RecordedEvent::StateRestored(session_id, payload)
-            if session_id == &sid && payload.cwd.as_os_str().is_empty()
+            if session_id == &sid && payload.cwd == process_cwd
     )));
-    assert!(matches!(
-        h.session.get_cwd(&sid),
-        Err(SessionError::Internal(reason))
-            if reason == "workspace table lookup is not implemented"
-    ));
-    assert!(matches!(
-        h.session.get_create_cwd(&sid),
-        Err(SessionError::Internal(reason))
-            if reason == "workspace table lookup is not implemented"
-    ));
+    assert_eq!(h.session.get_cwd(&sid).unwrap(), process_cwd);
+    assert_eq!(h.session.get_create_cwd(&sid).unwrap(), process_cwd);
 }
 
 /// 以读取形态种一个挂在 `parent` 下的子代理会话：init 条目记录父会话，后端登记父子关系
@@ -700,4 +731,56 @@ fn resolve_cwd_rejects_input_that_is_not_an_existing_directory() {
         resolve_cwd(Some(PathBuf::from("C:foo"))),
         Err(SessionError::InvalidInput(_))
     ));
+}
+
+/// 磁盘上已有转录的同 ID 不能当新会话创建：否则 init 会追加到既有转录末尾，旧消息与旧元数据
+/// 一起被沿用，既不幂等也没报错。
+#[tokio::test]
+async fn create_rejects_an_id_that_already_holds_a_transcript() {
+    let h = harness();
+    let id = SessionId::from("existing");
+    h.backend.seed(&id, vec![init_on_disk(&id, "/proj", None)]);
+    let cwd = directory(&h, "proj");
+
+    let result = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(id.clone()),
+            cwd: Some(cwd),
+            ..Default::default()
+        })
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(SessionError::InvalidInput(reason)) if reason == "session already registered"
+    ));
+    assert_eq!(
+        h.session.active_session_count(),
+        0,
+        "拒绝时不得留下任何登记"
+    );
+}
+
+/// `dispose_session_id` 等于请求 ID 是「销毁旧会话并复用 ID」的切换场景：存在性判定豁免本次
+/// 创建，旧转录被销毁后新会话照常建立。
+#[tokio::test]
+async fn create_reuses_an_id_that_is_being_disposed() {
+    let h = harness();
+    let id = SessionId::from("switch");
+    h.backend.seed(&id, vec![init_on_disk(&id, "/proj", None)]);
+    let cwd = directory(&h, "proj");
+
+    let handle = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(id.clone()),
+            cwd: Some(cwd),
+            dispose_session_id: Some(id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(handle.context.session_id, id);
 }

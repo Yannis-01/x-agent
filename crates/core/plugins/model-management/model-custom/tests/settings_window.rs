@@ -19,6 +19,7 @@ use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
 async fn check_window(settings_path: &Path, provider: Option<&str>) -> Option<ModelContextWindow> {
+    codeagent_plugin_environment_management::ensure_test_environment();
     let bytes = Zeroizing::new(fs::read(settings_path).expect("could not read Settings file"));
     let mut settings =
         CustomSettings::parse(Some(&bytes), None).expect("could not decode Settings file");
@@ -29,15 +30,11 @@ async fn check_window(settings_path: &Path, provider: Option<&str>) -> Option<Mo
     let (model, registrations) = settings
         .prepare_models_with_request_options(
             |protocol, url, credential, options| {
-                let empty_headers = Default::default();
-                let gateway = HttpsModelGateway::with_profile(
+                let gateway = HttpsModelGateway::from_settings(
                     url,
                     credential,
                     protocol.profile(),
-                    HttpsCodecRegistry::builtins(),
-                )?
-                .with_request_options(
-                    options.headers.unwrap_or(&empty_headers),
+                    options.headers,
                     options.temperature,
                     options.top_p,
                 )?;

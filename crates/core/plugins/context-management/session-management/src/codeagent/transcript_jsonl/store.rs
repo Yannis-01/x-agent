@@ -64,11 +64,14 @@ use std::time::Duration;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
-    AgentId, AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadDirection, ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptForkReport,
-    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AgentId, AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue,
+    OperationId, ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision,
+    SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
+use context_management_contracts::transcript::{empty_entry_stream, error_entry_stream};
 use core_contracts::SessionId;
+use futures_util::StreamExt;
 
 use super::format::{FORMAT_VERSION, entry_type};
 use super::identity::{IdentityState, identity_state_from_records};
@@ -77,7 +80,6 @@ use super::layout::{
 };
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
-use super::replay::{ReplayOptions, replay};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -669,14 +671,12 @@ impl TranscriptStoreBackend for JsonlStore {
     ) -> BoxFuture<'a, Result<AppendReceipt, TranscriptError>> {
         Box::pin(self.append_entry_inner(session_id, entry, expected_revision, operation_id))
     }
-    /// 按查询参数读取条目（语义见 trait 文档）。JSONL 后端对 `ReadOptions` 各字段的处理：
-    /// - `keep_dead_branches` / `keep_all_leaves`：范围内全部链条目入视图，不做回溯与闭包
-    ///   （`keep_all_leaves` 另使该文件的加载缓存失效）；
-    /// - `post_compact_only`：丢弃最后一个 CompactBoundary 之前的全部记录（含非链条目）；
-    /// - `keep_pre_compact`：压缩不执行消息替换，读回压缩前的全量消息，边界与摘要插在压缩区间之后；
+    /// 按查询参数读取**原始条目**（语义见 trait 文档）：返回落盘顺序的记录，不做视图重放。
+    ///
     /// - `skip_file_history_snapshots`：丢弃 `EntryType::FileHistorySnapshot` 条目，与 `select` /
     ///   `key_values` / `range` 一样发生在 `limit` 与方向截取**之前**；
-    /// - `skip_pre_boundary_metadata`：空操作——元数据条目已迁出转录（D7），没有可按它丢弃的条目。
+    /// - `op`、压缩边界、回退边界原样返回，编辑历史的视图重放由会话层负责；
+    /// - branch 形态的会话先把父会话基线拼在本会话记录之前（记录拼接，不是视图重放）。
     ///
     /// 目标文件不存在（从未落盘、persistence 关闭、子代理文件尚未写出）返回 `Ok([])`。
     fn read_events<'a>(
@@ -685,91 +685,39 @@ impl TranscriptStoreBackend for JsonlStore {
         params: &'a ReadParams,
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         Box::pin(async move {
-            let file = match target {
-                TranscriptTarget::Session(session_id) => {
-                    validate_session_id(session_id)?;
-                    let Some(file) = self.locate_session_for_read(session_id).await else {
-                        return Ok(Vec::new());
-                    };
-                    file
-                }
-                TranscriptTarget::SubSession {
-                    session_id,
-                    parent_session_id,
-                } => {
-                    validate_session_id(session_id)?;
-                    validate_session_id(parent_session_id)?;
-                    // 不回落全局扫描：父会话目录下没有这个文件就报不可用，调用方据此判「不属于该父会话」。
-                    let Some(file) = self
-                        .locate_sub_session_for_read(session_id, parent_session_id)
-                        .await
-                    else {
-                        return Err(unavailable(session_id));
-                    };
-                    file
-                }
-                TranscriptTarget::Agent {
-                    session_id,
-                    agent_id,
-                    explicit_path,
-                } => {
-                    validate_session_id(session_id)?;
-                    validate_agent_id(agent_id)?;
-                    // 已删除会话的子代理转录同样按已删除处理（与 Session 目标一致），且不再去扫描。
-                    // 显式路径是调用方点名的文件（跨会话恢复），不受会话栅栏约束。
-                    if explicit_path.is_none() && self.is_deleted(session_id) {
-                        return Ok(Vec::new());
-                    }
-                    let Some(file) =
-                        self.locate_agent_file(session_id, agent_id, explicit_path.as_deref())
-                    else {
-                        return Ok(Vec::new());
-                    };
-                    file
-                }
-            };
-            if params.opts.keep_all_leaves {
-                self.cache.invalidate(&file);
-            }
-            let loaded = self.cache.load(&file).await;
-            let session_id = match target {
-                TranscriptTarget::Session(session_id) => session_id,
-                TranscriptTarget::SubSession { session_id, .. } => session_id,
-                TranscriptTarget::Agent { session_id, .. } => session_id,
-            };
-            // 非空文件的第一条条目必须声明当前格式版本；空文件没有历史，按空视图返回。
-            if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
-                return Err(unsupported_format(session_id, loaded.format));
-            }
-            let options = ReplayOptions {
-                keep_dead_branches: params.opts.keep_dead_branches,
-                keep_all_leaves: params.opts.keep_all_leaves,
-                post_compact_only: params.opts.post_compact_only,
-                keep_pre_compact: params.opts.keep_pre_compact,
-            };
-            // branch 形态只存自身增量：先把父会话基线拼到自身记录之前，再按同一套规则重放。
-            let records: std::borrow::Cow<'_, [EntryRecord]> = if loaded.branch().is_some() {
-                std::borrow::Cow::Owned(self.resolve_branch_baseline(session_id, &loaded).await)
-            } else {
-                std::borrow::Cow::Borrowed(&loaded.records)
-            };
-            let replayed = replay(records.as_ref(), &options);
-            for diagnostic in &replayed.diagnostics {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    revision = diagnostic.revision,
-                    reason = %diagnostic.reason,
-                    "transcript replay diagnostic"
-                );
-            }
-            let selected: Vec<&EntryRecord> = replayed
-                .records
-                .iter()
-                .filter(|record| passes_filters(record, params))
-                .collect();
-            Ok(apply_limit(selected, params))
+            // `select` 与跳过快照下推到流式读取：被排除的现代行连 JSON 都不解析；
+            // 其余过滤、limit 与方向仍在这里收齐后应用（结果恒按落盘顺序）。
+            let mut records = self
+                .read_all_events(target, stream_params_for(params))
+                .await?;
+            // branch 基线来自父会话，没经过流参数过滤，这里统一再过滤一次（幂等）。
+            records.retain(|record| passes_filters(record, params));
+            apply_limit_owned(&mut records, params);
+            Ok(records)
         })
+    }
+
+    /// 流式读取（语义见 trait 文档）：定位到文件后在阻塞线程上按有界读缓冲逐行（正向）或逐块
+    /// （反向）扫描，不整份载入、也不做视图重放。
+    fn read_events_stream<'a>(
+        self: Arc<Self>,
+        target: &'a TranscriptTarget,
+        params: ReadStreamParams,
+        chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        Box::pin(
+            futures_util::stream::once(async move {
+                let session_id = session_of(target).clone();
+                match self.resolve_read_target(target).await {
+                    // branch 形态需要拼接父会话记录，不属于单文件流式读取：返回一个错误项。
+                    Ok(Some(path)) => super::stream::spawn(path, session_id, params, chunk, true),
+                    // 目标确实没有历史（从未落盘、子代理文件尚未写出）：空流。
+                    Ok(None) => empty_entry_stream(),
+                    Err(error) => error_entry_stream(error),
+                }
+            })
+            .flatten(),
+        )
     }
 
     /// 耐久性收口：排空该会话主文件与已登记子代理文件的写队列。未登记的会话按写路径定位（盘上既有
@@ -830,6 +778,94 @@ impl TranscriptStoreBackend for JsonlStore {
         parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Option<PathBuf>, TranscriptError>> {
         Box::pin(self.transcript_path_inner(session_id, working_directory, parent_session_id))
+    }
+}
+
+impl JsonlStore {
+    /// 读取目标转录的原始条目：用流式接口 `Full` 读完自身文件（可按 `stream_params` 提前剔除
+    /// 未选中的行），branch 形态再拼上父会话基线（基线不经流参数过滤，由调用方统一过滤）。
+    ///
+    /// 文件读取按 [`super::stream::READ_BUFFER_BYTES`] 分块进行，`Full` 只影响交付批次而不影响读缓冲。
+    async fn read_all_events(
+        &self,
+        target: &TranscriptTarget,
+        stream_params: ReadStreamParams,
+    ) -> Result<Vec<EntryRecord>, TranscriptError> {
+        let Some(path) = self.resolve_read_target(target).await? else {
+            return Ok(Vec::new());
+        };
+        let session_id = session_of(target);
+        // 先探测文件头：格式版本与分支基线是文件级信息，不能被流参数过滤掉。
+        let Some(head) = super::stream::probe_head(&path, session_id)? else {
+            return Ok(Vec::new());
+        };
+        if head.format != Some(FORMAT_VERSION) {
+            return Err(unsupported_format(session_id, head.format));
+        }
+        let mut stream = super::stream::spawn(
+            path,
+            session_id.clone(),
+            stream_params,
+            ReadChunk::Full,
+            false,
+        );
+        let mut records = Vec::new();
+        while let Some(batch) = stream.next().await {
+            records.extend(batch?);
+        }
+        if head.branch.is_some() {
+            let loaded = LoadedTranscript {
+                records,
+                branch: head.branch,
+                read_failed: false,
+                format: Some(FORMAT_VERSION),
+            };
+            Ok(self.resolve_branch_baseline(session_id, &loaded).await)
+        } else {
+            Ok(records)
+        }
+    }
+
+    /// 按目标定位待读取的转录文件；`Ok(None)` 表示确实没有文件（从未落盘、已删除、子代理文件尚未写出）。
+    async fn resolve_read_target(
+        &self,
+        target: &TranscriptTarget,
+    ) -> Result<Option<PathBuf>, TranscriptError> {
+        match target {
+            TranscriptTarget::Session(session_id) => {
+                validate_session_id(session_id)?;
+                Ok(self.locate_session_for_read(session_id).await)
+            }
+            TranscriptTarget::SubSession {
+                session_id,
+                parent_session_id,
+            } => {
+                validate_session_id(session_id)?;
+                validate_session_id(parent_session_id)?;
+                // 不回落全局扫描：父会话目录下没有这个文件就报不可用，调用方据此判「不属于该父会话」。
+                match self
+                    .locate_sub_session_for_read(session_id, parent_session_id)
+                    .await
+                {
+                    Some(file) => Ok(Some(file)),
+                    None => Err(unavailable(session_id)),
+                }
+            }
+            TranscriptTarget::Agent {
+                session_id,
+                agent_id,
+                explicit_path,
+            } => {
+                validate_session_id(session_id)?;
+                validate_agent_id(agent_id)?;
+                // 已删除会话的子代理转录同样按已删除处理（与 Session 目标一致），且不再去扫描。
+                // 显式路径是调用方点名的文件（跨会话恢复），不受会话栅栏约束。
+                if explicit_path.is_none() && self.is_deleted(session_id) {
+                    return Ok(None);
+                }
+                Ok(self.locate_agent_file(session_id, agent_id, explicit_path.as_deref()))
+            }
+        }
     }
 }
 
@@ -969,6 +1005,21 @@ fn io_error_type(error: &std::io::Error) -> &'static str {
 
 /// `select` / `key_values` / `range` 三个过滤条件同时满足，且不被 `skip_file_history_snapshots` 丢弃
 /// （R34：开启时 FileHistorySnapshot 条目一律剔除）。
+/// 把 `read_events` 的类型过滤与快照跳过下推成流式读取参数，让未被选中的现代行在解析前就被剔除。
+///
+/// `key_values` / 区间 / `limit` / 方向不在此处施加：流固定正向读回全部选中记录，
+/// 收齐后再由 `passes_filters` 与 `apply_limit_owned` 处理（行为与不推下时完全一致）。
+fn stream_params_for(params: &ReadParams) -> ReadStreamParams {
+    ReadStreamParams {
+        select: params.select.clone(),
+        key_values: None,
+        range: Default::default(),
+        limit: None,
+        direction: ReadDirection::Forward,
+        skip_file_history_snapshots: params.opts.skip_file_history_snapshots,
+    }
+}
+
 fn passes_filters(record: &EntryRecord, params: &ReadParams) -> bool {
     let selected = params
         .select
@@ -988,21 +1039,31 @@ fn passes_filters(record: &EntryRecord, params: &ReadParams) -> bool {
 }
 
 /// 应用 `limit`（`params.limit` 优先于 `range.limit`）与方向：Forward 取前 n、Backward 取后 n；
-/// 结果按修订升序输出。
-fn apply_limit(mut selected: Vec<&EntryRecord>, params: &ReadParams) -> Vec<EntryRecord> {
-    if let Some(limit) = params.limit.or(params.range.limit) {
-        let limit = limit as usize;
-        if selected.len() > limit {
-            match params.direction {
-                ReadDirection::Forward => selected.truncate(limit),
-                ReadDirection::Backward => {
-                    let keep_from = selected.len() - limit;
-                    selected.drain(..keep_from);
-                }
-            }
+/// 结果保持修订升序。
+fn apply_limit_owned(records: &mut Vec<EntryRecord>, params: &ReadParams) {
+    let Some(limit) = params.limit.or(params.range.limit) else {
+        return;
+    };
+    let limit = limit as usize;
+    if records.len() <= limit {
+        return;
+    }
+    match params.direction {
+        ReadDirection::Forward => records.truncate(limit),
+        ReadDirection::Backward => {
+            let keep_from = records.len() - limit;
+            records.drain(..keep_from);
         }
     }
-    selected.into_iter().cloned().collect()
+}
+
+/// 目标所属的会话 ID：三个目标变体都带会话归属。
+fn session_of(target: &TranscriptTarget) -> &SessionId {
+    match target {
+        TranscriptTarget::Session(session_id) => session_id,
+        TranscriptTarget::SubSession { session_id, .. } => session_id,
+        TranscriptTarget::Agent { session_id, .. } => session_id,
+    }
 }
 
 fn new_uuid() -> String {

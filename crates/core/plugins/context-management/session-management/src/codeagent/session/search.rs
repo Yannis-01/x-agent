@@ -10,14 +10,13 @@
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::{MessageBlock, SessionError, SessionLogEntry};
-use context_management_contracts::transcript::{
-    EntryValue, ReadOptions, ReadParams, TranscriptTarget,
-};
+use context_management_contracts::transcript::{EntryValue, ReadParams, TranscriptTarget};
 use core_contracts::{CancellationToken, SessionId};
 use serde_json::Value;
 
 use super::codec::{Projected, project};
 use super::queries::META_TAG;
+use super::replay::{ReplayOptions, replay_view};
 use super::session::Session;
 
 /// 日志 target。
@@ -209,13 +208,7 @@ impl Session {
     /// 摘录是检索用的历史证据，固定沿压缩边界回溯：`showPreCompactMessages` 管的是消息展示与
     /// 恢复视图，不应让检索看不见压缩前的内容。
     async fn transcript_excerpt(&self, session_id: &SessionId) -> String {
-        let params = ReadParams {
-            opts: ReadOptions {
-                keep_pre_compact: true,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        };
+        let params = ReadParams::default();
         match self
             .inner
             .transcript
@@ -224,6 +217,14 @@ impl Session {
             .await
         {
             Ok(records) => {
+                // 检索是历史证据，固定沿压缩边界回溯：取压缩前的全量视图。
+                let records = replay_view(
+                    &records,
+                    &ReplayOptions {
+                        keep_pre_compact: true,
+                        ..ReplayOptions::default()
+                    },
+                );
                 let entries: Vec<EntryValue> =
                     records.into_iter().map(|record| record.entry).collect();
                 excerpt_from_entries(&entries)

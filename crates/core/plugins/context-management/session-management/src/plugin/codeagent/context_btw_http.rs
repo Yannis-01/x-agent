@@ -24,13 +24,15 @@
 //! 表一致。`response` 是契约的可空语义（`Option<Option<String>>`）：`ok` 时给文本，业务失败时
 //! 省略；`usage` 只在 `ok` 时携带。
 //!
-//! `TODO(ar-btw-06)`：设计稿的 `sideQuestionCache`（防组件重挂载重发，下一次 `/also` 时清空）
-//! 没有归属插件。端点是无状态请求，重复请求会重复调用模型。
+//! AR-BTW-06（`:1213`）的 `sideQuestionCache` 由端点在进入旁路执行前经
+//! `prepare_btw_call` 清空：缓存只在同一次调用内生效，重复请求会按设计重新调用模型；
+//! 用例 `sr.session-btw.side-question.006` 的「组件重挂载恢复响应」由消费方持有响应完成，
+//! 服务端不跨调用缓存。
 
 use std::io;
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
-use context_management_contracts::context::context_btw::{BtwError, BtwReply};
+use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::validate_session_id;
 use cordis_plugin_sdk::PluginRunContext;
@@ -80,6 +82,11 @@ async fn post(
             "question must not be empty",
         ));
     }
+    // 命令预处理在进入旁路执行前调用（设计 3.1.6.6 + AR-BTW-06/07）：清本会话的
+    // `sideQuestionCache`、递增 `btwUseCount`。空问题在上面已按参数非法拦下，不计入使用次数。
+    // `BtwCallContext.question` 当前恒为 `None`（契约签名缺 `question` 入参，BLOCKED(design)），
+    // 因此这里只取副作用，不据此判定参数是否有效。
+    let _prepared = btw.prepare_btw_call(&id);
     let started = std::time::Instant::now();
     match btw.ask(&id, &body.question).await {
         Ok(reply) => Ok(Json(ok_response(&id, reply))),

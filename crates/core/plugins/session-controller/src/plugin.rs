@@ -89,6 +89,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
+            .require::<session_state_contracts::SessionStateService>()
+            .optional::<session_state_contracts::RuntimeQueueService>()
             .require::<SessionService>()
             // 带 `agent` 的输入按名称从子代理目录取定义；目录缺席时这类输入按不可用拒绝，
             // 其余输入照常受理。
@@ -151,6 +153,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .service_snapshot::<SessionMetaCwdService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
+        api::queue::register(&ctx, &registrar, Arc::clone(&generation))?;
         api::session::register(
             &ctx,
             &registrar,
@@ -222,7 +225,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             public_events::register(&ctx, &registry)?;
         }
         // 会话状态通知与 HTTP 路由分开维护：见 `event` 模块。
-        crate::event::mount(&ctx)?;
+        crate::event::mount(&ctx, generation.controls.is_some())?;
         // 实例处置的会话侧订阅者：列出目标会话并中止活动 Run，见 `instance_dispose` 模块。
         crate::instance_dispose::mount(&ctx)?;
         // 开发者 inspector：只在宿主选中端口时启动独立回环服务；未开启时无监听、无事件订阅。

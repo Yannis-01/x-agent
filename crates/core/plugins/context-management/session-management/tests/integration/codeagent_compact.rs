@@ -6,12 +6,14 @@ use context_management_contracts::session::MessageExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
 use context_management_contracts::QuerySource;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
+use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::{
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
     RequestContextOption, ViewError,
@@ -136,11 +138,50 @@ impl CompactEngine for FakeEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<context_management_contracts::session::MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         let count = request.messages.len();
         Box::pin(async move {
             self.seen_message_counts.lock().unwrap().push(count);
-            Ok("<analysis>model draft</analysis>\n<summary>summary text</summary>".to_owned())
+            Ok(
+                "<analysis>model draft</analysis>\n<summary>summary text</summary>"
+                    .to_owned()
+                    .into(),
+            )
+        })
+    }
+}
+
+/// 返回固定摘要输出 token 的引擎：验证 CompactEngine 返回值里的 usage 直达压缩记账。
+struct TokenEngine;
+
+impl CompactEngine for TokenEngine {
+    fn compact<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _request: &'a RequestContext,
+        _instructions: Option<String>,
+        _direction: Option<CompactDirection>,
+        _message_id: Option<context_management_contracts::session::MessageId>,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
+        Box::pin(async {
+            Ok(
+                context_management_contracts::session_management::compact::CompactSummary {
+                    text: "<summary>summary text</summary>".to_owned(),
+                    output_tokens: 40,
+                },
+            )
         })
     }
 }
@@ -160,6 +201,135 @@ async fn mount_context(root: &cordis_plugin_sdk::Context) {
     )
     .await
     .unwrap();
+}
+
+/// 挂真实计量服务（无本地词表，走采样加权粗估），供压缩记账使用。
+async fn mount_real_meter(root: &cordis_plugin_sdk::Context) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.real-meter",
+            move |run: PluginRunContext, _: Arc<()>| async move {
+                run.provide(Arc::new(ContextTokenMeterService {
+                    api: Box::new(ContextTokenMeter::without_tokenizer()),
+                }))?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn post_compact_candidate_carries_token_counts_and_records_summary_anchor() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    let mut assistant = support::message("m2", Message::Assistant, Vec::new());
+    assistant.conversation_mut().unwrap().usage = Some(NormalizedTokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 20,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    });
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "x".repeat(400),
+            }],
+        ),
+        assistant,
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    mount_real_meter(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    service
+        .call(|service, _| service.api.register_engine(Box::new(TokenEngine)))
+        .unwrap()
+        .unwrap();
+    let seen_candidate = Arc::new(Mutex::new(None::<CompactionResult>));
+    let candidate_slot = Arc::clone(&seen_candidate);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.collect-post-compact",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let candidate_slot = Arc::clone(&candidate_slot);
+                async move {
+                    run.on(Listener::<CompactPostCompactEvent>::around(
+                        move |_, payload, next| {
+                            *candidate_slot.lock().unwrap() = Some(payload.candidate.clone());
+                            Box::pin(async move { next.run(payload).await })
+                        },
+                    )
+                    .options(ListenerOptions::global()))?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+
+    let sid = session_id.clone();
+    let committed = service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&sid, compact_request())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let candidate = seen_candidate
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("post/compact payload");
+    assert_eq!(candidate.pre_compact_token_count, 1_000);
+    // fallback 静态估算 900 + 引擎返回的摘要输出 token 40 = 940。
+    assert_eq!(candidate.post_compact_token_count, 940);
+    assert!(candidate.post_compact_token_count < candidate.pre_compact_token_count);
+    assert_eq!(
+        candidate.post_compact_token_count,
+        candidate.true_post_compact_token_count
+    );
+    assert_eq!(committed.pre_tokens, candidate.pre_compact_token_count);
+
+    let messages = session.messages_snapshot();
+    let summary = messages
+        .iter()
+        .find(|message| message.head().id.0.starts_with("compact-summary-"))
+        .expect("summary message");
+    let anchor = summary
+        .head()
+        .meta
+        .get("usageAnchor")
+        .and_then(|value| value.get("input_tokens"))
+        .and_then(serde_json::Value::as_u64);
+    assert_eq!(anchor, Some(940));
+    assert_eq!(anchor, Some(candidate.post_compact_token_count));
+    assert_eq!(
+        summary
+            .head()
+            .meta
+            .get("usageAnchorOnly")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
 }
 
 #[tokio::test]
@@ -188,6 +358,7 @@ async fn request_compaction_writes_boundary_and_summary() {
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -268,6 +439,7 @@ async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Messa
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -395,6 +567,7 @@ fn provided_result(boundary: &str, summary: &str, text: &str) -> CompactionResul
         pre_compact_token_count: 0,
         post_compact_token_count: 0,
         true_post_compact_token_count: 0,
+        summary_output_tokens: 0,
         trigger: CompactTrigger::Manual,
         messages_summarized: 2,
         direction: None,
@@ -430,6 +603,7 @@ async fn pre_compact_provided_result_skips_the_engine() {
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -504,6 +678,7 @@ async fn commit_provided(
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
     let engine = Arc::clone(&seen_message_counts);
@@ -603,6 +778,7 @@ async fn pre_compact_abort_stops_before_the_engine() {
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -669,6 +845,7 @@ async fn post_compact_result_override_replaces_the_committed_result() {
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -745,6 +922,7 @@ async fn post_compact_payload_carries_the_compaction_summary() {
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -841,6 +1019,7 @@ async fn post_compact_replaced_summary_drives_the_receipt_events_and_persisted_m
         .await
         .unwrap();
     mount_context(&root).await;
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();

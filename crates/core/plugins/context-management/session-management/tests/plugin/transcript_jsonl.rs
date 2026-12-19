@@ -23,11 +23,13 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::{
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::{MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
+use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, OperationId,
-    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptMessageInput,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, ChainEntryInput, DeleteReport, EntryInput, EntryRecord,
+    EntryValue, OperationId, ReadChunk, ReadParams, ReadStreamParams, Revision, StoreError,
+    TranscriptApi, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{
     FiberHandle, FiberSnapshot, FiberState, GenerationId, InjectSpec, LifecycleError, Plugin,
@@ -170,6 +172,15 @@ impl TranscriptStoreBackend for OtherKindBackend {
         _params: &'a ReadParams,
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         Box::pin(ready(Ok(Vec::new())))
+    }
+
+    fn read_events_stream<'a>(
+        self: Arc<Self>,
+        _target: &'a TranscriptTarget,
+        _params: ReadStreamParams,
+        _chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
     }
 
     fn flush<'a>(
@@ -617,6 +628,15 @@ impl TranscriptApi for ScriptedApi {
         _params: &'a ReadParams,
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         unreachable!("this test only calls register_store")
+    }
+
+    fn read_events_stream<'a>(
+        &'a self,
+        _target: &'a TranscriptTarget,
+        _params: ReadStreamParams,
+        _chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
     }
 
     fn flush<'a>(

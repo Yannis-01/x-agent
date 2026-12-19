@@ -5,6 +5,7 @@ pub mod abort;
 pub mod cd;
 pub mod history;
 pub mod prompt_async;
+pub(crate) mod queue;
 pub mod session;
 pub mod session_children;
 pub mod session_update;
@@ -21,10 +22,11 @@ use axum::{
 };
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session_meta_cwd::CwdError;
-use cordis_plugin_sdk::{Context, GenerationCancellation};
+use cordis_plugin_sdk::{Context, GenerationCancellation, ServiceRef};
 use core_wire::ErrorResponse;
 use model_selection_contracts::services::ModelSelector;
 use serde::de::DeserializeOwned;
+use session_state_contracts::RuntimeQueueService;
 use std::path::Path;
 use std::sync::Arc;
 use subagent_management_contracts::SubagentCatalogService;
@@ -48,6 +50,9 @@ pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
 /// 发布，挂载顺序可能晚于本插件（`session.children` 依赖的元数据服务就晚于本插件挂载）。
 /// 每次请求从 [`Generation::root`] 解析，拿到的是当下仍然存活的那一份。
 pub struct Generation {
+    /// V2 代次在激活时绑定控制入口，旧内核仅支持原有运行接口。
+    pub(crate) controls: Option<ServiceRef<RuntimeQueueService>>,
+    /// 原有运行服务，负责提交输入和按编号中断。
     runtime: Arc<AgentRuntimeService>,
     /// 按 `agent` 取定义的定义目录；宿主没有发布时为 `None`，带 `agent` 的输入按不可用拒绝。
     catalog: Option<Arc<SubagentCatalogService>>,
@@ -57,10 +62,18 @@ pub struct Generation {
     sessions: Arc<SessionService>,
     /// 宿主根上下文：按请求解析后挂载的元数据服务。
     root: Context,
+    /// 插件停止时拒绝尚未执行的请求。
     cancellation: GenerationCancellation,
 }
 
 impl Generation {
+    /// 取本代次 Runtime 的组合状态和队列控制入口。
+    fn controls(&self) -> ApiResult<&ServiceRef<RuntimeQueueService>> {
+        self.controls
+            .as_ref()
+            .ok_or_else(|| Box::new(runtime_unavailable()))
+    }
+
     /// 用本次代次已解析的依赖构造句柄。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
@@ -71,6 +84,7 @@ impl Generation {
         cancellation: GenerationCancellation,
     ) -> Self {
         Self {
+            controls: root.get().ok(),
             runtime,
             catalog,
             selector,

@@ -38,6 +38,8 @@ pub(super) struct AgentRegistry<H: LoopHandle + 'static> {
     pub lifecycle: RuntimeLifecycle,
     pub entries: HashMap<SessionId, Arc<AgentInstance<H>>>,
     pub creating: HashMap<SessionId, Arc<CreationSlot<H>>>,
+    /// 会话串行权跨越创建、发布、退役以及无实例的查询。
+    serials: HashMap<SessionId, std::sync::Weak<Mutex<()>>>,
     pub next_generation: u64,
 }
 impl<H: LoopHandle + 'static> Default for AgentRegistry<H> {
@@ -46,11 +48,23 @@ impl<H: LoopHandle + 'static> Default for AgentRegistry<H> {
             lifecycle: RuntimeLifecycle::Open,
             entries: HashMap::new(),
             creating: HashMap::new(),
+            serials: HashMap::new(),
             next_generation: 0,
         }
     }
 }
 impl<H: LoopHandle + 'static> AgentRegistry<H> {
+    /// 仅在索引锁内取串行权，退出索引锁后才能等待它。
+    pub fn serial(&mut self, sid: &SessionId) -> Arc<Mutex<()>> {
+        if let Some(serial) = self.serials.get(sid).and_then(std::sync::Weak::upgrade) {
+            return serial;
+        }
+        self.serials.retain(|_, weak| weak.strong_count() != 0);
+        let serial = Arc::new(Mutex::new(()));
+        self.serials.insert(sid.clone(), Arc::downgrade(&serial));
+        serial
+    }
+
     /// 在册实例与进行中的创建都计入容量。
     pub fn admitted(&self) -> usize {
         self.entries.len() + self.creating.len()

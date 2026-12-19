@@ -33,12 +33,14 @@ use codeagent_plugin_configuration_and_feature_flags::{
 };
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
-    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots, SettingsModelConnections,
+    GatewayRequestOptions, ModelProtocol, RefreshMode, SettingsModelConnections,
+    model_settings_document,
 };
 use codeagent_plugin_model_selection::{
-    CatalogCaller, CatalogScopeError, ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
+    CatalogCaller, CatalogScopeError, CatalogTrigger, ModelSelectionPlugin, RefreshPublisher,
+    SelectionConfig, TranscriptModelStore,
 };
-use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
+use configuration_and_feature_flags_contracts::settings::Document;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
@@ -68,30 +70,48 @@ fn connect_settings_gateway(
     key: &str,
     options: GatewayRequestOptions<'_>,
 ) -> io::Result<Arc<dyn SettingsModelGateway>> {
-    let gateway = HttpsModelGateway::with_profile(
+    Ok(Arc::new(HttpsModelGateway::from_settings(
         url,
         key,
         protocol.profile(),
-        HttpsCodecRegistry::builtins(),
-    )?;
-    let empty_headers = Default::default();
-    let gateway = gateway.with_request_options(
-        options.headers.unwrap_or(&empty_headers),
+        options.headers,
         options.temperature,
         options.top_p,
-    )?;
-    Ok(Arc::new(gateway))
+    )?))
 }
 
 fn settings_profile_available(profile: &str) -> bool {
     HttpsCodecRegistry::builtins().contains(profile)
 }
 
-fn model_settings_document(
-    snapshot: Result<Option<Document>, SettingsError>,
+fn user_model_settings(
+    settings: &cordis_rs::ServiceRef<ModelProviderSettings>,
 ) -> io::Result<Option<Document>> {
-    snapshot
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))
+    model_settings_document(
+        settings
+            .call(|s, _| s.user_snapshot())
+            .map_err(io::Error::other)?,
+    )
+}
+
+/// Publish a process-wide notification without retaining the host after shutdown.
+fn catalog_publisher(state: &ServerState, event: &'static str) -> RefreshPublisher {
+    let scopes = state.event_scopes().as_ref().map(Arc::downgrade);
+    Arc::new(move || {
+        let scopes = scopes.as_ref().and_then(std::sync::Weak::upgrade);
+        Box::pin(async move {
+            if let Some(scopes) = scopes
+                && let Err(error) =
+                    super::process_events::publish(&scopes, event, serde_json::json!({})).await
+            {
+                tracing::warn!(
+                    target: super::process_events::LOG_TARGET,
+                    event, error = ?error,
+                    "model catalog notification failed"
+                );
+            }
+        })
+    })
 }
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
@@ -187,24 +207,11 @@ impl LocalService {
                 .context()
                 .get::<ModelProviderSettings>()
                 .map_err(io::Error::other)?;
-            let user = model_settings_document(
-                settings
-                    .call(|service, _| service.user_snapshot())
-                    .map_err(io::Error::other)?,
-            )?;
+            let user = user_model_settings(&settings)?;
             let management = Arc::new(ProviderManagement::new(settings, user.unwrap_or_default())?);
             let (model, registrations) = management
                 .published_settings()
-                .prepare_deployment(SETTINGS_MODEL_CONNECTIONS)?
-                .unwrap_or_else(|| {
-                    (
-                        ModelRef {
-                            provider_id: None,
-                            model_id: String::new(),
-                        },
-                        Vec::new(),
-                    )
-                });
+                .startup_routes(SETTINGS_MODEL_CONNECTIONS)?;
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -320,24 +327,15 @@ impl LocalService {
             }
         };
         if let Some(management) = management {
-            let runtime = catalog.clone();
-            let snapshots = Arc::new(ProjectModelSnapshots::new(
-                models.catalog_database(),
-                connect_settings_gateway,
-                settings_model_credentials::decrypt,
-                settings_profile_available,
-            ));
-            models.bind_project_snapshots(snapshots);
-            let source = management.published_settings();
-            let project_settings = management.clone();
-            if let Err(error) = models.bind_project_settings_loader(move |models, scope, root| {
-                models.load_project_settings(&runtime, &source, scope, root, |project| {
-                    model_settings_document(
-                        ProjectModelSettings::resolve(project)
-                            .and_then(|file| project_settings.project_document(Some(&file))),
-                    )
-                })
-            }) {
+            if let Err(error) = models.bind_settings_projects(
+                catalog.clone(),
+                management.published_settings(),
+                SETTINGS_MODEL_CONNECTIONS,
+                move |project| {
+                    ProjectModelSettings::resolve(project)
+                        .and_then(|file| management.project_document(Some(&file)))
+                },
+            ) {
                 self.abort_startup(ReasonCode::InvalidConfiguration).await;
                 return Err(error);
             }
@@ -408,8 +406,7 @@ impl LocalService {
             Box::pin(async move {
                 let reader =
                     reader.ok_or_else(|| io::Error::other("model catalog host stopped"))?;
-                let (snapshot, declared) = reader.model_catalog_snapshot(scope).await?;
-                Ok(crate::ModelCatalogReader::catalog_read(snapshot, declared))
+                reader.model_catalog_snapshot(scope).await
             })
         }));
         let scope_inputs = Arc::downgrade(&transcript_inputs);
@@ -450,29 +447,9 @@ impl LocalService {
                 })
             },
         ));
-        let refresh_scopes = self.state.event_scopes().as_ref().map(Arc::downgrade);
-        selection_config = selection_config.with_refresh_publisher(Arc::new(move || {
-            let scopes = refresh_scopes.as_ref().and_then(std::sync::Weak::upgrade);
-            Box::pin(async move {
-                if let Some(scopes) = scopes {
-                    // providers.refreshed 改走统一信封：经 process binding 落账并带
-                    // global_delivery，工作区视图也能读到（目标 8）；载荷与事件名不变。
-                    if let Err(error) = super::process_events::publish(
-                        &scopes,
-                        "providers.refreshed",
-                        serde_json::json!({}),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            target: super::process_events::LOG_TARGET,
-                            error = ?error,
-                            "model catalog refresh notification failed"
-                        );
-                    }
-                }
-            })
-        }));
+        selection_config = selection_config
+            .with_refresh_publisher(catalog_publisher(&self.state, "providers.refreshed"))
+            .with_catalog_changed(catalog_publisher(&self.state, "catalog.model.updated"));
         // 两个 HTTP 写入口共用 Settings 的写锁和通知判定。按请求查找当前代次。
         let preference_inputs = Arc::downgrade(&transcript_inputs);
         selection_config = selection_config.with_default_model_updater(Arc::new(
@@ -508,6 +485,39 @@ impl LocalService {
                 })
         }));
         if let Ok(custom) = context.get::<CustomModels>() {
+            let refresh_inputs = Arc::downgrade(&transcript_inputs);
+            let refresh_models = custom.clone();
+            let refresh_catalog = catalog.clone();
+            selection_config =
+                selection_config.with_catalog_refresh(Arc::new(move |scope, trigger| {
+                    let inputs = refresh_inputs.upgrade();
+                    let models = refresh_models.clone();
+                    let runtime = refresh_catalog.clone();
+                    Box::pin(async move {
+                        let inputs =
+                            inputs.ok_or_else(|| io::Error::other("catalog host stopped"))?;
+                        let settings = inputs
+                            .context
+                            .as_ref()
+                            .and_then(|ctx| ctx.get::<ModelProviderSettings>().ok());
+                        let project =
+                            crate::model_scope::selection_workspace(Some(inputs), scope.clone())
+                                .await;
+                        let mode = match trigger {
+                            CatalogTrigger::List => RefreshMode::Cold,
+                            CatalogTrigger::Periodic => RefreshMode::Periodic,
+                            CatalogTrigger::Force(at) => RefreshMode::Force(at),
+                        };
+                        SETTINGS_MODEL_CONNECTIONS
+                            .refresh_catalog(models, runtime, scope, project, mode, move || {
+                                let settings = settings.ok_or_else(|| {
+                                    io::Error::other("model settings unavailable")
+                                })?;
+                                user_model_settings(&settings)
+                            })
+                            .await
+                    })
+                }));
             let sync_inputs = Arc::downgrade(&transcript_inputs);
             let models = custom.clone();
             selection_config = selection_config.with_settings_sync(move |scope, model, user| {
@@ -658,7 +668,8 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
-        Ok(())
+        // 固定模型与动态目录一样，需要在发布推理服务后为手动压缩注册摘要引擎。
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime, false).await
     }
 
     /// 运行本机服务及注入的模型。调度器从已持久化的执行槽取任务。

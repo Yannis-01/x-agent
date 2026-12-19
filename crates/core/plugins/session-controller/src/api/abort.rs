@@ -1,4 +1,4 @@
-//! `POST /api/v2/session/{session_id}/abort`：中止会话当前活动的 Run。
+//! 按会话中断当前 Run 或命令；指定 Run 时不允许回退。
 
 use super::{
     ApiResult, Generation, agent_error, error_response, problem, runtime_unavailable,
@@ -13,24 +13,43 @@ use axum::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use session_state_contracts::{SessionStateService, with_session_abort};
 use std::sync::Arc;
 
-/// 按会话停止当前活动 Run；排队输入不动，返回是否受理了中止请求。
+/// 只分派一次中断；排队输入不动，返回是否命中执行。
 async fn abort_active_run(
     generation: &Generation,
     session_id: &str,
     expected: Option<RunId>,
+    principal: &RequestPrincipal,
 ) -> ApiResult<bool> {
     if !valid_session_id(session_id) {
         return Err(Box::new(problem("validation", "invalid session id", false)));
     }
     let id = SessionId::from(session_id.to_owned());
-    let api = &generation.runtime.api;
-    let targeted = expected.is_some();
-    let result = match expected {
-        Some(run) => api.abort_run(&id, run).await,
-        None => api.abort(&id).await,
+    let Some(run) = expected else {
+        if generation.controls.is_some() {
+            let key = super::queue::principal_key(principal);
+            let (result, matched) = generation
+                .root
+                .get::<SessionStateService>()
+                .map_err(|_| Box::new(runtime_unavailable()))?
+                .call(|state, _| with_session_abort(&key, || state.api.abort(&id)))
+                .map_err(|_| Box::new(runtime_unavailable()))?;
+            result.map_err(super::queue::state_error)?;
+            return Ok(matched);
+        }
+        // 旧内核未通过 State 领取 Run，仍使用自身的中断入口。
+        return match generation.runtime.api.abort(&id).await {
+            Ok(receipt) => Ok(matches!(
+                receipt.disposition,
+                AbortDisposition::Accepted | AbortDisposition::AlreadyInterrupting
+            )),
+            Err(AgentError::NotFound | AgentError::Disposed | AgentError::Closing) => Ok(false),
+            Err(error) => Err(agent_error(error)),
+        };
     };
+    let result = generation.runtime.api.abort_run(&id, run).await;
     let stale = || {
         Box::new(problem(
             "conflict",
@@ -40,11 +59,10 @@ async fn abort_active_run(
     };
     let accepted = match result {
         Ok(receipt)
-            if targeted
-                && matches!(
-                    receipt.disposition,
-                    AbortDisposition::StaleRun | AbortDisposition::NotRunning
-                ) =>
+            if matches!(
+                receipt.disposition,
+                AbortDisposition::StaleRun | AbortDisposition::NotRunning
+            ) =>
         {
             return Err(stale());
         }
@@ -53,13 +71,11 @@ async fn abort_active_run(
             | AgentError::Disposed
             | AgentError::Closing
             | AgentError::StaleInstance,
-        ) if targeted => return Err(stale()),
+        ) => return Err(stale()),
         Ok(receipt) => matches!(
             receipt.disposition,
             AbortDisposition::Accepted | AbortDisposition::AlreadyInterrupting
         ),
-        // 会话没有活动实例时没有可中止的 Run，按未受理返回而不是报错。
-        Err(AgentError::NotFound | AgentError::Disposed | AgentError::Closing) => false,
         Err(error) => return Err(agent_error(error)),
     };
     Ok(accepted)
@@ -75,9 +91,9 @@ pub async fn abort(
     headers: axum::http::HeaderMap,
 ) -> Response {
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
-    if principal.is_none() {
+    let Some(Extension(principal)) = principal else {
         return error_response(Box::new(unauthenticated()));
-    }
+    };
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
@@ -99,7 +115,7 @@ pub async fn abort(
             )));
         }
     };
-    match abort_active_run(&generation, &session_id, expected).await {
+    match abort_active_run(&generation, &session_id, expected, &principal).await {
         Ok(accepted) => (StatusCode::OK, Json(accepted)).into_response(),
         Err(error) => error_response(error),
     }

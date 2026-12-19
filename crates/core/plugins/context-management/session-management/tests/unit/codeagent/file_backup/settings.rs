@@ -283,3 +283,59 @@ fn set_history_dir_env(value: Option<&str>) {
         }
     }
 }
+
+/// 键缺失时回退环境变量：用户层在场但没有 `fileHistoryDir`，取 `CODEAGENT3_FILE_HISTORY_DIR`。
+#[test]
+fn missing_key_falls_back_to_environment() {
+    let _environment = crate::support::env_lock::env_lock();
+    let _guard = HistoryDirEnvGuard;
+    set_history_dir_env(Some("from-env"));
+    let settings = FileBackupSettings::from_document(&document(&[(
+        SETTINGS_FILE_CHECKPOINTING_ENABLED,
+        SettingsValue::Bool(true),
+    )]));
+    assert_eq!(settings.backup_root(), None);
+    assert_eq!(
+        resolve_backup_root_with_settings(
+            None,
+            Some(&settings),
+            &PathBuf::from("data-dir").join("file_history.db"),
+        ),
+        (PathBuf::from("from-env"), BackupRootSource::Environment)
+    );
+}
+
+/// 显式空串按「未设置」处理：不把空路径当成当前目录，仍回退环境变量。
+#[test]
+fn explicit_empty_string_behaves_as_unset() {
+    let _environment = crate::support::env_lock::env_lock();
+    let _guard = HistoryDirEnvGuard;
+    set_history_dir_env(Some("from-env"));
+    let empty = document(&[(
+        SETTINGS_FILE_HISTORY_DIR,
+        SettingsValue::String(String::new()),
+    )]);
+    let settings = FileBackupSettings::from_document(&empty);
+    assert_eq!(settings.backup_root(), None, "空串不参与路径解析");
+    assert_eq!(
+        resolve_backup_root_with_settings(
+            None,
+            Some(&settings),
+            &PathBuf::from("data-dir").join("file_history.db"),
+        ),
+        (PathBuf::from("from-env"), BackupRootSource::Environment)
+    );
+    // 没有环境变量时空串同样不成为配置：落到数据目录下的缺省值。
+    set_history_dir_env(None);
+    assert_eq!(
+        resolve_backup_root_with_settings(
+            None,
+            Some(&settings),
+            &PathBuf::from("data-dir").join("file_history.db"),
+        ),
+        (
+            PathBuf::from("data-dir").join("file-history"),
+            BackupRootSource::DataDir,
+        )
+    );
+}

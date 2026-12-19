@@ -209,7 +209,13 @@ impl CompactApi for FakeCompact {
         &'a self,
         _session_id: &'a SessionId,
         _request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         Box::pin(async { Err(CompactError::Engine("not used".to_owned())) })
     }
 
@@ -237,6 +243,7 @@ fn settle(result: FakeResult) -> Result<CompactionCommitted, CompactionFailure> 
             operation_id: "op".to_owned(),
         }),
         FakeResult::Failed => Err(CompactionFailure::Failed {
+            kind: "engine",
             error: "engine unavailable".to_owned(),
             operation_id: "op".to_owned(),
         }),

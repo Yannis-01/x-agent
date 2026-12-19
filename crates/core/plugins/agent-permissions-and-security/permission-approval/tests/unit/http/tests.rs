@@ -167,6 +167,7 @@ fn pending_request_conforms_to_sdk_schema() {
         completed_at: None,
         allowed_replies: vec![ReplyChoice::Once, ReplyChoice::Reject],
         requested_reply: None,
+        reply_message: None,
         effective_reply: None,
         was_downgraded: false,
         effect_state: AlwaysEffectState::NotRequested,

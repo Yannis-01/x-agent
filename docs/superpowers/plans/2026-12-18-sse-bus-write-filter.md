@@ -22,7 +22,7 @@
 宿主作用域绑定 publish_input(把发布排进——)
    ↓
 进程唯一写队列(BoundedQueue,有背压)
-   ↓ writer_loop 线程批量取件 
+   ↓ writer_loop 线程批量取件
 commit_batch(一次锁、一次刷盘)
    ↓ journal.append_batch   ← 账本落盘,事件从此有了事实 id {journalId}:{seq}
 ```
@@ -64,7 +64,7 @@ commit_batch(一次锁、一次刷盘)
 - Consumes: 无(纯声明)。
 - Produces: `EventAppendError::Filtered`——后续所有任务回执用的错误变体。本仓经 `[patch]` 直接可见,不需要改依赖声明。
 
-- [ ] **Step 1: 在枚举里加变体**
+- [x] **Step 1: 在枚举里加变体**
 
 在 `Retired` 等变体之后加(带 thiserror 文案,风格对齐现有变体):
 
@@ -74,12 +74,12 @@ commit_batch(一次锁、一次刷盘)
 Filtered,
 ```
 
-- [ ] **Step 2: 本仓验证变体可见**
+- [x] **Step 2: 本仓验证变体可见**
 
 Run: `cd D:/Sunmao/CodeAgentCore && cargo check -p codeagent-plugin-sdk-integration`
 Expected: 编译通过(变体还没人用,不报警告;`agent_kernel_sink.rs` 的 `map_append_error` 有 `_` 通配臂,不会因新变体编译失败)。
 
-- [ ] **Step 3: 在契约仓提交**
+- [x] **Step 3: 在契约仓提交**
 
 按契约仓自己的提交规范提交这一个文件。标题建议 `[Feature] 事件追加错误增加 Filtered 变体`。
 
@@ -97,7 +97,7 @@ Expected: 编译通过(变体还没人用,不报警告;`agent_kernel_sink.rs` �
   - `EventBus::add_write_filter(&self, filter: WriteFilter)`(pub,仿 `add_listener`)
   - `EventBus` 新字段 `write_filters: Arc<RwLock<Vec<WriteFilter>>>`,构造时创建,`Arc` 克隆传入 `writer_loop`,`writer_loop` 再传 `commit_batch`(与现有 `listeners` 的穿参方式完全同款)
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `tests/unit/plugin/sse_event_bus/bus.rs` 追加(搭 existing 测试同款 harness):
 
@@ -129,12 +129,12 @@ fn write_filter_rejects_matching_publications_before_persist() {
 
 `now_nanos()` 用现有测试同款 `time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64`(文件里已有先例,直接抄;若文件里没有就内联写)。两条发布的 `publication_key` 必须不同,避开同键去重干扰。
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p codeagent-plugin-sdk-integration --lib sse_event_bus::bus`
 Expected: FAIL,`no method named add_write_filter`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 四处改动,全部仿 `listeners` 的既有写法:
 
@@ -165,12 +165,12 @@ for entry in entries {
 
 4. `add_write_filter` 注册方法(仿 `add_listener` 的锁写法);`sse_event_bus.rs` 里随现有那排导出 `WriteFilter`。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p codeagent-plugin-sdk-integration --lib sse_event_bus::bus`
 Expected: PASS(新旧用例全绿)。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 只提交 `bus.rs`、`sse_event_bus.rs`、单测文件。标题建议 `[Feature] 总线写路径增加落盘前过滤器`,提交信息按 `.gitmessage` 模板六字段。
 
@@ -184,7 +184,7 @@ Expected: PASS(新旧用例全绿)。
 - Consumes: Task 2 的 `add_write_filter`/`Filtered`。
 - Produces: 无新接口,行为被测试钉死。
 
-- [ ] **Step 1: 写四个失败/通过待定的边界测试**
+- [x] **Step 1: 写四个失败/通过待定的边界测试**
 
 同文件追加(风格同 Task 2):
 
@@ -246,12 +246,12 @@ fn republishing_filtered_event_is_filtered_again() {
 }
 ```
 
-- [ ] **Step 2: 跑测试**
+- [x] **Step 2: 跑测试**
 
 Run: `cargo test -p codeagent-plugin-sdk-integration --lib sse_event_bus::bus`
 Expected: 全 PASS。任何一条 FAIL 都说明 Task 2 实现有洞,回 bus.rs 修(修法已被测试钉死),不要改测试迁就实现。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 只提交单测文件(及可能的 bus.rs 修正)。标题建议 `[Feature] 补齐写过滤器的 panic 全批 热注册与重发边界`。
 
@@ -266,7 +266,7 @@ Expected: 全 PASS。任何一条 FAIL 都说明 Task 2 实现有洞,回 bus.rs 
 - Consumes: Task 2 的 `WriteFilter`/`add_write_filter`。
 - Produces: `SseEventBusService::add_write_filter(&self, filter: WriteFilter)`;`SseEventBusBackend` trait 新增**带默认空实现**的方法 `fn add_write_filter(&self, _filter: WriteFilter) {}`(测试替身不被迫实现)。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 #[test]
@@ -281,12 +281,12 @@ fn service_and_backend_trait_expose_write_filter_registration() {
 
 发布入口用 `SseEventBusService` 现有的发布方法(service.rs :355-377 一带,`self.backend.append_with_observer/append_publication` 的那个 pub 方法——以文件里的实际方法名为准,选能同步拿回执的那个)。测试文件已 `use super::super::service::SseEventBusBackend;`,补 `SseEventBusService` 的导入即可。
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p codeagent-plugin-sdk-integration --lib sse_event_bus`
 Expected: FAIL,trait 上没有 `add_write_filter`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 1. `SseEventBusBackend` trait 加默认方法(带 doc:注册落盘前过滤器,默认忽略,真实实现在总线):
    ```rust
@@ -295,12 +295,12 @@ Expected: FAIL,trait 上没有 `add_write_filter`。
 2. `impl SseEventBusBackend for EventBus`(bus.rs 尾部)覆写:调 `self.add_write_filter(filter)`。
 3. `SseEventBusService` 加 pub 方法透传:`self.backend.add_write_filter(filter)`。
 
-- [ ] **Step 4: 跑测试确认通过 + 门禁**
+- [x] **Step 4: 跑测试确认通过 + 门禁**
 
 Run: `cargo test -p codeagent-plugin-sdk-integration --lib sse_event_bus && python -B scripts/check_test_layout.py`
 Expected: PASS + 布局有效。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 标题建议 `[Feature] 事件总线服务暴露写过滤器注册`。
 
@@ -315,7 +315,7 @@ Expected: PASS + 布局有效。
 - Consumes: Task 1 的 `EventAppendError::Filtered`。
 - Produces: `PublicationFailure::Filtered`(新变体,`Clone, Copy` 单元变体无负担);`map_append_error` 显式臂。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 #[test]
@@ -329,20 +329,20 @@ fn filtered_append_error_maps_to_filtered_publication_failure() {
 
 `map_append_error` 是私有函数,测试模块经 `#[cfg(test)] #[path]` 挂进源文件后用 `super::map_append_error` 访问(仓库已有同款先例)。
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p codeagent-plugin-bootstrap-agent-kernel --lib`(包名以该 crate `Cargo.toml` 的 `name` 为准)
 Expected: FAIL,`PublicationFailure` 没有 `Filtered` 变体。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `PublicationFailure` 加 `/// 被写侧过滤器拦下,未落盘。 Filtered,`;`map_append_error` 加显式臂 `EventAppendError::Filtered => PublicationFailure::Filtered,`。若有别处对 `PublicationFailure` 做穷举匹配,编译器会指路,逐处补齐(语义:被滤=宿主策略,不是故障)。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: 同 Step 2 命令,Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 标题建议 `[Bug] 发布失败分类补写过滤器拦截项`。
 
@@ -350,7 +350,7 @@ Run: 同 Step 2 命令,Expected: PASS。
 
 **Files:** 无新改动;验证与清理。
 
-- [ ] **Step 1: 全量验证**
+- [x] **Step 1: 全量验证**
 
 ```sh
 cargo test -p codeagent-plugin-sdk-integration
@@ -361,7 +361,7 @@ python -B scripts/check_test_layout.py
 
 Expected: sdk-integration 测试除既有的 `sse_boundaries`(ecosystem-compatibility/agent-kernel 历史引用,独立清理线)外全绿;check 若出现 `apps/server` integration 的既有编译错误(`workspaces_trust_update`),与本计划无关,如实记录即可。
 
-- [ ] **Step 2: 任务收尾清理审查**
+- [x] **Step 2: 任务收尾清理审查**
 
 按仓库规则审查本任务产生的持久化内容:无临时脚本/快照/输出则明确说明;勾掉本文件所有 checkbox。
 

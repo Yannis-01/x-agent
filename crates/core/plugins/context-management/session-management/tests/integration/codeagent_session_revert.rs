@@ -460,7 +460,13 @@ impl CompactApi for FakeCompact {
         &'a self,
         _session_id: &'a SessionId,
         _request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         Box::pin(async { Err(CompactError::Engine("not used by revert".to_owned())) })
     }
 
@@ -1155,6 +1161,7 @@ fn summarize_without_model_selector_reports_internal_error() {
 #[test]
 fn summarize_compaction_failure_is_reported() {
     let compact = FakeCompact::with_failure(CompactionFailure::Failed {
+        kind: "engine",
         error: "engine exploded".to_owned(),
         operation_id: "op-1".to_owned(),
     });

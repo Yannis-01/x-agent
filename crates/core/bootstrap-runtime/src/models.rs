@@ -107,7 +107,9 @@ fn model_provider_settings(
     context: Option<cordis_rs::Context>,
 ) -> io::Result<Option<Arc<codeagent_plugin_model_custom::ProviderManagement>>> {
     let Some(service) = context.and_then(|context| {
-        context.get::<codeagent_plugin_model_custom::CustomModels>().ok()
+        context
+            .get::<codeagent_plugin_model_custom::CustomModels>()
+            .ok()
     }) else {
         return Ok(None);
     };
@@ -117,105 +119,30 @@ fn model_provider_settings(
 }
 
 impl ModelCatalogReader {
-    fn custom_models(&self) -> Option<Arc<codeagent_plugin_model_custom::CustomModels>> {
-        let context = self.context.clone()?;
-        let reference = context
-            .get::<codeagent_plugin_model_custom::CustomModels>()
-            .ok()?;
-        Some(reference.trace(context).original().clone())
+    fn custom_models(
+        &self,
+    ) -> Option<cordis_rs::ServiceRef<codeagent_plugin_model_custom::CustomModels>> {
+        self.context.as_ref()?.get().ok()
     }
 
     pub(crate) async fn model_catalog_snapshot(
         &self,
         scope: Option<ModelRouteScope>,
-    ) -> io::Result<(
-        codeagent_plugin_cac_llm::ModelCatalogSnapshot,
-        std::collections::BTreeMap<
-            String,
-            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
-        >,
-    )> {
+    ) -> io::Result<model_selection_contracts::CatalogRead> {
         let catalog = self
-            .catalog.clone()
+            .catalog
+            .clone()
             .ok_or_else(|| io::Error::other("model catalog unavailable"))?;
-        codeagent_plugin_model_custom::read_catalog(
+        codeagent_plugin_model_custom::read_selection_catalog(
             self.custom_models(),
-            model_provider_settings(self.context.clone())?,
             scope,
-            move |scope, ids, declared| {
-                let candidates = declared
-                    .iter()
-                    .map(|(id, entry)| {
-                        (
-                            id.clone(),
-                            (entry.model_ids.clone(), entry.unavailable_reason.code()),
-                        )
-                    })
-                    .collect();
-                let catalog = codeagent_plugin_cac_llm::assemble_model_catalog(
-                    &catalog, scope, ids, candidates,
-                );
-                (catalog, declared)
+            move |scope, ids, candidates, declared| {
+                codeagent_plugin_cac_llm::assemble_model_catalog(&catalog, scope, ids, candidates)
+                    .into_read(declared)
             },
         )
         .await
     }
-
-    /// Converts a host catalog publication into the plugin's neutral read model.
-    pub(crate) fn catalog_read(
-        snapshot: codeagent_plugin_cac_llm::ModelCatalogSnapshot,
-        declared: std::collections::BTreeMap<
-            String,
-            codeagent_plugin_model_custom::provider_store::DeclaredCandidate,
-        >,
-    ) -> codeagent_plugin_model_selection::CatalogRead {
-        use codeagent_plugin_cac_llm::CatalogProviderSource;
-        use codeagent_plugin_model_custom::provider_store::CandidateUnavailable;
-        use codeagent_plugin_model_selection::{
-            CatalogProviderRead, DeclaredProviderRead, DeclaredUnavailable,
-        };
-
-        codeagent_plugin_model_selection::CatalogRead {
-            providers: snapshot
-                .providers
-                .into_iter()
-                .map(|provider| CatalogProviderRead {
-                    custom: matches!(provider.source, CatalogProviderSource::Custom),
-                    id: provider.id,
-                    name: provider.name,
-                    model_ids: provider.model_ids,
-                    unavailable_reason: provider.unavailable_reason,
-                })
-                .collect(),
-            defaults: snapshot.defaults,
-            declared: declared
-                .into_iter()
-                .map(|(id, entry)| {
-                    let unavailable = match entry.unavailable_reason {
-                        CandidateUnavailable::Disabled => DeclaredUnavailable::Disabled,
-                        CandidateUnavailable::MissingCredential => {
-                            DeclaredUnavailable::MissingCredential
-                        }
-                        CandidateUnavailable::MissingModel => DeclaredUnavailable::MissingModel,
-                        _ => DeclaredUnavailable::Other,
-                    };
-                    (
-                        id,
-                        DeclaredProviderRead {
-                            name: entry.name,
-                            model_ids: entry.model_ids,
-                            model_names: entry.model_names,
-                            base_url: entry.base_url,
-                            credential_configured: entry.credential_configured,
-                            read_only: entry.read_only,
-                            unavailable,
-                        },
-                    )
-                })
-                .collect(),
-        }
-    }
-
 }
 
 impl ServerState {

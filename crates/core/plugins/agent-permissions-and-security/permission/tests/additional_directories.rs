@@ -499,3 +499,26 @@ fn sdv_settings_keep_only_absolute_directory_strings() {
     assert_eq!(settings.additional_directories, [absolute("a")]);
     assert!(settings.additional_directory_layers.is_empty());
 }
+
+/// SDV for the default of the permission explainer switch.
+/// # Brief
+/// The explainer is on unless the top level switch is the boolean false; a missing key, null and
+/// a non-boolean value all keep it on.
+#[test]
+fn sdv_settings_explainer_defaults_to_enabled() {
+    for effective in [
+        json!({}),
+        json!({"permissionExplainerEnabled": null}),
+        json!({"permissionExplainerEnabled": "false"}),
+        json!({"permissionExplainerEnabled": true}),
+    ] {
+        assert!(
+            permission_settings_from_effective(&effective).explainer_enabled,
+            "effective: {effective}"
+        );
+    }
+    assert!(
+        !permission_settings_from_effective(&json!({"permissionExplainerEnabled": false}))
+            .explainer_enabled
+    );
+}

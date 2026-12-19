@@ -46,5 +46,8 @@ fn re_registration_keeps_the_latest_facts() {
             ..Default::default()
         },
     );
-    assert_eq!(index.get(&session).expect("facts present").directory, "/new");
+    assert_eq!(
+        index.get(&session).expect("facts present").directory,
+        "/new"
+    );
 }

@@ -26,6 +26,7 @@ async fn capture_context(host: &Runtime) -> PluginRunContext {
             "detached-agent-runtime-context",
             InjectSpec::none()
                 .require::<ContextService>()
+                .require::<session_state_contracts::SessionStateService>()
                 .optional::<core_runtime_services::LaunchContextService>(),
             move |ctx: PluginRunContext| {
                 let cell = Arc::clone(&cell);

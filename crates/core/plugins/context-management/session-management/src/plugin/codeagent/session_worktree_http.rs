@@ -86,6 +86,9 @@ async fn handle_exit(
 
 fn map_worktree_error(error: WorktreeError) -> ApiError {
     match error {
+        WorktreeError::SessionNotFound => {
+            ApiError::not_found("session.not_found", "session not found")
+        }
         WorktreeError::NoActiveWorktree => {
             let api = ApiError::new(
                 StatusCode::GONE,

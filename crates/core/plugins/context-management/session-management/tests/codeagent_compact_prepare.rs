@@ -357,7 +357,13 @@ impl CompactEngine for FakeEngine {
         instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         let label = {
             let mut generations = self.generation_guard();
             generations.push(GenerationRecord {
@@ -373,7 +379,7 @@ impl CompactEngine for FakeEngine {
                 let _ = gate.await;
             }
             match result {
-                Ok(()) => Ok(format!("{SUMMARY_MARKER} generation={label}")),
+                Ok(()) => Ok(format!("{SUMMARY_MARKER} generation={label}").into()),
                 Err(error) => Err(error),
             }
         })
@@ -561,6 +567,7 @@ async fn mount_compact(root: &Context) -> FakeEngine {
     )
     .await
     .unwrap();
+    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     let registered = engine.clone();
     root.get::<CompactService>()

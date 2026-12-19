@@ -28,11 +28,11 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
 use context_management_contracts::session::{AttachmentMessage, Message, MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, AssistantEntryInput, AssistantMessage, ChainEntryInput, EntryInput, EntryRecord,
-    EntryType, EntryValue, KvFilter, MessagePart, MessageType, ReadDirection, ReadOptions,
-    ReadParams, ReadRange, RevertAnchor, RevertBoundaryInput, SystemEntryInput, SystemMessage,
-    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
-    TranscriptTarget, UserEntryInput, UserMessage,
+    AppendReceipt, AssistantEntryInput, AssistantMessage, BoxEntryStream, ChainEntryInput,
+    EntryInput, EntryRecord, EntryType, EntryValue, KvFilter, MessagePart, MessageType, ReadChunk,
+    ReadDirection, ReadOptions, ReadParams, ReadRange, ReadStreamParams, RevertAnchor,
+    RevertBoundaryInput, SystemEntryInput, SystemMessage, TranscriptError, TranscriptMessageInput,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget, UserEntryInput, UserMessage,
 };
 use core_contracts::SessionId;
 use serde_json::{Value, json};
@@ -240,6 +240,23 @@ async fn revisions_with(
     params: &ReadParams,
 ) -> Vec<u64> {
     revisions(&store.read_events(target, params).await.unwrap())
+}
+
+/// 收齐一条条目流的所有项；流项与 `read_events` 的结果同形，失败项原样保留。
+async fn collect_stream(
+    stream: BoxEntryStream<'_>,
+) -> Vec<Result<Vec<EntryRecord>, TranscriptError>> {
+    use futures_util::StreamExt;
+    stream.collect::<Vec<_>>().await
+}
+
+/// 流上每项的修订序列。
+async fn stream_revisions(stream: BoxEntryStream<'_>) -> Vec<Vec<u64>> {
+    collect_stream(stream)
+        .await
+        .into_iter()
+        .map(|batch| revisions(&batch.expect("stream item")))
+        .collect()
 }
 
 fn session_target(session_id: &SessionId) -> TranscriptTarget {
@@ -644,7 +661,7 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
     );
     // 读回：内容条目按文件序，元数据（压缩边界）接在消息之后。
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
-    assert_eq!(uuids(&records), ["u-1", "u-2", "cb"]);
+    assert_eq!(uuids(&records), ["u-1", "cb", "u-2"]);
 }
 
 #[tokio::test]
@@ -1245,7 +1262,7 @@ async fn create_transcripts_reuses_a_transcript_found_under_another_project_dir(
 // ---- 读取 ----
 
 #[tokio::test]
-async fn read_events_returns_reachable_view_and_skips_reverted() {
+async fn read_events_returns_raw_entries_in_file_order() {
     let home = tempdir();
     let store = store(home.path());
     let cwd = entry_cwd(home.path());
@@ -1282,32 +1299,17 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     assert_eq!(on_disk[2]["subtype"], "revert_boundary");
 
     let target = session_target(&session);
-    let reachable = read(&store, &target, &ReadParams::default()).await;
-    // v2 不写锚点：没有锚点的回退边界等价于清空前缀，边界条目自己留在视图里。
-    assert_eq!(uuids(&reachable), ["u-3", "u-4"]);
-    assert_eq!(revisions(&reachable), [2, 3]);
-    assert_eq!(reachable[0].created_at, epoch_ms(2));
-    assert_eq!(reachable[1].created_at, epoch_ms(3));
-    assert!(reachable.iter().all(|record| record.operation_id.is_none()));
-
-    let all = read(
-        &store,
-        &target,
-        &ReadParams {
-            opts: ReadOptions {
-                keep_dead_branches: true,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        },
-    )
-    .await;
-    assert_eq!(uuids(&all), ["u-1", "u-2", "u-3", "u-4"]);
+    let raw = read(&store, &target, &ReadParams::default()).await;
+    // 转录层只读原始条目：按落盘顺序返回，回退边界与它引用的旧条目都还在。
+    assert_eq!(uuids(&raw), ["u-1", "u-2", "u-3", "u-4"]);
+    assert_eq!(revisions(&raw), [0, 1, 2, 3]);
+    assert_eq!(raw[0].created_at, epoch_ms(0));
+    assert_eq!(raw[1].created_at, epoch_ms(1));
+    assert!(raw.iter().all(|record| record.operation_id.is_none()));
 }
 
-/// 旧文件里的回退边界带 `parentUuid` 锚点：读取时按锚点回退并保留锚点消息。
 #[tokio::test]
-async fn legacy_revert_boundary_with_parent_uuid_rewinds() {
+async fn legacy_revert_boundary_is_returned_raw() {
     let home = tempdir();
     let store = store(home.path());
     let session = sid();
@@ -1332,65 +1334,8 @@ async fn legacy_revert_boundary_with_parent_uuid_rewinds() {
     .unwrap();
     assert_eq!(
         uuids(&read(&store, &session_target(&session), &ReadParams::default()).await),
-        ["u-1", "u-3", "u-4"]
+        ["u-1", "u-2", "u-3", "u-4"]
     );
-}
-
-#[tokio::test]
-async fn read_events_post_compact_only_truncates_even_with_dead_branches_kept() {
-    let home = tempdir();
-    let store = store(home.path());
-    let cwd = entry_cwd(home.path());
-    let session = sid();
-    store
-        .create_transcripts(&session, working_dir(), None)
-        .await
-        .unwrap();
-    for input in [
-        user_input(&cwd, Some("u-1"), "q1"),
-        compact_input(&cwd, Some("cb"), 1),
-        message_input(&cwd, MessageType::User, Some("u-2"), 2, "q2"),
-    ] {
-        store
-            .append_entry(&session, input_value(&input), None, None)
-            .await
-            .unwrap();
-    }
-    let on_disk = lines(&session_file(home.path(), working_dir(), session.as_str()));
-    assert_eq!(on_disk[1]["subtype"], "compact_boundary");
-
-    let target = session_target(&session);
-    // 默认：压缩边界之前的消息不进视图（v2 没有父链可回溯）。
-    let default = read(&store, &target, &ReadParams::default()).await;
-    assert_eq!(uuids(&default), ["u-1", "u-2", "cb"]);
-    let keep_dead = read(
-        &store,
-        &target,
-        &ReadParams {
-            opts: ReadOptions {
-                keep_dead_branches: true,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        },
-    )
-    .await;
-    assert_eq!(uuids(&keep_dead), ["u-1", "cb", "u-2"]);
-    // 全量下标仍受 post_compact_only 截断。
-    let post_compact = read(
-        &store,
-        &target,
-        &ReadParams {
-            opts: ReadOptions {
-                keep_dead_branches: true,
-                post_compact_only: true,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        },
-    )
-    .await;
-    assert_eq!(uuids(&post_compact), ["cb", "u-2"]);
 }
 
 #[tokio::test]
@@ -1435,7 +1380,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
         };
     }
 
-    assert_revisions!(ReadParams::default(), [0, 2, 3, 4, 1]);
+    assert_revisions!(ReadParams::default(), [0, 1, 2, 3, 4]);
     assert_revisions!(
         ReadParams {
             select: Some(vec![EntryType::TranscriptMessage]),
@@ -1500,7 +1445,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             },
             ..ReadParams::default()
         },
-        [2, 3, 1],
+        [1, 2, 3],
     );
     assert_revisions!(
         ReadParams {
@@ -1541,7 +1486,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             limit: Some(2),
             ..ReadParams::default()
         },
-        [0, 2],
+        [0, 1],
     );
     // range.limit 作为兜底上限。
     assert_revisions!(
@@ -1553,7 +1498,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             },
             ..ReadParams::default()
         },
-        [0, 2],
+        [0, 1],
     );
     // params.limit 优先于 range.limit。
     assert_revisions!(
@@ -1575,7 +1520,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             direction: ReadDirection::Backward,
             ..ReadParams::default()
         },
-        [4, 1],
+        [3, 4],
     );
     assert_revisions!(
         ReadParams {
@@ -1583,7 +1528,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             direction: ReadDirection::Backward,
             ..ReadParams::default()
         },
-        [1],
+        [4],
     );
     assert_revisions!(
         ReadParams {
@@ -1608,6 +1553,170 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             ..ReadParams::default()
         },
         [4],
+    );
+}
+
+/// 流式读取按落盘顺序读原始条目：不做视图重放，`chunk` 决定每项条数 / 字节数，方向决定流出顺序。
+#[tokio::test]
+async fn read_events_stream_yields_batches_in_the_requested_direction() {
+    let home = tempdir();
+    let store = Arc::new(store(home.path()));
+    let cwd = entry_cwd(home.path());
+    let session = sid();
+    store
+        .create_transcripts(&session, working_dir(), None)
+        .await
+        .unwrap();
+    // 与 `read_events_filters_by_select_range_limit_and_direction` 同一条转录：落盘序 0 1 2 3 4。
+    for entry in [
+        input_value(&user_input(&cwd, Some("u-1"), "one")),
+        summary_value("u-1", "s"),
+        input_value(&user_input(&cwd, Some("u-2"), "two")),
+        input_value(&assistant_input(&cwd, Some("u-3"), 1, "three")),
+        input_value(&user_input(&cwd, Some("u-4"), "four")),
+    ] {
+        store
+            .append_entry(&session, entry, None, None)
+            .await
+            .unwrap();
+    }
+    let target = session_target(&session);
+
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            ReadStreamParams::default(),
+            ReadChunk::Single,
+        ))
+        .await,
+        vec![vec![0], vec![1], vec![2], vec![3], vec![4]],
+        "单条目分块按落盘顺序",
+    );
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            ReadStreamParams::default(),
+            ReadChunk::Batch(2),
+        ))
+        .await,
+        vec![vec![0, 1], vec![2, 3], vec![4]],
+        "批量分块：末项不足时按实际数量给出",
+    );
+
+    // 反向：从文件尾部按块回扫，顺序与正向相反。
+    let backward = ReadStreamParams {
+        direction: ReadDirection::Backward,
+        ..ReadStreamParams::default()
+    };
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            backward.clone(),
+            ReadChunk::Single,
+        ))
+        .await,
+        vec![vec![4], vec![3], vec![2], vec![1], vec![0]],
+    );
+    let limited = ReadStreamParams {
+        limit: Some(3),
+        ..backward
+    };
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            limited,
+            ReadChunk::Single,
+        ))
+        .await,
+        vec![vec![4], vec![3], vec![2]],
+        "limit 仍是整条流的条数上限",
+    );
+
+    // 逐条过滤：只留消息条目，再做分块。
+    let selected = ReadStreamParams {
+        select: Some(vec![EntryType::TranscriptMessage]),
+        ..ReadStreamParams::default()
+    };
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            selected,
+            ReadChunk::Batch(3),
+        ))
+        .await,
+        vec![vec![0, 2, 3], vec![4]],
+    );
+
+    // 字节分块：上限极小则每项一条，上限很大则一次交完。
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            ReadStreamParams::default(),
+            ReadChunk::Bytes(1),
+        ))
+        .await,
+        vec![vec![0], vec![1], vec![2], vec![3], vec![4]],
+    );
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            ReadStreamParams::default(),
+            ReadChunk::Bytes(1024 * 1024),
+        ))
+        .await,
+        vec![vec![0, 1, 2, 3, 4]],
+    );
+
+    // 区间过滤：只取修订 2..=3。
+    let ranged = ReadStreamParams {
+        range: ReadRange {
+            from: 2,
+            to: Some(3),
+            limit: None,
+        },
+        ..ReadStreamParams::default()
+    };
+    assert_eq!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &target,
+            ranged,
+            ReadChunk::Batch(2),
+        ))
+        .await,
+        vec![vec![2, 3]],
+    );
+}
+
+/// 没有转录时流为空；非法会话 ID 必须以一个 `Err` 项结束，不能用空流掩盖故障。
+#[tokio::test]
+async fn read_events_stream_separates_missing_history_from_read_failures() {
+    let home = tempdir();
+    let store = Arc::new(store(home.path()));
+    let missing = session_target(&sid());
+    assert!(
+        stream_revisions(Arc::clone(&store).read_events_stream(
+            &missing,
+            ReadStreamParams::default(),
+            ReadChunk::Single,
+        ))
+        .await
+        .is_empty(),
+    );
+
+    let bad = SessionId::from("../..");
+    let items = collect_stream(Arc::clone(&store).read_events_stream(
+        &session_target(&bad),
+        ReadStreamParams::default(),
+        ReadChunk::Single,
+    ))
+    .await;
+    assert_eq!(items.len(), 1, "读取失败只产生一个错误项");
+    assert!(
+        matches!(
+            &items[0],
+            Err(TranscriptError::BackendUnavailable { session_id }) if session_id == bad.as_str()
+        ),
+        "got {items:?}"
     );
 }
 
@@ -1648,7 +1757,6 @@ async fn read_events_honors_skip_file_history_snapshots_before_the_limit() {
     let skipping = ReadParams {
         opts: ReadOptions {
             skip_file_history_snapshots: true,
-            ..ReadOptions::default()
         },
         ..ReadParams::default()
     };
@@ -1656,7 +1764,7 @@ async fn read_events_honors_skip_file_history_snapshots_before_the_limit() {
     // 缺省 false：快照照常返回；true：只剩那条消息。
     assert_eq!(
         revisions_with(&store, &target, &ReadParams::default()).await,
-        [1, 0]
+        [0, 1]
     );
     let skipped = read(&store, &target, &skipping).await;
     assert_eq!(revisions(&skipped), [1], "the snapshot is dropped");
@@ -2893,13 +3001,7 @@ async fn create_repairs_trailing_partial_line() {
     assert_eq!(fs::read_to_string(&file_e).unwrap(), big);
 
     // 修复后读取与追加都从实际条数续接。
-    let everything = ReadParams {
-        opts: ReadOptions {
-            keep_dead_branches: true,
-            ..ReadOptions::default()
-        },
-        ..ReadParams::default()
-    };
+    let everything = ReadParams::default();
     assert_eq!(
         read(&store, &session_target(&e), &everything).await.len(),
         1000
@@ -3708,4 +3810,68 @@ async fn transcript_path_points_at_the_file_before_and_after_it_lands() {
     assert!(expected.is_file());
     // 从未登记、盘上也没有的会话：没有文件，不是错误。
     assert_eq!(transcript.get_transcript_path(&sid()).await.unwrap(), None);
+}
+
+/// 单行超过 1 MiB 读缓冲时，`read_events` 的 `select` 过滤与完整解析仍然正确：
+/// 未选中的行走顶层预判提前剔除，选中的大行完整读出。
+#[tokio::test]
+async fn read_events_selects_with_a_line_larger_than_the_read_buffer() {
+    let home = tempdir();
+    let store = store(home.path());
+    let cwd = entry_cwd(home.path());
+    let session = sid();
+    store
+        .create_transcripts(&session, working_dir(), None)
+        .await
+        .unwrap();
+    let big = "x".repeat(1024 * 1024 + 64 * 1024);
+    let entries = [
+        (input_value(&user_input(&cwd, Some("u-big"), &big)), 0),
+        (summary_value("u-big", "s"), 1),
+        (input_value(&user_input(&cwd, Some("u-small"), "tiny")), 2),
+    ];
+    for (entry, expected) in entries {
+        let receipt = store
+            .append_entry(&session, entry, None, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt.revision, expected);
+    }
+    let target = session_target(&session);
+
+    // 只选 summary：两条 user（含超大行）被提前剔除，结果只有 summary。
+    let selected = ReadParams {
+        select: Some(vec![EntryType::Summary]),
+        ..ReadParams::default()
+    };
+    let summaries = read(&store, &target, &selected).await;
+    assert_eq!(revisions(&summaries), [1]);
+
+    // 选消息：超大行完整读出且内容不变。
+    let messages = read(
+        &store,
+        &target,
+        &ReadParams {
+            select: Some(vec![EntryType::TranscriptMessage]),
+            ..ReadParams::default()
+        },
+    )
+    .await;
+    assert_eq!(revisions(&messages), [0, 2]);
+    assert_eq!(
+        messages[0].entry["message"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        big.len()
+    );
+
+    // 反向 + limit：先过滤再截取，结果仍是修订升序。
+    let backward = ReadParams {
+        select: Some(vec![EntryType::Summary]),
+        limit: Some(1),
+        direction: ReadDirection::Backward,
+        ..ReadParams::default()
+    };
+    assert_eq!(revisions_with(&store, &target, &backward).await, [1]);
 }

@@ -45,6 +45,8 @@ use codeagent_plugin_session_management::codeagent::session_worktree::SessionWor
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
+use codeagent_plugin_session_state::SessionStatePlugin;
+use session_state_contracts::SessionStateService;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
@@ -81,6 +83,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::Se
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_gitbranch::SessionMetaGitBranchPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_usage::SessionMetaUsagePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_statusline::SessionStatuslinePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -781,6 +784,14 @@ pub(super) async fn mount_context(
             (),
         )
         .await?;
+    // 用量元数据插件订阅会话用量更新，首轮记录静态上下文开销，供压缩后 token 推导复用。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-meta-usage"),
+            SessionMetaUsagePlugin,
+            (),
+        )
+        .await?;
     // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
     runtime
@@ -871,6 +882,17 @@ pub(super) async fn mount_context(
             Box::pin(async move {
                 runtime
                     .mount_service::<_, ContextService>(ContextPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(SessionStateService::NAME),
+        core_bootstrap_plan::plan_executor::action::<PlanRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, SessionStateService>(SessionStatePlugin, ())
                     .await?;
                 Ok(())
             })
@@ -1704,6 +1726,8 @@ pub(super) async fn retire(
         "shared_host.headless",
         codeagent_plugin_session_controller::PLUGIN_ID,
         AgentRuntimeService::NAME,
+        CompactService::NAME,
+        SessionStateService::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,

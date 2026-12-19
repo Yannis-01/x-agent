@@ -256,7 +256,7 @@ impl MediaLayout {
             if error.kind() == std::io::ErrorKind::NotFound {
                 MediaError::NotFound
             } else {
-                MediaError::Io(error.to_string())
+                MediaError::io_from(&error)
             }
         })?;
         let mut candidates: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();

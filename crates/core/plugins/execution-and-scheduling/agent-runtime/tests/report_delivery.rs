@@ -5,7 +5,10 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::AgentRuntimeController;
+use codeagent_plugin_agent_runtime::{
+    AgentRuntimeController,
+    v2::runtime::{InputObserver, RuntimeLoopFactory},
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -15,17 +18,30 @@ mod support;
 
 /// 第一个 Run 的闸门：`dispose` 触发的取消把它打开，`run` 才返回。
 struct Gate {
+    /// 等待首项确认，再断言后续输入位置。
+    confirmed: tokio::sync::Notify,
+    /// 处置时才打开。
     open: AtomicBool,
+    /// 打开时唤醒唯一的运行。
     signal: tokio::sync::Notify,
 }
 
 struct GateLoop {
+    /// 显式报告首项已由受控执行器接管。
+    observer: Option<Arc<dyn InputObserver>>,
     input: LoopInput,
     gate: Arc<Gate>,
 }
 
 impl LoopHandle for GateLoop {
     async fn run(&self) -> LoopReport {
+        let input = &self.input;
+        self.observer
+            .as_ref()
+            .unwrap()
+            .confirm_first(&input.session_id, &input.run_id, &input.submission_id)
+            .unwrap();
+        self.gate.confirmed.notify_one();
         while !self.gate.open.load(Ordering::SeqCst) {
             self.gate.signal.notified().await;
         }
@@ -49,20 +65,34 @@ impl LoopHandle for GateLoop {
 
     fn abort(&self) -> AbortResult {
         self.gate.open.store(true, Ordering::SeqCst);
-        self.gate.signal.notify_waiters();
+        self.gate.signal.notify_one();
         AbortResult::Accepted
     }
 }
 
-struct GateFactory(Arc<Gate>);
+struct GateFactory {
+    /// 显式报告首项已由受控执行器接管。
+    observer: Option<Arc<dyn InputObserver>>,
+    /// 用于暂停执行。
+    gate: Arc<Gate>,
+}
+
+impl RuntimeLoopFactory for GateFactory {
+    /// 将接管回调传给本次受控执行。
+    fn with_input_observer(mut self, observer: Arc<dyn InputObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
 
 impl LoopFactory for GateFactory {
     type Handle = GateLoop;
 
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
         Ok(GateLoop {
+            observer: self.observer.clone(),
             input,
-            gate: self.0.clone(),
+            gate: self.gate.clone(),
         })
     }
 }
@@ -75,12 +105,19 @@ async fn already_waiting_observer_receives_queued_report_even_after_eviction() {
     };
     let test_context = support::context_test_context().await;
     let gate = Arc::new(Gate {
+        confirmed: tokio::sync::Notify::new(),
         open: AtomicBool::new(false),
         signal: tokio::sync::Notify::new(),
     });
-    let runtime =
-        AgentRuntimeController::with_delegates(test_context.ctx.clone(), config, GateFactory(gate))
-            .unwrap();
+    let runtime = AgentRuntimeController::with_delegates(
+        test_context.ctx.clone(),
+        config,
+        GateFactory {
+            gate: gate.clone(),
+            observer: None,
+        },
+    )
+    .unwrap();
     let request = RunAgentRequest::new(
         "session".into(),
         Prompt::text("hello"),
@@ -88,6 +125,7 @@ async fn already_waiting_observer_receives_queued_report_even_after_eviction() {
     );
     let session = request.session_id.clone();
     runtime.run_agent(request.clone()).await.unwrap();
+    gate.confirmed.notified().await;
     let first_queued = runtime.run_agent(request.clone()).await.unwrap();
     let last_queued = runtime.run_agent(request).await.unwrap();
     assert_eq!(

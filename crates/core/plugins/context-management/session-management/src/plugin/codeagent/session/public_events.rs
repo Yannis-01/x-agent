@@ -20,16 +20,16 @@ use context_management_contracts::session::service::file_backup::events::FileHis
 use context_management_contracts::session::service::message_notification::{
     MessageBodyUpdatedEvent, MessageTextPartEvent,
 };
+use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::session_revert::events::SessionRevertedEvent;
-use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
 use context_management_contracts::session::service::{
     MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
     SessionStateRestoredEvent,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, SessionCompactedEvent,
-    CompactionStartedEvent,
+    CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
+    SessionCompactedEvent,
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::public_events::{

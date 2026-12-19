@@ -35,6 +35,13 @@ pub const MODEL_ID_META_KEY: &str = "modelId";
 /// 真实用户提示的元数据键：随转录条目顶层落盘，外部据此决定展示方式。
 pub const USER_PROMPT_META_KEY: &str = "isUserPrompt";
 
+/// 区分新增、恢复及未完成写入。
+pub(super) enum InputWrite {
+    Written,
+    Restored,
+    Failed,
+}
+
 impl LoopEngine {
     /// 在轮次循环开始前把本次运行的用户输入写入会话，并记下这条消息的标识。
     ///
@@ -43,13 +50,13 @@ impl LoopEngine {
     ///
     /// 会话服务是必需依赖：没有宿主上下文、服务未发布或未声明、写入失败，都记为循环开始阶段的
     /// 错误并结束本次运行。
-    pub(super) async fn append_user_input(&self, ctx: &mut LoopContext) {
+    pub(super) async fn append_user_input(&self, ctx: &mut LoopContext) -> InputWrite {
         let sessions = match self.plugin_ctx.as_ref().map(session_service) {
             Some(Ok(sessions)) => sessions,
             Some(Err((reason, error))) => {
                 ctx.record_error(ErrorPhase::LoopStart, reason, error);
                 ctx.fail();
-                return;
+                return InputWrite::Failed;
             }
             None => {
                 ctx.record_error(
@@ -58,7 +65,7 @@ impl LoopEngine {
                     SESSION_SERVICE_REQUIRED.to_owned(),
                 );
                 ctx.fail();
-                return;
+                return InputWrite::Failed;
             }
         };
         let session_id = ctx.input.session_id.clone();
@@ -71,26 +78,38 @@ impl LoopEngine {
         match self.resume_user_input(ctx, &sessions, &message) {
             Ok(Some(uuid)) => {
                 ctx.internal.first_message_id = Some(uuid);
-                return;
+                return InputWrite::Restored;
             }
             Ok(None) => {}
             Err(()) => {
+                ctx.internal.input_uncertain = true;
                 ctx.record_error(
                     ErrorPhase::LoopStart,
                     LoopErrorReason::HandlerFailed,
                     "saved transcript does not match the claimed attempt".to_owned(),
                 );
                 ctx.fail();
-                return;
+                return InputWrite::Failed;
             }
         }
-        match append_message(&sessions, &session_id, message).await {
+        match append_message(&sessions, &session_id, message.clone()).await {
             Ok(first_message_id) => {
                 ctx.internal.first_message_id = Some(first_message_id);
+                InputWrite::Written
             }
             Err(error) => {
+                // 写入响应丢失时只能依靠唯一、同内容的消息事实判定成功。
+                match written_input(&sessions, &session_id, &message) {
+                    Ok(Some(uuid)) => {
+                        ctx.internal.first_message_id = Some(uuid);
+                        return InputWrite::Written;
+                    }
+                    Ok(None) => {}
+                    Err(()) => ctx.internal.input_uncertain = true,
+                }
                 ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
                 ctx.fail();
+                InputWrite::Failed
             }
         }
     }
@@ -456,6 +475,41 @@ pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &st
     message
 }
 
+/// 核对不确定的写入，只有查无该提交时才能判断确实未写。
+fn written_input(
+    sessions: &ServiceRef<SessionService>,
+    sid: &SessionId,
+    expected: &Message,
+) -> Result<Option<String>, ()> {
+    let view = sessions
+        .call(|service, _| service.api.get_session_messages(sid, None))
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let mut found = view
+        .messages
+        .iter()
+        .filter(|message| message.head().id == expected.head().id);
+    let Some(saved) = found.next() else {
+        return Ok(None);
+    };
+    let (Message::User(saved), Message::User(expected)) = (saved, expected) else {
+        return Err(());
+    };
+    if found.next().is_some()
+        || saved.head.uuid.is_empty()
+        || saved.head.is_mute != expected.head.is_mute
+        || saved.synthesized != expected.synthesized
+        || !matches!(
+            (saved.content.as_slice(),expected.content.as_slice()),
+            ([MessageBlock::Text{text:saved_text}],[MessageBlock::Text{text:expected_text}])
+                if saved_text==expected_text
+        )
+    {
+        return Err(());
+    }
+    Ok(Some(saved.head.uuid.clone()))
+}
+
 /// 用户提交的输入：在消息头里标成真实用户提示，随转录落盘。
 ///
 /// 是否展示、是否作为用户提示处理由外部读取方决定；运行时只记录来源事实，不从内容推断。
@@ -561,10 +615,14 @@ impl LoopEngine {
             .call(|svc, _| svc.api.get_session_messages(&ctx.input.session_id, None))
             .map_err(|_| ())?
             .map_err(|_| ())?;
-        let existing = view
+        let mut matches = view
             .messages
             .iter()
-            .find(|m| m.head().id == expected.head().id);
+            .filter(|m| m.head().id == expected.head().id);
+        let existing = matches.next();
+        if matches.next().is_some() {
+            return Err(());
+        }
         let (candidate, digest) = match (existing, expected) {
             (Some(Message::User(saved)), Message::User(input)) => {
                 let (

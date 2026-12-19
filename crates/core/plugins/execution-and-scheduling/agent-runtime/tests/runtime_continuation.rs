@@ -452,7 +452,9 @@ async fn without_a_listener_the_event_sequence_is_unchanged() {
     let seen = record_runtime_events(&test_context.ctx);
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "hi")).await.unwrap();
-    complete_with_usage(next_run(&mut calls).await, 3);
+    let driver = next_run(&mut calls).await;
+    let run_id = driver.input.run_id.clone();
+    complete_with_usage(driver, 3);
     let report = runtime
         .get(&"s".into())
         .unwrap()
@@ -463,7 +465,7 @@ async fn without_a_listener_the_event_sequence_is_unchanged() {
     assert_eq!(
         report.outcome,
         SubmissionOutcome::Executed(RunReport {
-            run_id: receipt_run_id(&receipt),
+            run_id,
             outcome: LoopOutcome::Completed,
             reply: None,
             stop_reason: None,
@@ -488,14 +490,6 @@ async fn without_a_listener_the_event_sequence_is_unchanged() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 回执里这次输入启动的运行标识。
-fn receipt_run_id(receipt: &RunAgentReceipt) -> RunId {
-    match &receipt.disposition {
-        RunDisposition::Started { run_id } => run_id.clone(),
-        RunDisposition::Queued { .. } => panic!("the first input of a session starts a run"),
-    }
-}
-
 /// 监听器决定续推：以上一次询问给出的输入启动下一次 Run，两次运行之间对外状态不变；
 /// 结束事件对每次运行各发一条，带上各自的用量和输入来源。
 #[tokio::test]
@@ -505,10 +499,10 @@ async fn a_continuation_starts_the_next_run_without_going_idle() {
     let inquiries = listen_for_continuation(&test_context.ctx, None, continue_once);
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "start")).await.unwrap();
-    let first_run = receipt_run_id(&receipt);
     let first_submission = receipt.submission_id;
     let first = next_run(&mut calls).await;
     assert_eq!(first.input.origin, InputOrigin::User);
+    let first_run = first.input.run_id.clone();
     let first_input = first.input.clone();
     complete_with_usage(first, 3);
 
@@ -777,8 +771,8 @@ async fn a_run_whose_loop_reports_idle_before_settlement_is_still_asked_about() 
     let seen = record_runtime_events(&test_context.ctx);
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "work")).await.unwrap();
-    let work_run = receipt_run_id(&receipt);
     let driver = next_run(&mut calls).await;
+    let work_run = driver.input.run_id.clone();
     let handle = runtime.get(&"s".into()).unwrap();
 
     // 句柄已经回到空闲；这次查询发生在结算之前。
@@ -950,8 +944,8 @@ async fn a_run_whose_loop_is_still_running_when_settled_is_asked_about() {
     let inquiries = listen_for_continuation(&test_context.ctx, None, |_| RunContinuation::Stop);
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "work")).await.unwrap();
-    let work_run = receipt_run_id(&receipt);
     let driver = next_run(&mut calls).await;
+    let work_run = driver.input.run_id.clone();
     let handle = runtime.get(&"s".into()).unwrap();
     // 结算之前也查询一次：Loop 仍在运行，采样到的是运行中。
     let sampled = handle.status().agent_state;
@@ -981,8 +975,9 @@ async fn abort_during_the_inquiry_is_accepted_and_stops_the_continuation() {
     let seen = record_runtime_events(&test_context.ctx);
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "work")).await.unwrap();
-    let work_run = receipt_run_id(&receipt);
-    complete_with_usage(next_run(&mut calls).await, 1);
+    let driver = next_run(&mut calls).await;
+    let work_run = driver.input.run_id.clone();
+    complete_with_usage(driver, 1);
     wait_for_inquiries(&inquiries, 1).await;
     let handle = runtime.get(&"s".into()).unwrap();
     assert_eq!(

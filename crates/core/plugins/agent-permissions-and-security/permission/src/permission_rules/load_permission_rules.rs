@@ -48,7 +48,10 @@ pub fn from_settings(rule: &crate::contracts::permission_rules::RuleSpec) -> boo
 pub fn parse_configured_permission_rules(
     settings: &PermissionSettings,
 ) -> Vec<crate::contracts::permission_rules::RuleSpec> {
-    let mut entries: Vec<(PermissionRuleSource, &str, DecisionVote)> = Vec::new();
+    // 同一条规则字符串可能出现在同一来源的多个配置文件里（例如用户配置和用户本地配置
+    // 都归入 UserSettings）。规则 ID 由来源和规则字符串组成，重复会让整批规则加载失败，
+    // 所以按 (来源, 规则字符串) 合并。配置层按优先级从低到高给出，后出现的层覆盖先出现的层。
+    let mut behaviors: Vec<((PermissionRuleSource, &str), DecisionVote)> = Vec::new();
     for layer in &settings.rule_layers {
         for (rules, behavior) in [
             (&layer.allow, DecisionVote::Allow),
@@ -56,10 +59,18 @@ pub fn parse_configured_permission_rules(
             (&layer.ask, DecisionVote::Ask),
         ] {
             for raw in rules {
-                entries.push((layer.source, raw.as_str(), behavior));
+                let key = (layer.source, raw.as_str());
+                match behaviors.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, vote)) => *vote = behavior,
+                    None => behaviors.push((key, behavior)),
+                }
             }
         }
     }
+    let mut entries: Vec<(PermissionRuleSource, &str, DecisionVote)> = behaviors
+        .into_iter()
+        .map(|((source, raw), behavior)| (source, raw, behavior))
+        .collect();
     if entries.is_empty() {
         for (rules, behavior) in [
             (settings.allow_rules.as_slice(), DecisionVote::Allow),

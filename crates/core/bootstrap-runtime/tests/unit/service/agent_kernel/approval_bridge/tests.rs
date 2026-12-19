@@ -59,6 +59,7 @@ async fn ut_reopened_approval_rejects_another_subject_without_mutation() {
                 state: ApprovalState::Pending,
                 idempotency_key: None,
                 decision_digest: None,
+                denial_message: None,
             })
             .unwrap();
     }

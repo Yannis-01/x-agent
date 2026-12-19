@@ -987,6 +987,18 @@ struct PinnedRoute {
     dispatched: bool,
 }
 
+impl PinnedRoute {
+    fn bind_retry_check(&self, context: &mut CallContext) {
+        let bound = self.route.clone();
+        let agent =
+            crate::reasoning_policy::AgentPreference::matching(context, &bound.model_ref.model_id);
+        // 自定义接入在重试前检查路由。兼容回退也会消耗一次相同的 HTTP 尝试预算。
+        context.set_model_route_check(move || {
+            bound.is_active() && agent.as_ref().is_none_or(|a| a.can_retry())
+        });
+    }
+}
+
 impl BoundRouteBackend for PinnedRoute {
     fn model_ref(&self) -> &ModelRef {
         &self.route.model_ref
@@ -1023,8 +1035,7 @@ impl BoundRouteBackend for PinnedRoute {
         }
         self.route.check_start(&context)?;
         let can_fall_back = call.tools.is_empty();
-        let bound = self.route.clone();
-        context.set_model_route_check(move || bound.is_active());
+        self.bind_retry_check(&mut context);
         let result = self
             .route
             .adapter
@@ -1045,8 +1056,7 @@ impl BoundRouteBackend for PinnedRoute {
             return Err(ErrorCategory::Conflict);
         }
         self.route.check_start(&context)?;
-        let bound = self.route.clone();
-        context.set_model_route_check(move || bound.is_active());
+        self.bind_retry_check(&mut context);
         let route = &self.route;
         let start = stream::once(async move {
             // 流是惰性的。直到首次轮询才允许打开出站调用。

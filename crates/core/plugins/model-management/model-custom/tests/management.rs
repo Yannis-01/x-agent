@@ -9,6 +9,52 @@ use std::{
     io,
 };
 
+#[test]
+fn empty_deployment_needs_no_gateway_and_keeps_the_initial_choice_unset() {
+    let management = ProviderManagement::new(
+        Document::new(),
+        ProviderManagementPolicy {
+            valid_base_url: |_| true,
+            has_environment_credential: |_| false,
+            profile_available: |_| true,
+            protect_credential: |_| unreachable!(),
+        },
+    )
+    .unwrap();
+    let (model, registrations) = management
+        .startup_routes(codeagent_plugin_model_custom::SettingsModelConnections {
+            connect: |_, _, _, _| unreachable!(),
+            decrypt: |_| unreachable!(),
+            profile_available: |_| true,
+        })
+        .unwrap();
+    assert!(model.provider_id.is_none());
+    assert!(model.model_id.is_empty());
+    assert!(registrations.is_empty());
+}
+
+#[test]
+fn only_syntax_errors_are_eligible_for_the_last_good_project_snapshot() {
+    use codeagent_plugin_model_custom::model_settings_document;
+    for (error, syntax) in [
+        (SettingsError::SourceSyntax("sensitive detail".into()), true),
+        (SettingsError::Unavailable("sensitive detail".into()), false),
+    ] {
+        let error = model_settings_document(Err(error)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!format!("{error:?}").contains("sensitive detail"));
+        assert_eq!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<SettingsError>()),
+                Some(SettingsError::SourceSyntax(_))
+            ),
+            syntax
+        );
+    }
+}
+
 struct SettingsFile {
     committed: RefCell<Document>,
     locked: Cell<bool>,

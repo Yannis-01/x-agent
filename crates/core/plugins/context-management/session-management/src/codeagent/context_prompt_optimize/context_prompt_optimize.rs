@@ -66,10 +66,10 @@ use core_contracts::{
     ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
 use model_access_contracts::ModelSelectionCatalog;
-use model_access_contracts::inference::ThinkingConfig;
 use model_access_contracts::services::LlmRuntime;
-use model_providers_contracts::model_defaults::RequestOverrides;
 use model_selection_contracts::services::ModelSelector;
+
+use crate::codeagent::model_thinking::ThinkingControl;
 
 use super::LOG_TARGET;
 use super::config::{OptimizeSettings, PromptOptimizerConfig};
@@ -514,46 +514,6 @@ impl ContextPromptOptimize {
         context.enforce_model_single_shot();
         context.set_model_max_attempts(NonZeroU32::MIN);
         context
-    }
-}
-
-/// 改写调用的思考控制，按尝试顺序排列。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ThinkingControl {
-    /// 关闭思考：模型支持时最省输出预算。
-    Disabled,
-    /// 不能关闭思考的模型改用最低推理强度。
-    LowEffort,
-    /// 前两种都被拒绝时不做控制，沿用模型默认。
-    Default,
-}
-
-impl ThinkingControl {
-    /// 尝试顺序。
-    const ALL: [Self; 3_usize] = [Self::Disabled, Self::LowEffort, Self::Default];
-
-    /// 这次调用的覆盖值。
-    fn overrides(self) -> RequestOverrides {
-        match self {
-            Self::Disabled => RequestOverrides {
-                thinking: Some(ThinkingConfig::Disabled),
-                ..RequestOverrides::default()
-            },
-            Self::LowEffort => RequestOverrides {
-                reasoning_effort: Some("low".to_owned()),
-                ..RequestOverrides::default()
-            },
-            Self::Default => RequestOverrides::default(),
-        }
-    }
-
-    /// 日志里使用的名字。
-    fn name(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::LowEffort => "low_effort",
-            Self::Default => "default",
-        }
     }
 }
 

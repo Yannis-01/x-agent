@@ -1,5 +1,7 @@
 # AgentRuntime 设计：调度、Followup、Abort 与 Dispose
 
+> **当前 Runtime V2** 以 [会话排队与互斥](../../session-state.md) 为准。下文保留早期设计供对照。当前没有独立的 Followup 队列。State 原子领取队首，Runtime 在会话串行区内安装 Run。立即启动的首项返回 `Started`，等待中的输入返回 `Queued`。Loop 写入后才确认消费，未写入的后续项保留原位，Compact 命令在 Run 安全退出前不可领取。取消不释放占用。
+
 > 本文是 [AgentRuntime 详细设计 V1.3](../agent-runtime-design.md) 的一部分，包含原设计文档的第 8 章。各章内容原样保留，章节编号沿用拆分前的设计文档。
 
 ## 8. 调度：单实例串行、Followup、Abort、Dispose
@@ -101,19 +103,23 @@ sequenceDiagram
 
 ### 8.3 Abort
 
+定向请求只调用 `abort_run`。V2 非定向 HTTP 请求直接交给 `SessionStateApi::abort`。State 在会话锁内选定本次执行并鉴权，在锁外触发令牌，不撤销 Pending 项。命令由执行插件自行响应，不需要 Agent 实例。下图展示命中 Run 的路径：
+
 ```mermaid
 sequenceDiagram
-    participant H as Host
-    participant R as AgentRuntime
+    participant H as SessionController
+    participant S as SessionState
+    participant R as Runtime Worker
     participant I as AgentInstance
     participant D as LoopHandle
-    H->>R: abort(sessionId)
-    R->>I: 目标实例与当前 Run 校验
+    H->>S: abort(sessionId)
+    S->>S: 选定已领取的 Run，触发其取消令牌
+    S-->>H: 命中本次执行
+    R->>I: 监听到取消，按本次 RunId 请求中断
     I->>I: abort_requested = true；只作用于当前 Run，不动队列
-    I->>D: abort() + 触发取消令牌
-    I-->>R: Accepted / AlreadyInterrupting / NotRunning / StaleRun
-    R-->>H: AbortReceipt
-    D-->>I: run() 返回 LoopReport（Interrupted）
+    I->>D: 已运行且首次中断时调用 abort()
+    D-->>R: run() 返回实际 LoopReport
+    R->>I: 按报告与清理结果结算
     I->>I: 折算后再回收 ActiveRun；队列非空则启动新 Run，否则派生 Idle
 ```
 
@@ -126,10 +132,10 @@ pub struct AbortReceipt { pub instance_id: AgentInstanceId, pub run_id: Option<R
 |---|---|
 | Run 已预留但 worker 未取到 | 置 `abort_requested`，触发令牌；worker 在调用 `create` / `run()` 前检查，按 `CancelledBeforeStart` 结算，不产生 Run |
 | Run 已进入 Loop | `handle.abort()` + 令牌双发；以 Loop 的实际收尾为准 |
-| Run 已结束但尚未结算 | 接受 Abort，但不改写已有 `RunReport`；队列不受影响 |
+| Run 已进入 Finishing | Runtime 的定向中断返回 `NotRunning`。普通 Abort 至 Idle 前仍可命中旧令牌，但不会改写已有报告或尝试取消下一项 |
 | 队列中的输入 | 不属于当前 Run，Abort 不取消它们；当前 Run 结算后按 FIFO 继续启动 |
 | Abort 期间的新 `runAgent` | 正常受理并排队（`Queued`）；当前 Run 结算后进入下一次 Run，不因中断被拒 |
-| 空闲 / 落在两个 Run 之间 | `NotRunning`，不预置取消状态；队首输入照常启动 |
+| 无活动 Run | HTTP 只对已领取的命令请求取消，命令安全退出前仍阻挡后继；无命令时不预置取消状态 |
 | 指定旧 RunId（句柄侧 `abort_run`） | `StaleRun`，不得重定向到当前 Run |
 | `Closing` / `Closed` | `Closing` / `Disposed`，由关闭流程统一处理 |
 

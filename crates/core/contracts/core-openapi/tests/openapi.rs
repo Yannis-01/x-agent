@@ -9,6 +9,48 @@ use extension_management_contracts::responses::mcp::{
 };
 use std::any::type_name;
 
+/// 队列管理只在 v2 注册，原版本的压缩执行接口均保留。
+#[test]
+fn queue_routes_are_scoped_to_v2() {
+    let queue = "/session/{sessionID}/queue";
+    for (method, path, status, scope) in [
+        ("POST", queue, 202, "sessions:write"),
+        ("GET", queue, 200, "sessions:read"),
+        (
+            "DELETE",
+            "/session/{sessionID}/queue/{id}",
+            200,
+            "sessions:write",
+        ),
+    ] {
+        let operation = Version::V2
+            .contracts()
+            .find(|c| c.method == method && c.path == path)
+            .unwrap();
+        assert_eq!(operation.response.status, status);
+        assert_eq!(operation.auth.scope, Some(scope));
+        assert!(!Version::V1.contracts().any(|c| c.path == path));
+    }
+}
+
+#[test]
+fn queue_removal_path_parameters_keep_plain_string_schemas() {
+    let document = export_openapi(Version::V2).unwrap();
+    let parameters = document["paths"]["/session/{sessionID}/queue/{id}"]["delete"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parameters.len(), 2);
+    for name in ["sessionID", "id"] {
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == name)
+            .unwrap();
+        assert_eq!(parameter["in"], "path");
+        assert_eq!(parameter["required"], true);
+        assert_eq!(parameter["schema"], serde_json::json!({"type": "string"}));
+    }
+}
+
 #[test]
 fn prompt_status_matches_the_typescript_contract_fields() {
     for contract in [
@@ -124,7 +166,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 58), (Version::V2, 90)] {
+    for (version, operation_count) in [(Version::V1, 58), (Version::V2, 93)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(

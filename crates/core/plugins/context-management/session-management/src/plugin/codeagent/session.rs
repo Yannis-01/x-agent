@@ -24,6 +24,7 @@ use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::message_notification::events::MessageTextPart;
 use context_management_contracts::session::service::message_notification::{
     MessageBodyUpdatedEvent, MessageTextPartEvent,
 };
@@ -32,15 +33,16 @@ use context_management_contracts::session::service::{
     ActiveSessionService, MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent,
     SessionDeletedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
 };
-use context_management_contracts::session::message_notification::events::MessageTextPart;
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
     SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
-use context_management_contracts::session::{Message, MessageBlock, MessageExt, SessionApi, SessionError};
+use context_management_contracts::session::{
+    Message, MessageBlock, MessageExt, SessionApi, SessionError,
+};
 use context_management_contracts::transcript::service::TranscriptService;
-use context_management_contracts::{message_facts_tags, EventEnvelope};
+use context_management_contracts::{EventEnvelope, message_facts_tags};
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -135,7 +137,7 @@ fn session_model_route(
     }
 }
 
-/// 本机宿主查询已打开会话的当前目录。
+/// 协调会话清理保护与 worktree 的临时目录切换。
 pub struct SessionDirectoryLookup(Session);
 
 impl Service for SessionDirectoryLookup {
@@ -164,14 +166,6 @@ impl SessionDirectoryLookup {
         target_dir: std::path::PathBuf,
     ) -> Result<std::path::PathBuf, SessionError> {
         self.0.change_worktree_cwd(session_id, target_dir)
-    }
-
-    /// 核对规范化目录是否为任一已打开会话的当前目录。
-    pub fn contains(
-        &self,
-        canonical_directory: &Path,
-    ) -> Result<bool, context_management_contracts::session::SessionError> {
-        self.0.has_current_directory(canonical_directory)
     }
 }
 
@@ -409,7 +403,10 @@ impl SessionEventSink for CordisEventSink {
             .flatten();
         let mut tags = std::collections::BTreeMap::new();
         if let Some(parent) = &parent_id {
-            tags.insert(message_facts_tags::PARENT_MESSAGE_ID.to_owned(), parent.clone());
+            tags.insert(
+                message_facts_tags::PARENT_MESSAGE_ID.to_owned(),
+                parent.clone(),
+            );
         }
         if matches!(payload.message, Message::User(_) | Message::Tool(_)) {
             self.facts
@@ -436,16 +433,17 @@ impl SessionEventSink for CordisEventSink {
             {
                 for (index, block) in payload.message.blocks().iter().enumerate() {
                     if let MessageBlock::Text { text } = block {
-                        self.emit::<MessageTextPartEvent>(
-                            public_envelope_for::<MessageTextPartEvent, _>(
-                                session_id,
-                                MessageTextPart {
-                                    message_id: payload.message_id.clone(),
-                                    index,
-                                    text: text.clone(),
-                                },
-                            ),
-                        );
+                        self.emit::<MessageTextPartEvent>(public_envelope_for::<
+                            MessageTextPartEvent,
+                            _,
+                        >(
+                            session_id,
+                            MessageTextPart {
+                                message_id: payload.message_id.clone(),
+                                index,
+                                text: text.clone(),
+                            },
+                        ));
                     }
                 }
             }

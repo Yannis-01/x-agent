@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct Snapshot {
+    pub decision: Option<crate::reasoning_policy::Decision>,
     pub model: String,
     pub call: Arc<AdapterCall>,
     pub controls: CallControls,
@@ -45,6 +46,9 @@ impl Snapshot {
         params["output_config"] = omit_nulls(json!({
             "effort": controls.effort_value, "format": controls.output_format
         }));
+        if let Some(decision) = &self.decision {
+            params["agent_effort"] = decision.json();
+        }
         params["metadata"] = omit_nulls(json!({
             "query_source": meta.query_source, "trace_id": meta.trace_id,
             "session_id": meta.session_id,

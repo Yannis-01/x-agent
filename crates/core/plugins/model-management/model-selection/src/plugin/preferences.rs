@@ -7,7 +7,6 @@ impl Selection {
     pub(super) async fn remember_selection(
         &self,
         id: &SessionId,
-        caller: Option<ModelRouteScope>,
         scope: Option<ModelRouteScope>,
         model: &ModelRef,
     ) -> ModelSync {
@@ -19,39 +18,18 @@ impl Selection {
         if store.get(id).await.ok().flatten().as_ref() != Some(model) {
             return ModelSync::default();
         }
-        // A project-only choice must not update either user default.
-        let sync_user = scope.as_ref().is_none_or(|route| {
-            route.workspace_id.is_none()
-                || self
-                    .config
-                    .catalog
-                    .is_available_for(&ModelRouteScope::new(&route.owner_id, None), model)
-        });
-        let selection = self.clone();
-        let choice = model.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            if !sync_user {
-                return false;
-            }
-            let owner = caller
-                .as_ref()
-                .map_or(TurnAdmissionScope::Launcher, |scope| {
-                    TurnAdmissionScope::Owner(&scope.owner_id)
-                });
-            let saved = selection.config.store.read_default(owner);
-            matches!(saved, Ok(Some(ref current)) if current == &choice)
-                || selection.update_default(owner, Some(&choice)).is_ok()
-        })
-        .await;
-        let preference = result.unwrap_or(false);
-        let (user, project) = match &self.config.settings_sync {
-            Some(sync) => sync(scope, model.clone(), sync_user).await,
-            None => (false, false),
+        // Session switches never change personal defaults, even if the
+        // project is missing or its settings cannot be written.
+        let (Some(scope), Some(sync)) = (
+            scope.filter(|route| route.workspace_id.is_some()),
+            &self.config.settings_sync,
+        ) else {
+            return ModelSync::default();
         };
+        let (_, project) = sync(Some(scope), model.clone(), false).await;
         ModelSync {
-            preference,
-            user,
             project,
+            ..ModelSync::default()
         }
     }
 }

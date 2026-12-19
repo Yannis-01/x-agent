@@ -307,7 +307,8 @@ async fn sdv_explanation_of_pending_request() {
 }
 /// SDV for the feature switch of risk explanations.
 /// # Brief
-/// With the switch off the request is not sent to the model; the model entry counts every call.
+/// The switch defaults to on: a missing or null value still calls the model, and only an explicit
+/// false keeps the request from the model. The model entry counts every call.
 #[tokio::test]
 async fn sdv_explainer_disabled_never_calls_model() {
     let rt = runtime();
@@ -318,20 +319,24 @@ async fn sdv_explainer_disabled_never_calls_model() {
         .unwrap()
         .request
         .id;
-    for enabled in [false, true] {
+    for (enabled, expected_enabled) in [(None, true), (Some(false), false), (Some(true), true)] {
         let calls = Arc::new(AtomicUsize::new(0));
         let outcome = explainer_with(
             &rt.context(),
             Arc::new(FailingCompletion(ModelTextError::Failed, calls.clone())),
-            Arc::new(FixedSettings(PermissionSettings {
-                explainer_enabled: enabled,
-                ..PermissionSettings::default()
+            Arc::new(FixedSettings(match enabled {
+                Some(enabled) => PermissionSettings {
+                    explainer_enabled: enabled,
+                    ..PermissionSettings::default()
+                },
+                // 没有读到开关值时，解析结果就是 PermissionSettings 的默认值。
+                None => PermissionSettings::default(),
             })),
         )
         .explain_permission(&id)
         .await
         .unwrap();
-        if enabled {
+        if expected_enabled {
             assert_eq!(
                 outcome,
                 PermissionExplainOutcome::Unavailable(PermissionExplainFailure::ModelFailed)
