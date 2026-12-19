@@ -4,6 +4,7 @@
 //! and disappear together. It holds the registration receipts for as long as
 //! the plugin runs; dropping them unregisters the tools.
 
+use codeagent_plugin_tool_runtime::{ToolPresentation, ToolSessionDiscoveryService};
 use mcp_contracts::McpService;
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::{
@@ -70,6 +71,7 @@ impl cordis_plugin_sdk::Plugin for McpResourcesPlugin {
     fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<ToolRuntimeService>()
+            .require::<ToolSessionDiscoveryService>()
             // The MCP side is a separate plugin. Without it there is nothing
             // for these tools to read, so the plugin stays dormant instead of
             // holding the whole assembly Pending.
@@ -84,6 +86,9 @@ impl cordis_plugin_sdk::Plugin for McpResourcesPlugin {
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
             .map_err(|_| ToolRuntimeError::Unavailable)?;
+        let discovery = context
+            .service_snapshot::<ToolSessionDiscoveryService>()
+            .map_err(|_| ToolRuntimeError::Unavailable)?;
         let Some(mcp) = context
             .service_snapshot::<McpService>()
             .ok()
@@ -91,7 +96,7 @@ impl cordis_plugin_sdk::Plugin for McpResourcesPlugin {
         else {
             return Ok(());
         };
-        let owned = register(&runtime, config, mcp)?;
+        let owned = register(&runtime, &discovery, config, mcp)?;
         context
             .defer("mcp-resources-registration", move || async move {
                 for registration in owned {
@@ -141,21 +146,39 @@ impl Drop for ToolOwned {
 /// Register all three tools on the given scope.
 pub fn register(
     runtime: &ToolRuntimeService,
+    discovery: &ToolSessionDiscoveryService,
     config: &McpResourcesConfig,
     mcp: McpService,
 ) -> Result<Vec<ToolOwned>, ToolRuntimeError> {
     let sink = config.blob_sink();
+    // 三个工具都可延迟：开启延迟加载后，模型先经 `ToolSearch` 发现它们再调用。
     let definitions = [
-        crate::list::list_definition(mcp.clone())?,
-        crate::read::read_definition(mcp.clone(), sink)?,
-        crate::refresh::refresh_definition(mcp)?,
+        (
+            crate::list::list_definition(mcp.clone())?,
+            "list the resources of the connected MCP servers",
+        ),
+        (
+            crate::read::read_definition(mcp.clone(), sink)?,
+            "read one resource of a connected MCP server",
+        ),
+        (
+            crate::refresh::refresh_definition(mcp)?,
+            "reload the tool list of a connected MCP server",
+        ),
     ];
     let runtime = Arc::new(runtime.clone());
     definitions
         .into_iter()
-        .map(|definition| {
-            let registration =
-                runtime.register(&config.scope, definition, config.registration.clone())?;
+        .map(|(definition, search_hint)| {
+            let registration = discovery.register(
+                &config.scope,
+                definition,
+                config.registration.clone(),
+                ToolPresentation {
+                    search_hint: Some(search_hint.to_owned()),
+                    defer_loading: true,
+                },
+            )?;
             Ok(ToolOwned::new(Arc::clone(&runtime), registration))
         })
         .collect()
