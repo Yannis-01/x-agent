@@ -1142,9 +1142,7 @@ fn body_error(status: StatusCode) -> Response {
 fn store_error(error: StoreError) -> Response {
     let status = match error {
         StoreError::InvalidRequest => StatusCode::BAD_REQUEST,
-        StoreError::InvalidDocument | StoreError::CredentialUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        StoreError::InvalidDocument => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::OK,
     };
     failure(status, error.code(), error.reason())
@@ -1184,9 +1182,7 @@ fn v2_management_error(error: ProviderManagementError) -> Response {
         | StoreError::FlagOverride => StatusCode::FORBIDDEN,
         StoreError::AlreadyExists => StatusCode::CONFLICT,
         StoreError::InvalidRequest => StatusCode::BAD_REQUEST,
-        StoreError::InvalidDocument | StoreError::CredentialUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        StoreError::InvalidDocument => StatusCode::SERVICE_UNAVAILABLE,
     };
     (
         status,

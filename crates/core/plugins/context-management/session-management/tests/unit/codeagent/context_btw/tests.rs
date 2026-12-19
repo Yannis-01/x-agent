@@ -9,7 +9,7 @@ use std::sync::Arc;
 use context_management_contracts::QuerySource;
 use context_management_contracts::SessionId;
 use context_management_contracts::context::RequestContext;
-use context_management_contracts::context::context_btw::{BtwError, BtwReply};
+use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
 use context_management_contracts::context::service::ContextBtwService;
 use context_management_contracts::session::MessageRevision;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
@@ -28,6 +28,7 @@ use crate::codeagent::context_btw::{
 };
 use crate::plugin::codeagent::context_btw::ContextBtwPlugin;
 use crate::support::btw_model::{BtwModel, BtwRecorder, BtwScript, mount_btw_model};
+use crate::support::btw_settings::{FakeSettings, mount_fake_settings};
 
 /// 合法会话 ID：与端点同一口径（UUID 形状）。
 const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -146,6 +147,34 @@ impl Mounted {
             fibers,
             recorder,
         }
+    }
+
+    /// 挂载真实插件、假模型与配置模块的读写服务：用于 `btwUseCount` 的写入断言。
+    async fn start_with_settings(script: BtwScript) -> (Self, Arc<FakeSettings>) {
+        let settings = Arc::new(FakeSettings::new());
+        let recorder = BtwRecorder::default();
+        let runtime = Runtime::new(Handle::current());
+        let ctx = runtime.context();
+        mount_btw_model(&ctx, BtwModel::new(script, &recorder)).await;
+        mount_fake_settings(&ctx, Arc::clone(&settings)).await;
+        let fibers = vec![
+            ctx.spawn(PreparedPlugin::prepare(ContextBtwPlugin, ()).unwrap())
+                .await
+                .unwrap(),
+        ];
+        (
+            Self {
+                runtime,
+                fibers,
+                recorder,
+            },
+            settings,
+        )
+    }
+
+    /// 按契约方法做命令预处理。
+    fn prepare(&self) -> context_management_contracts::context::context_btw::BtwCallContext {
+        self.service().api.prepare_btw_call(&sid())
     }
 
     /// 不挂载模型服务的装配：验证「运行时未就绪」的降级。
@@ -472,6 +501,90 @@ async fn a_new_question_clears_the_cached_answer() {
         "换问题后重新分发，同一问题再命中"
     );
     mounted.dispose().await;
+}
+
+// ─── 命令预处理：prepare_btw_call ──────────────────────────────────────────
+
+#[tokio::test]
+async fn prepare_btw_call_clears_the_session_cache() {
+    let mounted = Mounted::start(BtwScript::text("42")).await;
+
+    mounted.ask("这个数是多少").await.unwrap();
+    mounted.ask("这个数是多少").await.unwrap();
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        1_usize,
+        "同一问题在预处理之前命中缓存"
+    );
+
+    let prepared = mounted.prepare();
+    // `BLOCKED(design)`：3.1.6.6 的签名不带 question，契约边界内无法回填校验后的提问。
+    assert_eq!(prepared.question, None);
+
+    mounted.ask("这个数是多少").await.unwrap();
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        2_usize,
+        "AR-BTW-06：预处理清空 sideQuestionCache 后重新分发"
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn prepare_btw_call_increments_the_global_use_count() {
+    let (mounted, settings) = Mounted::start_with_settings(BtwScript::text("42")).await;
+
+    mounted.prepare();
+    mounted.prepare();
+
+    wait_for_writes(&settings, 2_usize).await;
+    // AR-BTW-07：命令预处理递增 btwUseCount，落在用户级全局配置（`~/.cac.json`）。
+    assert_eq!(settings.writes(), vec![Some(1_u64), Some(2_u64)]);
+    assert_eq!(
+        settings.value("btwUseCount").and_then(|value| value
+            .as_number()
+            .and_then(|number| number.as_str().parse::<u64>().ok())),
+        Some(2_u64)
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn prepare_btw_call_continues_from_the_stored_count() {
+    // 已有配置值时从它继续累加：计数是全局配置，不是每进程从 0 开始。
+    let settings = Arc::new(FakeSettings::new().with_value("btwUseCount", 40_u64));
+    let recorder = BtwRecorder::default();
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    mount_btw_model(&ctx, BtwModel::new(BtwScript::text("42"), &recorder)).await;
+    mount_fake_settings(&ctx, Arc::clone(&settings)).await;
+    let fiber = ctx
+        .spawn(PreparedPlugin::prepare(ContextBtwPlugin, ()).unwrap())
+        .await
+        .unwrap();
+    let service = ctx
+        .service_snapshot::<ContextBtwService>()
+        .expect("context-btw 服务必须发布");
+
+    service.api.prepare_btw_call(&sid());
+
+    wait_for_writes(&settings, 1_usize).await;
+    assert_eq!(settings.writes(), vec![Some(41_u64)]);
+    fiber.dispose().await.unwrap();
+}
+
+/// 计数写入是后台任务（fire-and-forget）：等它落定，最多两秒。
+async fn wait_for_writes(settings: &FakeSettings, expected: usize) {
+    for _ in 0..200_usize {
+        if settings.write_count() >= expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "btwUseCount 未在预期时间内写入：实际 {} 次",
+        settings.write_count()
+    );
 }
 
 #[test]

@@ -115,7 +115,7 @@ $text
 
 - 用同一数据目录重启 Core，重新读取 `GET /api/v2/session/{id}`，核对 `model.providerID` 和 `model.id`。单次覆盖用 `prompt_async` 的 `model.providerID` 与 `model.modelID`，执行后会话选择应保持不变。
 - 用 `Invoke-CoreModelTest PATCH $sessionUrl @{ model = $null }` 恢复当前默认模型，再用 GET 复核。持久切模只允许启动器或受信任的本机常驻客户端。切模请求单独提交，和标题、标签等字段混传应返回 400，原选择不变。
-- 在隔离配置目录中执行 `POST /api/v1/model-providers`，请求体示例为 `{"provider_id":"fixture","apiBaseUrl":"https://gateway.example/v1","protocol":"openai-chat"}`。用 `PUT /api/v1/model-providers/fixture/model` 和 `{"model":"测试模型 ID"}` 设置主模型。用 `PATCH /api/v1/model-providers/fixture` 和 `{"disabled":true}` 停用，用 `DELETE /api/v1/model-providers/fixture` 清理接入。GET 管理列表检查来源和配置状态。若测试换钥，在 Windows 上用 `PUT /api/v1/model-providers/fixture/credential`，将凭据值通过变量以 `credential_ref` 字段提交。磁盘应出现 DPAPI 密文，列表只返回配置状态。
+- 在隔离配置目录中执行 `POST /api/v1/model-providers`，请求体示例为 `{"provider_id":"fixture","apiBaseUrl":"https://gateway.example/v1","protocol":"openai-chat"}`。用 `PUT /api/v1/model-providers/fixture/model` 和 `{"model":"测试模型 ID"}` 设置主模型。用 `PATCH /api/v1/model-providers/fixture` 和 `{"disabled":true}` 停用，用 `DELETE /api/v1/model-providers/fixture` 清理接入。GET 管理列表检查来源和配置状态。若测试换钥，用 `PUT /api/v1/model-providers/fixture/credential`，将凭据值通过变量以 `credential_ref` 字段提交。在 `settings.json` 的 `enterprise.providers.fixture` 下检查明文 `apiKey`，列表只返回配置状态。
 - 使用两个**已经登记且有访问权**的工作区，在各自的 `.cac/settings.local.json` 配置同名接入。分别带 `?workspace=<可信工作区 ID>` 请求目录和 Probe。验证各自解析到自己的模型和协议。让其中一个项目条目缺少凭据，确认它不会借用用户级同名凭据。对被项目覆盖的接入发管理请求，确认返回 `provider_project_override` 且文件和生效配置不变。
 - 使用能够统计物理请求的模拟网关验证重试。省略 `retry` 时发一次。设 `"retry":{"enabled":true,"maxRetries":2}`，让网关在首个可见增量前返回 429，再返回成功。Probe 仍只发一次。有可见正文或已核验用量后失败时不重放。
 
@@ -148,7 +148,7 @@ $server.WaitForExit(15000)
 
 显式运行的 Rust 真网关流测试通过。实际服务端分别使用 Chat 和 Responses 接入完成 Probe、会话 Turn 与消息回读，两种协议均收到 `task.completed`，SSE 增量拼接正文与持久化消息一致。两套候选 API 返回一致的结果。
 
-当前支持两个内置 HTTPS 协议档。适配器测试覆盖 SSE 与上游非流式 JSON，服务端验证以 Settings 流式 Turn 为主。命名协议档可登记独立编解码，已用本地 HTTP 夹具验证注册、撤销、原始 SSE 帧及错误归一。Windows 管理写钥使用 DPAPI。
+当前支持两个内置 HTTPS 协议档。适配器测试覆盖 SSE 与上游非流式 JSON，服务端验证以 Settings 流式 Turn 为主。命名协议档可登记独立编解码，已用本地 HTTP 夹具验证注册、撤销、原始 SSE 帧及错误归一。新保存的凭据使用明文 `apiKey`，已有的 `encryptedApiKey` 仍可读取。
 
 当前内置协议和正式 Turn 仍使用文本与固定工具的兼容层。完整 StopReason、富内容、全部控制项、非 Windows AES 凭据兼容以及生成式 Provider 管理 SDK 绑定尚未验收。上下文窗口查询读取注册能力，准备调用时不会按模型名称推断容量。只有宿主掌握投影后请求的精确 token 数时，才用该计数在出站前拒绝超限。
 

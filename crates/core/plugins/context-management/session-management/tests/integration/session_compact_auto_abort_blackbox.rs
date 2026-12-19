@@ -89,7 +89,13 @@ impl CompactEngine for HoldingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         if let Some(entered) = self.entered.lock().unwrap().take() {
             let _ = entered.send(());
         }
@@ -98,7 +104,7 @@ impl CompactEngine for HoldingEngine {
             if let Some(release) = release {
                 let _ = release.await;
             }
-            Ok(SUMMARY.to_owned())
+            Ok(SUMMARY.to_owned().into())
         })
     }
 }
@@ -133,7 +139,6 @@ async fn boot_stack(
 ) -> Process {
     let mut process = boot(home, None).await;
     mount(&mut process, ContextTokenMeter::new(), ()).await;
-    mount(&mut process, codeagent_plugin_session_state::SessionStatePlugin, ()).await;
     mount(&mut process, CompactPlugin, ()).await;
     mount_ended_recorder(&process.root, ended).await;
     mount(&mut process, CompactAutoPlugin, auto_enabled()).await;

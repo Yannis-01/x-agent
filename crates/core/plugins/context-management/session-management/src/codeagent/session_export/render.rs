@@ -5,7 +5,7 @@ use std::path::Path;
 
 use core_contracts::SessionId;
 
-use super::{ExportReference, ReferenceAvailability};
+use super::ExportReference;
 
 /// 文件头三行：`# codeagent session export`、`session: {id}`、`cwd: {cwd}`，空一行。
 pub(crate) fn header(session_id: &SessionId, cwd: &Path) -> String {
@@ -21,10 +21,11 @@ pub(crate) fn subagent_header(agent_id: &str) -> String {
 }
 
 /// 引用清单的一行：`- [{kind}] {label} ({id}) [{availability}]`。
+///
+/// `availability` 取 `present` / `missing` / `unverified`：三态在正文里可区分，读的人不需要
+/// 回来问导出时刻有没有核对过。
 pub(crate) fn reference_line(reference: &ExportReference) -> String {
-    let availability = match reference.availability {
-        ReferenceAvailability::Unverified => "unverified",
-    };
+    let availability = reference.availability.as_str();
     format!(
         "- [{}] {} ({}) [{availability}]\n",
         reference.kind, reference.display_label, reference.reference_id

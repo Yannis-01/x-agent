@@ -24,12 +24,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
-use codeagent_plugin_session_management::codeagent::transcript_jsonl::{ReplayOptions, replay};
+use codeagent_plugin_session_management::codeagent::session::replay::{ReplayOptions, replay};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::transcript::chunked_entries_stream;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
-    ReadParams, Revision, SubSessionSummary, TranscriptError, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
+    ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision, SubSessionSummary,
+    TranscriptError, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use tokio::sync::Notify;
@@ -389,6 +390,23 @@ impl TranscriptStoreBackend for InMemoryBackend {
         }
     }
 
+    /// 内存后端没有文件可读：记录本来就在内存里，按落盘顺序切块即可（不重放视图）。
+    fn read_events_stream<'a>(
+        self: Arc<Self>,
+        target: &'a TranscriptTarget,
+        params: ReadStreamParams,
+        chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        let records = self.with(|state| {
+            state
+                .sessions
+                .get(session_of(target))
+                .map(records_of)
+                .unwrap_or_default()
+        });
+        chunked_entries_stream(records, params.direction, chunk)
+    }
+
     fn flush<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -606,26 +624,24 @@ fn current_millis() -> u64 {
         })
 }
 
-/// 按读取参数筛选条目，结果恒按修订升序。
+/// 按读取参数筛选原始条目，结果按落盘顺序。
 ///
-/// 先按 v2 规则重放（内容条目 + 操作条目）得到当前视图，再依次应用 `range` 闭区间、
-/// `select` 类型过滤，最后按 `limit` 截取：
-/// `Forward` 保留区间的前若干条，`Backward` 保留后若干条。`ReadParams::limit` 与
-/// `ReadRange::limit` 同时给出时取较小者。
+/// 依次应用 `range` 闭区间、`select` 类型过滤与 `skip_file_history_snapshots`，最后按
+/// `limit` 截取：`Forward` 保留区间的前若干条，`Backward` 保留后若干条。`ReadParams::limit`
+/// 与 `ReadRange::limit` 同时给出时取较小者。视图重放由会话层负责，这里不做重放。
 fn select_records(transcript: &SessionTranscript, params: &ReadParams) -> Vec<EntryRecord> {
     let total = transcript.entries.len() as Revision;
     let from = params.range.from;
     let to = params.range.to.unwrap_or(total).min(total);
-    let options = ReplayOptions {
-        keep_dead_branches: params.opts.keep_dead_branches,
-        keep_all_leaves: params.opts.keep_all_leaves,
-        post_compact_only: params.opts.post_compact_only,
-        keep_pre_compact: params.opts.keep_pre_compact,
-    };
-    let replayed = replay(&records_of(transcript), &options).records;
-    let mut records: Vec<EntryRecord> = replayed
+    let mut records: Vec<EntryRecord> = records_of(transcript)
         .into_iter()
+        // 夹具补的版本头不是条目：真实后端解析时不会把它读成记录。
+        .filter(|record| record.entry["type"] != "format")
         .filter(|record| (from..=to).contains(&record.revision))
+        .filter(|record| {
+            !params.opts.skip_file_history_snapshots
+                || !matches_entry_type(&record.entry, &EntryType::FileHistorySnapshot)
+        })
         .filter(|record| {
             params.select.as_ref().is_none_or(|select| {
                 select
@@ -653,7 +669,7 @@ fn select_records(transcript: &SessionTranscript, params: &ReadParams) -> Vec<En
 }
 
 /// 内存条目 → 读侧记录。文件里没有 v2 版本头时（测试通过 `seed` 直接布置的外部条目）
-/// 补一条修订 0 的版本头：重放会丢弃它，不影响输出。
+/// 补一条修订 0 的版本头：读取时按非条目丢弃，不影响输出。
 fn records_of(transcript: &SessionTranscript) -> Vec<EntryRecord> {
     let created_at = transcript.created_at.unwrap_or_default();
     let mut records = Vec::with_capacity(transcript.entries.len() + 1);

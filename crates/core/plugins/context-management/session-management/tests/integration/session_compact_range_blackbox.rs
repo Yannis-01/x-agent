@@ -55,8 +55,14 @@ impl CompactEngine for FakeEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
-        Box::pin(async { Ok("<summary>condensed history</summary>".to_owned()) })
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
+        Box::pin(async { Ok("<summary>condensed history</summary>".to_owned().into()) })
     }
 }
 

@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, StoreError,
-    TranscriptApi, TranscriptError, TranscriptStoreBackend, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, OperationId, ReadChunk,
+    ReadParams, ReadStreamParams, StoreError, TranscriptApi, TranscriptError,
+    TranscriptStoreBackend, TranscriptTarget,
 };
 use context_management_contracts::{BoxFuture, CancellationToken};
 use serde_json::{Value, json};
@@ -25,7 +27,6 @@ const AGENT: &str = "a1b2c3";
 struct ReadCall {
     target: String,
     to: Option<Revision>,
-    keep_dead_branches: bool,
     limit: Option<u32>,
 }
 
@@ -85,7 +86,6 @@ impl TranscriptApi for FakeTranscript {
             self.reads.lock().unwrap().push(ReadCall {
                 target: key,
                 to: params.range.to,
-                keep_dead_branches: params.opts.keep_dead_branches,
                 limit: params.limit,
             });
             if self.unavailable {
@@ -101,6 +101,15 @@ impl TranscriptApi for FakeTranscript {
                 .cloned()
                 .collect())
         })
+    }
+
+    fn read_events_stream<'a>(
+        &'a self,
+        _target: &'a TranscriptTarget,
+        _params: ReadStreamParams,
+        _chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
     }
 
     fn flush<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<(), TranscriptError>> {
@@ -265,7 +274,6 @@ async fn export_writes_every_record_in_file_order_and_reports_the_source_revisio
         [ReadCall {
             target: "session".to_owned(),
             to: None,
-            keep_dead_branches: true,
             limit: None,
         }]
     );
@@ -564,4 +572,109 @@ fn subagents_switch_reads_the_environment_at_call_time() {
         assert!(subagents_enabled(), "{value:?}");
     }
     unsafe { std::env::remove_var(ENV_EXPORT_SUBAGENTS) };
+}
+
+/// 接线引用判定端口后，正文按真实可用性标注引用。
+#[tokio::test]
+async fn export_marks_reference_availability_from_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let attachment = support::attachment_message(
+        "file",
+        json!({
+            "url": "https://example.invalid/report.pdf",
+            "name": "report.pdf",
+        }),
+    );
+    let input = codec::message_entry(&attachment, Path::new("/w"));
+    let (export, _reads) = exporter(FakeTranscript {
+        main: vec![EntryRecord {
+            revision: 1_u64,
+            entry: with_entry_envelope(
+                &SessionId::from(SESSION),
+                entry_value(EntryInput::TranscriptMessage(Box::new(input))),
+            ),
+            operation_id: None,
+            created_at: 0_u64,
+        }],
+        ..Default::default()
+    });
+
+    let receipt = export
+        .export(request(Some(dir.path()), Some("refs")), None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&receipt.file_path).unwrap();
+    // 没有接线判定端口时保持未验证，标注与三态文本一致。
+    assert!(
+        text.ends_with("## References\n- [attachment] report.pdf (https://example.invalid/report.pdf) [unverified]\n"),
+        "{text}"
+    );
+}
+
+/// 接线引用判定端口（真实会话媒体存储）后，正文按媒体是否还在标注 `[present]` / `[missing]`。
+#[tokio::test]
+async fn export_marks_reference_availability_from_the_session_media_store() {
+    use crate::codeagent::session_export::ManagedReferences;
+    use crate::codeagent::session_media::SessionMedia;
+    use context_management_contracts::session::service::SessionMediaService;
+    use context_management_contracts::session::session_media::{MediaType, SessionMediaApi};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("projects").join("p").join(SESSION);
+    std::fs::create_dir_all(&project).unwrap();
+    let media = SessionMedia::new(home.path()).unwrap();
+    let session = SessionId::from(SESSION);
+    let path = media
+        .to_media(&session, MediaType::Plain, Some("attachment"), b"payload")
+        .await
+        .unwrap();
+    let absolute = media
+        .get_media_absolute_path(&session, &path.0)
+        .await
+        .unwrap();
+    let probe = std::sync::Arc::new(ManagedReferences::new(std::sync::Arc::new(
+        SessionMediaService {
+            api: Box::new(media),
+        },
+    )));
+
+    let attachment =
+        support::attachment_message("file", json!({ "url": path.0, "name": "report.bin" }));
+    let input = codec::message_entry(&attachment, Path::new("/w"));
+    let (export, _reads) = exporter(FakeTranscript {
+        main: vec![EntryRecord {
+            revision: 1_u64,
+            entry: with_entry_envelope(
+                &SessionId::from(SESSION),
+                entry_value(EntryInput::TranscriptMessage(Box::new(input))),
+            ),
+            operation_id: None,
+            created_at: 0_u64,
+        }],
+        ..Default::default()
+    });
+    let export = export.with_references(probe);
+    let dir = tempfile::tempdir().unwrap();
+
+    let receipt = export
+        .export(request(Some(dir.path()), Some("present")), None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&receipt.file_path).unwrap();
+    assert!(
+        text.ends_with(&format!("({}) [present]\n", path.0)),
+        "{text}"
+    );
+
+    // 移除媒体文件后同一引用变为缺失。
+    std::fs::remove_file(&absolute).unwrap();
+    let receipt = export
+        .export(request(Some(dir.path()), Some("missing")), None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&receipt.file_path).unwrap();
+    assert!(
+        text.ends_with(&format!("({}) [missing]\n", path.0)),
+        "{text}"
+    );
 }

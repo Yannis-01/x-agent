@@ -221,6 +221,10 @@ fn map_failure(failure: PublicationFailure) -> KernelError {
             KernelErrorCode::NotReady,
             "event bus generation has retired",
         ),
+        PublicationFailure::Filtered => KernelError::new(
+            KernelErrorCode::PublicationFiltered,
+            "publication was rejected by a host write filter",
+        ),
     }
 }
 

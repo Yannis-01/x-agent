@@ -106,6 +106,7 @@ use model_selection_contracts::services::ModelSelector;
 use serde_json::Value;
 
 use crate::codeagent::session::codec::{HOOK_RESULT_SUBTYPE, Projected, project};
+use crate::codeagent::session::replay::{ReplayOptions, replay_view};
 
 use super::config::{AutoRecapGate, FixedAutoRecap, FixedGlobalLanguage, GlobalLanguageGate};
 
@@ -582,7 +583,7 @@ impl ContextRecap {
         let target = TranscriptTarget::Session(session_id.clone());
         let params = ReadParams::default();
         let records = match transcripts.api.read_events(&target, &params).await {
-            Ok(records) => records,
+            Ok(records) => replay_view(&records, &ReplayOptions::default()),
             Err(TranscriptError::BackendUnavailable { .. }) => {
                 log_skipped(session_id, trigger, SKIP_SESSION_FILE_NOT_FOUND);
                 return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));

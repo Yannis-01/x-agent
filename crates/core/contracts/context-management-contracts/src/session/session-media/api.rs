@@ -89,6 +89,17 @@ pub trait SessionMediaApi: Send + Sync {
         update: &'a MediaUpdate,
     ) -> BoxFuture<'a, Result<MediaMeta, MediaError>>;
 
+    /// 按内容摘要查一份会话媒体是否还在。
+    ///
+    /// 摘要按 SHA-256 的 64 位小写十六进制传入。只读查询：不写索引、不做回收，也不改变空间
+    /// 策略；索引里没有该摘要、摘要不是合法十六进制，或登记的文件已被移除时返回 `None`。
+    /// 这是给「按摘要判断引用是否可用」的调用方用的独立查询，与写入路径的去重逻辑无关。
+    fn lookup_media_by_digest<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<MediaMeta>, MediaError>>;
+
     /// 注册或替换一个磁盘空间策略，并立即执行一次。
     fn register_media_space_control<'a>(
         &'a self,

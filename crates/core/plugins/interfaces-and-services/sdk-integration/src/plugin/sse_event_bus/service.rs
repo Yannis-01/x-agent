@@ -88,6 +88,9 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent>;
     fn epoch(&self) -> String;
     fn current_event_id(&self) -> String;
+    /// 注册落盘前过滤器：返回 `true` 放行、`false` 拦下。默认忽略，
+    /// 真实实现在总线；测试替身无需关心。
+    fn add_write_filter(&self, _filter: super::WriteFilter) {}
 }
 
 type ProgressHandler = Arc<dyn Fn(AcceptedProgress<'_>) + Send + Sync>;
@@ -313,6 +316,11 @@ impl SseEventBusService {
     /// 写入队列的观测快照：排队深度、在途容量、提交条数、批次数与背压等待。
     pub fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats {
         self.backend.write_queue_stats()
+    }
+
+    /// 注册落盘前过滤器（透传给后端总线）。
+    pub fn add_write_filter(&self, filter: super::WriteFilter) {
+        self.backend.add_write_filter(filter)
     }
     pub fn stream_registration(&self) -> Result<EventRegistration, EventAppendError> {
         if self.is_retired() {

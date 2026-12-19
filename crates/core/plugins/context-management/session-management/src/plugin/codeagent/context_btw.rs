@@ -13,6 +13,7 @@
 //! | `ContextService`（请求上下文） | 端点返回 404；业务接口按「会话不可用」 |
 //! | `LlmRuntimeService`（模型运行时） | 旁路返回「无回复」，不 panic |
 //! | `HttpServerService` | 只发布服务，不注册 `/side-question` 端点 |
+//! | `SettingsProvider` / `SettingsWriter`（配置通道） | `btwUseCount` 只作进程内计数，不写 `~/.cac.json` |
 //!
 //! 依赖声明为可选而不是必选，是因为 Cordis 只在 `apply` 时解析一次：把模型运行时写成必选会让
 //! 插件在模型服务晚发布的装配顺序里卡住，而旁路恰好是「没有模型也能存在」的能力。
@@ -25,13 +26,16 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use configuration_and_feature_flags_contracts::services::{
+    ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
+};
 use context_management_contracts::context::service::{ContextBtwService, ContextService};
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 
-use crate::codeagent::context_btw::ContextBtw;
+use crate::codeagent::context_btw::{ContextBtw, use_count_registration};
 
 #[path = "context_btw_http.rs"]
 mod context_btw_http;
@@ -70,6 +74,8 @@ impl Plugin for ContextBtwPlugin {
             .optional::<SessionService>()
             .optional::<LlmRuntimeService>()
             .optional::<HttpServerService>()
+            .optional::<SettingsProvider>()
+            .optional::<SettingsWriter>()
     }
 
     async fn apply(
@@ -77,6 +83,12 @@ impl Plugin for ContextBtwPlugin {
         ctx: PluginRunContext,
         _input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        // 登记 `btwUseCount`：配置模块只返回登记过的字段，写入也按所有者校验。
+        if let Ok(registry) = ctx.service_snapshot::<ConfigSchemaRegistry>() {
+            if let Err(error) = registry.register_fields(use_count_registration()) {
+                tracing::warn!(%error, "btwUseCount declaration was not registered");
+            }
+        }
         // 业务实例持有本代次：模型与上下文服务在调用时解析，缺席按能力降级。
         let btw = ContextBtw::new(ctx.clone());
         // HTTP 服务可选：没有它时只发布服务，不注册端点。

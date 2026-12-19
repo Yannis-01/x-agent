@@ -147,3 +147,12 @@ async fn kernel_publish_reports_throughput_within_a_millisecond_budget() {
     .unwrap();
     assert!(started.elapsed().as_millis() < 1000);
 }
+
+#[test]
+fn filtered_append_error_maps_to_filtered_publication_failure() {
+    use super::map_append_error;
+    assert_eq!(
+        map_append_error(core_contracts::sse_event::EventAppendError::Filtered),
+        PublicationFailure::Filtered
+    );
+}

@@ -264,9 +264,15 @@ impl CompactApi for FakeCompact {
         &'a self,
         _session_id: &'a SessionId,
         request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.record(&request, false);
-        let summary = self.summary(self.next_result());
+        let summary = self.summary(self.next_result()).map(Into::into);
         Box::pin(async move { summary })
     }
 
@@ -696,9 +702,6 @@ pub(crate) async fn ask_manual(root: &Context, instructions: Option<&str>) -> &'
     let decision = root
         .waterfall::<CompactManualRequestedEvent, _, _>(
             CompactManualRequestedArgs {
-                operation_id: uuid::Uuid::new_v4().to_string(),
-                deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
-                cancellation: core_contracts::CancellationToken::new(),
                 session_id: SessionId::from(SESSION),
                 trigger: CompactTrigger::Manual,
                 custom_instructions: instructions.map(str::to_owned),

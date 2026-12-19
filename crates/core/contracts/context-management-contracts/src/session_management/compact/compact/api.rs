@@ -3,7 +3,8 @@
 use crate::BoxFuture;
 use crate::SessionId;
 use crate::session_management::compact::{
-    CompactDirection, CompactError, CompactRequest, CompactionCommitted, CompactionFailure,
+    CompactDirection, CompactError, CompactRequest, CompactSummary, CompactionCommitted,
+    CompactionFailure,
 };
 use crate::session_management::context::RequestContext;
 use crate::session_management::session::MessageId;
@@ -18,7 +19,7 @@ pub trait CompactEngine: Send + Sync {
     /// - `direction`：部分压缩方向：`UpTo` 摘要分界消息之前（不含）的消息并保留其后（剔除旧边界/旧摘要），`From` 摘要分界消息起（含）的消息并保留其前；`None` 为全量压缩。
     /// - `message_id`：部分压缩的分界消息 ID；`None` 为全量压缩。
     /// # 返回值
-    /// 摘要文本。失败时返回 `CompactError`：消息不足（< 2 条）或部分压缩摘要段为空返回 `NotEnoughMessages`，提示过长且两阶段重试耗尽返回 `PromptTooLong`，其余引擎/模型调用失败（如 loop 检测、摘要为空）返回 `Engine`。
+    /// 摘要正文与生成累计的输出 token。失败时返回 `CompactError`：消息不足（< 2 条）或部分压缩摘要段为空返回 `NotEnoughMessages`，提示过长且两阶段重试耗尽返回 `PromptTooLong`，其余引擎/模型调用失败（如 loop 检测、摘要为空）返回 `Engine`。
     fn compact<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -26,7 +27,7 @@ pub trait CompactEngine: Send + Sync {
         instructions: Option<String>,
         direction: Option<CompactDirection>,
         message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>>;
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>>;
 }
 
 /// compact 的业务接口，提供压缩请求、摘要生成与引擎注册。
@@ -48,12 +49,12 @@ pub trait CompactApi: Send + Sync {
     /// - `session_id`：目标会话 ID。
     /// - `request`：压缩请求；预备生成不携带自定义指令（`custom_instructions` 为 `None`），`deadline` 与 `cancellation` 约束本次生成。
     /// # 返回值
-    /// 摘要文本。取消返回 `Aborted`，超过 `deadline` 返回 `DeadlineExceeded`，引擎未注册或模型调用失败返回 `Engine`，消息不足返回 `NotEnoughMessages`，提示过长且两阶段重试耗尽返回 `PromptTooLong`，摘要为空返回 `ValidationFailed`。
+    /// 摘要正文与生成累计的输出 token。取消返回 `Aborted`，超过 `deadline` 返回 `DeadlineExceeded`，引擎未注册或模型调用失败返回 `Engine`，消息不足返回 `NotEnoughMessages`，提示过长且两阶段重试耗尽返回 `PromptTooLong`，摘要为空返回 `ValidationFailed`。
     fn generate_summary<'a>(
         &'a self,
         session_id: &'a SessionId,
         request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>>;
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>>;
 
     /// 注册摘要引擎到 compact 的 `CompactEngine` 插槽：compact-llm 在进程启动 apply 阶段一次性注册，运行期 compact 经插槽调度。
     /// # 参数

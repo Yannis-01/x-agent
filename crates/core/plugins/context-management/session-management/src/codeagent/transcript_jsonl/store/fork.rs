@@ -30,12 +30,12 @@ use core_contracts::SessionId;
 use serde_json::Value;
 use tokio::task::spawn_blocking;
 
+use super::super::format::last_compact_index;
 use super::super::format::{
     FORMAT, FORMAT_VERSION, RecordKind, branch_entry, encode_line, record_kind,
 };
 use super::super::layout::TRANSCRIPT_SUFFIX;
 use super::super::layout::{validate_agent_id, validate_session_id};
-use super::super::replay::fork_tail_from_compact;
 use super::super::write_engine::create_private_dir_all;
 use super::{
     JsonlStore, LOG_TARGET, SUBAGENTS_DIR, SessionState, delete_fenced, io_error, unavailable,
@@ -304,4 +304,31 @@ fn conflict(session_id: &SessionId, reason: &str) -> TranscriptError {
         session_id: session_id.as_str().to_owned(),
         reason: reason.to_owned(),
     }
+}
+
+/// fork 复制用的「从压缩边界开始」片段：边界条目原样保留，边界之后的记录也原样保留。
+///
+/// 压缩边界是一条 `compact` op：它的 `with` 内联了边界消息与摘要。新转录以这条 op 开头，视图
+/// 重放走「文件首条 op 只追加」的分支，把 `with` 落进视图——新会话的视图因此从压缩边界开始，
+/// 摘要还在。不要把 `with` 拆成独立的内容条目：`compact_boundary` 在读取侧按条目 `subtype`
+/// 归类为边界条目而不是消息条目，拆开会让边界与摘要排到视图末尾。
+fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord> {
+    let Some(index) = last_compact_index(records) else {
+        return records.to_vec();
+    };
+    let mut tail = records[index..].to_vec();
+    // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
+    // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
+    // 新形态的区间端点平铺在条目顶层；升级前的写法放在 `op` 对象里，两种都要清。
+    if let Some(head) = tail.first_mut()
+        && let Value::Object(fields) = &mut head.entry
+    {
+        fields.remove("from");
+        fields.remove("to");
+        if let Some(op) = fields.get_mut("op").and_then(Value::as_object_mut) {
+            op.remove("from");
+            op.remove("to");
+        }
+    }
+    tail
 }

@@ -19,8 +19,8 @@ use context_management_contracts::session::{MessageExt, MessageId, MessageView};
 use context_management_contracts::session_management::compact::compact::CompactManualRequestedArgs;
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest,
-    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
-    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
+    CompactResultOrigin, CompactSummary, CompactTrigger, CompactionCommitted, CompactionDelta,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -328,12 +328,19 @@ impl CompactReactive {
         let Ok((resolved, anchor)) = self.prepare(&session_id).await else {
             return Ok(CompactManualRequestedDecision::Continue);
         };
-        let operation_id = args.operation_id.clone();
+        let operation_id = Uuid::new_v4().to_string();
         self.publish_started(&session_id, &operation_id);
-        let summary = self.generate_summary(args, &resolved.model).await;
+        let summary = self
+            .generate_summary(
+                &session_id,
+                &resolved.model,
+                args.custom_instructions.clone(),
+                operation_id.clone(),
+            )
+            .await;
         match summary {
-            Ok(raw_summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
-                Box::new(self.manual_result(operation_id, raw_summary, anchor)),
+            Ok(summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
+                Box::new(self.manual_result(operation_id, summary, anchor)),
             )),
             Err(error) => {
                 let aborted = matches!(error, CompactError::Aborted);
@@ -619,10 +626,11 @@ impl CompactReactive {
     /// 只生成摘要、不提交：供仅响应式模式接管手动压缩时使用。
     async fn generate_summary(
         &self,
-        args: &CompactManualRequestedArgs,
+        session_id: &SessionId,
         model: &ModelRef,
-    ) -> Result<String, CompactError> {
-        let session_id = &args.session_id;
+        custom_instructions: Option<String>,
+        operation_id: String,
+    ) -> Result<CompactSummary, CompactError> {
         let compact = self.run.get::<CompactService>().map_err(|_| {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -632,14 +640,14 @@ impl CompactReactive {
             CompactError::Engine(FAILURE_CODE.to_owned())
         })?;
         let request = CompactRequest {
-            operation_id: args.operation_id.clone(),
+            operation_id,
             trigger: CompactTrigger::Reactive,
-            custom_instructions: args.custom_instructions.clone(),
+            custom_instructions,
             message_id: None,
             direction: None,
             model: model.clone(),
-            deadline: args.deadline,
-            cancellation: args.cancellation.clone(),
+            deadline: Instant::now() + COMPACTION_DEADLINE,
+            cancellation: CancellationToken::new(),
         };
         compact
             .call_async(|service, _| async move {
@@ -656,9 +664,10 @@ impl CompactReactive {
     fn manual_result(
         &self,
         operation_id: String,
-        raw_summary: String,
+        summary: CompactSummary,
         anchor: MessageId,
     ) -> CompactionResult {
+        let raw_summary = summary.text;
         CompactionResult {
             boundary_marker: boundary_message(&operation_id),
             summary_messages: vec![summary_message(&operation_id, &raw_summary)],
@@ -668,6 +677,7 @@ impl CompactReactive {
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
+            summary_output_tokens: summary.output_tokens,
             trigger: CompactTrigger::Manual,
             messages_summarized: 0,
             direction: None,

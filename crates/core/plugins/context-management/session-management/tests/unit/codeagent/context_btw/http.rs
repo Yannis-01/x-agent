@@ -312,6 +312,27 @@ async fn post_rejects_a_blank_question() {
 }
 
 #[tokio::test]
+async fn repeated_post_is_not_served_from_the_cache() {
+    let mounted = Mounted::start(BtwScript::text("42"), Setup::Open).await;
+
+    for _ in 0..2_usize {
+        let (status, body) = send(
+            &mounted.router(),
+            request(SESSION_ID, r#"{"question":"这个数是多少"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        2_usize,
+        "AR-BTW-06：每次 /btw 预处理清空 sideQuestionCache，只在同一次调用内生效"
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
 async fn post_restores_the_context_for_a_session_without_a_handle() {
     let mounted = Mounted::start(BtwScript::text("恢复后作答"), Setup::Restorable).await;
 

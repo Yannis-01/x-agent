@@ -37,6 +37,7 @@ pub mod session_meta_cwd;
 pub mod session_meta_gitbranch;
 pub mod session_meta_tag;
 pub mod session_meta_title;
+pub mod session_meta_usage;
 pub mod session_revert;
 pub mod session_statusline;
 mod session_view;

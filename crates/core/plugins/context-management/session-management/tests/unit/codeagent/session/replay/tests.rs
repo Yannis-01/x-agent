@@ -435,20 +435,6 @@ fn compact_keeps_the_tail_outside_the_range() {
 }
 
 #[test]
-fn post_compact_only_starts_at_the_last_compact_op() {
-    let mut records = compact_fixture();
-    records.push(content(4, "u2", "msg-3", "user"));
-    let replayed = replay(
-        &records,
-        &ReplayOptions {
-            post_compact_only: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(uuids(&replayed), ["b1", "s1", "u2"]);
-}
-
-#[test]
 fn keep_pre_compact_keeps_old_messages_and_appends_the_summary() {
     let replayed = replay(
         &compact_fixture(),
@@ -538,7 +524,6 @@ fn second_compact_applies_to_the_current_view() {
     ));
     let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(uuids(&replayed), ["b1", "s2"]);
-    assert_eq!(last_compact_index(&records), Some(5));
 }
 
 #[test]
@@ -588,11 +573,11 @@ fn history_view_returns_all_content_and_inline_entries() {
 }
 
 #[test]
-fn keep_all_leaves_behaves_like_history_view() {
+fn keep_dead_branches_behaves_like_history_view() {
     let replayed = replay(
         &plain(),
         &ReplayOptions {
-            keep_all_leaves: true,
+            keep_dead_branches: true,
             ..Default::default()
         },
     );
@@ -700,79 +685,4 @@ fn unparsable_op_is_skipped_with_a_diagnostic() {
     let replayed = replay(&records, &ReplayOptions::default());
     assert_eq!(ids(&replayed), ["msg-1"]);
     assert_eq!(replayed.diagnostics.len(), 1);
-}
-
-// ---------- fork 片段：从压缩边界开始 ----------
-
-#[test]
-fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
-    // [u1 u2] 被压缩成 [边界, 摘要]；边界之后还有一条消息。
-    let boundary_and_summary = vec![boundary("b1"), message("s1", "summary-1", "user")];
-    let records = vec![
-        header(),
-        content(1, "u1", "msg-1", "user"),
-        content(2, "u2", "msg-2", "user"),
-        op(
-            3,
-            "compact",
-            json!({
-                "from": "u1",
-                "to": "u2",
-                "with": boundary_and_summary,
-            }),
-        ),
-        content(4, "u3", "msg-3", "user"),
-    ];
-    let tail = fork_tail_from_compact(&records);
-    let tail_uuids: Vec<&str> = tail
-        .iter()
-        .filter_map(|record| record.entry.get("uuid").and_then(Value::as_str))
-        .collect();
-    assert_eq!(
-        tail_uuids,
-        ["op-3", "u3"],
-        "边界 op 原样保留（边界与摘要内联在 with 里），压缩前的记录被丢掉，边界之后的记录原样保留"
-    );
-    let head = &tail[0].entry;
-    let op = head.get("op").expect("首条记录是 compact op");
-    assert_eq!(
-        op.get("with").and_then(Value::as_array).map(Vec::as_slice),
-        Some(boundary_and_summary.as_slice()),
-        "边界与摘要仍内联在 op 里"
-    );
-    assert!(
-        op.get("from").is_none() && op.get("to").is_none(),
-        "源会话的区间端点不带进新转录"
-    );
-    assert_eq!(
-        tail.iter()
-            .map(|record| record.revision)
-            .collect::<Vec<_>>(),
-        [3, 4],
-        "边界 op 与边界之后的记录沿用源会话修订号"
-    );
-
-    // 复制出来的片段自洽：文件首条 op 没有区间端点，按「只追加」重放，得到
-    // 「边界 + 摘要 + 之后的消息」。这里再用 `keep_pre_compact` 走一遍，结果相同。
-    let mut spliced = vec![header()];
-    spliced.extend(tail);
-    let replayed = replay(
-        &spliced,
-        &ReplayOptions {
-            keep_pre_compact: true,
-            ..ReplayOptions::default()
-        },
-    );
-    assert_eq!(uuids(&replayed), ["b1", "s1", "u3"]);
-    assert!(
-        replayed.diagnostics.is_empty(),
-        "不再有「区间端点不在视图里」的诊断"
-    );
-}
-
-#[test]
-fn fork_tail_without_a_compact_boundary_is_the_whole_transcript() {
-    let records = vec![header(), content(1, "u1", "msg-1", "user")];
-    let tail = fork_tail_from_compact(&records);
-    assert_eq!(tail.len(), records.len(), "没有压缩时原样返回");
 }

@@ -325,7 +325,6 @@ fn settings_id_is_rechecked_when_scoped_routes_change() {
                     valid_base_url: |_| true,
                     has_environment_credential: |_| false,
                     profile_available: |_| true,
-                    protect_credential: |_| unreachable!(),
                 },
             )
             .unwrap();

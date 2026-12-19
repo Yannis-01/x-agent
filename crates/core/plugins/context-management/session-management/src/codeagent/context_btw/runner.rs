@@ -34,7 +34,9 @@ use context_management_contracts::SessionId;
 use context_management_contracts::context::ContextContext;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::ViewError;
-use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
+use context_management_contracts::context::context_btw::{
+    BtwCallContext, BtwError, BtwReply, ContextBtwApi,
+};
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::SessionService;
@@ -52,6 +54,7 @@ use super::prompt::prepare_question;
 use super::request::{
     ReplyExtract, extract_reply, side_question_call, to_normalized_token_usage, tool_attempt_reply,
 };
+use super::use_count::BtwUseCount;
 
 /// 日志 target。
 pub const LOG_TARGET: &str = "codeagent_context_btw";
@@ -85,6 +88,8 @@ pub struct ContextBtw {
     call_timeout: Duration,
     /// 会话级旁路缓存：同一问题恢复上次结果，不重发模型请求。
     cache: Arc<SideQuestionCache>,
+    /// 命令预处理的使用计数（`btwUseCount`）：写用户级全局配置。
+    use_count: Arc<BtwUseCount>,
 }
 
 impl ContextBtw {
@@ -94,6 +99,7 @@ impl ContextBtw {
             run,
             call_timeout: SIDE_QUESTION_TIMEOUT,
             cache: Arc::new(SideQuestionCache::new()),
+            use_count: Arc::new(BtwUseCount::new()),
         }
     }
 
@@ -106,6 +112,12 @@ impl ContextBtw {
     /// 换一份旁路缓存（测试与宿主调参用）。
     pub fn with_cache(mut self, cache: Arc<SideQuestionCache>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    /// 换一份使用计数（测试与宿主调参用）。
+    pub fn with_use_count(mut self, use_count: Arc<BtwUseCount>) -> Self {
+        self.use_count = use_count;
         self
     }
 
@@ -438,6 +450,22 @@ impl ContextBtw {
 }
 
 impl ContextBtwApi for ContextBtw {
+    fn prepare_btw_call(&self, session_id: &SessionId) -> BtwCallContext {
+        // AR-BTW-06：`sideQuestionCache` 每次 `/btw` 预处理时清空，仅同一次调用内生效。
+        self.cache.forget(session_id);
+        // AR-BTW-07：命令预处理递增 `btwUseCount`（用户级全局配置）。
+        let count = self.use_count.record(&self.run);
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            count,
+            "btw_call_prepared"
+        );
+        // `BLOCKED(design)`：3.1.6.6 的签名只带 `session_id`，拿不到待校验的提问文本，因此
+        // 无法回填 `question`；调用方在签名确认前不得据此拒绝请求（空问题仍由端点/业务层判定）。
+        BtwCallContext::default()
+    }
+
     fn run_side_question<'a>(
         &'a self,
         session_id: &'a SessionId,

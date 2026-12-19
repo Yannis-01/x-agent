@@ -9,12 +9,15 @@
 use std::sync::Arc;
 
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
+use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::message_adapter::{
     MessageAdapterRegistration, MessageAdapterService,
 };
 use context_management_contracts::context::service::ContextPromptService;
+use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionMetaService, SessionService,
+    SessionStateRestoredEvent,
 };
 use context_management_contracts::session_management::service::compact::CompactRangeService;
 use cordis_plugin_sdk::{
@@ -31,6 +34,7 @@ use crate::codeagent::compact_range::message_id::{MESSAGE_ID_ADAPTER_NAME, Messa
 use crate::codeagent::compact_range::state::RangeState;
 use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session::pre_compact::register_fields;
+use model_selection_contracts::services::ModelSelector;
 
 pub use crate::codeagent::compact_range::config::CompactRangeConfig;
 
@@ -60,6 +64,10 @@ impl Plugin for CompactRangePlugin {
             .require::<SessionService>()
             .optional::<MessageAdapterService>()
             .optional::<ContextPromptService>()
+            .optional::<ContextTokenMeterService>()
+            .optional::<SessionMetaService>()
+            .optional::<ToolCatalogService>()
+            .optional::<ModelSelector>()
             .optional::<ToolRuntimeService>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
