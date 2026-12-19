@@ -17,11 +17,11 @@ fn envelope(event_type: &str, properties: serde_json::Value) -> PublicEventEnvel
 }
 
 #[test]
-fn elicitation_request_renames_fields_without_injecting_session() {
+fn elicitation_request_renames_fields_and_uses_envelope_session() {
     let event = envelope(
         "mcp/elicitation.requested",
         json!({
-            "session_id": "s1",
+            "session_id": "ignored",
             "server_name": "docs",
             "elicitation_id": "el-1",
             "mode": "text",
@@ -38,6 +38,7 @@ fn elicitation_request_renames_fields_without_injecting_session() {
         properties,
         json!({
             "serverName": "docs",
+            "sessionID": "s1",
             "mode": "text",
             "message": "请填写",
             "elicitationId": "el-1",
@@ -77,7 +78,7 @@ fn elicitation_request_omits_absent_optional_fields_and_session() {
 }
 
 #[test]
-fn elicitation_completed_keeps_two_fields_and_drops_the_rest() {
+fn elicitation_completed_keeps_session_and_omits_outcome_and_content() {
     let event = envelope(
         "mcp/elicitation.completed",
         json!({
@@ -98,12 +99,13 @@ fn elicitation_completed_keeps_two_fields_and_drops_the_rest() {
         json!({
             "serverName": "docs",
             "elicitationId": "el-3",
+            "sessionID": "s1",
         }),
     );
 }
 
 #[test]
-fn tools_changed_exposes_server_only() {
+fn tools_changed_keeps_session_and_omits_tool_count() {
     let mut event = envelope(
         "mcp/tools.changed",
         json!({"server_name": "docs", "tool_count": 3}),
@@ -114,11 +116,11 @@ fn tools_changed_exposes_server_only() {
         .expect("adapter applies")
         .into_parts();
     assert_eq!(sdk_type, "mcp.tools.changed");
-    assert_eq!(properties, json!({"server": "docs"}));
+    assert_eq!(properties, json!({"server": "docs", "sessionID": "s1"}));
 }
 
 #[test]
-fn form_requests_keep_schema_without_injecting_session() {
+fn form_requests_keep_schema_and_session() {
     for schema in [json!({"type": "object"}), json!(false), json!(["a"])] {
         let event = envelope(
             "mcp/elicitation.requested",
@@ -132,18 +134,18 @@ fn form_requests_keep_schema_without_injecting_session() {
         );
         let (kind, properties) = elicitation_request(&event).unwrap().unwrap().into_parts();
         assert_eq!(kind, "mcp.elicitation_request");
-        assert!(properties.get("sessionID").is_none());
+        assert_eq!(properties["sessionID"], "s1");
         assert_eq!(properties["requestedSchema"], schema);
     }
 }
 
 #[test]
-fn routed_mcp_frames_decode_as_sdk_events_on_both_streams() {
+fn mcp_frames_preserve_optional_session_on_both_streams() {
     use crate::plugin::sdk_event_adapter::conversions::convert;
     use core_wire::events::event::Event;
     use sdk_integration_contracts::services::sse_output::SseOutputFrame;
 
-    for event in [
+    for mut event in [
         envelope(
             "mcp/elicitation.requested",
             json!({"server_name":"docs","elicitation_id":"e","mode":"form","message":"confirm"}),
@@ -154,21 +156,28 @@ fn routed_mcp_frames_decode_as_sdk_events_on_both_streams() {
         ),
         envelope("mcp/tools.changed", json!({"server_name":"docs"})),
     ] {
-        for global in [false, true] {
-            let frame = convert(&SseOutputFrame::Data {
-                event: event.clone(),
-                fact_id: "journal:1".into(),
-                parent_session_id: None,
-                global,
-            })
-            .unwrap();
-            let payload = if global {
-                &frame.data["payload"]
-            } else {
-                &frame.data
-            };
-            assert!(payload["properties"].get("sessionID").is_none());
-            serde_json::from_value::<Event>(payload.clone()).unwrap();
+        for session_id in [Some("s1"), None] {
+            event.session_id = session_id.map(String::from);
+            for global in [false, true] {
+                let frame = convert(&SseOutputFrame::Data {
+                    event: event.clone(),
+                    fact_id: "journal:1".into(),
+                    parent_session_id: None,
+                    global,
+                })
+                .unwrap();
+                let payload = if global {
+                    &frame.data["payload"]
+                } else {
+                    &frame.data
+                };
+                if let Some(id) = session_id {
+                    assert_eq!(payload["properties"]["sessionID"], id);
+                } else {
+                    assert!(payload["properties"].get("sessionID").is_none());
+                    serde_json::from_value::<Event>(payload.clone()).unwrap();
+                }
+            }
         }
     }
 }
