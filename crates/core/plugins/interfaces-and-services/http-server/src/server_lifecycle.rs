@@ -232,13 +232,9 @@ pub(crate) async fn reload(
                     errors.extend(output.errors);
                 }
             }
-            Ok(_) => {
-                failed = 1;
-                errors.push(format!(
-                    "reload participant unavailable: {}",
-                    domain.as_str()
-                ));
-            }
+            // A domain without a registered participant is skipped silently: the
+            // sidecar is optional, so its absence is neither a failure nor a diagnostic.
+            Ok(_) => {}
             Err(failures) => {
                 failed = u64::try_from(failures.len()).unwrap_or(u64::MAX);
                 errors.extend(
@@ -259,13 +255,7 @@ pub(crate) async fn reload(
             },
         );
     }
-    let status = if total_failed == 0 {
-        StatusCode::OK
-    } else if total_success > 0 {
-        StatusCode::MULTI_STATUS
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
+    let status = reload_status(total_success, total_failed);
     // 全部失败时资产没有变化，不发布；200 / 207 都可能有订阅者完成了刷新。
     if status != StatusCode::INTERNAL_SERVER_ERROR {
         let mut payload = serde_json::Map::new();
@@ -382,3 +372,20 @@ pub(crate) async fn dispose(
     }
     Json(true).into_response()
 }
+
+/// Reload status mirrors the legacy service: no failures is a full success, a mix
+/// is multi-status, and only all-failed is an error. Domains without a registered
+/// participant report zero failures, so an optional sidecar keeps the reload green.
+fn reload_status(total_success: i64, total_failed: i64) -> StatusCode {
+    if total_failed == 0 {
+        StatusCode::OK
+    } else if total_success > 0 {
+        StatusCode::MULTI_STATUS
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/server_lifecycle/tests.rs"]
+mod tests;
