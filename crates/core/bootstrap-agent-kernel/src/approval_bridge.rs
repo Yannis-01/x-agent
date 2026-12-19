@@ -71,6 +71,7 @@ impl KernelApprovalBridge for ApprovalBridge {
                     agent_color: None,
                     is_danger: None,
                     virtual_tool: None,
+                    extras: Default::default(),
                 });
             }
             Ok(pending)
