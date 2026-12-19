@@ -8,6 +8,7 @@
 pub mod agent_runtime_events;
 pub mod btw_context;
 pub mod btw_model;
+pub mod btw_settings;
 pub mod compat_slot;
 pub use compat_slot::*;
 pub mod env_lock;
