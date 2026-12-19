@@ -89,7 +89,13 @@ impl CompactEngine for HoldingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         if let Some(entered) = self.entered.lock().unwrap().take() {
             let _ = entered.send(());
         }
@@ -98,7 +104,7 @@ impl CompactEngine for HoldingEngine {
             if let Some(release) = release {
                 let _ = release.await;
             }
-            Ok(SUMMARY.to_owned())
+            Ok(SUMMARY.to_owned().into())
         })
     }
 }

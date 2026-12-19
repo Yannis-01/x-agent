@@ -127,6 +127,7 @@ fn takeover_result(replace_until: MessageId) -> CompactionResult {
         pre_compact_token_count: 0_u64,
         post_compact_token_count: 0_u64,
         true_post_compact_token_count: 0_u64,
+        summary_output_tokens: 0_u64,
         trigger: CompactTrigger::Manual,
         messages_summarized: 0_u32,
         direction: None,

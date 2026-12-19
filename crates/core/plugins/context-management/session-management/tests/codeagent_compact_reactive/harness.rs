@@ -264,9 +264,15 @@ impl CompactApi for FakeCompact {
         &'a self,
         _session_id: &'a SessionId,
         request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.record(&request, false);
-        let summary = self.summary(self.next_result());
+        let summary = self.summary(self.next_result()).map(Into::into);
         Box::pin(async move { summary })
     }
 
