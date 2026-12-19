@@ -217,6 +217,12 @@ fn permission_error_type(error: &PermissionError) -> &'static str {
         PermissionError::RuleNotFound(_) => "rule_not_found",
         PermissionError::DirectoryNotFound(_) => "directory_not_found",
         PermissionError::DirectoryNotRemovable(_, _) => "directory_not_removable",
+        PermissionError::EmptyDirectoryPath => "empty_directory_path",
+        PermissionError::DirectoryPathNotFound(_) => "directory_path_not_found",
+        PermissionError::NotADirectory(_) => "not_a_directory",
+        PermissionError::DirectoryAlreadyInWorkingDirectory(..) => {
+            "directory_already_in_working_directory"
+        }
         PermissionError::MatcherUnavailable(_) => "matcher_unavailable",
         PermissionError::MatcherIncompatible => "matcher_incompatible",
         PermissionError::RevisionConflict => "revision_conflict",

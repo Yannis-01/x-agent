@@ -504,6 +504,7 @@ impl Plugin for PermissionEvaluatePlugin {
                 config.settings_reader.clone(),
                 config.session_directory_reader.clone(),
                 directory_writer,
+                config.default_working_directory.clone(),
             )
             .with_notifications(Arc::new(move |session_id, properties| {
                 let event = crate::event_envelope::envelope::<WorkingDirectoriesUpdated>(
