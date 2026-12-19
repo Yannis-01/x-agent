@@ -100,3 +100,9 @@ hook_output_reportable_for_sse(hook_name, batch) =
 ### 2.4 `session.hook_execution` 的 `output` 改为 stdout+stderr 文本
 
 `emit_hook_execution` 的 `output` 从 `serde_json::to_string(&result)` 改为原始 stdout+stderr 文本拼接（`HookExecutionPayload` 字段类型不变，`stdout` / `stderr` 字段照旧分列）。
+
+### 2.5 用户可见消息通道不按事件类型收口（修订 2.1）
+
+验证中发现 2.1 的纯事件白名单会砍断 `systemMessage` 的用户可见出口：3.x 由 `hook_system_message` typed attachment 承接该通道，Core 的 TUI 无等价物，`HookExecutionPayload` 也没有 `system_message` 字段。因此 `hook_output_reportable_for_sse` 改为**用户可见事实与事件类型无关**：批次带 `system_message` / `effects.display_content`（hook 面向用户的显式消息）或阻断（Deny / blocking_errors，用户必须看到为什么被拦）时**任何事件**都发布，`output` 为纯文本（`system_message` > `display_content` > `blocking_errors` 拼接），不会喷 JSON；仅执行失败/解析错误诊断时按 SessionStart/Setup 白名单（3.x 走 debug 日志，非启动事件不发布）。`systemMessage` 是 UI 消息，与旧 codeagent/3.x 一致**不进模型上下文**（模型侧通道是 `additionalContext`，走 `HookContextQueue`）。
+
+实测（headless 事件账本）：UserPromptSubmit 带 systemMessage → `{"source":"hook","output":"hello from UserPromptSubmit hook"}`；阻断 → `{"output":"blocked by verify hook","blocked":true}`；parse 失败诊断 → 不发布；`additionalContexts`/`target_invocation_id`/`blockingErrors` 等 JSON 标记 0 次。

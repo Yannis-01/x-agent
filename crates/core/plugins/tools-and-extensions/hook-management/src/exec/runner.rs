@@ -2057,11 +2057,22 @@ fn hook_output_reportable(batch: &HookBatchResult) -> bool {
         })
 }
 
-/// SSE 口径的 `session.hook_output` 触发判定：对齐 CodeAgentCLI，只在
-/// SessionStart/Setup 批次有可展示内容时发布；PreToolUse/PostToolUse/Stop 等
-/// 声明式事件的输出由 `session.hook_execution` 承担。statusline 走独立路径不经此处。
+/// SSE 口径的 `session.hook_output` 触发判定。
+///
+/// `hook_output` 是 hook 面向用户的消息通道（3.x 由 `hook_system_message` attachment
+/// 承接，Core 无消息流 attachment，用本事件等价承载）。用户可见事实与事件类型无关：
+/// `systemMessage` / `displayContent`、阻断（Deny / blocking_errors）任何事件都发布。
+/// 执行失败/解析错误等诊断不发布（3.x 走 debug 日志）；仅启动事件（SessionStart/
+/// Setup）保留原有可展示判定。statusline 走独立路径不经此处。
 fn hook_output_reportable_for_sse(hook_name: &str, batch: &HookBatchResult) -> bool {
-    matches!(hook_name, "SessionStart" | "Setup") && hook_output_reportable(batch)
+    let has_user_message = batch.results.iter().any(|result| {
+        result.system_message.is_some() || result.effects.display_content.is_some()
+    });
+    let blocked = batch.decision == Some(hook_management_contracts::HookDecision::Deny)
+        || !batch.blocking_errors.is_empty();
+    has_user_message
+        || blocked
+        || (matches!(hook_name, "SessionStart" | "Setup") && hook_output_reportable(batch))
 }
 
 /// SSE 口径的 `source`：语义化来源标识而非声明式事件名。

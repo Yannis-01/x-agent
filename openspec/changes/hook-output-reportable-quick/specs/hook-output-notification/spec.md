@@ -55,3 +55,23 @@
 
 - **WHEN** SessionStart 批次带 system_message
 - **THEN** 发布 `session.hook_output`，`source` 为 `"startup"`
+
+#### Scenario: 非启动事件带 system_message 时发布可读文本
+
+- **WHEN** 任一声明式事件（如 UserPromptSubmit）的批次带 `system_message` 或 `effects.display_content`
+- **THEN** 发布 `session.hook_output`，`output` 为该消息的纯文本（不是批次 JSON），`source` 为 `"hook"`
+
+#### Scenario: 非启动事件仅有阻断或失败诊断时不发布
+
+- **WHEN** 任一非 SessionStart/Setup 事件的批次只有阻断、失败或解析错误诊断，无 `system_message` / `display_content`
+- **THEN** 不发布 `session.hook_output`（输出由 `session.hook_execution` 承担）
+
+#### Scenario: 阻断在任何事件上都发布
+
+- **WHEN** 任一声明式事件的批次 `decision == Deny` 或 `blocking_errors` 非空
+- **THEN** 发布 `session.hook_output`，`output` 为阻断原因纯文本，`blocked` 为 true
+
+#### Scenario: systemMessage 不进模型上下文
+
+- **WHEN** hook 返回 `systemMessage`
+- **THEN** 该消息只经 `session.hook_output` 面向用户发布；模型上下文注入仍只走 `additionalContext`

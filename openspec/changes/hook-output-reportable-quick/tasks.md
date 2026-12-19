@@ -10,3 +10,8 @@
 - [x] 2.2 Implement：`emit_hook_execution` 的 `output` 改为 stdout+stderr 拼接；`hook_output` 的 `source` 语义化、`output` 改为可读文本；触发判定按事件类型白名单（仅 SessionStart/Setup）
 - [x] 2.3 调整 `tests/public_events.rs`：用 SessionStart 验证 `hook_output`（`source == "startup"`、`output` 为文本），PreToolUse 仅验证 `hook_execution`
 - [x] 2.4 运行 fmt、check、clippy、测试与布局/边界检查，确认无新增告警
+## 3. 保留 systemMessage 的用户可见出口
+
+- [x] 3.1 Write tests：非 SessionStart 事件带 `system_message` / `display_content` 时发布纯文本 `hook_output`；仅阻断/失败诊断时不发布
+- [x] 3.2 Implement：`hook_output_reportable_for_sse` 加回消息通道（`has_user_message` 任一事件发布）
+- [x] 3.3 运行 fmt、check、clippy、测试与布局/边界检查，确认无新增告警
