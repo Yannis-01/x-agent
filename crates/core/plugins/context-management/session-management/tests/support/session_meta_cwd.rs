@@ -80,8 +80,10 @@ fn fake_handle(session_id: &SessionId, cwd: PathBuf) -> SessionHandle {
 /// 一个替身会话的工作目录状态。
 #[derive(Clone, Debug, Default)]
 struct FakeWorkspace {
-    /// 当前工作目录：`change_cwd` 只改它。
+    /// 当前工作目录（`workspace.cwd`）：`change_cwd` 与 `change_current_cwd` 都改它。
     cwd: PathBuf,
+    /// 真实工作目录（`session_cwd`）：只有 `change_cwd` 改它，`change_current_cwd` 不改。
+    session_cwd: PathBuf,
     /// 创建会话时的工作目录：登记后不再改变。
     created_cwd: PathBuf,
     /// 是否禁用持久化：`is_persistence_disabled` 读这里，覆盖"会话没有转录"分支。
@@ -93,6 +95,7 @@ impl FakeWorkspace {
     fn registered(cwd: PathBuf) -> Self {
         Self {
             created_cwd: cwd.clone(),
+            session_cwd: cwd.clone(),
             cwd,
             persistence_disabled: false,
         }
@@ -208,6 +211,14 @@ impl SessionApi for CwdFakeSession {
             .ok_or(SessionError::NotFound)
     }
 
+    fn get_session_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.locked()
+            .sessions
+            .get(session_id)
+            .map(|workspace| workspace.session_cwd.clone())
+            .ok_or(SessionError::NotFound)
+    }
+
     fn change_cwd(
         &self,
         session_id: &SessionId,
@@ -218,8 +229,22 @@ impl SessionApi for CwdFakeSession {
             .sessions
             .get_mut(session_id)
             .ok_or(SessionError::NotFound)?;
-        let previous = std::mem::replace(&mut workspace.cwd, target_dir);
+        let previous = std::mem::replace(&mut workspace.cwd, target_dir.clone());
+        workspace.session_cwd = target_dir;
         Ok(previous)
+    }
+
+    fn change_current_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut state = self.locked();
+        let workspace = state
+            .sessions
+            .get_mut(session_id)
+            .ok_or(SessionError::NotFound)?;
+        Ok(std::mem::replace(&mut workspace.cwd, target_dir))
     }
 
     fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {

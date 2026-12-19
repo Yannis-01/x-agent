@@ -12,12 +12,14 @@ use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use codeagent_plugin_session_management::codeagent::session_worktree::{
     SessionWorktree, config::WORKTREE_META_KEY, config::WORKTREE_PLUGIN_NAME,
 };
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
 use configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry;
 use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration};
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
-    SessionWorktreeEnterEvent, SessionWorktreeExitEvent, SessionWorktreeService,
+    SessionClosedEvent, SessionMetaCwdService, SessionMetaService, SessionService,
+    SessionStateRestoredEvent, SessionWorktreeEnterEvent, SessionWorktreeExitEvent,
+    SessionWorktreeService,
 };
 use context_management_contracts::session::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
@@ -53,6 +55,69 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const REAL_STACK_SESSION: &str = "33333333-3333-4333-8333-333333333333";
+
+async fn stored_session_cwd_meta(meta: &SessionMetaService, id: &SessionId) -> Option<String> {
+    match meta
+        .api
+        .get_session_meta(id, "session-meta-cwd", "cwd")
+        .await
+        .unwrap()
+    {
+        Some(Value::String(value)) => Some(value),
+        _ => None,
+    }
+}
+
+async fn wait_session_cwd_meta(
+    meta: &SessionMetaService,
+    id: &SessionId,
+    expected: &Path,
+) -> String {
+    let expected = expected.to_string_lossy().into_owned();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if stored_session_cwd_meta(meta, id).await.as_deref() == Some(expected.as_str()) {
+                return expected.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session-meta-cwd did not record {expected}"))
+}
+
+async fn mount_worktree_cd_stack(
+    home: &Path,
+) -> (
+    support::mount::Stack,
+    Arc<SessionService>,
+    Arc<SessionMetaService>,
+    Arc<SessionMetaCwdService>,
+    Arc<SessionWorktreeService>,
+) {
+    let mut stack = support::mount::mount_stack(home, None, None).await;
+    let root = stack.runtime.context();
+    stack.fibers.push(
+        root.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    stack.fibers.push(
+        root.plugin(GitPlugin, GitPluginConfig::default())
+            .await
+            .unwrap(),
+    );
+    stack
+        .fibers
+        .push(root.plugin(SessionWorktree, ()).await.unwrap());
+    let sessions = stack.service::<SessionService>();
+    let meta = stack.service::<SessionMetaService>();
+    let cwd = stack.service::<SessionMetaCwdService>();
+    let worktrees = stack.service::<SessionWorktreeService>();
+    (stack, sessions, meta, cwd, worktrees)
+}
 use tool_execution_contracts::{
     PreToolDecision, ToolAuthority, ToolBeforeEvent, ToolBeforeRequest, ToolCall, ToolCallOrigin,
     ToolCancellationView, ToolInvocationRegistration, ToolName, ToolPolicyInput, ToolRegistration,
@@ -557,6 +622,197 @@ async fn temporary_cwd_keeps_session_data_in_the_original_project_across_resume(
         parent_data
     );
     assert_eq!(sessions.api.get_cwd(&child).unwrap(), original);
+}
+
+/// 真实插件栈：进入/退出 worktree 后写入消息不应把持久化 cwd 元数据改成 worktree 路径；
+/// 退出后重新打开会话仍回到原目录（不会被误恢复回 worktree）。
+#[tokio::test]
+async fn worktree_messages_do_not_corrupt_persisted_cwd_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = init_test_repo();
+    let (_stack, sessions, meta, _cwd, worktrees) = mount_worktree_cd_stack(home.path()).await;
+    let id = SessionId::from(REAL_STACK_SESSION);
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(id.clone()),
+            cwd: Some(repo.path().to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sessions
+        .api
+        .append_message(&id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
+    let original = sessions.api.get_cwd(&id).unwrap();
+    let original_data = sessions.api.get_session_data_dir(&id).unwrap();
+    let original_meta = wait_session_cwd_meta(&meta, &id, &original).await;
+
+    let entered = worktrees
+        .api
+        .create_worktree_session(&id, Some("meta-wt".into()))
+        .await
+        .unwrap();
+    let worktree_path = entered.persisted.worktree_path.clone();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), worktree_path);
+    assert_eq!(
+        sessions.api.get_session_data_dir(&id).unwrap(),
+        original_data
+    );
+    assert_eq!(sessions.api.get_create_cwd(&id).unwrap(), original);
+    // worktree 记录经 session-meta 的 set_session_meta 持久化在转录事实里。
+    let worktree_meta = meta
+        .api
+        .get_session_meta(&id, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY)
+        .await
+        .unwrap()
+        .expect("worktree meta persisted");
+    assert_eq!(worktree_meta["worktree_name"].as_str(), Some("meta-wt"));
+
+    // 在 worktree 内继续产生消息：cwd 元数据必须保持原真实目录，不能被临时运行时目录覆盖。
+    sessions
+        .api
+        .append_message(&id, support::user_message("msg-2", "inside worktree"), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        stored_session_cwd_meta(&meta, &id).await.as_deref(),
+        Some(original_meta.as_str())
+    );
+
+    worktrees
+        .api
+        .exit_worktree(&id, WorktreeExitAction::Keep, false)
+        .await
+        .unwrap();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), original);
+    assert_eq!(
+        sessions.api.get_session_data_dir(&id).unwrap(),
+        original_data
+    );
+    assert_eq!(sessions.api.get_create_cwd(&id).unwrap(), original);
+    assert!(
+        meta.api
+            .get_session_meta(&id, WORKTREE_PLUGIN_NAME, WORKTREE_META_KEY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 退出后的消息同样不改 cwd 记录；重新打开会话保持原目录。
+    sessions
+        .api
+        .append_message(&id, support::user_message("msg-3", "after exit"), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        stored_session_cwd_meta(&meta, &id).await.as_deref(),
+        Some(original_meta.as_str())
+    );
+    sessions.api.close_session(&id, None).await.unwrap();
+    sessions.api.open_session(&id, None, None).await.unwrap();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), original);
+    assert_eq!(
+        sessions.api.get_session_data_dir(&id).unwrap(),
+        original_data
+    );
+}
+
+/// 真实插件栈：`cd` 与 worktree 相互独立——`cd` 改真实目录/创建目录/数据目录，worktree
+/// 只临时改运行时目录；进出后按 meta 恢复运行时目录，退出后重新打开/再 `cd` 都保持正确目录。
+#[tokio::test]
+async fn cd_and_worktree_keep_real_and_runtime_directories_separate_across_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_a = init_test_repo();
+    let repo_b = init_test_repo();
+    let (_stack, sessions, meta, cwd, worktrees) = mount_worktree_cd_stack(home.path()).await;
+    let id = SessionId::from(REAL_STACK_SESSION);
+    sessions
+        .api
+        .create_session(CreateSessionParams {
+            session_id: Some(id.clone()),
+            cwd: Some(repo_a.path().to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sessions
+        .api
+        .append_message(&id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
+    let created_cwd = sessions.api.get_cwd(&id).unwrap();
+    wait_session_cwd_meta(&meta, &id, &created_cwd).await;
+
+    // cd 到另一个仓库：创建目录不变，当前目录与数据目录跟着走。
+    cwd.api
+        .set_cwd(&id, repo_b.path().to_owned(), true)
+        .await
+        .unwrap();
+    let real_b = sessions.api.get_cwd(&id).unwrap();
+    let data_b = sessions.api.get_session_data_dir(&id).unwrap();
+    wait_session_cwd_meta(&meta, &id, &real_b).await;
+    assert_eq!(sessions.api.get_create_cwd(&id).unwrap(), created_cwd);
+    assert_ne!(real_b, created_cwd);
+
+    // 在 B 进入 worktree：只改运行时目录，真实目录与数据目录不动。
+    let entered = worktrees
+        .api
+        .create_worktree_session(&id, Some("cd-wt".into()))
+        .await
+        .unwrap();
+    let worktree_path = entered.persisted.worktree_path.clone();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), worktree_path);
+    assert_eq!(sessions.api.get_session_data_dir(&id).unwrap(), data_b);
+    assert_eq!(sessions.api.get_create_cwd(&id).unwrap(), created_cwd);
+    sessions
+        .api
+        .append_message(&id, support::user_message("msg-2", "inside"), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        stored_session_cwd_meta(&meta, &id).await.as_deref(),
+        Some(real_b.to_string_lossy().as_ref()),
+        "worktree 内消息不覆盖 cd 后的 cwd 记录"
+    );
+
+    // 关闭重开：cwd 记录仍是 B，worktree 监听按 meta 把运行时目录恢复到 worktree。
+    sessions.api.close_session(&id, None).await.unwrap();
+    sessions.api.open_session(&id, None, None).await.unwrap();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), worktree_path);
+    assert_eq!(sessions.api.get_session_data_dir(&id).unwrap(), data_b);
+
+    // 退出并再次关闭重开：停在 B，不回到 worktree。
+    worktrees
+        .api
+        .exit_worktree(&id, WorktreeExitAction::Keep, false)
+        .await
+        .unwrap();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), real_b);
+    sessions.api.close_session(&id, None).await.unwrap();
+    sessions.api.open_session(&id, None, None).await.unwrap();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), real_b);
+    assert_eq!(sessions.api.get_session_data_dir(&id).unwrap(), data_b);
+
+    // 退出后再 cd 回 A：数据目录随之迁回，创建目录仍不变，重开后目录正确。
+    cwd.api
+        .set_cwd(&id, created_cwd.clone(), true)
+        .await
+        .unwrap();
+    let back_a = sessions.api.get_cwd(&id).unwrap();
+    let data_a = sessions.api.get_session_data_dir(&id).unwrap();
+    assert_eq!(back_a, created_cwd);
+    assert_ne!(data_a, data_b);
+    assert_eq!(sessions.api.get_create_cwd(&id).unwrap(), created_cwd);
+    sessions.api.close_session(&id, None).await.unwrap();
+    sessions.api.open_session(&id, None, None).await.unwrap();
+    assert_eq!(sessions.api.get_cwd(&id).unwrap(), back_a);
+    assert_eq!(sessions.api.get_session_data_dir(&id).unwrap(), data_a);
 }
 
 #[tokio::test]

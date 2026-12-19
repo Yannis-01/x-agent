@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use context_management_contracts::session::SessionApi;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::session_meta_cwd::CwdError;
 use context_management_contracts::session::session_meta_cwd::SessionMetaCwdApi;
@@ -999,6 +1000,35 @@ async fn a_pending_session_defers_the_cwd_record_until_it_is_materialized() {
     assert_eq!(meta.writes(), vec![cwd_write(&to)]);
     business.on_session_message(&session_id).await;
     assert_eq!(meta.writes().len(), 1);
+}
+
+/// 已有 cwd 记录时消息补写不覆盖：worktree 的临时运行时目录切换（不动真实工作目录）后，
+/// 消息事件触发的 record_current_cwd 不把 cwd 元数据改成临时目录。
+#[tokio::test]
+async fn a_message_does_not_overwrite_an_existing_cwd_record() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let temporary = fixture.directory("temporary");
+    fixture.register_at(&from);
+    fixture
+        .business
+        .on_session_created(&fixture.session_id)
+        .await;
+    assert_eq!(fixture.meta.writes(), vec![cwd_write(&from)]);
+
+    fixture
+        .session
+        .change_current_cwd(&fixture.session_id, temporary)
+        .unwrap();
+    fixture
+        .business
+        .on_session_message(&fixture.session_id)
+        .await;
+    assert_eq!(
+        fixture.meta.writes(),
+        vec![cwd_write(&from)],
+        "消息补写只补缺失记录，不覆盖已有 cwd 记录"
+    );
 }
 
 /// 会话删除后回收锁槽位：回收后再发 `cd` 照常串行执行。

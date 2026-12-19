@@ -226,6 +226,11 @@ async fn only_cd_moves_the_real_directory() {
     );
     assert_eq!(real(&h), stored_cwd(&work), "当前目录切换不改真实目录");
     assert_eq!(
+        h.session.get_session_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work),
+        "真实工作目录查询保持原目录"
+    );
+    assert_eq!(
         h.session.get_create_cwd(&"s".into()).unwrap(),
         stored_cwd(&work),
         "当前目录切换不改创建目录"
@@ -242,6 +247,11 @@ async fn only_cd_moves_the_real_directory() {
 
     let next = directory(&h, "next");
     h.session.change_cwd(&"s".into(), next.clone()).unwrap();
+    assert_eq!(
+        h.session.get_session_cwd(&"s".into()).unwrap(),
+        next,
+        "cd 把真实目录切到新目录"
+    );
     assert_eq!(real(&h), next, "cd 把真实目录切到新目录");
 }
 
