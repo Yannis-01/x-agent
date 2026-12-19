@@ -6,7 +6,6 @@ use codeagent_plugin_configuration_and_feature_flags::{
     WorkspaceConfigResolver, WorkspaceConfigScopeError,
 };
 use codeagent_plugin_model_custom::CustomModels;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_session_management::storage::{ModelWorkspaceMatch, SqliteStore};
 use codeagent_plugin_workspace_management::{WorkspaceError, WorkspaceId, WorkspaceService};
 use cordis_rs::{Context, ServiceLookupError, ServiceRef};
@@ -197,10 +196,8 @@ pub(crate) enum CatalogScopeResolution {
         projects: LauncherProjects,
         workspace: Option<String>,
         directory: Option<String>,
-        allow_global: bool,
     },
     Resolved(Option<ModelRouteScope>),
-    RegisteredLauncherDirectory(PathBuf),
 }
 
 impl CatalogScopeResolution {
@@ -218,31 +215,7 @@ impl CatalogScopeResolution {
                 projects,
                 workspace,
                 directory,
-                allow_global,
-            } => {
-                let project = projects.resolve(workspace, directory).await?;
-                if project.is_none() && !allow_global {
-                    return Err(ModelScopeError::WorkspaceNotFound);
-                }
-                Ok(project)
-            }
-            Self::RegisteredLauncherDirectory(directory) => {
-                let workspaces = inputs
-                    .context
-                    .as_ref()
-                    .ok_or(ModelScopeError::WorkspaceNotFound)?
-                    .get::<WorkspaceService>()
-                    .map_err(|_| ModelScopeError::WorkspaceNotFound)?;
-                let workspace = workspaces
-                    .call_async(|service, _| async move {
-                        service.get_workspace_by_path(directory).await
-                    })
-                    .await
-                    .map_err(|_| ModelScopeError::Unavailable)?
-                    .map_err(|_| ModelScopeError::Unavailable)?;
-                workspace.ok_or(ModelScopeError::WorkspaceNotFound)?;
-                Ok(None)
-            }
+            } => projects.resolve(workspace, directory).await,
         }
     }
 }
@@ -334,34 +307,17 @@ pub(crate) fn launcher_catalog_scope(
         return load_catalog_workspace(inputs.context.clone(), scope, &root)
             .map(CatalogScopeResolution::Resolved);
     }
+    // The launcher can query the catalog before opening a session. A valid
+    // directory without a project gets the same catalog as an omitted directory.
     let directory = canonical_launcher_directory(directory)?;
-    let allow_global = match inputs
-        .context
-        .as_ref()
-        .filter(|_| inputs.desktop_install_bin.is_some())
-        .and_then(|context| context.get::<SessionDirectoryLookup>().ok())
-    {
-        Some(sessions) => sessions
-            .call(|sessions, _| sessions.contains(&directory))
-            .map_err(|_| ModelScopeError::Unavailable)?
-            .map_err(|_| ModelScopeError::Unavailable)?,
-        None => inputs.desktop_install_bin.is_none(),
-    };
     if let Some(projects) = LauncherProjects::from_inputs(inputs) {
         return Ok(CatalogScopeResolution::LauncherProject {
             projects,
             workspace: None,
             directory: Some(directory.to_string_lossy().into_owned()),
-            allow_global,
         });
     }
-    if allow_global {
-        return Ok(CatalogScopeResolution::Resolved(None));
-    }
-    // Static catalogs still use workspace registration only for authorization.
-    Ok(CatalogScopeResolution::RegisteredLauncherDirectory(
-        directory,
-    ))
+    Ok(CatalogScopeResolution::Resolved(None))
 }
 
 fn load_catalog_workspace(
@@ -396,7 +352,6 @@ pub(crate) fn transcript_routes(
             projects,
             workspace: workspace.map(str::to_owned),
             directory: directory.map(str::to_owned),
-            allow_global: workspace.is_none(),
         });
     }
     if workspace.is_some() {

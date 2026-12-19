@@ -1,4 +1,4 @@
-//! 模型作用域按“工作区 -> 会话目录 -> 全局”回退；目录服务缺席时保持原有可见范围。
+//! 验证 Launcher、常驻客户端和普通设备的模型作用域与工作区边界。
 
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
@@ -134,37 +134,72 @@ fn registered_model_workspace_scope_wins_before_directory_fallbacks() {
 }
 
 #[tokio::test]
-async fn session_directory_resolves_to_global_scope_before_registered_workspace() {
+async fn launcher_catalog_for_an_unregistered_directory_is_independent_of_open_sessions() {
+    use crate::model_http::{ModelCatalogQuery, ModelHttpError, resolve_catalog_scope};
+    use codeagent_plugin_model_selection::CatalogCaller;
+
     let data = tempfile::tempdir().unwrap();
     let directory = data.path().join("project");
     std::fs::create_dir(&directory).unwrap();
     let mut runtime = BuiltinRuntime::new();
     mount_session_stack(&mut runtime, data.path()).await;
-    create_session(&runtime, &directory).await;
-
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.auth_token = Some("launcher".into());
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
-    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
-    assert!(matches!(resolution, CatalogScopeResolution::Resolved(None)));
+    let launcher = CatalogCaller {
+        owner: None,
+        launcher: true,
+        native_resident: false,
+    };
+    let mut query = ModelCatalogQuery {
+        directory: None,
+        workspace: None,
+        refresh: false,
+    };
+    let global = resolve_catalog_scope((&state).into(), launcher, &query, true)
+        .await
+        .unwrap();
+    assert_eq!(global.scope, None);
+
+    query.directory = Some(directory.to_string_lossy().into_owned());
+    let before = resolve_catalog_scope((&state).into(), launcher, &query, true)
+        .await
+        .unwrap();
+    assert_eq!(before.scope, global.scope);
+    create_session(&runtime, &directory).await;
+    let after = resolve_catalog_scope((&state).into(), launcher, &query, true)
+        .await
+        .unwrap();
+    assert_eq!(after.scope, global.scope);
+    assert!(matches!(
+        resolve_catalog_scope((&state).into(), launcher, &query, false).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
+    query.workspace = Some("missing".into());
+    assert!(matches!(
+        resolve_catalog_scope((&state).into(), launcher, &query, true).await,
+        Err(ModelHttpError::WorkspaceNotFound)
+    ));
 }
 
-#[tokio::test]
-async fn registered_launcher_directory_without_workspace_service_is_not_found() {
+#[test]
+fn launcher_catalog_requires_a_valid_directory_for_global_fallback() {
     let data = tempfile::tempdir().unwrap();
-    let directory = data.path().join("project");
-    std::fs::create_dir(&directory).unwrap();
+    let file = data.path().join("file");
+    std::fs::write(&file, b"").unwrap();
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.desktop_install_bin = Some(data.path().join("bin"));
-
-    let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
+    let inputs = ModelScopeInputs::from(&state);
+    for path in [PathBuf::from("relative"), data.path().join("missing"), file] {
+        assert!(matches!(
+            launcher_catalog_scope(&inputs, path.to_str().unwrap()),
+            Err(ModelScopeError::WorkspaceNotFound)
+        ));
+    }
     assert!(matches!(
-        resolution,
-        CatalogScopeResolution::RegisteredLauncherDirectory(_)
-    ));
-    assert!(matches!(
-        resolution.resolve(&(&state).into()).await,
-        Err(ModelScopeError::WorkspaceNotFound)
+        launcher_catalog_scope(&inputs, data.path().join("..").to_str().unwrap()),
+        Err(ModelScopeError::InvalidSelector)
     ));
 }
 
@@ -480,10 +515,6 @@ async fn registered_launcher_directory_resolves_to_global_scope_with_workspace_s
     state.desktop_install_bin = Some(data.path().join("bin"));
     state.bind_lifecycle_context(runtime.context());
     let resolution = launcher_catalog_scope(&(&state).into(), directory.to_str().unwrap()).unwrap();
-    assert!(matches!(
-        resolution,
-        CatalogScopeResolution::RegisteredLauncherDirectory(_)
-    ));
     assert_eq!(resolution.resolve(&(&state).into()).await.unwrap(), None);
 }
 

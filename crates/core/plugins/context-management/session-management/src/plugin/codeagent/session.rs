@@ -135,7 +135,7 @@ fn session_model_route(
     }
 }
 
-/// 本机宿主查询已打开会话的当前目录。
+/// 协调会话清理保护与 worktree 的临时目录切换。
 pub struct SessionDirectoryLookup(Session);
 
 impl Service for SessionDirectoryLookup {
@@ -164,14 +164,6 @@ impl SessionDirectoryLookup {
         target_dir: std::path::PathBuf,
     ) -> Result<std::path::PathBuf, SessionError> {
         self.0.change_worktree_cwd(session_id, target_dir)
-    }
-
-    /// 核对规范化目录是否为任一已打开会话的当前目录。
-    pub fn contains(
-        &self,
-        canonical_directory: &Path,
-    ) -> Result<bool, context_management_contracts::session::SessionError> {
-        self.0.has_current_directory(canonical_directory)
     }
 }
 

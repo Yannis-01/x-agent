@@ -400,19 +400,6 @@ impl Session {
         self.inner.registry.read().map_err(|_| registry_poisoned())
     }
 
-    pub(crate) fn has_current_directory(
-        &self,
-        canonical_directory: &Path,
-    ) -> Result<bool, SessionError> {
-        // 与 get_cwd 读取同一个当前目录。规范化路径时不持有注册表锁。
-        let directories = self.read_registry()?.live_directories();
-        Ok(directories.into_iter().any(|directory| {
-            directory
-                .canonicalize()
-                .is_ok_and(|path| path == canonical_directory)
-        }))
-    }
-
     /// 注册表的写锁。
     pub(super) fn write_registry(&self) -> Result<RwLockWriteGuard<'_, Registry>, SessionError> {
         self.inner.registry.write().map_err(|_| registry_poisoned())
