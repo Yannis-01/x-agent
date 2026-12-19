@@ -2338,6 +2338,7 @@ dependencies = [
  "serde_json",
  "session-controller-contracts",
  "session-state-contracts",
+ "sha2 0.10.9",
  "subagent-contracts",
  "subagent-management-contracts",
  "tempfile",
@@ -7454,10 +7455,7 @@ dependencies = [
  "agent-runtime-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
- "core-wire",
  "serde",
- "serde_json",
- "sha2 0.10.9",
  "tokio",
 ]
 

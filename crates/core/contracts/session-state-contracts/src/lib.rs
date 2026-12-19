@@ -1,6 +1,5 @@
 //! 会话排队、领取及跨插件事件的本地契约。
 mod access;
-pub mod compact;
 mod events;
 mod recovery;
 mod runtime;

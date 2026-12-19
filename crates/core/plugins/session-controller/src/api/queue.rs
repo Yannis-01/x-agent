@@ -1,8 +1,10 @@
 //! HTTP 仅登记命令意图、查看本人队列或撤销尚未领取的任务。
 use super::{
-    ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem,
-    prompt_async::check_workspace, read_json, runtime_unavailable, unauthenticated,
-    valid_session_id,
+    ApiResult, Generation, MAX_PROMPT_BYTES, agent_error,
+    compact::{compact_intent, valid_arguments},
+    error_response, problem,
+    prompt_async::check_workspace,
+    read_json, runtime_unavailable, unauthenticated, valid_session_id,
 };
 use agent_plugin_http::{HttpRegistrar, Method};
 use axum::{
@@ -26,7 +28,6 @@ use serde_json::{Value, json};
 use session_state_contracts::{
     EnqueueRequest, SessionStateService, StateError, WorkDisplay, WorkKind, WorkPayload,
     WorkSource, WorkStatus, WorkView,
-    compact::{compact_intent, valid_arguments},
 };
 use std::{io, sync::Arc};
 
