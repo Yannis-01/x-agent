@@ -293,6 +293,10 @@ async fn start(assembly: &KernelAssembly) -> (Host, KernelAgentRuntimeFacade) {
         .0
         .clone()
         .with_plugin_routes(Router::new());
+    context
+        .plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
     let plugin = context
         .plugin(
             codeagent_plugin_session_controller::SessionControllerPlugin,

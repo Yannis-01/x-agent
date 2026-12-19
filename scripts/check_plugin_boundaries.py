@@ -13,7 +13,7 @@ PLUGIN_DOMAINS = {
 }
 # Host-facing composition plugins that coordinate several domains sit directly under
 # plugins/ instead of claiming one business domain. Their domain label is the directory name.
-ROOT_LEVEL_PLUGINS = {"session-controller", "task-jobs"}
+ROOT_LEVEL_PLUGINS = {"session-controller", "session-state", "task-jobs"}
 WIRE_DEPENDENCIES = {"serde", "serde_json", "schemars"}
 NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""

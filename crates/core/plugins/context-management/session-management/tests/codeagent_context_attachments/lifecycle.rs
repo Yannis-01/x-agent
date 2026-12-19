@@ -1,6 +1,38 @@
 use super::*;
 use context_management_contracts::session::MessageExt;
 
+/// 其他收集器不能颠倒 Runtime 已确认的输入次序。
+#[tokio::test]
+async fn reordered_steers_fail_before_the_first_write() {
+    let harness = harness(false).await;
+    let session = SessionId::from("ordered");
+    harness.fake.register(&session);
+    let _collector = collector(&harness.root, "test.reorder", |_| {
+        let mut batch = vec![
+            text_attachment(attachment_subtype::STEER, "first"),
+            text_attachment(attachment_subtype::STEER, "second"),
+        ];
+        session_state_contracts::steering::record(batch.iter().map(|item| {
+            (
+                item.head.id.0.as_str(),
+                item.content.as_str(),
+                item.head.is_mute,
+            )
+        }));
+        batch.reverse();
+        batch
+    })
+    .await;
+    assert!(
+        harness
+            .attachments
+            .on_collect_request(turn_end_request(&session))
+            .await
+            .is_err()
+    );
+    assert!(harness.fake.messages_snapshot().is_empty());
+}
+
 #[tokio::test]
 async fn provider_failure_is_caught_at_the_provider_boundary() {
     let harness = harness(false).await;

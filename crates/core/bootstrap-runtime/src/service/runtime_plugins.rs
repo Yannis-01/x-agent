@@ -45,6 +45,8 @@ use codeagent_plugin_session_management::codeagent::session_worktree::SessionWor
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
+use codeagent_plugin_session_state::SessionStatePlugin;
+use session_state_contracts::SessionStateService;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
@@ -871,6 +873,17 @@ pub(super) async fn mount_context(
             Box::pin(async move {
                 runtime
                     .mount_service::<_, ContextService>(ContextPlugin, ())
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
+    actions.insert(
+        PluginId::from(SessionStateService::NAME),
+        core_bootstrap_plan::plan_executor::action::<PlanRuntime, _>(|runtime| {
+            Box::pin(async move {
+                runtime
+                    .mount_service::<_, SessionStateService>(SessionStatePlugin, ())
                     .await?;
                 Ok(())
             })
@@ -1704,6 +1717,8 @@ pub(super) async fn retire(
         "shared_host.headless",
         codeagent_plugin_session_controller::PLUGIN_ID,
         AgentRuntimeService::NAME,
+        CompactService::NAME,
+        SessionStateService::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,

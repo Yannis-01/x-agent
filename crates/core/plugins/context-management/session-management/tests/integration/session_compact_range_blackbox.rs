@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
+use codeagent_plugin_session_state::SessionStatePlugin;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
@@ -61,6 +62,7 @@ impl CompactEngine for FakeEngine {
 
 /// 在进程里挂上区间压缩（工具运行时缺席，只注入 id 标签与 guidance）。
 async fn mount_range(process: &mut Process) {
+    mount(process, SessionStatePlugin, ()).await;
     mount(process, CompactRangePlugin, CompactRangeConfig::enabled()).await;
 }
 
@@ -97,6 +99,7 @@ async fn mount_range_with_tool(process: &mut Process) -> Arc<ToolAuthority> {
         )
         .unwrap(),
     );
+    mount(process, SessionStatePlugin, ()).await;
     mount(process, ToolRuntimeProviderPlugin, host).await;
     mount(
         process,

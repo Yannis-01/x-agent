@@ -13,8 +13,7 @@
 //! 通知是 Runtime 自己产生的输入：受理时标记 `is_mute`，写入会话后客户端按旁路消息处理，
 //! 模型的下一轮请求则正常看到这段文本。
 //!
-//! 投递失败不改变任务侧事实：事件已经结算过，监听器只记日志，不让分发因为一条通知失败
-//! 而中断其他订阅方。
+//! 投递失败返回分发方，不把尚未受理的消息标记成已投递。
 //!
 //! # 幂等键
 //!
@@ -47,8 +46,8 @@ where
 {
     ctx.on(
         Listener::<TaskNotification>::observer_sync(move |_, event| {
-            deliver(&directory, &event.properties);
-            Ok(())
+            deliver(&directory, &event.properties)
+                .map_err(cordis_plugin_sdk::CallbackError::with_source)
         })
         .options(ListenerOptions::global()),
     )
@@ -60,10 +59,10 @@ where
 fn deliver<H: LoopHandle + 'static>(
     directory: &AgentRegistryHandle<H>,
     properties: &TaskNotificationProperties,
-) {
+) -> Result<(), AgentError> {
     // 前台任务的终态已经作为工具结果同步返回，再注入一次是重复信息。
     if properties.foreground == Some(true) {
-        return;
+        return Ok(());
     }
     let session_id = SessionId::from(properties.session_id.as_str());
     let instance = {
@@ -79,35 +78,18 @@ fn deliver<H: LoopHandle + 'static>(
             status = %properties.status,
             "task_notification_without_instance"
         );
-        return;
+        return Ok(());
     };
     let text = notification_text(properties);
-    match instance.accept_muted_input(
+    instance.accept_muted_input(
         Prompt::text(text),
-        QueueKind::Steer,
-        core_runtime_services::recovery::notification_id(&notification_key(properties)).into(),
-    ) {
-        Ok(receipt) => tracing::debug!(
-            target: crate::LOG_TARGET,
-            session_id = %session_id,
-            task_id = %properties.task_id,
-            status = %properties.status,
-            submission_id = %receipt.submission_id,
-            disposition = ?receipt.disposition,
-            "task_notification_steered"
-        ),
-        Err(error) => {
-            // 队列满、实例正在关闭或已故障：通知就停在这一次投递上，不重试、不阻塞任务侧。
-            tracing::warn!(
-                target: crate::LOG_TARGET,
-                session_id = %session_id,
-                task_id = %properties.task_id,
-                status = %properties.status,
-                error = ?error,
-                "task_notification_dropped"
-            );
-        }
-    }
+        core_runtime_services::recovery::notification_id(&format!(
+            "{}:{}",
+            session_id,
+            notification_key(properties)
+        ))
+        .into(),
+    )
 }
 
 /// 这次投递的幂等键：任务编号加上这次结算的时刻。

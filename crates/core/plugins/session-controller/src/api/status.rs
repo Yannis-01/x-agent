@@ -3,7 +3,7 @@
 use super::{
     ApiResult, Generation, agent_error, error_response, runtime_unavailable, unauthenticated,
 };
-use agent_runtime_contracts::execution_and_scheduling::{AgentSnapshot, VisibilityStatus};
+use agent_runtime_contracts::execution_and_scheduling::RunId;
 use axum::{
     Json,
     extract::Extension,
@@ -17,18 +17,15 @@ use core_wire::responses::session::{
     SessionStatusMapValueValueIdleType, SessionStatusMapValueValueRequiresAction,
     SessionStatusMapValueValueRequiresActionType,
 };
+use session_state_contracts::SessionStatus;
 use std::sync::Arc;
 
-/// 把一份实例快照投影成契约里的状态值。
-///
-/// 直接取 `snapshot.agent_state.status`（Runtime 由实例事实与 Run/Loop 算出的
-/// idle / busy / requires_action），本层不做任何判定；`requires_action` 对应
-/// `ask` 已发出、`reply` 尚未到达的会话。
-fn status_value(snapshot: &AgentSnapshot) -> SessionStatusMapValueValue {
-    match snapshot.agent_state.status {
-        VisibilityStatus::Idle => idle(),
-        VisibilityStatus::Busy => busy(),
-        VisibilityStatus::RequiresAction => requires_action(),
+/// 将组合视图中的状态投影到原 HTTP 契约。
+fn status_value(status: SessionStatus) -> SessionStatusMapValueValue {
+    match status {
+        SessionStatus::Idle => idle(),
+        SessionStatus::Busy => busy(),
+        SessionStatus::RequiresAction => requires_action(),
     }
 }
 
@@ -52,18 +49,35 @@ fn busy() -> SessionStatusMapValueValue {
     })
 }
 
-/// 读取 Runtime 的实例目录，把每份快照的 `status` 投影成「会话标识 → 状态」映射。
-fn session_statuses(generation: &Generation) -> ApiResult<SessionStatusMap> {
+/// 由原目录确定查询范围，同一会话的状态和响应头来自同一次串行读取。
+fn session_statuses(
+    generation: &Generation,
+    target: Option<&str>,
+) -> ApiResult<(SessionStatusMap, Option<RunId>)> {
     let snapshots = generation.runtime.api.list().map_err(agent_error)?;
-    Ok(snapshots
-        .into_iter()
-        .map(|snapshot| {
-            (
-                snapshot.identity.session_id.to_string(),
-                status_value(&snapshot),
-            )
-        })
-        .collect())
+    let mut statuses = SessionStatusMap::default();
+    let mut active_run = None;
+    for snapshot in snapshots {
+        let sid = snapshot.identity.session_id;
+        let Some(controls) = &generation.controls else {
+            // 旧内核的实例快照没有 V2 控制服务，保持其原协议。
+            let status = crate::event::kernel_status(snapshot.agent_state.status);
+            if target == Some(sid.as_str()) {
+                active_run = generation.runtime.api.active_run(&sid).ok().flatten();
+            }
+            statuses.insert(sid.to_string(), status_value(status));
+            continue;
+        };
+        let view = controls
+            .call(|runtime, _| runtime.api.runtime_status(&sid))
+            .map_err(|_| Box::new(runtime_unavailable()))?
+            .map_err(agent_error)?;
+        if target == Some(sid.as_str()) {
+            active_run = view.active_run;
+        }
+        statuses.insert(sid.to_string(), status_value(view.status));
+    }
+    Ok((statuses, active_run))
 }
 
 /// status 的 HTTP 边界：只做提取，投影与错误映射交给 `session_statuses`。
@@ -81,22 +95,11 @@ pub async fn status(
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
-    match session_statuses(&generation) {
-        Ok(statuses) => {
-            // Keep the legacy status document identical. Opted-in clients bind
-            // cancellation to the run they observed, even on a reused endpoint.
-            let target = headers
-                .get("x-codeagent-run-session")
-                .and_then(|value| value.to_str().ok())
-                .filter(|id| statuses.contains_key(*id))
-                .and_then(|id| {
-                    generation
-                        .runtime
-                        .api
-                        .active_run(&core_contracts::SessionId::from(id.to_owned()))
-                        .ok()
-                        .flatten()
-                });
+    let session = headers
+        .get("x-codeagent-run-session")
+        .and_then(|value| value.to_str().ok());
+    match session_statuses(&generation, session) {
+        Ok((statuses, target)) => {
             let mut response = (StatusCode::OK, Json(statuses)).into_response();
             if let Some(value) = target.and_then(|run| run.to_string().parse().ok()) {
                 response

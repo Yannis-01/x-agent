@@ -1,6 +1,56 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, Prompt};
 
+/// 崩溃后命令尚未安全结束，排在其后的输入既不能被自动发现，也不能被显式认领。
+#[test]
+fn queue_restart_blocks_claim_until_order_is_known() {
+    use session_state_contracts::{QueueRecoveryApi, with_queue_admission};
+    let dir = tempfile::tempdir().unwrap();
+    let sid = SessionId::from("blocked");
+    let old = Journal::open(dir.path()).unwrap();
+    old.register_command(&sid, "cmd-1", "compact-intent").unwrap();
+    let key = with_queue_admission(false, || queue(&old, "blocked", "p3", "ws"));
+    old.start_command(&sid, "cmd-1", "operation").unwrap();
+    let safe = queue(&old, "other", "p4", "ws");
+    drop(old);
+    let next = Journal::open(dir.path()).unwrap();
+    assert_eq!(next.blocked_sessions().unwrap(), vec![sid]);
+    assert_eq!(next.apply(Op::Claim { key }), Err(Error::UnsafeResume));
+    assert_eq!(next.candidates().unwrap(), vec![safe]);
+    assert_eq!(next.recovery_status().unwrap()["unresolved_session_commands"], 1);
+}
+
+/// 进程可能在附件落盘后、检查点之前退出，不能把未知输入重复写成主消息。
+#[test]
+fn queue_restart_quarantines_unverified_steer_without_a_command() {
+    use session_state_contracts::{QueueRecoveryApi, with_queue_admission};
+    let dir = tempfile::tempdir().unwrap();
+    let old = Journal::open(dir.path()).unwrap();
+    let key = with_queue_admission(false, || queue(&old, "unknown", "p2", "ws"));
+    drop(old);
+    let next = Journal::open(dir.path()).unwrap();
+    assert_eq!(next.blocked_sessions().unwrap(), vec![key.session_id.clone()]);
+    assert!(next.candidates().unwrap().is_empty());
+    assert_eq!(next.apply(Op::Claim { key }), Err(Error::UnsafeResume));
+    assert_eq!(next.recovery_status().unwrap()["unverified_queue_sessions"], 1);
+}
+
+/// 成功释放的命令不会影响下次启动，旧命令回调也不能清除新命令的记录。
+#[test]
+fn queue_restart_preserves_only_outstanding_commands() {
+    use session_state_contracts::QueueRecoveryApi;
+    let dir = tempfile::tempdir().unwrap();
+    let sid = SessionId::from("test");
+    let journal = Journal::open(dir.path()).unwrap();
+    journal.register_command(&sid, "one", "intent").unwrap();
+    journal.finish_command(&sid, "one").unwrap();
+    journal.register_command(&sid, "two", "intent").unwrap();
+    journal.finish_command(&sid, "one").unwrap();
+    drop(journal);
+    let next = Journal::open(dir.path()).unwrap();
+    assert_eq!(next.blocked_sessions().unwrap(), vec![sid]);
+}
+
 fn request(id: &str) -> RunAgentRequest {
     RunAgentRequest::new(
         SessionId::new(id),

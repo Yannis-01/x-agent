@@ -589,6 +589,25 @@ impl ToolGateway for FakeToolRuntime {
         context: ToolCallContext,
     ) -> ToolPreparationFuture<'a> {
         Box::pin(async move {
+            // 与实际网关一致，延迟策略需在准备阶段解析，不能直接读取未解析的 access。
+            let context = if context.resolved().is_none() {
+                let authority = ToolAuthority::new();
+                let session = context
+                    .request()
+                    .session_id
+                    .clone()
+                    .expect("deferred access requires session");
+                let caller = authority.caller("test-agent".into(), session, vec![])?;
+                let policy = ToolAccessPolicy::new(
+                    caller,
+                    authority.root_scope(),
+                    Some([call.name.clone()].into()),
+                    Default::default(),
+                )?;
+                context.with_access(policy)
+            } else {
+                context
+            };
             self.state.preparations.fetch_add(1, Ordering::SeqCst);
             if self.state.unavailable.load(Ordering::SeqCst) {
                 return Err(ToolRuntimeError::Unavailable);

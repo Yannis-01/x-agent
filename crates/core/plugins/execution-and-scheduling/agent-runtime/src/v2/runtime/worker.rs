@@ -4,9 +4,9 @@ use super::instance::{InstanceLifecycle, InstanceState, RunStage};
 use super::state::{Action, AgentAction, LoopAction};
 use super::*;
 use crate::v2::envelope::envelope;
-use crate::v2::queue::events as queue_events;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
+use session_state_contracts::SessionStatus;
 use std::sync::Weak;
 use tokio::sync::Notify;
 
@@ -31,6 +31,9 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
             let (input, principal) = {
                 let mut state = agent_instance.state.lock().unwrap();
                 let lifecycle = state.lifecycle;
+                if state.fault.is_some() {
+                    return;
+                }
                 if state.active_run.is_none() {
                     if lifecycle == InstanceLifecycle::Active {
                         break;
@@ -38,12 +41,11 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                         return;
                     }
                 }
-                // 每次 Run 开始时按当前生效配置现拼一份上下文：准入阶段刷新的配置从这里起生效。
-                let agent_context = Arc::new(agent_instance.agent_context(&state.options));
                 let active_run = state
                     .active_run
                     .as_mut()
                     .expect("checked active run before borrowing it");
+                let agent_context = Arc::new(agent_instance.agent_context(&active_run.options));
                 let identity = &agent_instance.identity;
                 // Run 结束后的续推询问把这个上下文原样交给监听器。
                 active_run.agent_context = Some(Arc::clone(&agent_context));
@@ -179,71 +181,181 @@ where
     Ok(Some(loop_handle.run().await))
 }
 
-/// 核对报告的全部身份及清理结果，交付终态，并在有插件监听时询问是否续推，最后决定是否启动队首。
-///
-/// 需要询问插件时，结算分三段（设计 3.2 节）：
-///
-/// 1. 持锁写终态（[`deliver_outcome`]），然后判断是否询问续推。
-///    询问则进入占位：刚结束的 Run 留在活动槽位里（阶段为 [`RunStage::Continuing`]），实例因此保持占用。
-/// 2. 不持锁发布续推询问。监听器可能异步等待，也可能回头查询 Runtime，不能持锁进行。
-/// 3. 持锁复核续推决定并执行，然后处理排队输入、推进状态机（[`conclude`]）。
-///
-/// 不需要询问时不进入占位：第一段和第三段在同一把锁内连续完成，调用方取到终态时事件已经发出，
-/// 与加入续推询问之前相同。
+/// 先关闭接收、核对写入，再交付报告。询问续推期间不持有任何锁。
 async fn settle_run<H: LoopHandle + 'static>(
-    agent_instance: &AgentInstance<H>,
+    instance: &AgentInstance<H>,
     result: Result<Option<LoopReport>, AgentError>,
 ) {
-    enum Pending {
-        /// 没有进入占位：结算已经在同一把锁内完成。
-        Done((events::RunSettlement, Vec<queue_events::QueueEvent>)),
-        /// 进入占位：等询问返回后做第三段。
-        Asking {
-            settled: SettledRun,
-            lease: super::instance::ContinuationLease,
-            /// 进入占位时结束 Loop 的那次状态机迁移；随这次 Run 的结算一起发布。
-            finish: events::TransitionOutcome,
-        },
+    let (id, turn, safe) = {
+        let _serial = instance.serial.lock().unwrap();
+        let mut state = instance.state.lock().unwrap();
+        let run = state.active_run.as_mut().expect("worker owns active run");
+        run.input_open = false;
+        run.stage = RunStage::Finishing;
+        run.loop_handle = None;
+        let safe = match &result {
+            Ok(Some(report)) => {
+                report.run_id == run.run_id
+                    && report.submission_id == run.submission_id
+                    && report.session_id == instance.session_id
+                    && report.runtime_id == instance.identity.runtime_id
+                    && report.agent_instance_id == instance.identity.agent_instance_id
+                    && report.cleanup.completed
+                    && report.cleanup.safe_to_release
+                    && report.cleanup.errors.is_empty()
+            }
+            Ok(None) | Err(AgentError::LoopCreateFailed) => true,
+            _ => false,
+        };
+        (run.run_id.clone(), run.in_flight_turn.clone(), safe)
+    };
+    if safe
+        && let Some(turn) = turn
+        && let Err(error) = instance.confirm_steers(&id, &turn)
+    {
+        instance.fault(error);
     }
-    let pending = {
-        let mut state = agent_instance.state.lock().unwrap();
-        let settled = deliver_outcome(agent_instance, &mut state, result);
-        match agent_instance.take_continuation_lease(&mut state, settled.executed.as_ref()) {
-            Some((lease, finish)) => Pending::Asking {
-                settled,
-                lease,
-                finish,
-            },
-            None => Pending::Done(conclude(agent_instance, &mut state, settled, None)),
+    {
+        let _serial = instance.serial.lock().unwrap();
+        if safe && let Err(error) = instance.return_unwritten() {
+            instance.fault(error);
         }
+    }
+    checkpoint_terminal(instance, &id, safe, matches!(result, Ok(Some(_))));
+    let (settled, lease) = {
+        let _serial = instance.serial.lock().unwrap();
+        let empty = queue_api::call(&instance.ctx, |api| api.list(&instance.session_id))
+            .is_ok_and(|q| q.items.is_empty());
+        let mut state = instance.state.lock().unwrap();
+        let settled = deliver_outcome(instance, &mut state, result);
+        let lease = if empty {
+            instance.take_continuation_lease(&mut state, settled.executed.as_ref())
+        } else {
+            None
+        };
+        (settled, lease)
     };
-    let (settlement, notifications) = match pending {
-        Pending::Done(concluded) => concluded,
-        Pending::Asking {
-            settled,
-            lease,
-            finish,
-        } => {
-            let answer = agent_instance.ask_continuation(lease, finish).await;
-            let mut state = agent_instance.state.lock().unwrap();
-            conclude(agent_instance, &mut state, settled, Some(&answer))
+    let answer = match lease {
+        Some((lease, finish)) => Some(instance.ask_continuation(lease, finish).await),
+        None => None,
+    };
+    let settlement = {
+        let _serial = instance.serial.lock().unwrap();
+        if let Err(error) = finish_session(instance, &id, answer.as_ref()) {
+            instance.fault(error);
         }
+        if instance.state.lock().unwrap().fault.is_some() {
+            let ids = instance
+                .state
+                .lock()
+                .unwrap()
+                .report_waiters
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            for id in ids {
+                instance.settle_unwritten(id, NotProcessedReason::Faulted);
+            }
+        }
+        let mut state = instance.state.lock().unwrap();
+        conclude(instance, &mut state, settled, answer.as_ref())
     };
-    // 队列事件在状态锁外发布：结算的持锁段已结束。
-    queue_events::emit(&agent_instance.ctx, &notifications);
-    agent_instance.publish_settlement(&settlement);
+    instance.publish_settlement(&settlement);
+}
+
+/// 结束旧槽位前复核续推与 FIFO。只有确认没有遗留占用才允许 Idle。
+fn finish_session<H: LoopHandle + 'static>(
+    instance: &AgentInstance<H>,
+    id: &RunId,
+    answer: Option<&super::instance::ContinuationAnswer>,
+) -> Result<(), AgentError> {
+    {
+        let state = instance.state.lock().unwrap();
+        if state.fault.is_some() {
+            return Ok(());
+        }
+        if !state
+            .active_run
+            .as_ref()
+            .is_some_and(|run| &run.run_id == id)
+        {
+            return Err(AgentError::StaleInstance);
+        }
+    }
+    if let Some(answer) = answer
+        && queue_api::call(&instance.ctx, |api| api.list(&instance.session_id))?
+            .items
+            .is_empty()
+    {
+        let candidate = instance.resolve_continuation(&mut instance.state.lock().unwrap(), answer);
+        if let Some(data) = candidate {
+            let id = data.submission_id.clone();
+            instance
+                .state
+                .lock()
+                .unwrap()
+                .report_waiters
+                .insert(id.clone(), watch::channel(None).0);
+            if let Err(e) = instance.enqueue(Arc::new(data)) {
+                instance.state.lock().unwrap().report_waiters.remove(&id);
+                return Err(e);
+            }
+        }
+    }
+    let status = queue_api::call(&instance.ctx, |api| api.get_status(&instance.session_id))?.status;
+    instance.transition(status, SessionStatus::Idle)?;
+    instance.state.lock().unwrap().active_run = None;
+    // 在同一串行区重查队首。仅 State 领取成功才能衔接下一 Run。
+    instance.drive_ready()
+}
+
+/// 在实例数据锁和调度串行区之外写终态，未接管的后续输入保持原检查点。
+fn checkpoint_terminal<H: LoopHandle + 'static>(
+    instance: &AgentInstance<H>,
+    id: &RunId,
+    safe: bool,
+    executed: bool,
+) {
+    let (submissions, phase) = {
+        let state = instance.state.lock().unwrap();
+        let Some(run) = state.active_run.as_ref().filter(|run| &run.run_id == id) else {
+            return;
+        };
+        let phase = if !safe || state.fault.is_some() {
+            RecoveryPhase::NeedsReview
+        } else if executed && run.first_written && !run.abort_requested {
+            RecoveryPhase::Finished
+        } else {
+            RecoveryPhase::Cancelled
+        };
+        let submissions = std::iter::once(&run.submission_id)
+            .chain(&run.consumed_steers)
+            .cloned()
+            .collect::<Vec<_>>();
+        (submissions, phase)
+    };
+    for submission in submissions {
+        if let Err(error) = recovery::checkpoint(
+            &instance.ctx,
+            &instance.session_id,
+            &submission,
+            Some(id),
+            phase,
+        ) {
+            instance.fault(error);
+        }
+    }
 }
 
 /// 第一段写完终态后留下的、第三段还要用的事实。
 struct SettledRun {
     /// 本次 Run 的 Loop 报告；没有得到报告时为空。
     executed: Option<RunReport>,
-    /// 本次 Run 失败时排队输入的结算原因。
-    failed: Option<NotProcessedReason>,
+    /// 发布生命周期事件所需的执行事实。
     facts: SettlementFacts,
 }
 
-/// 结算第一段（持锁）：核对 Loop 报告、写终态，并把残留的插队输入转交排队队列。
+/// 结算第一段（持锁）：核对 Loop 报告并交付已接管输入的终态。
 ///
 /// 调用方必须持有状态锁，并且刚结束的 Run 仍在活动槽位里；本函数不改动活动槽位。
 fn deliver_outcome<H: LoopHandle + 'static>(
@@ -263,7 +375,7 @@ fn deliver_outcome<H: LoopHandle + 'static>(
     let abort_requested = active_run.abort_requested;
     let input_origin = active_run.origin.clone();
     let consumed_steers = std::mem::take(&mut active_run.consumed_steers);
-    let consumed_steer_count = consumed_steers.len();
+
     let stop_reason = result.as_ref().ok().and_then(|report| {
         report
             .as_ref()
@@ -314,34 +426,6 @@ fn deliver_outcome<H: LoopHandle + 'static>(
             SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted)
         }
     };
-    let phase = match &outcome {
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted) => RecoveryPhase::NeedsReview,
-        SubmissionOutcome::Executed(run) if !run.safe_exit => RecoveryPhase::NeedsReview,
-        SubmissionOutcome::Executed(_) if !abort_requested => RecoveryPhase::Finished,
-        _ => RecoveryPhase::Cancelled,
-    };
-    for sub in std::iter::once(&submission_id).chain(&consumed_steers) {
-        if recovery::checkpoint(
-            &agent_instance.ctx,
-            &identity.session_id,
-            sub,
-            Some(&run_id),
-            phase,
-        )
-        .is_err()
-        {
-            tracing::warn!("execution checkpoint pending reconciliation");
-        }
-    }
-    let failed = match &outcome {
-        SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Failed => {
-            Some(NotProcessedReason::Failed {
-                run_id: run.run_id.clone(),
-                errors: run.errors.clone(),
-            })
-        }
-        _ => None,
-    };
     // 插队输入没有独立的 Run：它们的终态借用消费它们的这次 Run 的报告，
     // 调用方的 `wait(submission_id)` 因此同样能拿到稳定结果。
     for steer in consumed_steers {
@@ -377,23 +461,7 @@ fn deliver_outcome<H: LoopHandle + 'static>(
             errors,
         },
     );
-    // 本轮结束后残留的插队输入：第一条转入排队队列，负责触发下一轮 Run；
-    // 其余留在 steer 队列，由下一轮上下文装配阶段的附件收集 waterfall 注入。
-    let leftover = state.steer.len();
-    state.promote_first_steer();
-    if consumed_steer_count > 0 || leftover > 0 {
-        // 插队输入的去向：本轮装配消费了几条，还有几条要等下一次 Run 才生效。
-        tracing::debug!(
-            target: crate::LOG_TARGET,
-            session_id = %identity.session_id,
-            run_id = %run_id,
-            consumed = consumed_steer_count,
-            leftover,
-            "steer_input_settled"
-        );
-    }
     SettledRun {
-        failed,
         facts: SettlementFacts {
             run_id,
             loop_outcome,
@@ -410,51 +478,15 @@ fn deliver_outcome<H: LoopHandle + 'static>(
     }
 }
 
-/// 结算第三段（持锁）：结束活动槽位里的 Run，处理排队输入，推进状态机，并采集要发布的事实。
-///
-/// `answer` 是续推询问的答复：有答复时先复核并执行续推，续推的 Run 取代活动槽位里的 Run；
-/// 被放弃或没有答复时清空活动槽位。进入过占位时 Loop 已经在占位开始时经状态机结束，
-/// 答复里带着那次迁移，这里不再提交 Loop Finish，只把它并入本次结算的事件。
-/// 调用方必须持有状态锁，之后在锁外发布事件。
+/// 由已复核的活动槽位推进状态机，采集结算事件后在锁外发布。
+/// 进入过续推占位时沿用询问开始时的 Loop Finish，不重复提交。
 fn conclude<H: LoopHandle + 'static>(
     agent_instance: &AgentInstance<H>,
     state: &mut InstanceState<H>,
     settled: SettledRun,
     answer: Option<&super::instance::ContinuationAnswer>,
-) -> (events::RunSettlement, Vec<queue_events::QueueEvent>) {
-    match answer {
-        Some(answer) if agent_instance.resolve_continuation(state, answer) => {}
-        Some(_) => {
-            // 续推被放弃：占位用的 Run 结束。询问期间提交的插队输入与第一段同样处理，
-            // 第一条转入排队队列，由它触发下一次 Run。
-            state.active_run = None;
-            state.promote_first_steer();
-        }
-        None => state.active_run = None,
-    }
-    let mut notifications = Vec::new();
-    let session_id = agent_instance.session_id.to_string();
-    if state.fault.is_some() {
-        if agent_instance.settle_pending_inputs(state, NotProcessedReason::Faulted) {
-            notifications.push(queue_events::QueueEvent::Snapshot(
-                queue_events::empty_snapshot(&session_id),
-            ));
-        }
-    } else if let Some(reason) = settled.failed {
-        if agent_instance.settle_pending_inputs(state, reason) {
-            notifications.push(queue_events::QueueEvent::Snapshot(
-                queue_events::empty_snapshot(&session_id),
-            ));
-        }
-    } else if let Some(next_input) = state.followup.pop() {
-        // 排队输入开始执行就是出队：先发消费事实，再把它变成新的 Run。
-        let consumed = queue_events::consumed(&session_id, std::iter::once(&next_input));
-        if !consumed.items.is_empty() {
-            notifications.push(queue_events::QueueEvent::Consumed(consumed));
-        }
-        agent_instance.begin_run(state, next_input);
-    }
-    let has_pending = state.active_run.is_some() || !state.followup.is_empty();
+) -> events::RunSettlement {
+    let has_pending = state.active_run.is_some();
     let facts = state::InstanceFacts {
         active_run: state.active_run.is_some(),
     };
@@ -482,7 +514,7 @@ fn conclude<H: LoopHandle + 'static>(
     };
     let status_change = agent_instance.publish_state(state);
     let agent_state_after = state.agent_state;
-    let settlement = events::RunSettlement {
+    events::RunSettlement {
         identity: agent_instance.identity.clone(),
         run_id: settled.facts.run_id,
         outcome: settled.facts.loop_outcome,
@@ -495,8 +527,7 @@ fn conclude<H: LoopHandle + 'static>(
         transition,
         status_change,
         agent_state_after,
-    };
-    (settlement, notifications)
+    }
 }
 
 /// 一次 Run 结算后要随事件发布的事实。

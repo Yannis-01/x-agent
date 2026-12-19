@@ -8,11 +8,17 @@ mod admission;
 mod controller;
 mod events;
 pub use events::{AgentFailedEvent, AgentIdleEvent};
+mod acceptance;
+mod confirmation;
 mod handle;
 mod instance;
 mod lineage;
 mod permission_wait;
+mod queue_api;
 mod registry;
+mod session_work;
+pub use confirmation::{InputObserver, RuntimeLoopFactory};
+pub(crate) use queue_api::QueueControl;
 pub mod state;
 mod task_notification;
 
@@ -104,13 +110,13 @@ where
         // 随代次撤销一起释放。出队留在 Runtime 侧——按会话找到实例并取走插队输入；
         // 附件的序列化与会话写入由上下文插件的注入入口统一完成。
         let directory = controller.directory();
-        steering::listener::register(ctx.clone(), move |session_id| {
+        steering::listener::register(ctx.clone(), move |session_id, turn_id| {
             let instance = {
                 let registry = directory.lock().unwrap();
                 registry.entries.get(session_id).cloned()
             };
             instance
-                .map(|instance| instance.take_steer_inputs())
+                .map(|instance| instance.take_steer_inputs(turn_id))
                 .unwrap_or_default()
         })?;
         steering::serializer::register(&ctx)?;

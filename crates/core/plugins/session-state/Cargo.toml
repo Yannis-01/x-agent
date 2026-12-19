@@ -1,0 +1,24 @@
+[package]
+name = "codeagent-plugin-session-state"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.codeagent]
+domain = "session-state"
+plugin_id = "session_state"
+logical_plugins = ["session_state"]
+
+[dependencies]
+session-state-contracts.workspace = true
+agent-runtime-contracts.workspace = true
+context-management-contracts.workspace = true
+core-contracts.workspace = true
+cordis-plugin-sdk.workspace = true
+core-runtime-services = { path = "../../contracts/core-runtime-services" }
+core-plugin-catalog = { path = "../../contracts/core-plugin-catalog" }
+uuid = { version = "1", features = ["v7"] }
+chrono = "0.4"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

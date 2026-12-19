@@ -1417,6 +1417,12 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     create_session(&first, &session_id, &workspace).await;
     mount_collector(&mut first).await;
     support::loop_model::mount_block_model(&first.root, &Arc::default()).await;
+    mount(
+        &mut first,
+        codeagent_plugin_session_state::SessionStatePlugin,
+        (),
+    )
+    .await;
     mount(&mut first, AgentRuntimePlugin, None).await;
     run_turn(&first, &session_id, "hello").await;
     first.shutdown().await;
@@ -1468,6 +1474,12 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     let mut second = boot(home.path(), None).await;
     register_serializer(&second, NOTE_SUBTYPE, Box::new(NoteSerializer));
     support::loop_model::mount_block_model(&second.root, &calls).await;
+    mount(
+        &mut second,
+        codeagent_plugin_session_state::SessionStatePlugin,
+        (),
+    )
+    .await;
     mount(&mut second, AgentRuntimePlugin, None).await;
     run_turn(&second, &session_id, "again").await;
     let ours = first_request_labels(&calls);

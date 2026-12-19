@@ -71,6 +71,8 @@ pub(super) struct LoopInternal {
     ///
     /// 它随运行报告交出去，监听器用它从会话里定位这次 Run 的消息。
     pub(super) first_message_id: Option<String>,
+    /// 写入或恢复结果无法证明时禁止将该会话重新交给调度器。
+    pub(super) input_uncertain: bool,
     /// The launcher grants one execution attempt through the dispatch boundary.
     pub(super) recovery_attempt: Option<u64>,
     pub(super) resumed_call: Option<super::tool_batch::ToolCall>,
@@ -115,6 +117,7 @@ impl LoopContext {
                     interruption_notice_written: false,
                 },
                 first_message_id: None,
+                input_uncertain: false,
                 recovery_attempt: None,
                 resumed_call: None,
                 approval: None,
@@ -144,6 +147,16 @@ impl LoopContext {
     }
 
     /// 标识本次运行，供监听器关联资源和审计信息。
+    pub fn session_id(&self) -> &core_contracts::SessionId {
+        &self.input.session_id
+    }
+
+    /// 本次接管的主提交编号。
+    pub fn submission_id(&self) -> &SubmissionId {
+        &self.input.submission_id
+    }
+
+    /// 当前执行编号。
     pub fn run_id(&self) -> &RunId {
         &self.input.run_id
     }
@@ -557,6 +570,9 @@ impl LoopContext {
             report.reply = self.internal.last_reply.clone();
         }
         report.first_message_id = self.internal.first_message_id.clone();
+        if self.internal.input_uncertain {
+            report.cleanup.safe_to_release = false;
+        }
         report
     }
 }

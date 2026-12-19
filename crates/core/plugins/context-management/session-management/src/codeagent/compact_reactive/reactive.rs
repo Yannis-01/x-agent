@@ -328,16 +328,9 @@ impl CompactReactive {
         let Ok((resolved, anchor)) = self.prepare(&session_id).await else {
             return Ok(CompactManualRequestedDecision::Continue);
         };
-        let operation_id = Uuid::new_v4().to_string();
+        let operation_id = args.operation_id.clone();
         self.publish_started(&session_id, &operation_id);
-        let summary = self
-            .generate_summary(
-                &session_id,
-                &resolved.model,
-                args.custom_instructions.clone(),
-                operation_id.clone(),
-            )
-            .await;
+        let summary = self.generate_summary(args, &resolved.model).await;
         match summary {
             Ok(raw_summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
                 Box::new(self.manual_result(operation_id, raw_summary, anchor)),
@@ -624,11 +617,10 @@ impl CompactReactive {
     /// 只生成摘要、不提交：供仅响应式模式接管手动压缩时使用。
     async fn generate_summary(
         &self,
-        session_id: &SessionId,
+        args: &CompactManualRequestedArgs,
         model: &ModelRef,
-        custom_instructions: Option<String>,
-        operation_id: String,
     ) -> Result<String, CompactError> {
+        let session_id = &args.session_id;
         let compact = self.run.get::<CompactService>().map_err(|_| {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -638,14 +630,14 @@ impl CompactReactive {
             CompactError::Engine(FAILURE_CODE.to_owned())
         })?;
         let request = CompactRequest {
-            operation_id,
+            operation_id: args.operation_id.clone(),
             trigger: CompactTrigger::Reactive,
-            custom_instructions,
+            custom_instructions: args.custom_instructions.clone(),
             message_id: None,
             direction: None,
             model: model.clone(),
-            deadline: Instant::now() + COMPACTION_DEADLINE,
-            cancellation: CancellationToken::new(),
+            deadline: args.deadline,
+            cancellation: args.cancellation.clone(),
         };
         compact
             .call_async(|service, _| async move {

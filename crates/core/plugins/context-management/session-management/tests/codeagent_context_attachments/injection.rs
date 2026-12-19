@@ -1,5 +1,30 @@
 use super::*;
 
+/// 第一条插队输入被丢弃后，后续插队输入不能越过它，普通附件仍然独立处理。
+#[tokio::test]
+async fn steer_rejection_blocks_only_the_remaining_steers() {
+    let harness = harness(false).await;
+    let session = SessionId::from("s");
+    harness.fake.register(&session);
+    harness
+        .attachments
+        .write_attachment_messages(
+            &session,
+            &crate::support::model_ref("m"),
+            &[
+                text_attachment(attachment_subtype::STEER, ""),
+                text_attachment(FILE_SUBTYPE, "file"),
+                text_attachment(attachment_subtype::STEER, "must wait"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attachment_texts(&harness.fake.messages_snapshot()),
+        vec!["file"]
+    );
+}
+
 #[tokio::test]
 async fn collection_budget_drops_the_slow_dispatch() {
     let harness = harness(false).await;

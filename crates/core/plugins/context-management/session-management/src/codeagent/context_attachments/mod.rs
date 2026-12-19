@@ -493,7 +493,8 @@ impl ContextAttachments {
     ) -> Result<Vec<AttachmentMessage>, SessionWriteError> {
         let session_id = payload.session_id.clone();
         let phase = payload.phase.clone();
-        let collected = tokio::time::timeout(
+        use session_state_contracts::steering;
+        let (collected, verify) = steering::collect(tokio::time::timeout(
             COLLECT_BUDGET,
             self.run
                 .context()
@@ -502,10 +503,27 @@ impl ContextAttachments {
                         payload.attachments,
                     )
                 }),
-        )
+        ))
         .await;
         match collected {
-            Ok(Ok(attachments)) => Ok(attachments),
+            Ok(Ok(attachments)) => {
+                let actual = attachments
+                    .iter()
+                    .filter(|item| item.subtype == attachment_subtype::STEER)
+                    .map(|item| {
+                        (
+                            item.head.id.0.as_str(),
+                            item.content.as_str(),
+                            item.head.is_mute,
+                        )
+                    });
+                if !verify.matches(actual) {
+                    return Err(SessionWriteError::Internal(
+                        "steering batch changed during collection".into(),
+                    ));
+                }
+                Ok(attachments)
+            }
             Ok(Err(error)) => {
                 tracing::error!(
                     target: LOG_TARGET,

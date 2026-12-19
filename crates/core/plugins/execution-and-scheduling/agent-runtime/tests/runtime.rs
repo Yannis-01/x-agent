@@ -66,6 +66,10 @@ async fn queued_run_uses_context_and_model_services() {
         .run_agent(request("queued-session", "hello"))
         .await
         .unwrap();
+    assert!(matches!(
+        receipt.disposition,
+        RunDisposition::Queued { position: 1 }
+    ));
     let result = runtime
         .api
         .wait_submission(&"queued-session".into(), &receipt.submission_id)
@@ -667,8 +671,16 @@ async fn malformed_report_cleanup_failure_and_panics_quarantine_the_instance() {
             handle.wait(queued.submission_id).await.unwrap().outcome,
             SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted)
         );
-        // 故障不再是一个状态：对外回到 Idle，故障通过受理错误码表达。
-        assert_eq!(handle.status().agent_state.agent_status, AgentStatus::Idle);
+        // 清理不安全时保留占用，禁止命令或新 Run 越过未核实的执行。
+        let state = test_context
+            .host
+            .context()
+            .lease::<session_state_contracts::SessionStateService>()
+            .unwrap();
+        assert_eq!(
+            state.api.get_status(&"s".into()).unwrap().status,
+            session_state_contracts::SessionStatus::Busy
+        );
         assert_eq!(
             handle.abort().await.unwrap().disposition,
             AbortDisposition::NotRunning
@@ -690,9 +702,9 @@ fn failure() -> LoopError {
     }
 }
 
-/// 失败原因必须同时出现在已执行报告及被跳过的后续提交中。
+/// 模型失败保留本次失败报告，未接管的输入仍可独立执行。
 #[tokio::test]
-async fn failed_run_preserves_errors_and_settles_queued_followups() {
+async fn failed_run_preserves_errors_and_retries_unwritten_input() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let first = runtime.run_agent(request("s", "one")).await.unwrap();
@@ -708,12 +720,12 @@ async fn failed_run_preserves_errors_and_settles_queued_followups() {
     assert!(
         matches!(outcome,SubmissionOutcome::Executed(run) if run.safe_exit && run.errors==vec![failure()])
     );
-    assert_eq!(
-        handle.wait(queued.submission_id).await.unwrap().outcome,
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed {
-            run_id,
-            errors: vec![failure()]
-        })
+    let next = calls.recv().await.unwrap();
+    assert_ne!(next.input.run_id, run_id);
+    assert_eq!(next.input.submission_id, queued.submission_id);
+    next.complete();
+    assert!(
+        matches!(handle.wait(queued.submission_id).await.unwrap().outcome, SubmissionOutcome::Executed(run) if run.outcome == LoopOutcome::Completed)
     );
     handle.wait_idle().await.unwrap();
     assert!(calls.try_recv().is_err());
@@ -1014,12 +1026,13 @@ async fn run_completion_and_status_are_emitted_through_ctx() {
     );
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "events")).await.unwrap();
-    let run_id = match &receipt.disposition {
-        RunDisposition::Started { run_id } => run_id.clone(),
-        _ => panic!("the first prompt must start a run"),
-    };
+    assert!(matches!(
+        receipt.disposition,
+        RunDisposition::Queued { position: 1 }
+    ));
     let handle = runtime.get(&"s".into()).unwrap();
     let control = calls.recv().await.unwrap();
+    let run_id = control.input.run_id.clone();
     control.complete();
     handle.wait(receipt.submission_id).await.unwrap();
 
@@ -1039,7 +1052,7 @@ async fn run_completion_and_status_are_emitted_through_ctx() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 插队输入在 Run 结束后：第一条转入排队队列触发下一轮 Run，其余留在 steer 队列。
+/// 错过末轮的输入原位退回，后面的命令仍然阻止第三次提交。
 #[tokio::test]
 async fn leftover_steer_input_starts_the_next_run() {
     let test_context = support::context_test_context().await;
@@ -1050,10 +1063,43 @@ async fn leftover_steer_input_starts_the_next_run() {
 
     let steered = runtime.run_agent(request("s", "steer")).await.unwrap();
     assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });
-    let mut followup = request("s", "queued");
-    followup.steer = Some(false);
-    let queued = runtime.run_agent(followup).await.unwrap();
-    assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
+    let state = test_context
+        .host
+        .context()
+        .lease::<session_state_contracts::SessionStateService>()
+        .unwrap();
+    use session_state_contracts::{EnqueueRequest, WorkDisplay, WorkKind, WorkPayload, WorkSource};
+    state
+        .api
+        .enqueue(EnqueueRequest {
+            session_id: "s".into(),
+            id: "cmd-compact".into(),
+            owner: "compact".into(),
+            principal: "launcher".into(),
+            source: WorkSource::Client,
+            kind: WorkKind::Command("compact".into()),
+            payload: WorkPayload::Command {
+                intent: "test".into(),
+            },
+            display: Some(WorkDisplay {
+                text: "/compact".into(),
+            }),
+        })
+        .unwrap();
+    let queued = runtime.run_agent(request("s", "queued")).await.unwrap();
+    assert_eq!(queued.disposition, RunDisposition::Queued { position: 3 });
+    // 末轮收集后才到达的通知不得越过等待中的命令和后续客户端输入。
+    for _ in 0..2 {
+        test_context
+            .host
+            .context()
+            .emit::<TaskNotification>(task_event(task_notification("s")))
+            .unwrap();
+    }
+    assert_eq!(state.api.list(&"s".into()).unwrap().items.len(), 3);
+    let waiter = handle.wait(steered.submission_id.clone());
+    tokio::pin!(waiter);
+    assert!(futures_util::poll!(&mut waiter).is_pending());
 
     control.complete();
     handle.wait(first.submission_id).await.unwrap();
@@ -1061,18 +1107,48 @@ async fn leftover_steer_input_starts_the_next_run() {
     // 第一条插队输入按受理顺序排到已有排队输入之前，作为下一轮 Run 的输入。
     let next = calls.recv().await.unwrap();
     assert_eq!(next.input.prompt.text, "steer");
+    assert_eq!(next.input.submission_id, steered.submission_id);
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    let next_run = next.input.run_id.clone();
     next.complete();
-    handle.wait(steered.submission_id).await.unwrap();
-
-    // 之后才是真正排队的输入；插队队列此时已经清空。
+    assert_eq!(waiter.await.unwrap().run_id, Some(next_run));
+    handle.wait_idle().await.unwrap();
+    assert_eq!(
+        state
+            .api
+            .list(&"s".into())
+            .unwrap()
+            .ready_command
+            .as_deref(),
+        Some("cmd-compact")
+    );
+    assert!(calls.try_recv().is_err());
+    let after = state.api.list(&"s".into()).unwrap().items;
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[0].id, "cmd-compact");
+    assert_eq!(after[1].id, queued.submission_id.as_str());
+    assert_eq!(after[2].source, WorkSource::Internal);
+    session_state_contracts::with_queue_principal("launcher", || {
+        state.api.remove(&"s".into(), &"cmd-compact".into())
+    })
+    .unwrap();
     let tail = calls.recv().await.unwrap();
     assert_eq!(tail.input.prompt.text, "queued");
     tail.complete();
     handle.wait(queued.submission_id).await.unwrap();
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notification.input.submission_id.as_str(), after[2].id);
+    assert_eq!(notification.input.is_mute, Some(true));
+    notification.complete();
+    handle.wait_idle().await.unwrap();
+    assert!(calls.try_recv().is_err());
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 入队与出队各发一条 Cordis 事件：快照按受理顺序合并两条队列，消费事实复用同一提交标识。
+/// State 统一发布快照和消费事件，消费事实复用同一提交标识。
 #[tokio::test]
 async fn queue_changes_publish_internal_events() {
     let test_context = support::context_test_context().await;
@@ -1114,8 +1190,18 @@ async fn queue_changes_publish_internal_events() {
     followup.steer = Some(false);
     let queued = runtime.run_agent(followup).await.unwrap();
 
-    // 两次可见入队各产生一份全量快照，插队输入与排队输入按受理顺序合并。
-    let recorded = snapshots.lock().unwrap().clone();
+    // 首项先进入快照，确认后移出。仅领取后续输入不能引起消费。
+    let snapshots = snapshots.lock().unwrap().clone();
+    assert_eq!(
+        snapshots[0].queue[0].submission_id,
+        first.submission_id.as_str()
+    );
+    assert!(snapshots[1].queue.is_empty());
+    let recorded = &snapshots[2..];
+    assert_eq!(
+        consumed.lock().unwrap().remove(0).items[0].submission_id,
+        first.submission_id.as_str()
+    );
     assert_eq!(recorded.len(), 2);
     assert_eq!(
         recorded[0]
@@ -1175,9 +1261,9 @@ async fn queue_changes_publish_internal_events() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 两条队列容量各自独立：插队队列满不影响排队输入。
+/// 已领取但未写入的插队输入仍占用统一的客户端额度。
 #[tokio::test]
-async fn steer_and_followup_queues_have_independent_capacity() {
+async fn steer_and_followup_share_capacity_until_confirmed() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(
         &test_context,
@@ -1198,16 +1284,18 @@ async fn steer_and_followup_queues_have_independent_capacity() {
             .unwrap_err(),
         AgentError::QueueFull
     );
-    // 插队队列已满不占用排队队列的容量。
     let mut followup = request("s", "queued");
     followup.steer = Some(false);
-    let queued = runtime.run_agent(followup).await.unwrap();
-    assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
+    assert_eq!(
+        runtime.run_agent(followup.clone()).await.unwrap_err(),
+        AgentError::QueueFull
+    );
 
     control.complete();
-    // 残留插队输入转入排队队列后，与已有排队输入按受理顺序执行。
     let next = calls.recv().await.unwrap();
     assert_eq!(next.input.prompt.text, "steer");
+    let queued = runtime.run_agent(followup).await.unwrap();
+    assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
     next.complete();
     let tail = calls.recv().await.unwrap();
     assert_eq!(tail.input.prompt.text, "queued");
@@ -1245,6 +1333,176 @@ fn gated_tool_model(
     })
 }
 
+/// 并发查询计数期间出现新请求，旧回复或旧 Run 的迟到回复均不能恢复运行。
+#[tokio::test]
+async fn only_current_permission_epoch_resumes_the_active_run() {
+    use permission_contracts::events::*;
+    use session_state_contracts::{RuntimeQueueService, SessionStatus};
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    support::loop_services::publish_session_backed_context(&host).await;
+    publish_model(
+        &host,
+        gated_tool_model(entered.clone(), release.clone(), Arc::default()),
+    )
+    .await;
+    let (backend, mut queries, gate) = support::pending_asks::FakePendingAsks::gated_counts([0, 0]);
+    support::pending_asks::publish_pending_asks(&host, backend.clone()).await;
+    let ctx = host.context();
+    let _activation = ctx.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = ctx.lease::<AgentRuntimeService>().unwrap();
+    let queue = ctx.lease::<RuntimeQueueService>().unwrap();
+    let sid = SessionId::from("approval");
+    let receipt = runtime
+        .api
+        .run_agent(request("approval", "ask"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let ask = |id: &str| {
+        ctx.emit::<PermissionRequestAsked>(PermissionRequestAsked::envelope(
+            format!("ask-{id}"),
+            "2026-12-19T00:00:00.000Z".into(),
+            Some("approval"),
+            None,
+            PermissionRequestAskedProperties {
+                request_id: id.into(),
+                tool: "test".into(),
+                input: Default::default(),
+                extras: Default::default(),
+                patterns: vec![],
+                always: vec![],
+                call_id: None,
+                message_id: None,
+                identity: None,
+            },
+        ))
+        .unwrap();
+    };
+    let reply = |id: &str| {
+        ctx.emit::<PermissionRequestResolved>(PermissionRequestResolved::envelope(
+            format!("reply-{id}"),
+            "2026-12-19T00:00:00.000Z".into(),
+            Some("approval"),
+            None,
+            PermissionRequestResolvedProperties {
+                request_id: id.into(),
+                outcome: PermissionRequestOutcome::Approved,
+                reply: Some(PermissionReply::Once),
+                extras: Default::default(),
+                revision: 1,
+                identity: None,
+            },
+        ))
+        .unwrap();
+    };
+    let status = || queue.api.runtime_status(&sid).unwrap().status;
+    ask("a");
+    assert_eq!(status(), SessionStatus::RequiresAction);
+    reply("old-run");
+    reply("a");
+    tokio::time::timeout(std::time::Duration::from_secs(5), queries.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    ask("b");
+    gate.notify_one();
+    tokio::task::yield_now().await;
+    assert_eq!(status(), SessionStatus::RequiresAction);
+    reply("b");
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while status() != SessionStatus::Busy {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(backend.calls().len(), 2);
+    release.notify_one();
+    runtime
+        .api
+        .wait_submission(&sid, &receipt.submission_id)
+        .await
+        .unwrap();
+}
+
+/// 第二条插队写入失败时，第一条按原 Run 结算，未写后缀保留原身份重新启动。
+#[tokio::test]
+async fn only_written_steer_prefix_belongs_to_the_active_run() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(entered.clone(), release.clone(), Arc::default()),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let sid = SessionId::from("partial");
+    let first = runtime
+        .api
+        .run_agent(request("partial", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    // 后续写入依次为工具调用、工具结果和两条插队输入。
+    sessions.refuse_append_at(sessions.appended().len() + 4);
+    let prefix = runtime
+        .api
+        .run_agent(request("partial", "prefix"))
+        .await
+        .unwrap();
+    let suffix = runtime
+        .api
+        .run_agent(request("partial", "suffix"))
+        .await
+        .unwrap();
+    release.notify_one();
+    let origin = runtime
+        .api
+        .wait_submission(&sid, &first.submission_id)
+        .await
+        .unwrap();
+    let written = runtime
+        .api
+        .wait_submission(&sid, &prefix.submission_id)
+        .await
+        .unwrap();
+    let retried = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime.api.wait_submission(&sid, &suffix.submission_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(written.run_id, origin.run_id);
+    assert_ne!(retried.run_id, origin.run_id);
+    assert!(matches!(retried.outcome, SubmissionOutcome::Executed(_)));
+    for id in [prefix.submission_id, suffix.submission_id] {
+        assert_eq!(
+            sessions
+                .appended()
+                .iter()
+                .filter(|message| message.head().id.0 == id.to_string())
+                .count(),
+            1
+        );
+    }
+}
+
 /// 上下文装配阶段通过附件收集 waterfall 一次性注入插队输入，并写入会话。
 #[tokio::test]
 async fn steer_input_is_injected_into_the_next_turn() {
@@ -1271,6 +1529,23 @@ async fn steer_input_is_injected_into_the_next_turn() {
     let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     let session = SessionId::from("steer-session");
+    let (observer, _fiber) =
+        support::loop_services::loop_context(&host, cordis_plugin_sdk::InjectSpec::none()).await;
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let sink = batches.clone();
+    let _guard = observer
+        .on(Listener::<QueueConsumedEvent>::sync(move |_, payload| {
+            sink.lock().unwrap().push(
+                payload
+                    .properties
+                    .items
+                    .iter()
+                    .map(|item| item.submission_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        }))
+        .unwrap();
 
     let first = runtime
         .api
@@ -1280,17 +1555,29 @@ async fn steer_input_is_injected_into_the_next_turn() {
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
         .await
         .expect("the first model request must start");
-    let mut queued = request("steer-session", "after current run");
-    queued.steer = Some(false);
-    let followup = runtime.api.run_agent(queued).await.unwrap();
-    assert_eq!(followup.disposition, RunDisposition::Queued { position: 1 });
     // 第一轮模型请求进行中：插队输入不排队等待 Run 结束。
+    let earlier = runtime
+        .api
+        .run_agent(request("steer-session", "earlier"))
+        .await
+        .unwrap();
+    context
+        .emit::<TaskNotification>(task_event(task_notification("steer-session")))
+        .unwrap();
     let steered = runtime
         .api
         .run_agent(request("steer-session", "steer now"))
         .await
         .unwrap();
-    assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });
+    assert_eq!(steered.disposition, RunDisposition::Queued { position: 2 });
+    let mut queued = request("steer-session", "after current run");
+    queued.steer = Some(false);
+    let followup = runtime.api.run_agent(queued).await.unwrap();
+    assert_eq!(followup.disposition, RunDisposition::Queued { position: 3 });
+    assert_eq!(
+        *batches.lock().unwrap(),
+        vec![vec![first.submission_id.to_string()]]
+    );
     release.notify_one();
 
     let report = runtime
@@ -1315,6 +1602,17 @@ async fn steer_input_is_injected_into_the_next_turn() {
         SubmissionOutcome::Executed(_)
     ));
     // 第二轮请求把插队输入作为最新的用户消息。
+    assert_eq!(
+        *batches.lock().unwrap(),
+        vec![
+            vec![first.submission_id.to_string()],
+            vec![
+                earlier.submission_id.to_string(),
+                steered.submission_id.to_string()
+            ],
+            vec![followup.submission_id.to_string()],
+        ]
+    );
     {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -1329,6 +1627,11 @@ async fn steer_input_is_injected_into_the_next_turn() {
     }
     // 插队输入同时写入会话：以 `steer` 为提供方类型的附件消息，正文只存这一份。
     let appended = sessions.appended();
+    let attachments=appended.iter().filter(|message|matches!(message,context_management_contracts::session::Message::Attachment(body) if body.subtype==attachment_subtype::STEER)).collect::<Vec<_>>();
+    assert_eq!(attachments.len(), 3);
+    assert_eq!(attachments[0].head().id.0, earlier.submission_id.as_str());
+    assert!(attachments[1].head().is_mute);
+    assert_eq!(attachments[2].head().id.0, steered.submission_id.as_str());
     assert!(
         appended.iter().any(|message| {
             matches!(

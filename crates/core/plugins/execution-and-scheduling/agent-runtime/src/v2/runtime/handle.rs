@@ -67,11 +67,13 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
     }
     /// 取消此代次正在运行的一项，已排队输入保留。
     pub async fn abort(&self) -> Result<AbortReceipt, AgentError> {
+        let _serial = self.agent_instance.serial.lock().unwrap();
         self.verify_current_generation()?;
         self.agent_instance.request_abort(None)
     }
     /// 只取消指定 Run，目标已切换时返回 StaleRun。
     pub async fn abort_run(&self, run_id: RunId) -> Result<AbortReceipt, AgentError> {
+        let _serial = self.agent_instance.serial.lock().unwrap();
         self.verify_current_generation()?;
         self.agent_instance.request_abort(Some(&run_id))
     }
@@ -144,21 +146,15 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
                 return Ok(report.clone());
             }
             let submission_id = match &key {
-                ReportKey::Submission(id)
-                    if state.followup.contains(id)
-                        || state.steer.contains(id)
-                        || state
-                            .active_run
-                            .as_ref()
-                            .is_some_and(|run| &run.submission_id == id) =>
-                {
-                    Some(id.clone())
+                ReportKey::Submission(id) => {
+                    state.report_waiters.contains_key(id).then(|| id.clone())
                 }
-                ReportKey::Submission(_) => None,
                 ReportKey::Run(id) => state
                     .active_run
                     .as_ref()
-                    .filter(|run| &run.run_id == id)
+                    .filter(|run| {
+                        &run.run_id == id && state.report_waiters.contains_key(&run.submission_id)
+                    })
                     .map(|run| run.submission_id.clone()),
             };
             if let Some(submission_id) = submission_id {

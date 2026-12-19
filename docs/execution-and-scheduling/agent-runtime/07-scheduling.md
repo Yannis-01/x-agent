@@ -1,5 +1,7 @@
 # AgentRuntime 设计：调度、Followup、Abort 与 Dispose
 
+> **当前 Runtime V2** 以 [会话排队与互斥](../../session-state.md) 为准。下文保留早期设计供对照。当前没有独立的 Followup 队列，首次提交同样返回 Queued；State 原子领取队首，Runtime 在会话串行区内安装 Run。Loop 写入后才确认消费，未写入的后续项保留原位，Compact 命令在 Run 安全退出前不可领取。取消不释放占用。
+
 > 本文是 [AgentRuntime 详细设计 V1.3](../agent-runtime-design.md) 的一部分，包含原设计文档的第 8 章。各章内容原样保留，章节编号沿用拆分前的设计文档。
 
 ## 8. 调度：单实例串行、Followup、Abort、Dispose
@@ -101,6 +103,8 @@ sequenceDiagram
 
 ### 8.3 Abort
 
+定向请求只调用 `abort_run`。非定向 HTTP 请求沿用 `AgentRuntimeApi::abort`，在与实例发布相同的会话串行区选择一次目标。存在 Run 时按下图处理；否则调用 `SessionStateApi::abort`，只向当前执行的命令发出取消信号。命令是否命中通过本次调用作用域单独返回，不写进 `AbortReceipt`，无需创建实例。仅有 Pending 命令时不取消也不撤销。
+
 ```mermaid
 sequenceDiagram
     participant H as Host
@@ -126,10 +130,10 @@ pub struct AbortReceipt { pub instance_id: AgentInstanceId, pub run_id: Option<R
 |---|---|
 | Run 已预留但 worker 未取到 | 置 `abort_requested`，触发令牌；worker 在调用 `create` / `run()` 前检查，按 `CancelledBeforeStart` 结算，不产生 Run |
 | Run 已进入 Loop | `handle.abort()` + 令牌双发；以 Loop 的实际收尾为准 |
-| Run 已结束但尚未结算 | 接受 Abort，但不改写已有 `RunReport`；队列不受影响 |
+| Run 已进入 Finishing | 返回 `NotRunning`，不改写已有 `RunReport`，不再尝试取消命令 |
 | 队列中的输入 | 不属于当前 Run，Abort 不取消它们；当前 Run 结算后按 FIFO 继续启动 |
 | Abort 期间的新 `runAgent` | 正常受理并排队（`Queued`）；当前 Run 结算后进入下一次 Run，不因中断被拒 |
-| 空闲 / 落在两个 Run 之间 | `NotRunning`，不预置取消状态；队首输入照常启动 |
+| 无活动 Run | HTTP 只对已领取的命令请求取消，命令安全退出前仍阻挡后继；无命令时不预置取消状态 |
 | 指定旧 RunId（句柄侧 `abort_run`） | `StaleRun`，不得重定向到当前 Run |
 | `Closing` / `Closed` | `Closing` / `Disposed`，由关闭流程统一处理 |
 

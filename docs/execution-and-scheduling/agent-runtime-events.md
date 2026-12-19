@@ -167,8 +167,8 @@
 
 | 事件名                            | 类型                   | 业务含义                       | 发布时机                                  |
 | ------------------------------ | -------------------- | -------------------------- | ------------------------------------- |
-| `agent-runtime/queue.snapshot` | `QueueSnapshotEvent` | 排队区（插队与排队）的全量快照，按受理顺序排列    | 可见输入入队时；故障或关闭清空排队区时发布空快照              |
-| `agent-runtime/queue.consumed` | `QueueConsumedEvent` | 一次从排队区取走的输入，按受理顺序排列        | 插队输入在轮次开始时被注入；排队输入成为下一轮 Run 时          |
+| `agent-runtime/queue.snapshot` | `QueueSnapshotEvent` | 客户等待区的全量快照，按受理顺序排列 | State 在可见列表变化后发布 |
+| `agent-runtime/queue.consumed` | `QueueConsumedEvent` | 已确认写入的客户输入或首次就绪的命令 | State 在对应快照之前登记；仅领取不发送 |
 
 两条队列共用一份快照，`is_mute` 的任务通知不进入任何排队事件，客户端看到的只是用户可见的排队区。
 
@@ -449,6 +449,8 @@ pub struct BlockLocation {
 
 ### 5.9 排队区
 
+事件名称保留，类型在 `session-state-contracts`，发布与公开映射均由 Session State 负责。内部通知不出现在两种事件中。命令的 consumed 表示可调用 summarize，并非已经压缩；断线后通过 V2 queue 查询 readyCommand。详见[会话排队与互斥](../session-state.md)。
+
 ```rust,ignore
 pub struct QueuedInput {
     pub submission_id: String,
@@ -470,7 +472,7 @@ pub struct QueueConsumed {
 | 字段              | 说明                              |
 | --------------- | ------------------------------- |
 | `submission_id` | 提交标识；与受理回执里的 `commandUuid` 相同   |
-| `queued_at_ms`  | 受理时刻的 Unix 毫秒；输入在两条队列间转移时保持不变   |
+| `queued_at_ms`  | State 受理时刻的 Unix 毫秒；领取与原位退回不改变时间   |
 
 ### 5.10 Loop 开始
 

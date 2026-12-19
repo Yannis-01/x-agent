@@ -25,6 +25,13 @@ async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
         .mount_service::<_, ContextService>(TestContextPlugin, ())
         .await
         .unwrap();
+    builtin
+        .mount_service::<_, session_state_contracts::SessionStateService>(
+            codeagent_plugin_session_state::SessionStatePlugin,
+            (),
+        )
+        .await
+        .unwrap();
     let _runtime = builtin
         .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
@@ -59,6 +66,13 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         )
         .await
         .unwrap();
+    builtin
+        .mount_service::<_, session_state_contracts::SessionStateService>(
+            codeagent_plugin_session_state::SessionStatePlugin,
+            (),
+        )
+        .await
+        .unwrap();
     let runtime = builtin
         .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
@@ -73,8 +87,8 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         .await
         .unwrap();
     assert!(
-        matches!(receipt.disposition, RunDisposition::Started { .. }),
-        "first input must start immediately"
+        matches!(receipt.disposition, RunDisposition::Queued { position: 1 }),
+        "first input must receive the first visible queue position"
     );
     // 宿主只依赖契约接口即可领取终态，不需要实现类的实例句柄。
     let report = runtime

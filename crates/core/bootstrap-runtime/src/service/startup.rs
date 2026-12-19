@@ -581,6 +581,17 @@ impl LocalService {
                 use core_runtime_services::recovery::WorkspaceReviewService;
                 let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
                 let review = Arc::new(WorkspaceReviewService(Arc::new(journal.clone())));
+                use session_state_contracts::QueueRecoveryService;
+                runtime.mount_service::<_, QueueRecoveryService>(
+                    cordis_rs::sdk::FunctionPlugin::new(
+                        QueueRecoveryService::NAME,
+                        |ctx: cordis_rs::PluginRunContext, service: Arc<QueueRecoveryService>| async move {
+                            ctx.provide(service).map_err(io::Error::other)?;
+                            Ok::<_, io::Error>(())
+                        },
+                    ),
+                    QueueRecoveryService(Arc::new(journal.clone())),
+                ).await?;
                 runtime
                     .mount_service::<_, AgentRecoveryService>(
                         codeagent_plugin_agent_runtime::RecoveryPlugin,

@@ -8,6 +8,7 @@ default = ["default-tool-lsp"]
 default-tool-lsp = []
 
 [dependencies]
+session-state-contracts.workspace = true
 core-assembly = { path = "../contracts/core-assembly" }
 core-contracts = { workspace = true }
 cordis-rs = { workspace = true }

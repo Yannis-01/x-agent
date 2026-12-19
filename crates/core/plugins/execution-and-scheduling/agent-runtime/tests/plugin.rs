@@ -20,6 +20,11 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
     let activation = AgentRuntimePlugin.activate(&context).await.unwrap();
     assert_eq!(activation.plugin_id(), PLUGIN_ID);
     assert_eq!(AgentRuntimeService::NAME, PLUGIN_ID);
+    assert!(
+        context
+            .get::<session_state_contracts::RuntimeQueueService>()
+            .is_ok()
+    );
     // 消费方只依赖契约类型即可取得 Runtime，不需要引用实现插件的具体类型。
     let runtime = context
         .reflect()
@@ -42,4 +47,9 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
     );
     assert!(context.get::<AgentRuntimeService>().is_err());
     assert!(runtime.api.run_agent(request).await.is_err());
+    assert!(
+        context
+            .get::<session_state_contracts::RuntimeQueueService>()
+            .is_err()
+    );
 }

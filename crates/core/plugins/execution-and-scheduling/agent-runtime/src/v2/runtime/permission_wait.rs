@@ -30,7 +30,7 @@ where
                 .as_deref()
                 .and_then(|session_id| instance_for(&asked, session_id))
             {
-                instance.note_permission_asked();
+                instance.note_permission_asked(&event.properties.request_id);
             }
             Ok(())
         })
@@ -45,22 +45,16 @@ where
     let lookup = ctx.context().root();
     ctx.on(
         Listener::<PermissionRequestResolved>::observer(move |_, event| {
-            let replied = Arc::clone(&replied);
             let lookup = lookup.clone();
-            let session_id = event.session_id.clone();
+            let waiting = event.session_id.clone().and_then(|session_id| {
+                let instance = instance_for(&replied, &session_id)?;
+                let observed = instance.permission_wait_snapshot(&event.properties.request_id)?;
+                Some((session_id, instance, observed))
+            });
             async move {
-                // 没有会话归属的请求不属于任何实例。
-                let Some(session_id) = session_id else {
+                let Some((session_id, instance, observed)) = waiting else {
                     return Ok(());
                 };
-                let Some(instance) = instance_for(&replied, &session_id) else {
-                    return Ok(());
-                };
-                // 已经恢复运行或不在等待态时不再查询，避免无意义地访问审批存储。
-                if !instance.is_awaiting_permission() {
-                    return Ok(());
-                }
-                let observed = instance.permission_wait_epoch();
                 if count_pending_asks(&lookup, &session_id).await == Some(0) {
                     instance.finish_permission_wait(observed);
                 }

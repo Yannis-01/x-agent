@@ -1,9 +1,9 @@
 //! 插队（steer）输入队列。
 //!
-//! 插队输入不等待当前 Run 结束：它在当前 Run 的下一轮上下文装配时一次性出队注入；
-//! Run 结束后残留的第一条转入排队队列，负责触发下一轮 Run。
+//! 已取出但未写入的后缀要先于本轮后来到达的输入重试。
 
 use super::super::AcceptedInput;
+#[cfg(test)]
 use agent_runtime_contracts::execution_and_scheduling::SubmissionId;
 use std::collections::VecDeque;
 
@@ -30,11 +30,19 @@ impl SteerQueue {
         self.queue.len()
     }
 
-    /// 取出队首的插队输入；它负责触发下一轮 Run。
+    /// 取出尚未交接的最早输入。
     pub(in crate::v2) fn take_first(&mut self) -> Option<AcceptedInput> {
         self.queue.pop_front()
     }
 
+    /// 恢复未写入的原始后缀，保留先后顺序。
+    pub(in crate::v2) fn restore(&mut self, items: Vec<AcceptedInput>) {
+        for item in items.into_iter().rev() {
+            self.queue.push_front(item);
+        }
+    }
+
+    /// 只取出当前主体连续可用的前缀。
     pub(in crate::v2) fn take_prefix(&mut self, count: usize) -> Vec<AcceptedInput> {
         self.queue.drain(..count).collect()
     }
@@ -50,6 +58,7 @@ impl SteerQueue {
     }
 
     /// 是否还有该提交标识的未开始输入。
+    #[cfg(test)]
     pub(in crate::v2) fn contains(&self, submission_id: &SubmissionId) -> bool {
         self.queue
             .iter()

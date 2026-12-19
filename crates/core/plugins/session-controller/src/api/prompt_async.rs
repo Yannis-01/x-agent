@@ -273,7 +273,7 @@ async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest
 }
 
 /// 工作区只取宿主已经绑定的会话作用域，不能由请求中的 directory 或 workspace 指定。
-fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
+pub(super) fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
     use cordis_plugin_sdk::ServiceLookupError;
     use core_runtime_services::{
         event_scopes::EventScopesService, recovery::WorkspaceReviewService,
@@ -530,13 +530,14 @@ pub async fn prompt_async(
         Err(error) => return error_response(error),
     };
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
-    if principal.is_none() {
+    let Some(Extension(principal)) = principal else {
         return error_response(Box::new(unauthenticated()));
-    }
+    };
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
-    match submit_prompt(&generation, &session_id, request_query, prompt_request).await {
+    let submit = submit_prompt(&generation, &session_id, request_query, prompt_request);
+    match core_runtime_services::llm::with_model_route_principal(Some(principal), submit).await {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => error_response(error),
     }

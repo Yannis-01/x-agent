@@ -123,6 +123,13 @@ async fn run_v2(session: &str, input: &str, reply: &str) -> V2Run {
         )
         .await
         .expect("mount model");
+    builtin
+        .mount_service::<_, session_state_contracts::SessionStateService>(
+            codeagent_plugin_session_state::SessionStatePlugin,
+            (),
+        )
+        .await
+        .unwrap();
     let runtime = builtin
         .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
@@ -147,15 +154,20 @@ async fn run_v2(session: &str, input: &str, reply: &str) -> V2Run {
         .run_agent(same_request(session, input))
         .await
         .expect("v2 accepts");
-    let run_id = match &receipt.disposition {
-        RunDisposition::Started { run_id } => run_id.to_string(),
-        RunDisposition::Queued { .. } => panic!("first v2 input must start immediately"),
-    };
+    assert!(matches!(
+        receipt.disposition,
+        RunDisposition::Queued { position: 1 }
+    ));
     let report = runtime
         .api
         .wait_submission(&session_id, &receipt.submission_id)
         .await
         .expect("v2 settles");
+    let run_id = report
+        .run_id
+        .as_ref()
+        .expect("executed submission has a run")
+        .to_string();
     let SubmissionOutcome::Executed(run) = report.outcome else {
         panic!("v2 input must execute: {:?}", report.outcome);
     };

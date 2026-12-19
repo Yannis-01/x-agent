@@ -1,14 +1,14 @@
 //! 运行时事件的注册器登记与回复父消息观察。
 
 use super::*;
-use crate::{AgentFailedEvent, AgentIdleEvent, QueueConsumedEvent, QueueSnapshotEvent};
+use crate::{AgentFailedEvent, AgentIdleEvent};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::MessageCreatedEvent;
 use context_management_contracts::session::session::events::MessageCreatedPayload;
 use context_management_contracts::session::{
     ConversationMessage, ConversationMessageExt, MessageBlock, MessageExt, MessageId,
 };
-use context_management_contracts::EventEnvelope;
 use cordis_plugin_sdk::Event as _;
 use core_runtime_services::public_events::EventVisibility;
 
@@ -23,8 +23,6 @@ fn mappings_declare_domain_event_names_at_instance_level() {
         AgentIdleEvent::NAME,
         ev::AgentCompletedEvent::NAME,
         AgentFailedEvent::NAME,
-        QueueSnapshotEvent::NAME,
-        QueueConsumedEvent::NAME,
         ev::LlmChunkReceivedEvent::NAME,
         ev::LlmBlockReceivedEvent::NAME,
         ev::ToolCallCompletedEvent::NAME,
