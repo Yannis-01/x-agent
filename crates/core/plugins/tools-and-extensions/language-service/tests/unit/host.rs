@@ -539,3 +539,92 @@ async fn a_changed_file_is_forwarded_to_the_server_that_opened_it() {
         "an unopened file is not forwarded"
     );
 }
+
+/// 引用查询必须声明是否包含声明本身，缺了这个字段服务器会拒绝整个请求。
+#[tokio::test]
+async fn references_declare_whether_the_declaration_is_included() {
+    let rig = Rig::new(&[known("p", "s", "rs")], Limits::default());
+    rig.host.register(&rig.dir).await;
+    let file = rig.write("lib.rs", "fn a() {} fn b() { a() }`n");
+    let (asking, mut end) = started(&rig, {
+        let host = rig.host.clone();
+        let file = file.clone();
+        async move { host.references(&file, AT).await }
+    })
+    .await;
+    end.expect("textDocument/didOpen").await;
+    let request = end.expect("textDocument/references").await;
+    assert_eq!(
+        request["params"]["context"]["includeDeclaration"],
+        json!(true)
+    );
+    end.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": [] }))
+        .await;
+    assert_eq!(asking.await.unwrap(), Some(Ok(Vec::new())));
+}
+
+/// 调用层级的后续请求必须原样带回服务器给出的 range 和 selectionRange。
+#[tokio::test]
+async fn call_hierarchy_requests_carry_both_ranges_back() {
+    let rig = Rig::new(&[known("p", "s", "rs")], Limits::default());
+    rig.host.register(&rig.dir).await;
+    let file = rig.write("lib.rs", "fn a() {}`n");
+    let (asking, mut end) = started(&rig, {
+        let host = rig.host.clone();
+        let file = file.clone();
+        async move { host.call_hierarchy_prepare(&file, AT).await }
+    })
+    .await;
+    end.expect("textDocument/didOpen").await;
+    let prepared = end.expect("textDocument/prepareCallHierarchy").await;
+    end.send(&json!({
+        "jsonrpc": "2.0", "id": prepared["id"],
+        "result": [{
+            "name": "a", "kind": 12, "uri": prepared["params"]["textDocument"]["uri"],
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 } },
+            "selectionRange": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 4 } }
+        }]
+    }))
+    .await;
+    let items = asking.await.unwrap().expect("a server answered").unwrap();
+    assert_eq!(items[0].range, [0, 0, 0, 10]);
+    assert_eq!(items[0].selection_range, [0, 3, 0, 4]);
+    let host = rig.host.clone();
+    let item = items[0].clone();
+    let incoming = tokio::spawn(async move { host.incoming_calls(&item).await });
+    let request = end.expect("callHierarchy/incomingCalls").await;
+    assert_eq!(request["params"]["item"]["range"]["end"]["character"], 10);
+    assert_eq!(
+        request["params"]["item"]["selectionRange"],
+        json!({ "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 4 } })
+    );
+    end.send(&json!({ "jsonrpc": "2.0", "id": request["id"], "result": [] }))
+        .await;
+    assert_eq!(incoming.await.unwrap(), Some(Ok(Vec::new())));
+}
+
+/// 工作区符号查询不带文件路径：没有运行中的服务器时也要按需启动一台，
+/// 而不是报告没有语言服务。
+#[tokio::test]
+async fn a_workspace_symbol_query_starts_a_server_when_none_is_running() {
+    let rig = Rig::new(&[known("p", "s", "rs")], Limits::default());
+    rig.host.register(&rig.dir).await;
+    assert_eq!(rig.launches(), 0);
+    let (asking, mut end) = started(&rig, {
+        let host = rig.host.clone();
+        let dir = rig.dir.clone();
+        async move { host.workspace_symbols(&dir, "target").await }
+    })
+    .await;
+    assert_eq!(rig.launches(), 1, "the query started the server itself");
+    let request = end.expect("workspace/symbol").await;
+    assert_eq!(request["params"]["query"], "target");
+    end.send(&json!({
+        "jsonrpc": "2.0", "id": request["id"],
+        "result": [{ "name": "target", "kind": 12, "location": { "uri": "file:///a.rs", "range": { "start": { "line": 0, "character": 0 } } } }]
+    }))
+    .await;
+    let symbols = asking.await.unwrap().expect("a server answered").unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0].name, "target");
+}

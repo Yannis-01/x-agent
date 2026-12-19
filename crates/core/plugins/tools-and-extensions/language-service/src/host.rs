@@ -483,11 +483,13 @@ impl LanguageService for Host {
         query: &'a str,
     ) -> LanguageFuture<'a, LspResult<Vec<Symbol>>> {
         Box::pin(async move {
-            // 工作区符号查询不针对某个文件，取目录里任一运行中的服务器。
-            let Some(server) = self.any_running(directory).await else {
-                return None;
-            };
-            Some(server.workspace_symbols(query).await)
+            // 工作区符号查询不针对某个文件：优先用目录里已在运行的服务器，
+            // 否则按需启动路由表里的第一台。
+            match self.any_server(directory).await {
+                Some(Ok(server)) => Some(server.workspace_symbols(query).await),
+                Some(Err(error)) => Some(Err(error)),
+                None => None,
+            }
         })
     }
 
@@ -660,9 +662,11 @@ impl Host {
         }
     }
 
-    /// 目录里任一运行中的服务器；没有运行中的服务器时返回空。
-    async fn any_running(&self, directory: &Path) -> Option<Arc<Server>> {
-        self.shared
+    /// 目录里可用于工作区查询的服务器：已在运行的优先；没有运行中的服务器时
+    /// 按需启动路由表里的第一台。目录未登记或没有路由时返回空。
+    async fn any_server(&self, directory: &Path) -> LspResult<Arc<Server>> {
+        let running = self
+            .shared
             .directories
             .lock()
             .await
@@ -672,7 +676,14 @@ impl Host {
                     Slot::Running(server) => Some(Arc::clone(server)),
                     _ => None,
                 })
-            })
+            });
+        if let Some(server) = running {
+            return Some(Ok(server));
+        }
+        let Some(known) = self.shared.routes.values().next().cloned() else {
+            return None;
+        };
+        Some(self.ensure(directory, &known).await)
     }
 }
 

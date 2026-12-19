@@ -70,6 +70,12 @@ impl Plugin for LanguageServicePlugin {
     ) -> Result<(), Self::ApplyError> {
         let enabled = enabled_builtin_plugins(&context, &config.directory).await;
         let servers = builtin_servers(&enabled);
+        tracing::debug!(
+            target: crate::LOG_TARGET,
+            enabled_plugins = enabled.len(),
+            servers = servers.len(),
+            "language service routes built"
+        );
         let status = Arc::new(CordisStatusSink {
             context: context.context().clone(),
         });
@@ -126,8 +132,15 @@ impl Plugin for LanguageServicePlugin {
 /// 内置服务器插件是否启用。插件管理缺席时全部按未启用处理，与内置插件默认
 /// 关闭的规则一致。
 async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -> Vec<String> {
-    let Ok(service) = context.service_snapshot::<PluginManagementService>() else {
-        return Vec::new();
+    let service = match context.service_snapshot::<PluginManagementService>() {
+        Ok(service) => service,
+        Err(_) => {
+            tracing::debug!(
+                target: crate::LOG_TARGET,
+                "language service host found no plugin management service"
+            );
+            return Vec::new();
+        }
     };
     let filter = PluginListFilter {
         search: None,
@@ -135,13 +148,13 @@ async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -
         status: Some(PluginStatus::Enabled),
         builtin: Some(true),
     };
-    service
-        .list(Some(directory), &filter)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|plugin| plugin.name)
-        .collect()
+    match service.list(Some(directory), &filter).await {
+        Ok(plugins) => plugins.into_iter().map(|plugin| plugin.name).collect(),
+        Err(error) => {
+            tracing::debug!(target: crate::LOG_TARGET, error = ?error, "language service host could not list enabled plugins");
+            Vec::new()
+        }
+    }
 }
 
 /// 已启用的内置插件携带的服务器。
