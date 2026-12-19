@@ -230,6 +230,8 @@ async fn compact_plugin_registers_summarize_routes() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["summaryText"], "summary text", "{body}");
+    assert_eq!(body["messagesSummarized"], 2.0, "{body}");
+    assert_eq!(body["trigger"], "manual", "{body}");
     let messages = session_state.messages_snapshot();
     assert_eq!(messages.len(), 2, "summarize must commit");
     assert!(matches!(messages[0], Message::CompactBoundary(_)));

@@ -719,12 +719,12 @@ async fn the_delete_endpoint_belongs_to_the_session_plugin() {
         )
         .await;
         assert!(
-            support::http::wait_for_routes(&mounted.routes, 10_usize).await,
-            "会话插件注册列出、查询、读取消息、删除，v1 与 v2 各一份"
+            support::http::wait_for_routes(&mounted.routes, 9_usize).await,
+            "会话插件注册列出、查询、读取消息、删除（v1/v2）与 v2 activate"
         );
         assert_eq!(
             mounted.routes.len(),
-            10_usize,
+            9_usize,
             "归档插件自己不注册端点（with_archive = {with_archive}）"
         );
         for (method, path) in [DELETE_V1, DELETE_V2] {
