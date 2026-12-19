@@ -39,6 +39,7 @@ struct Seen {
     blocks: Vec<(String, String, &'static str)>,
     /// (内容块标识, 字段)
     chunks: Vec<(String, LlmChunkField)>,
+    chunk_messages: Vec<String>,
 }
 
 impl Seen {
@@ -205,9 +206,9 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmChunkReceivedEvent>::sync(
             move |_, payload| {
-                sink.lock()
-                    .unwrap()
-                    .chunks
+                let mut seen = sink.lock().unwrap();
+                seen.chunk_messages.push(payload.properties.message_id);
+                seen.chunks
                     .push((payload.properties.part_id, payload.properties.field));
                 Ok(())
             },
@@ -648,9 +649,9 @@ fn failing_listeners(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<See
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmChunkReceivedEvent>::sync(
             move |_, payload| {
-                sink.lock()
-                    .unwrap()
-                    .chunks
+                let mut seen = sink.lock().unwrap();
+                seen.chunk_messages.push(payload.properties.message_id);
+                seen.chunks
                     .push((payload.properties.part_id, payload.properties.field));
                 Err(cordis_plugin_sdk::CallbackError::new(
                     "chunk listener failed",
@@ -822,6 +823,7 @@ async fn blocks_without_a_start_marker_share_one_message_id() {
     assert_eq!(seen.started.len(), 1, "{:?}", seen.started);
     let message_id = &seen.started[0].0;
     assert!(!message_id.is_empty(), "{:?}", seen.started);
+    assert_eq!(seen.chunk_messages, [message_id.as_str(); 2]);
     // 没有块开始分片：每个正文块只有一条完成状态。
     assert_eq!(seen.blocks.len(), 2, "{:?}", seen.blocks);
     assert!(
