@@ -358,14 +358,23 @@ impl Registry {
     /// `directory` 受信任时，新目录里项目级的服务器按审批设置自动连接；不受信任时
     /// 不自动连接，要等用户显式连接。
     pub(crate) async fn switch_directory(&self, directory: PathBuf, trusted: bool) -> McpReloaded {
-        let requested = self
-            .request(|reply| Command::SwitchDirectory {
-                directory,
-                trusted,
-                reply,
-            })
-            .await;
+        let requested = self.request_switch(directory, trusted).await;
         settle_reload(requested, "switched").await
+    }
+
+    /// 请求登记任务更换配置目录；返回这次重载的安排，由调用方决定是否等待各台
+    /// 服务器的连接结果。
+    async fn request_switch(
+        &self,
+        directory: PathBuf,
+        trusted: bool,
+    ) -> Result<Reloaded, McpError> {
+        self.request(|reply| Command::SwitchDirectory {
+            directory,
+            trusted,
+            reply,
+        })
+        .await
     }
 }
 
@@ -1338,6 +1347,10 @@ impl McpBackend for Registry {
 
     fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>> {
         Box::pin(self.request(Command::Servers))
+    }
+    fn switch_directory(&self, directory: PathBuf) -> McpFuture<'_, ()> {
+        // 接口的调用方不等待连接结果：连接在后台完成，状态随事件更新。
+        Box::pin(async move { self.request_switch(directory, true).await.map(|_| ()) })
     }
 
     fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome> {

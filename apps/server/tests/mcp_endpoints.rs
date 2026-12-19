@@ -877,6 +877,89 @@ async fn a_changed_tool_list_reaches_a_workspace_client_without_a_session() {
     serve.abort();
 }
 
+/// 把一个目录写成查询串里 `directory` 参数的值。
+fn encoded_directory(directory: &std::path::Path) -> String {
+    directory
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                c.to_string()
+            } else {
+                format!("%{:02X}", u32::from(c))
+            }
+        })
+        .collect()
+}
+
+/// 请求里带了项目目录时，项目里的服务器被读取并连接。
+///
+/// 服务进程的工作目录不一定是项目目录（TUI 共用的常驻服务在它自己的数据目录下运行），
+/// 所以客户端在请求的 `directory` 里说明自己正在哪个目录下工作。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_with_a_directory_loads_the_servers_of_that_directory() {
+    let fixture = Fixture::enter().await;
+    let (address, serve) = start(&fixture).await;
+    // 服务的工作目录里没有项目级的服务器。
+    let (status, body) = request(address, "GET", "/api/v2/mcp", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body
+            .get("elsewhere")
+            .is_some_and(|entry| entry["scope"] == "project"),
+        "{body}"
+    );
+
+    // 另一个目录的 `.mcp.json` 里配置了一台服务器。
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(".mcp.json"),
+        json!({ "mcpServers": { "elsewhere": stdio_server("elsewhere")["config"].clone() } })
+            .to_string(),
+    )
+    .unwrap();
+    let path = format!(
+        "/api/v2/mcp?directory={}",
+        encoded_directory(project.path())
+    );
+
+    // TUI 调用接口时带上自己的目录：项目里的服务器被读取并连接。
+    let mut listed = Value::Null;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, body) = request(address, "GET", &path, Some(LAUNCHER), None).await;
+        assert_eq!(status, 200, "{body}");
+        listed = body.get("elsewhere").cloned().unwrap_or(Value::Null);
+        if listed["status"] == "connected" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the project server did not connect: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed["scope"], "project", "{listed}");
+    // 配置文件的位置用正斜杠表示。
+    assert_eq!(
+        listed["configPath"],
+        json!(
+            project
+                .path()
+                .join(".mcp.json")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ),
+        "{listed}"
+    );
+
+    // 之后不带目录的请求看到的也是这个目录的服务器。
+    let (status, body) = request(address, "GET", "/api/v2/mcp", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["elsewhere"]["status"], "connected", "{body}");
+    serve.abort();
+}
+
 /// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
 #[test]
 fn stdio_server_helper() {
