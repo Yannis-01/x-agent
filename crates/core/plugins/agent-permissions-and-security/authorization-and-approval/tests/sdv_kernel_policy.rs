@@ -285,6 +285,7 @@ sdv_policy!(expired_approval_cannot_be_revived, store, {
             state: ApprovalState::Pending,
             idempotency_key: None,
             decision_digest: None,
+            denial_message: None,
         })
         .unwrap();
     let h = harness_with_ledger(store, RiskLevel::High, ledger).await;
@@ -369,6 +370,45 @@ sdv_policy!(consumed_grant_cannot_open_second_gate, store, {
         .await
         .unwrap_err();
     assert_eq!(error.code, KernelErrorCode::GrantConsumed);
+});
+
+sdv_policy!(denial_feedback_is_persisted_with_the_decision, store, {
+    let ledger = Arc::new(MemoryApprovalLedger::new());
+    let h = harness_with_ledger(store, RiskLevel::High, ledger.clone()).await;
+    let approval = need_approval(&h).await;
+    h.adapter
+        .record_decision_with_feedback(
+            &approval.approval_id,
+            ApprovalState::Denied,
+            "idem-feedback",
+            Some("use the scratch directory instead"),
+        )
+        .await
+        .unwrap();
+    let record = ledger
+        .load(&approval.approval_id)
+        .unwrap()
+        .expect("approval record");
+    assert_eq!(
+        record.denial_message.as_deref(),
+        Some("use the scratch directory instead")
+    );
+});
+
+
+sdv_policy!(denial_without_feedback_keeps_default_message, store, {
+    let ledger = Arc::new(MemoryApprovalLedger::new());
+    let h = harness_with_ledger(store, RiskLevel::High, ledger.clone()).await;
+    let approval = need_approval(&h).await;
+    h.adapter
+        .record_decision(&approval.approval_id, ApprovalState::Denied, "idem-plain")
+        .await
+        .unwrap();
+    let record = ledger
+        .load(&approval.approval_id)
+        .unwrap()
+        .expect("approval record");
+    assert_eq!(record.denial_message, None);
 });
 
 sdv_policy!(denied_approval_is_terminal, store, {
