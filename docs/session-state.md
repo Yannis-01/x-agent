@@ -23,6 +23,12 @@ HTTP 返回的是本次是否命中执行。State 捕获当前命令的取消信
 
 实际压缩使用服务端生成的操作标识、截止时间和本次领取的取消信号。内部自动压缩属于已有 Run，不再等待手动队列。
 
+## Session State 专项验证
+
+- 单元测试：`cargo test --locked -p codeagent-plugin-session-state --lib`。直接验证状态迁移、插队与命令互斥、令牌失效、批量确认的原子性、Abort、关闭和重开。
+- 事件顺序：`cargo test --locked -p codeagent-plugin-session-state --lib tests::events::`。通过通道暂停消费通知，在投递期间撤销后继输入，检查消费事件、原快照和撤销后快照的顺序。超时只用于检测卡死。
+- 加上服务、插件和契约集成测试：`cargo test --locked -p codeagent-plugin-session-state`。满队时并发撤销和领取同一首项，只允许一方成功；撤销或释放后恰好恢复一个名额。
+
 ## 事件端到端验证
 
 执行 `cargo test --locked -p core-bootstrap-runtime --test session_queue_e2e -- --nocapture --test-threads=1`。测试启动 Runtime V2 宿主和本地回环模型，通过 HTTP 提交请求，从工作区 `/api/v2/event` 读取 SSE。模型请求由测试逐次放行，不依赖固定延时。固定模型路径与动态目录一样，在推理服务发布后挂载压缩引擎。队列信封时间必须是 UTC 毫秒格式（如 `2026-12-19T00:00:00.123Z`），否则 EventJournal 会拒绝写入。

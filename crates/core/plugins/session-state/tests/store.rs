@@ -221,12 +221,23 @@ fn concurrent_commands_share_one_slot() {
     api.release(first.work_token).unwrap();
 }
 
-/// 客户撤销和 Runtime 领取在同一把会话锁内仲裁。
+/// 满队时撤销和领取只能有一方获胜，终止首项后恰好恢复一个名额。
 #[test]
 fn removal_and_acquisition_are_mutually_exclusive() {
     let api = service().api;
     let sid = SessionId::from("sid");
-    api.enqueue(prompt("P")).unwrap();
+    let capacity = agent_runtime_contracts::execution_and_scheduling::RuntimeConfig::default()
+        .max_pending_inputs;
+    let mut first = prompt("P");
+    // 首项单独启动，避免一次领取整批后无法判定究竟恢复了几个名额。
+    if let WorkPayload::Prompt { mode, .. } = &mut first.payload {
+        *mode = PromptMode::NextRun;
+    }
+    api.enqueue(first).unwrap();
+    for index in 1..capacity {
+        api.enqueue(prompt(&format!("waiting-{index}"))).unwrap();
+    }
+    assert_eq!(api.enqueue(prompt("extra")), Err(StateError::QueueFull));
     let start = std::sync::Barrier::new(2);
     let (claimed, removed) = std::thread::scope(|scope| {
         let claimant = scope.spawn(|| {
@@ -241,10 +252,23 @@ fn removal_and_acquisition_are_mutually_exclusive() {
     });
     match (claimed, removed) {
         (Ok(mut batch), Err(StateError::NotReady)) => {
+            assert_eq!(batch.len(), 1);
+            assert_eq!(api.enqueue(prompt("extra")), Err(StateError::QueueFull));
             api.release(batch.pop().unwrap().work_token).unwrap()
         }
         (Err(StateError::NotReady), Ok(work)) => assert_eq!(work.id, "P"),
         other => panic!("领取与撤销必须只有一方成功 {other:?}"),
     }
-    assert!(api.list(&sid).unwrap().items.is_empty());
+    assert_eq!(
+        api.enqueue(prompt("extra")).unwrap().position,
+        Some(capacity)
+    );
+    assert_eq!(api.enqueue(prompt("overflow")), Err(StateError::QueueFull));
+    assert!(
+        api.list(&sid)
+            .unwrap()
+            .items
+            .iter()
+            .all(|item| item.id != "P")
+    );
 }

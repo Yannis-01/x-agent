@@ -102,3 +102,63 @@ fn shutdown_cancels_without_forgetting_the_running_command() {
     state.release(work.work_token).unwrap();
     assert!(journal.pending.lock().unwrap().is_none());
 }
+
+/// 关闭后运行命令只能安全退出，不能经退回或重开绕过取消。
+#[test]
+fn closing_holds_the_command_until_its_owner_releases_it() {
+    let journal = Arc::new(Journal::default());
+    let state = Store::new(Some(journal.clone()), |_| {}).unwrap();
+    let sid = SessionId::from("sid");
+    state.enqueue(command()).unwrap();
+    let work = state.acquire(claim("C")).unwrap().pop().unwrap();
+    state.close(&sid).unwrap();
+    assert!(work.cancellation_token.is_cancelled());
+    assert_eq!(state.reopen(&sid), Err(StateError::Closing));
+    let rejected = state.requeue(work.work_token).unwrap_err();
+    assert_eq!(rejected.error, StateError::Closing);
+    assert_eq!(journal.pending.lock().unwrap().as_deref(), Some("C"));
+    state.release(rejected.token).unwrap();
+    assert_eq!(state.acquire(claim("C")).unwrap_err(), StateError::Closing);
+    state.reopen(&sid).unwrap();
+    state.enqueue(command()).unwrap();
+    let next = state.acquire(claim("C")).unwrap().pop().unwrap();
+    assert!(!next.cancellation_token.is_cancelled());
+    state.release(next.work_token).unwrap();
+    assert!(journal.pending.lock().unwrap().is_none());
+}
+
+/// 退役代次可以结算既有输入，但不能重新开放会话或给新会话分配资格。
+#[test]
+fn retired_store_allows_cleanup_but_not_reactivation() {
+    let (state, events) = observed();
+    let sid = SessionId::from("sid");
+    state.enqueue(prompt("running")).unwrap();
+    let work = state.acquire(claim("running")).unwrap().pop().unwrap();
+    state.enqueue(prompt("pending")).unwrap();
+    events.lock().unwrap().clear();
+    state.retire().unwrap();
+    state.release(work.work_token).unwrap();
+    state
+        .transition_status(&sid, SessionStatus::Busy, SessionStatus::Idle)
+        .unwrap();
+    assert_eq!(
+        state.acquire(claim("pending")).unwrap_err(),
+        StateError::Closing
+    );
+    assert_eq!(state.remove(&sid, &"pending".into()).unwrap().id, "pending");
+    assert_eq!(state.reopen(&sid), Err(StateError::Closing));
+    assert_eq!(
+        state.enqueue(EnqueueRequest {
+            session_id: SessionId::from("new"),
+            ..prompt("new")
+        }),
+        Err(StateError::Closing)
+    );
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| matches!(e, Notice::Snapshot(_) | Notice::Status(_)))
+    );
+}

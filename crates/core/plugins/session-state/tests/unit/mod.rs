@@ -1,5 +1,8 @@
 //! 在真实状态提交边界收集通知，验证重入、顺序与可见性。
+mod events;
+mod queue;
 mod recovery;
+mod state;
 #[path = "../support/mod.rs"]
 mod support;
 
