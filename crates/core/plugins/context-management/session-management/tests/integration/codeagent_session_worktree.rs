@@ -158,6 +158,14 @@ impl SessionApi for MultiCwdSession {
         self.inner.get_cwd(session_id)
     }
 
+    /// 存在性转发给假会话：worktree 入口按它判 404。
+    fn session_exists<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> context_management_contracts::BoxFuture<'a, Result<bool, SessionError>> {
+        self.inner.session_exists(session_id)
+    }
+
     fn change_cwd(
         &self,
         session_id: &SessionId,

@@ -38,6 +38,7 @@ use agent_plugin_http::{
 use context_management_contracts::context::context_recap::{
     ContextRecapApi, Language, RecapError, RecapTrigger,
 };
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::validate_session_id;
 use core_contracts::SessionId;
 use core_wire::requests::session::{
@@ -62,20 +63,25 @@ pub(super) fn register(
     http: &HttpRegistrar,
     recap: ContextRecap,
 ) -> io::Result<()> {
+    // 会话服务是本插件的必选依赖：先按会话存在性给 404，再领取在途凭证。
+    let sessions = ctx.get::<SessionService>().ok();
     http.register(ctx, Method::POST, RECAP_V2_PATH, {
         let recap = recap.clone();
+        let sessions = sessions.clone();
         move |Path(session_id): Path<String>,
               Query(query): Query<SessionRecapQuery>,
               Json(body): Json<SessionRecapBody>| {
             let recap = recap.clone();
-            async move { post(recap, session_id, query, body).await }
+            let sessions = sessions.clone();
+            async move { post(recap, sessions, session_id, query, body).await }
         }
     })
 }
 
-/// 处理一次回顾请求：校验 → 领取在途凭证 → 生成 → 按 `RecapError` 映射响应。
+/// 处理一次回顾请求：校验 → 确认会话存在 → 领取在途凭证 → 生成 → 按 `RecapError` 映射响应。
 async fn post(
     recap: ContextRecap,
+    sessions: Option<cordis_plugin_sdk::ServiceRef<SessionService>>,
     session_id: String,
     query: SessionRecapQuery,
     body: SessionRecapBody,
@@ -83,6 +89,23 @@ async fn post(
     let id = SessionId::from(session_id.clone());
     // 与会话端点一致：格式不对的会话 ID 是参数错误，不是"会话不存在"。
     validate_session_id(&id).map_err(|_| invalid_session_id())?;
+    // 会话不存在时直接 404：此前无转录会回答 200 `result: "no-turn"`，客户端无法区分
+    // 「会话 ID 写错」和「这条会话还没有可回顾的轮次」，而且白白占一次单飞凭证。
+    if let Some(sessions) = sessions.as_ref() {
+        let sid = id.clone();
+        let exists = sessions
+            .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true);
+        if !exists {
+            return Err(ApiError::not_found(
+                "session.not_found",
+                "session not found",
+            ));
+        }
+    }
     // `workspace` 是契约保留字段（工作区标识），本端点只按会话与 directory 覆写工作，不使用它。
     let SessionRecapQuery {
         directory,

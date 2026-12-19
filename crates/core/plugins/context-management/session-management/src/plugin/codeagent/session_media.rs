@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionDeletedEvent, SessionMediaService,
+    SessionClosedEvent, SessionDeletedEvent, SessionMediaService, SessionService,
 };
 use context_management_contracts::session::session::{SessionClosedPayload, SessionDeletedPayload};
 use cordis_plugin_sdk::{
@@ -90,7 +90,10 @@ impl Plugin for SessionMediaPlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // 媒体存储只依赖配置根目录；HTTP 服务可选，缺席时只提供进程内接口。
-        InjectSpec::none().optional::<HttpServerService>()
+        // 会话服务同样可选：它在场时媒体端点在读之前先按会话存在性给 404。
+        InjectSpec::none()
+            .optional::<HttpServerService>()
+            .optional::<SessionService>()
     }
 
     async fn apply(

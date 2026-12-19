@@ -288,6 +288,22 @@ impl FileBackup {
             return Ok(());
         }
         let session_id = SessionId::from(completion.session_id.clone());
+        // 会话可能已被删除、或事件带来一个从未存在的 ID：备份目录、备份文件、历史行与可逆变更
+        // 都不该为它产生。判定为「不存在」时跳过；判定失败（转录后端故障）原样返回，不当作不存在。
+        if !self
+            .session
+            .api
+            .session_exists(&session_id)
+            .await
+            .map_err(|error| FileHistoryError::Io(format!("session existence check failed: {error:?}")))?
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                tool = edit.tool_name,
+                "file_backup_skipped_unknown_session"
+            );
+            return Ok(());
+        }
         if self
             .store
             .tool_use_recorded(session_id.as_str(), &edit.tool_use_id)

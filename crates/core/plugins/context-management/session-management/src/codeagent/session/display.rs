@@ -45,6 +45,18 @@ pub(crate) async fn pre_compact_messages(
         Err(TranscriptError::BackendUnavailable { .. }) => return Err(SessionError::NotFound),
         Err(error) => return Err(map_session_error(error)),
     };
+    // 转录端口对不存在的会话返回空记录：空结果不能当作「存在但没有消息」，否则展示视角
+    // 会把已删除/从未存在的会话读成 200 空列表。判定失败（后端故障）原样返回。
+    if records.is_empty() {
+        let exists = transcript
+            .api
+            .session_exists(session_id)
+            .await
+            .map_err(map_session_error)?;
+        if !exists {
+            return Err(SessionError::NotFound);
+        }
+    }
     let mut index = 0;
     let mut messages = Vec::with_capacity(records.len());
     for record in &records {
@@ -59,3 +71,7 @@ pub(crate) async fn pre_compact_messages(
     }
     Ok(messages)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session/display/tests.rs"]
+mod tests;

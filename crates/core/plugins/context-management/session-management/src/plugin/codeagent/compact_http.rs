@@ -35,13 +35,19 @@ pub(super) fn register(
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, SUMMARIZE_V1_PATH, {
         let compact = compact.clone();
+        let sessions = sessions.clone();
         move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
+            let sessions = sessions.clone();
             async move {
+                // 会话不存在时先失败：v1 只受理，此前对任意合法形状的 ID 都当场回 200 `true`，
+                // 失败只留在日志里，客户端无法得知这个会话根本不存在。
+                let session_id = ensure_session(&sessions, session_id)
+                    .await
+                    .map_err(error_response)?;
                 // v1 只受理：压缩在后台跑，结果与失败都经 SSE（session.next.compaction.*）推送，
                 // 请求当场返回 true，不阻塞等模型。
                 let request = summarize_request(body);
-                let session_id = SessionId::from(session_id);
                 tokio::spawn(async move {
                     if let Err(failure) = compact.api.request_compaction(&session_id, request).await
                     {
@@ -70,6 +76,40 @@ pub(super) fn register(
         }
     })?;
     Ok(())
+}
+
+/// 会话存在性：压缩入口不为不存在的会话受理请求。
+///
+/// 判定失败（转录后端故障）按内部错误返回，不当作「会话不存在」。
+async fn ensure_session(
+    sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
+    session_id: String,
+) -> Result<SessionId, Box<ErrorResponse>> {
+    let id = SessionId::from(session_id);
+    let sid = id.clone();
+    let exists = sessions
+        .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
+        .await
+        .map_err(|error| {
+            Box::new(problem(
+                "internal",
+                &format!("session read failed: {error}"),
+                false,
+            ))
+        })?
+        .map_err(|error| {
+            Box::new(problem(
+                "internal",
+                &format!("session read failed: {error:?}"),
+                false,
+            ))
+        })?;
+    if !exists {
+        return Err(Box::new(
+            problem("not_found", "session not found", false).with_status(404u16),
+        ));
+    }
+    Ok(id)
 }
 
 async fn summarize(
@@ -207,15 +247,24 @@ fn compaction_failure(failure: CompactionFailure) -> Box<ErrorResponse> {
         CompactionFailure::Aborted { .. } => {
             Box::new(problem("conflict", "compaction was cancelled", false).with_status(409u16))
         }
-        CompactionFailure::Failed { error, .. } if error.contains("SessionNotFound") => {
+        // 分类走类型化标识，不再对 `Debug` 全文做子串匹配。
+        CompactionFailure::Failed {
+            kind: "session_not_found",
+            ..
+        } => {
             Box::new(problem("not_found", "session not found", false).with_status(404u16))
         }
-        CompactionFailure::Failed { error, .. }
-            if error.contains("NotEnoughMessages") || error.contains("ValidationFailed") =>
-        {
+        CompactionFailure::Failed {
+            kind: "not_enough_messages" | "validation_failed",
+            error,
+            ..
+        } => {
             Box::new(problem("validation", &error, false).with_status(400u16))
         }
-        CompactionFailure::Failed { error, .. } if error.contains("RevisionConflict") => Box::new(
+        CompactionFailure::Failed {
+            kind: "revision_conflict",
+            ..
+        } => Box::new(
             problem("conflict", "session changed while compacting", true).with_status(409u16),
         ),
         CompactionFailure::Failed { error, .. } => Box::new(

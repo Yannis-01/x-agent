@@ -47,6 +47,11 @@ pub enum WorktreeError {
     InvalidInput(String),
     Unauthorized,
     NoActiveWorktree,
+    /// 会话不存在（从未创建、已被删除，或会话 ID 非法）。
+    ///
+    /// 与 [`Self::NoActiveWorktree`] 分开：前者是 404（会话都没有），后者是「会话存在但没有
+    /// 工作树」（410）。合成一个变体会让客户端把「ID 写错了」当成「没有工作树」。
+    SessionNotFound,
     WriteConflict {
         changed_files: u32,
         commits: u32,
@@ -63,6 +68,7 @@ impl fmt::Display for WorktreeError {
             Self::InvalidInput(msg) => write!(f, "invalid worktree input: {msg}"),
             Self::Unauthorized => write!(f, "unauthorized worktree access"),
             Self::NoActiveWorktree => write!(f, "no active worktree in session"),
+            Self::SessionNotFound => write!(f, "session not found"),
             Self::WriteConflict {
                 changed_files,
                 commits,

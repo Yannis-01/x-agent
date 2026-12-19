@@ -237,6 +237,7 @@ fn settle(result: FakeResult) -> Result<CompactionCommitted, CompactionFailure> 
             operation_id: "op".to_owned(),
         }),
         FakeResult::Failed => Err(CompactionFailure::Failed {
+            kind: "engine",
             error: "engine unavailable".to_owned(),
             operation_id: "op".to_owned(),
         }),

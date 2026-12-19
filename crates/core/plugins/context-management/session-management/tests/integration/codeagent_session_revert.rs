@@ -1155,6 +1155,7 @@ fn summarize_without_model_selector_reports_internal_error() {
 #[test]
 fn summarize_compaction_failure_is_reported() {
     let compact = FakeCompact::with_failure(CompactionFailure::Failed {
+        kind: "engine",
         error: "engine exploded".to_owned(),
         operation_id: "op-1".to_owned(),
     });
