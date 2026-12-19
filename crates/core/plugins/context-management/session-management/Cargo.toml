@@ -14,9 +14,6 @@
 
 [ "dependencies" ]
 
-[dependencies.session-state-contracts]
-workspace = true
-
 [ "dependencies"."environment-management-contracts" ]
 "workspace" = true
 
@@ -145,9 +142,6 @@ workspace = true
 "features" = ["macros", "rt", "sync", "time"]
 
 [ "dev-dependencies" ]
-
-[dev-dependencies.codeagent-plugin-session-state]
-path = "../../session-state"
 
 [ "dev-dependencies"."codeagent-plugin-environment-management" ]
 "path" = "../../infrastructure/environment-management"

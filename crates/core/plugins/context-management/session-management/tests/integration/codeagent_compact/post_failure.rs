@@ -144,7 +144,6 @@ async fn mount_harness() -> Harness {
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     let service = root.get::<CompactService>().unwrap();
     let seen = mount_post_recorder(&root).await;
