@@ -290,6 +290,69 @@ async fn cd_rebinds_the_session_scope_to_the_new_directory() {
     );
 }
 
+/// 作用域改绑失败：cd 返回错误，目录、转录与元数据回滚，不发布事件；撤掉失败后可重试。
+#[tokio::test]
+async fn a_scope_rebind_failure_rolls_back_and_allows_retry() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let to = fixture.directory("to");
+    fixture.register_at(&from);
+    fixture.scope.fail_switch("workspace observer rejected");
+
+    let error = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), false)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, CwdError::Migration(_)), "实得 {error:?}");
+    assert_eq!(fixture.cwd(), from);
+    assert_eq!(
+        fixture.transcript.relocations(),
+        vec![
+            (fixture.session_id.clone(), to.clone()),
+            (fixture.session_id.clone(), from.clone())
+        ],
+        "改绑失败后转录应迁回原目录"
+    );
+    assert_eq!(
+        fixture.meta.value(META_PLUGIN, META_CWD),
+        Some(meta_path(&from)),
+        "改绑失败后 cwd 元数据应回滚到原目录"
+    );
+    assert!(
+        fixture.events.payloads().is_empty(),
+        "改绑失败不得发布目录变更事件"
+    );
+    assert_eq!(
+        fixture.scope.switches(),
+        vec![(fixture.session_id.clone(), to.clone())],
+        "改绑失败路径只向端口发起一次目标目录改绑"
+    );
+
+    fixture.scope.clear_failure();
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), false)
+        .await
+        .unwrap();
+
+    assert_eq!(change.directory, to);
+    assert_eq!(fixture.cwd(), to);
+    assert_eq!(
+        fixture.meta.value(META_PLUGIN, META_CWD),
+        Some(meta_path(&to))
+    );
+    let events = fixture.events.payloads();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].directory, to);
+    assert_eq!(
+        fixture.scope.switches().last(),
+        Some(&(fixture.session_id.clone(), to)),
+        "重试成功应改绑到目标目录"
+    );
+}
+
 /// 幂等成功（目标即当前目录）不改绑：作用域已经在当前目录上。
 #[tokio::test]
 async fn cd_to_the_current_directory_keeps_the_session_scope() {

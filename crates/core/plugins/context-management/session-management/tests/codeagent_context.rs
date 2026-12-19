@@ -55,20 +55,24 @@ use context_management_contracts::context::{
     PostContextDecision, PostContextPayload, PreContextDecision, PreContextPayload, RequestContext,
     RequestContextOption, SystemMessageEdit, ViewError, parse_context_command,
 };
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::{
     AppendMessageError, AttachmentMessage, AttachmentMessageExt, BoundaryMessage, CloseReport,
     ConversationMessage, CreateSessionParams, CrossProjectResumeResult, DeleteMessageError,
     ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageHead,
-    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
-    ResetMessagesError, RewindMessageError, SessionApi, SessionCloseReason, SessionClosedPayload,
-    SessionCreatedPayload, SessionError, SessionHandle, SessionInfo, SessionLogEntry,
-    SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
+    MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ParentType,
+    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi, SessionCloseReason,
+    SessionClosedPayload, SessionCreatedPayload, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
 use context_management_contracts::transcript::AppendReceipt;
-use context_management_contracts::{ToolCatalogApi, ToolCatalogError};
+use context_management_contracts::{
+    EventEnvelope, ToolCatalogApi, ToolCatalogError, session_facts_tags,
+};
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
@@ -913,6 +917,87 @@ async fn turn_end_publishes_context_usage() {
     assert_eq!(seen[0].1.estimate_total_usage, 14);
     // 窗口上限取自计量服务的有效窗口（模型服务不可用时回退计量服务）。
     assert_eq!(seen[0].1.context_window, 200_000);
+    drop(seen);
+    drop(runtime);
+}
+
+/// 目录切换后用量增量的标签跟随新目录，父会话事实保持不变。
+#[tokio::test]
+async fn context_usage_tags_follow_cwd_change() {
+    let fake = Arc::new(support::FakeSession::new());
+    let session = SessionId::from("s");
+    fake.register(&session);
+    fake.set_messages(vec![msg("m1", Message::User)]);
+    let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000).with_last_usage(api_usage()));
+    let ((runtime, root, _service), _seen, _usage_hook) =
+        mounted_for_usage(Arc::clone(&fake), meter).await;
+    let seen_tags: Arc<Mutex<Vec<Option<std::collections::BTreeMap<String, String>>>>> =
+        Arc::new(Mutex::new(vec![]));
+    let tags = Arc::clone(&seen_tags);
+    let _tags_hook = subscribe(
+        &root,
+        Listener::<ContextUsageEvent>::sync(move |_, envelope| {
+            tags.lock().unwrap().push(envelope.meta.tags.clone());
+            Ok(())
+        }),
+    )
+    .await;
+
+    let from = PathBuf::from("/proj");
+    let to = PathBuf::from("/moved");
+    let parent = SessionId::from("parent");
+    root.parallel::<SessionCreatedEvent>(
+        EventEnvelope::new(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e01",
+            SessionCreatedEvent::NAME,
+            "2026-12-17T00:00:00.000Z",
+            SessionCreatedPayload {
+                cwd: from.clone(),
+                params: Default::default(),
+                parent_session_id: Some(parent),
+                parent_type: ParentType::Parent,
+            },
+        )
+        .with_session_id(session.as_str()),
+    )
+    .await
+    .unwrap();
+    root.parallel::<SessionCwdChangeEvent>(
+        EventEnvelope::new(
+            "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e02",
+            SessionCwdChangeEvent::NAME,
+            "2026-12-17T00:00:01.000Z",
+            SessionCwdChangePayload {
+                previous_directory: from,
+                directory: to.clone(),
+                trusted: true,
+            },
+        )
+        .with_session_id(session.as_str()),
+    )
+    .await
+    .unwrap();
+
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnStart));
+    fake.set_messages(vec![
+        msg("m1", Message::User),
+        usage_message("m2", api_usage()),
+    ]);
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnEnd));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let seen = seen_tags.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let tags = seen[0].as_ref().expect("usage envelope carries tags");
+    assert_eq!(
+        tags.get(session_facts_tags::DIRECTORY).map(String::as_str),
+        Some("/moved")
+    );
+    assert_eq!(
+        tags.get(session_facts_tags::PARENT_SESSION_ID)
+            .map(String::as_str),
+        Some("parent")
+    );
     drop(seen);
     drop(runtime);
 }

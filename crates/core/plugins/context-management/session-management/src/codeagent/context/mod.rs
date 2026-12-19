@@ -106,6 +106,15 @@ impl SessionPublicFactsIndex {
         self.with(|table| table.insert(session_id.clone(), facts));
     }
 
+    fn update_directory(&self, session_id: &SessionId, directory: &std::path::Path) {
+        let directory = directory.to_string_lossy().into_owned();
+        self.with(|table| {
+            if let Some(facts) = table.get_mut(session_id) {
+                facts.directory = directory;
+            }
+        });
+    }
+
     fn get(&self, session_id: &SessionId) -> Option<SessionPublicFacts> {
         self.with(|table| table.get(session_id).cloned())
     }
@@ -222,6 +231,17 @@ impl Context {
     /// 创建/恢复事件的载荷给出这些事实；同一会话重复登记以最近一次为准。
     pub(crate) fn register_public_facts(&self, session_id: &SessionId, facts: SessionPublicFacts) {
         self.inner.public_facts.register(session_id, facts);
+    }
+
+    /// 工作目录切换：只更新已登记会话的目录事实，父子关系保持不变。
+    pub(crate) fn update_public_directory(
+        &self,
+        session_id: &SessionId,
+        directory: &std::path::Path,
+    ) {
+        self.inner
+            .public_facts
+            .update_directory(session_id, directory);
     }
 
     /// 会话的公开事实；没有登记过时为 `None`（用量增量的 `info` 不带目录）。

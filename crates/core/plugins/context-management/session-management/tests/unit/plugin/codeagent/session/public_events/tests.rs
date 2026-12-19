@@ -10,6 +10,7 @@ use context_management_contracts::session::service::message_notification::{
     MessageBodyUpdatedEvent, MessageTextPartEvent,
 };
 use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::session_revert::events::SessionRevertedEvent;
 use context_management_contracts::session::service::{
     MessageCreatedEvent, SessionClosedEvent, SessionDeletedEvent,
@@ -17,6 +18,7 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::session::SessionCreatedPayload;
 use context_management_contracts::session::session::SessionStateRestoredPayload;
 use context_management_contracts::session::session_meta::SessionMetaUpdatedPayload;
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 
 use context_management_contracts::context::context_usage::ContextUsageEvent;
 use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
@@ -184,6 +186,93 @@ async fn meta_title_observer_refreshes_display_title() {
         .await
         .unwrap();
     assert_eq!(cache.title(SESSION).as_deref(), Some("新标题"));
+}
+
+/// 目录观察器：session/cwd_change 同步刷新登记表的目录与显示标签，保留其它事实。
+#[tokio::test]
+async fn cwd_observer_refreshes_directory_and_keeps_other_facts() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let cache = Arc::new(SessionFactsCache::default());
+    session_facts::record_created(
+        &cache,
+        &EventEnvelope::new(
+            "0192f0a1-0000-7000-8000-00000000a00a",
+            SessionCreatedEvent::NAME,
+            "2026-12-18T00:00:00.000Z",
+            created_payload(Some("旧标题")),
+        )
+        .with_session_id(SESSION),
+    );
+    let observe = Arc::clone(&cache);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+    root.spawn(
+        cordis_plugin_sdk::PreparedPlugin::prepare(
+            cordis_plugin_sdk::sdk::FunctionPlugin::new(
+                "observe-cwd-change",
+                move |ctx: cordis_plugin_sdk::PluginRunContext, _: Arc<()>| {
+                    let observe = observe.clone();
+                    let tx = Arc::clone(&tx);
+                    async move {
+                        session_facts::observe_cwd_changes(&ctx, observe)?;
+                        if let Some(tx) = tx.lock().await.take() {
+                            let _ = tx.send(ctx.context().clone());
+                        }
+                        Ok::<(), std::io::Error>(())
+                    }
+                },
+            ),
+            (),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let plugin_ctx = rx.await.unwrap();
+    plugin_ctx
+        .parallel::<SessionCwdChangeEvent>(
+            EventEnvelope::new(
+                "0192f0a1-0000-7000-8000-00000000a00b",
+                SessionCwdChangeEvent::NAME,
+                "2026-12-18T00:00:01.000Z",
+                SessionCwdChangePayload {
+                    previous_directory: "/proj".into(),
+                    directory: "/moved".into(),
+                    trusted: true,
+                },
+            )
+            .with_session_id(SESSION),
+        )
+        .await
+        .unwrap();
+    let facts = cache.facts(SESSION).expect("facts still registered");
+    assert_eq!(facts.directory, "/moved");
+    assert_eq!(cache.title(SESSION).as_deref(), Some("旧标题"));
+    let tags = session_facts::session_display_tags(&cache, &SessionId::new(SESSION));
+    assert_eq!(
+        tags.get(session_facts_tags::DIRECTORY).map(String::as_str),
+        Some("/moved")
+    );
+    assert!(tags.contains_key(session_facts_tags::CREATED_AT));
+
+    plugin_ctx
+        .parallel::<SessionCwdChangeEvent>(
+            EventEnvelope::new(
+                "0192f0a1-0000-7000-8000-00000000a00c",
+                SessionCwdChangeEvent::NAME,
+                "2026-12-18T00:00:02.000Z",
+                SessionCwdChangePayload {
+                    previous_directory: "/moved".into(),
+                    directory: "/other".into(),
+                    trusted: true,
+                },
+            )
+            .with_session_id("unknown"),
+        )
+        .await
+        .unwrap();
+    assert!(cache.facts("unknown").is_none());
 }
 
 /// 用户输入记为父消息：之后的助手消息以它为父消息。

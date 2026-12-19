@@ -33,7 +33,9 @@ use cordis_plugin_sdk::{
     sdk::FunctionPlugin,
 };
 use core_contracts::SessionId;
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopeBinding, EventScopesService, normalize_workspace,
+};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 
@@ -261,6 +263,118 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
         .session(session_id.as_str())
         .and_then(|binding| binding.origin().workspace.clone());
     assert_eq!(bound, Some(to_key), "cd 成功后会话作用域改绑到新目录");
+
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+}
+
+/// 目标工作区观察者拒绝绑定时 cd 报错并回滚；撤掉拒绝后重试成功并改绑到新工作区。
+#[tokio::test]
+async fn a_rejected_scope_rebind_fails_cd_and_allows_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let from = directory(root.path(), "from");
+    let to = directory(root.path(), "to");
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let session = Arc::new(CwdFakeSession::new());
+    let session_id = SessionId::from("session-cwd-scope-reject");
+    session.register(&session_id, from.clone());
+    let transcript = Arc::new(CwdFakeTranscript::new());
+    let meta = Arc::new(CwdFakeMeta::new());
+    let payloads: Arc<RecordedChanges> = Default::default();
+    let mut fibers = Vec::new();
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(FakeTranscriptServicePlugin, Arc::clone(&transcript)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakePendingInitsPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(record_changes(&runtime, Arc::clone(&payloads)).await);
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(EventScopesPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let scopes = ctx.service_snapshot::<EventScopesService>().unwrap();
+    let from_key = normalize_workspace(&from.to_string_lossy()).unwrap();
+    let to_key = normalize_workspace(&to.to_string_lossy()).unwrap();
+    scopes
+        .0
+        .bind_session(session_id.as_str(), &from_key, 1)
+        .unwrap();
+    let reject_key = to_key.clone();
+    let reject = scopes
+        .0
+        .observe(Arc::new(move |binding: EventScopeBinding| {
+            if binding.origin().workspace.as_deref() == Some(reject_key.as_str()) {
+                Err("workspace observer rejected".into())
+            } else {
+                Ok(())
+            }
+        }))
+        .unwrap();
+
+    let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
+    let error = service
+        .api
+        .set_cwd(&session_id, to.clone(), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CwdError::Migration(_)), "实得 {error:?}");
+    assert_eq!(session.cwd_of(&session_id), Some(from.clone()));
+    assert_eq!(
+        meta.value("session-meta-cwd", "cwd"),
+        Some(MetaValue::String(from.to_string_lossy().into_owned())),
+        "改绑失败后 cwd 元数据应回到原目录"
+    );
+    assert!(
+        payloads.lock().unwrap().is_empty(),
+        "改绑失败不得发布 cwd_change 事件"
+    );
+    let bound = scopes
+        .0
+        .session(session_id.as_str())
+        .and_then(|binding| binding.origin().workspace.clone());
+    assert_eq!(bound, Some(from_key), "改绑失败后作用域保持原绑定");
+
+    drop(reject);
+    let change = service
+        .api
+        .set_cwd(&session_id, to.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(change.directory, to);
+    let bound = scopes
+        .0
+        .session(session_id.as_str())
+        .and_then(|binding| binding.origin().workspace.clone());
+    assert_eq!(bound, Some(to_key), "重试成功应改绑到新工作区");
+    let changes = changes_within(&payloads, 1).await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1.directory, to);
 
     for fiber in fibers {
         let _ = fiber.dispose().await;
