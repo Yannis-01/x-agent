@@ -25,6 +25,8 @@ pub fn model() -> Value {
 
 /// 每次模型调用要由测试显式放行，避免依赖 sleep 推断先后顺序。
 pub struct Host {
+    /// 供权限回归限定工具目标，只允许访问本用例的临时工作区。
+    workspace: std::path::PathBuf,
     /// 本次服务的独立端口。
     address: SocketAddr,
     /// 通过创建回执获得的会话标识。
@@ -100,6 +102,7 @@ impl Host {
         .await;
         let sid = created["id"].as_str().unwrap().to_owned();
         Self {
+            workspace: directory.to_owned(),
             address,
             sid,
             events,
@@ -146,6 +149,11 @@ impl Host {
         if let Some(queued) = queued {
             body["queued"] = json!(queued);
         }
+        self.submit_body(body).await
+    }
+
+    /// 所有 Prompt 模式都必须通过同一路由取得队列标识。
+    async fn submit_body(&self, body: Value) -> String {
         let result = self.request("POST", "prompt_async", body, 202).await;
         assert_eq!(result["status"], "queued", "{result}");
         result["commandUuid"]
@@ -282,6 +290,11 @@ impl Host {
     /// 等待宿主关闭，避免服务和模型跨用例存活。
     pub async fn finish(mut self, runs: usize) {
         self.events.idle(&self.sid, runs).await;
+        self.shutdown().await;
+    }
+
+    /// 最后一条事件已经核对完毕，停止 HTTP 宿主与回环服务。
+    pub async fn shutdown(self) {
         drop(self.events);
         self.stop.send(()).unwrap();
         timeout(LIMIT, self.server).await.unwrap().unwrap().unwrap();

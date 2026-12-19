@@ -1,6 +1,58 @@
 //! 不依赖压缩命令的 Prompt 专项 E2E。
 use super::{Host, json};
 
+/// 权限等待不结束 Run；拒绝工具后恢复同一 Run，模型回复后才允许 Idle。
+#[test]
+fn permission_wait_resumes_the_same_run() -> std::io::Result<()> {
+    Host::run(async |mut host| {
+        let (run, ask) = host.ask_to_write().await;
+        host.states(&["busy", "requires_action"]).await;
+        assert_eq!(host.status("requires_action").await.unwrap(), run);
+        host.reject_write(&ask).await;
+        host.states(&["busy", "requires_action", "busy"]).await;
+        let reply = host.inspect_turn(&["permission-check"], &[]).await;
+        assert_eq!(host.status("busy").await.unwrap(), run);
+        reply.send(None).unwrap();
+        host.states(&["busy", "requires_action", "busy", "idle"])
+            .await;
+        host.status("idle").await;
+        host.assert_no_write();
+        host.shutdown().await;
+    })
+}
+
+/// 未定向中断保留已领未写的插队输入，不能被后到的 NextRun 越过。
+#[test]
+fn abort_requeues_unwritten_steer_before_next_run() -> std::io::Result<()> {
+    Host::run(async |mut host| {
+        let (old, held) = host.start_prompt("abort-in-flight").await;
+        let steer = host.submit("restore-steer", Some(false)).await;
+        host.snapshot(&[&steer]).await;
+        let next = host.prompt("restore-next").await;
+        host.snapshot(&[&steer, &next]).await;
+        let view = host.request("GET", "queue", json!(null), 200).await;
+        assert_eq!(view["items"][0]["status"], "running");
+        assert_eq!(view["items"][1]["status"], "pending");
+        assert_eq!(host.request("POST", "abort", json!({}), 200).await, true);
+        host.aborted().await;
+        drop(held);
+        host.consumed(&steer, "restore-steer").await;
+        host.snapshot(&[&next]).await;
+        let reply = host
+            .inspect_turn(&["restore-steer"], &["restore-next"])
+            .await;
+        let second = host.status("busy").await.unwrap();
+        assert_ne!(second, old);
+        reply.send(None).unwrap();
+        host.consumed(&next, "restore-next").await;
+        host.snapshot(&[]).await;
+        let reply = host.hold("restore-next").await;
+        assert_ne!(host.status("busy").await.unwrap(), second);
+        reply.send(None).unwrap();
+        host.finish(3).await;
+    })
+}
+
 /// 省略 queued 与显式 false 都在下一 Turn 注入，不拆成两个 Run 或两次确认。
 #[test]
 fn steers_are_consumed_once_in_the_same_run() -> std::io::Result<()> {

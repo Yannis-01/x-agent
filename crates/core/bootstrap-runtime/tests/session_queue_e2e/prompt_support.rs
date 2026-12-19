@@ -33,8 +33,48 @@ impl Host {
     /// 等首项提交和接管，模型停在首轮，不靠定时器猜测可插队时机。
     pub async fn start_prompt(&mut self, text: &str) -> (String, Turn) {
         let id = self.submit(text, None).await;
-        self.snapshot(&[&id]).await;
-        self.consumed(&id, text).await;
+        self.first_turn(&id, text).await
+    }
+
+    /// 切换到默认审批模式，使用工作区内的临时目标触发真实工具审批。
+    pub async fn ask_to_write(&mut self) -> (String, String) {
+        let text = "permission-check";
+        let id = self.submit_body(json!({
+            "parts":[{"type":"text","text":text}],"model":super::model(),"permission_mode":"default"
+        })).await;
+        let (run, turn) = self.first_turn(&id, text).await;
+        let path = self.workspace.join("queue-approval.txt");
+        turn.tool("Write", json!({"file_path":path,"content":"queue test"}));
+        let asked = self.events.next(&self.sid, "permission.asked").await;
+        assert_eq!(asked["permission"], "Write");
+        (run, asked["id"].as_str().unwrap().to_owned())
+    }
+
+    /// 根据审批事件的标识拒绝写入并核对真实回复，不允许发生文件副作用。
+    pub async fn reject_write(&mut self, id: &str) {
+        let path = format!("/api/v2/permission/{id}/reply");
+        let result = super::send(self.address, "POST", &path, json!({"reply":"reject"}), 200).await;
+        assert_eq!(result, true);
+        let replied = self.events.next(&self.sid, "permission.replied").await;
+        assert_eq!(replied["requestID"], id);
+        assert_eq!(replied["reply"], "reject");
+    }
+
+    /// 核实被拒绝的调用未写文件。
+    pub fn assert_no_write(&self) {
+        assert!(
+            !self
+                .workspace
+                .join("queue-approval.txt")
+                .try_exists()
+                .unwrap()
+        );
+    }
+
+    /// 交叉检查受理回执、消费事件和首轮模型输入。
+    async fn first_turn(&mut self, id: &str, text: &str) -> (String, Turn) {
+        self.snapshot(&[id]).await;
+        self.consumed(id, text).await;
         self.snapshot(&[]).await;
         self.states(&["busy"]).await;
         let (body, reply) = timeout(LIMIT, self.calls.recv()).await.unwrap().unwrap();

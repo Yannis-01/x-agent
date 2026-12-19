@@ -36,6 +36,8 @@ HTTP 返回的是本次是否命中执行。State 捕获当前命令的取消信
 - 省略 `queued` 和显式 `false` 均允许插队。首轮模型请求到达后再提交两条输入，借助只读工具触发下一 Turn。两条输入要在同一 Run 按原顺序写入并合并确认；`queued: true` 则要求另起 Run，后到的插队输入不能越过它。
 - 附件收集必须先进入校验作用域，再创建 Cordis waterfall。创建时可能同步执行首批回调，过早创建会使合法输入缺少校验记录。
 - 使用 `x-codeagent-run-session` 查询状态，把响应头 `x-codeagent-active-run` 作为定向中断的 `x-codeagent-expected-run`。中断应产生 `session.error`（`result=aborted`），排队输入仍启动。旧 RunId 返回 409，不影响新 Run；Idle 时不再返回活动 Run 头。
+- 不指定 RunId 中断时，已领取但尚未写入的插队输入在原位恢复。它先于后到的 NextRun 启动，消费时沿用原来的 `commandUuid`。
+- 审批场景使用临时工作区的 Write 请求。客户端按 `permission.asked` 的 ID 拒绝，核对 `permission.replied`、文件未创建和同一 Run 的 `busy → requires_action → busy → idle` 迁移。
 
 ## 关闭与恢复
 
