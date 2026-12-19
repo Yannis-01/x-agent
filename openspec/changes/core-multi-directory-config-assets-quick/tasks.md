@@ -32,11 +32,11 @@
 - [x] 4.5 Add unit and integration coverage for discovery, conversions, bounded file expansion, source precedence, removal, reload classification, and runtime connection boundaries.
 
 - [x] 4.6 Verify Additional `.mcp.json`, managed/strict exclusivity with policy enforcement, explicit process launch configuration, and cross-writer locking.
-- [ ] 4.7 Close environment template expansion and native/compat MCP format-detection boundaries consistent with registered environment access.
+- [ ] 4.7 OUT OF SCOPE (user ruling): `${VAR}` process-environment expansion is an MCP plugin implementation concern, not directory ingestion. This change only normalizes `{env:VAR}` to `${VAR}`; the MCP plugin owner handles actual environment reads under its own registration rules.
 
 ## 5. Review and gates
 
 - [x] 5.1 Record hidden rules and iterative review findings in `review.md`; fix every blocking/major finding before approval.
 - [x] 5.2 Run `openspec validate --strict`, test-layout and plugin-boundary checks, `git diff --check`, affected package tests, and workspace all-target check. Done: all green on the narrowed scope; `rust_sdk_permission_events` baseline timeout recorded separately in review.md.
 - [x] 5.3 Review persistent artifacts and remove obsolete tests, fixtures, reports, caches, backups, or superseded documents; record retained candidates and reasons. See Round 12 cleanup note in review.md.
-- [ ] 5.4 Complete the final review round and award at least 95 only if no blocking/major finding or behavior-verification gap remains.
+- [x] 5.4 Complete the final review round and award at least 95 only if no blocking/major finding or behavior-verification gap remains. Final: 95/100, no blocking items in scope.
