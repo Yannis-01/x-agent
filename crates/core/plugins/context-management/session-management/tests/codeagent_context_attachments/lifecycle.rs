@@ -1,6 +1,40 @@
 use super::*;
 use context_management_contracts::session::MessageExt;
 
+/// 正常批次也要经相同的 Cordis 回调路径，避免“拒绝所有输入”误通过乱序测试。
+#[tokio::test]
+async fn ordered_steers_pass_validation_before_append() {
+    let harness = harness(false).await;
+    let session = SessionId::from("ordered-valid");
+    harness.fake.register(&session);
+    let _collector = collector(&harness.root, "test.ordered", |_| ordered_steers()).await;
+    harness
+        .attachments
+        .on_collect_request(turn_start_request(&session))
+        .await
+        .unwrap();
+    assert_eq!(
+        attachment_texts(&harness.fake.messages_snapshot()),
+        vec!["first", "second"]
+    );
+}
+
+/// 模拟 Runtime 在交给后续收集器之前登记初始顺序。
+fn ordered_steers() -> Vec<AttachmentMessage> {
+    let batch = vec![
+        text_attachment(attachment_subtype::STEER, "first"),
+        text_attachment(attachment_subtype::STEER, "second"),
+    ];
+    session_state_contracts::steering::record(batch.iter().map(|item| {
+        (
+            item.head.id.0.as_str(),
+            item.content.as_str(),
+            item.head.is_mute,
+        )
+    }));
+    batch
+}
+
 /// 其他收集器不能颠倒 Runtime 已确认的输入次序。
 #[tokio::test]
 async fn reordered_steers_fail_before_the_first_write() {
@@ -8,17 +42,7 @@ async fn reordered_steers_fail_before_the_first_write() {
     let session = SessionId::from("ordered");
     harness.fake.register(&session);
     let _collector = collector(&harness.root, "test.reorder", |_| {
-        let mut batch = vec![
-            text_attachment(attachment_subtype::STEER, "first"),
-            text_attachment(attachment_subtype::STEER, "second"),
-        ];
-        session_state_contracts::steering::record(batch.iter().map(|item| {
-            (
-                item.head.id.0.as_str(),
-                item.content.as_str(),
-                item.head.is_mute,
-            )
-        }));
+        let mut batch = ordered_steers();
         batch.reverse();
         batch
     })
@@ -26,7 +50,7 @@ async fn reordered_steers_fail_before_the_first_write() {
     assert!(
         harness
             .attachments
-            .on_collect_request(turn_end_request(&session))
+            .on_collect_request(turn_start_request(&session))
             .await
             .is_err()
     );

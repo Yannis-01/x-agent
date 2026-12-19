@@ -2,7 +2,7 @@
 use super::{LIMIT, SocketAddr, Value, timeout};
 use axum::{
     body::{Body, to_bytes},
-    http::Request,
+    http::{HeaderMap, Request},
 };
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -11,8 +11,19 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 pub(super) const AUTH: &str = "queue-v2-test";
 
 /// 在独立回环端口发送一次请求；由 HTTP 库解码分块传输。
-async fn open(addr: SocketAddr, method: &str, path: &str, body: Value, code: u16) -> Incoming {
-    let req = Request::builder()
+async fn open(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Value,
+    code: u16,
+    header: Option<(&str, &str)>,
+) -> (HeaderMap, Incoming) {
+    let mut builder = Request::builder();
+    if let Some((name, value)) = header {
+        builder = builder.header(name, value);
+    }
+    let req = builder
         .method(method)
         .uri(format!("http://{addr}{path}"))
         .header("authorization", format!("Bearer {AUTH}"))
@@ -46,7 +57,8 @@ async fn open(addr: SocketAddr, method: &str, path: &str, body: Value, code: u16
             String::from_utf8_lossy(&error)
         );
     }
-    response.into_body()
+    let (parts, stream) = response.into_parts();
+    (parts.headers, stream)
 }
 
 /// 解码普通 JSON 回执。
@@ -57,14 +69,26 @@ pub(super) async fn send(
     body: Value,
     code: u16,
 ) -> Value {
-    let stream = open(addr, method, path, body, code).await;
+    exchange(addr, method, path, body, code, None).await.1
+}
+
+/// 在 status 和 abort 路径核对真实 Run 请求头与响应头。
+pub(super) async fn exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Value,
+    code: u16,
+    header: Option<(&str, &str)>,
+) -> (HeaderMap, Value) {
+    let (headers, stream) = open(addr, method, path, body, code, header).await;
     let bytes = timeout(LIMIT, to_bytes(Body::new(stream), 1024 * 1024))
         .await
         .unwrap()
         .unwrap();
     let response: Value = serde_json::from_slice(&bytes).unwrap();
     eprintln!("{method} {path} => {code} {response}");
-    response
+    (headers, response)
 }
 
 /// 按 SSE 空行分帧，保留同一网络块中的后续事件。
@@ -80,12 +104,13 @@ pub(super) struct Events {
 impl Events {
     /// 在发起业务请求之前等待订阅成功。
     pub(super) async fn open(addr: SocketAddr, workspace: &str) -> Self {
-        let stream = open(
+        let (_, stream) = open(
             addr,
             "GET",
             &format!("/api/v2/event?workspace={workspace}"),
             Value::Null,
             200,
+            None,
         )
         .await;
         Self {
@@ -129,7 +154,9 @@ impl Events {
             loop {
                 let (kind, event) = self.frame().await;
                 let fields = &event["properties"];
-                assert_ne!(kind, "session.error", "unexpected SSE failure: {fields}");
+                if kind == "session.error" && expected != kind {
+                    panic!("unexpected SSE failure: {fields}");
+                }
                 if kind == "session.status" {
                     assert_eq!(fields["sessionID"], sid);
                     self.states
@@ -157,9 +184,14 @@ impl Events {
 
     /// 等最后一轮安全回到 Idle，同时检查没有额外消费或漏掉状态切换。
     pub(super) async fn idle(&mut self, sid: &str, runs: usize) {
-        while self.states.len() < runs * 2 {
+        self.statuses(sid, &["busy", "idle"].repeat(runs)).await;
+    }
+
+    /// 只接受指定的状态迁移序列，已收到的状态同样参与比对。
+    pub(super) async fn statuses(&mut self, sid: &str, expected: &[&str]) {
+        while self.states.len() < expected.len() {
             self.next(sid, "session.status").await;
         }
-        assert_eq!(self.states, ["busy", "idle"].repeat(runs));
+        assert_eq!(self.states, expected);
     }
 }

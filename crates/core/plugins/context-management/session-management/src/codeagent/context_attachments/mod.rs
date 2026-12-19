@@ -494,16 +494,18 @@ impl ContextAttachments {
         let session_id = payload.session_id.clone();
         let phase = payload.phase.clone();
         use session_state_contracts::steering;
-        let (collected, verify) = steering::collect(tokio::time::timeout(
-            COLLECT_BUDGET,
-            self.run
-                .context()
-                .waterfall::<AttachmentCollectEvent, _, _>(payload, |payload| async move {
+        // Cordis 在构造 waterfall 时就会执行首轮回调，必须在批次作用域内创建它。
+        let (collected, verify) = steering::collect(async {
+            let dispatch = self.run.context().waterfall::<AttachmentCollectEvent, _, _>(
+                payload,
+                |payload| async move {
                     Ok::<Vec<AttachmentMessage>, cordis_plugin_sdk::CallbackError>(
                         payload.attachments,
                     )
-                }),
-        ))
+                },
+            );
+            tokio::time::timeout(COLLECT_BUDGET, dispatch).await
+        })
         .await;
         match collected {
             Ok(Ok(attachments)) => {

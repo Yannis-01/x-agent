@@ -11,6 +11,8 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "prompt_support.rs"]
+mod prompt_support;
 #[path = "transport.rs"]
 mod transport;
 use transport::{Events, send};
@@ -30,7 +32,7 @@ pub struct Host {
     /// 订阅完成后才允许提交输入。
     events: Events,
     /// 模型请求及其单次应答许可。
-    calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<()>)>,
+    calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<Option<Value>>)>,
     /// 停止接收 HTTP 调用。
     stop: oneshot::Sender<()>,
     /// 确保宿主排空后再销毁测试目录。
@@ -54,18 +56,23 @@ impl Host {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = listener.local_addr().unwrap();
         let (tx, calls) = mpsc::unbounded_channel();
-        let router = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
-            let tx = tx.clone();
-            async move {
-                let (release, wait) = oneshot::channel();
-                tx.send((body, release)).unwrap();
-                let _ = wait.await;
-                Json(json!({
-                    "choices":[{"message":{"role":"assistant","content":"ack"},"finish_reason":"stop"}],
-                    "usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}
-                }))
-            }
-        }));
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    let (release, wait) = oneshot::channel::<Option<Value>>();
+                    tx.send((body, release)).unwrap();
+                    let choice = wait.await.unwrap_or_default().unwrap_or_else(|| {
+                    json!({"message":{"role":"assistant","content":"ack"},"finish_reason":"stop"})
+                });
+                    Json(json!({
+                        "choices":[choice],
+                        "usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}
+                    }))
+                }
+            }),
+        );
         let model = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let service =
             LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), transport::AUTH)
@@ -130,14 +137,16 @@ impl Host {
 
     /// 以显式排队模式提交并返回客户端 ID。
     pub async fn prompt(&self, text: &str) -> String {
-        let result = self
-            .request(
-                "POST",
-                "prompt_async",
-                json!({"parts":[{"type":"text","text":text}], "queued":true,"model":model()}),
-                202,
-            )
-            .await;
+        self.submit(text, Some(true)).await
+    }
+
+    /// 区分默认、明确插队和明确等待新 Run，所有输入都要拿到队列回执。
+    pub async fn submit(&self, text: &str, queued: Option<bool>) -> String {
+        let mut body = json!({"parts":[{"type":"text","text":text}],"model":model()});
+        if let Some(queued) = queued {
+            body["queued"] = json!(queued);
+        }
+        let result = self.request("POST", "prompt_async", body, 202).await;
         assert_eq!(result["status"], "queued", "{result}");
         result["commandUuid"]
             .as_str()
@@ -171,12 +180,18 @@ impl Host {
 
     /// 事件携带的 ID、文本均须与该次提交一致。
     pub async fn consumed(&mut self, id: &str, text: &str) {
+        self.batch(&[id], &[text]).await;
+    }
+
+    /// 连续插队的输入须按受理顺序合并在同一条确认事件内。
+    pub async fn batch(&mut self, ids: &[&str], texts: &[&str]) {
         let event = self
             .events
             .next(&self.sid, "session.queued_command_consumed")
             .await;
-        assert_eq!(event["commandUuids"], json!([id]));
-        assert_eq!(event["texts"], json!([text]));
+        assert_eq!(event["commandUuids"], json!(ids));
+        assert_eq!(event["texts"], json!(texts));
+        assert_eq!(event["queuedAts"].as_array().unwrap().len(), ids.len());
     }
 
     /// 模型仍然在线，但没有越过命令的调用。
@@ -189,11 +204,11 @@ impl Host {
 
     /// 核实模型实际收到的末条消息，允许其返回。
     pub async fn answer(&mut self, text: &str) {
-        self.hold(text).await.send(()).unwrap();
+        self.hold(text).await.send(None).unwrap();
     }
 
     /// 等待模型真实收到目标输入，返回控制当前回复时机的许可。
-    pub async fn hold(&mut self, text: &str) -> oneshot::Sender<()> {
+    pub async fn hold(&mut self, text: &str) -> oneshot::Sender<Option<Value>> {
         let (body, release) = timeout(LIMIT, self.calls.recv()).await.unwrap().unwrap();
         let last = body["messages"].as_array().unwrap().last().unwrap();
         assert!(last["content"].to_string().contains(text), "{last}");
@@ -214,7 +229,7 @@ impl Host {
                     let messages = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
                     assert!(messages.contains("P2"));
                     assert!(!messages.contains("P3"),"P3 crossed the compact barrier");
-                    release.send(()).unwrap();
+                    release.send(None).unwrap();
                 }
             }
         }

@@ -31,6 +31,12 @@ HTTP 返回的是本次是否命中执行。State 捕获当前命令的取消信
 - v2 手动压缩：P1、P2、命令依次消费；同一 `messageID` 的 `session.next.compaction.started → delta → ended` 中，正文与 HTTP 摘要一致。收到 `session.compacted` 后才能消费 P3。
 - v1 后台压缩：回执为 `true` 后仍持有命令。Abort 命中后，先收到无摘要的 `ended`，再消费后继 Prompt，不发布成功的 `session.compacted`。只有 Pending 命令时 Abort 返回 `false`。
 
+单独运行 Prompt 场景：`cargo test --locked -p core-bootstrap-runtime --test session_queue_e2e -- prompt:: --nocapture --test-threads=1`。
+
+- 省略 `queued` 和显式 `false` 均允许插队。首轮模型请求到达后再提交两条输入，借助只读工具触发下一 Turn。两条输入要在同一 Run 按原顺序写入并合并确认；`queued: true` 则要求另起 Run，后到的插队输入不能越过它。
+- 附件收集必须先进入校验作用域，再创建 Cordis waterfall。创建时可能同步执行首批回调，过早创建会使合法输入缺少校验记录。
+- 使用 `x-codeagent-run-session` 查询状态，把响应头 `x-codeagent-active-run` 作为定向中断的 `x-codeagent-expected-run`。中断应产生 `session.error`（`result=aborted`），排队输入仍启动。旧 RunId 返回 409，不影响新 Run；Idle 时不再返回活动 Run 头。
+
 ## 关闭与恢复
 
 Runtime 停止领取后通过受信 `list` 和 `remove` 处理尚未领取的输入，按实际撤销结果结算。State 只暴露设计第 4.2 节的十个方法。关闭会话与普通 Abort 不同：关闭后不允许重新启动工作。
