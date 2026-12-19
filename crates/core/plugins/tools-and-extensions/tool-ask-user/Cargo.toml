@@ -18,6 +18,7 @@
 "cordis-plugin-sdk" = { workspace = true }
 "core-plugin-catalog" = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
 "tool-execution-contracts" = { workspace = true }
+"codeagent-plugin-tool-runtime" = { path = "../tool-runtime" }
 "agent-plugin-http" = { path = "../../../../common/plugin-http" }
 "core-runtime-services" = { path = "../../../contracts/core-runtime-services" }
 "core-wire" = { workspace = true }
@@ -49,7 +50,6 @@ version = "0.8"
 "tokio" = { version = "1", features = ["macros", "rt", "time"] }
 "serde_json" = { version = "1" }
 "codeagent-plugin-observability-service" = { path = "../../observability/observability-service" }
-"codeagent-plugin-tool-runtime" = { path = "../tool-runtime" }
 "observability-service-contracts" = { workspace = true }
 "codeagent-plugin-http-server" = { path = "../../interfaces-and-services/http-server" }
 "codeagent-plugin-sdk-integration" = { path = "../../interfaces-and-services/sdk-integration" }

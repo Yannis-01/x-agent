@@ -471,6 +471,7 @@ impl GoalService {
             AgentOptions::new(AgentId::new(session.to_string()), "main"),
         );
         request.steer = Some(false);
+        request.is_mute = Some(true);
         // 回执这里不用：运行开始后的事件由 Runtime 发布，续推监听器接在它的事件上。
         runtime
             .api

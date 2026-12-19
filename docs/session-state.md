@@ -5,7 +5,8 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 ## 输入和状态
 
 - 空闲且没有前驱或命令阻挡时，Runtime 为本次 Prompt 安装 ActiveRun 后返回 `Started` 和真实 Run ID。HTTP 回执包含 `prompt_id` 和 `message_id`，不带 `commandUuid`。需要等待的输入返回 `Queued`，HTTP 通过 `commandUuid` 关联队列事件。每次提交冻结自己的身份、选项和限制。调用方使用 submission ID 等待终态，不把排位当作 Run ID。
-- Runtime 在会话串行区内申请 `StartPrompt`，只在成功后安装 ActiveRun。运行中只领取同主体、同配置的连续 Steer 前缀。NextRun、不同配置或命令都是边界。无法无损表示的非文本输入明确拒绝。
+- `prompt_async` 的普通输入（省略 `input_type` 或指定 `"prompt"`）统一先入队。`queued` 传 `true`、`false` 或省略都不指定执行时机。响应的 `queued` 表示已受理且没有立即启动独立 Run，不表示必须等当前 Run 结束。显式 `input_type: "command"` 保留原映射；内部调用仍可用 `steer=false` 指定 NextRun。
+- Runtime 在会话串行区内申请 `StartPrompt`，只在成功后安装 ActiveRun。State 保存首项的主体和配置兼容键，直到回到 Idle。运行中，Runtime 只在仍接收输入时申请插队，State 只放行同主体、同配置的连续 Steer 前缀。NextRun、不同主体、不同配置或命令都是边界。无法无损表示的非文本输入明确拒绝。
 - 首项在用户消息接管后确认。TurnStart 只取一次本轮输入。附件收集器按原有规则逐条判断可见性、重复和预算，不登记或校验插队批次。Runtime 在写入后核对实际消息的类型、标识、正文、静默位和顺序，只确认连续写入的前缀。未写入的后缀排在新到输入之前。无下一轮时，有令牌的输入原位退回，直投的内部通知首次入队。
 - 队列按 FIFO 领取，但附件过滤不保证写入顺序。例如 P2 超出预算而 P3 能写入时，Runtime 发现写入有缺口会返回 `InstanceFaulted`，不会将这批输入确认为已消费。
 - State 不把内部通知投影给客户端。可见条目变化发布 `agent-runtime/queue.snapshot`，曾进入等待区的 Prompt 在确认接管后发布 `agent-runtime/queue.consumed`。这两种事件保留原有信封来源供 SDK 转换。立即启动的 Prompt 仍通过 FIFO 领取和确认，不占公开排位，也不产生队列事件。若未接管就退回等待区，State 此时才公开该项。命令首次就绪也发 consumed，用来唤醒客户端；这时命令仍是 Pending。
@@ -51,10 +52,10 @@ V2 的非定向 HTTP Abort 由 Controller 绑定已认证主体，直接调用 `
 
 单独运行 Prompt 场景：`cargo test --locked -p core-bootstrap-runtime --test session_queue_e2e -- prompt:: --nocapture --test-threads=1`。
 
-- 省略 `queued` 和显式 `false` 均允许插队。首轮模型请求到达后再提交两条输入，借助只读工具触发下一 Turn。两条输入要在同一 Run 按原顺序写入并合并确认；`queued: true` 则要求另起 Run，后到的插队输入不能越过它。
+- 首轮模型请求到达后，依次提交 TUI 形式的 `1+1`（`queued: true`）、省略 `queued` 和显式 `false` 的普通输入，借助只读工具触发下一 Turn。核对同一 Run 的模型请求按顺序各包含一次，并合并确认消费。显式命令输入指定的 NextRun 仍阻挡后到的插队输入。
 - 附件过滤可单独运行 `cargo test --locked -p codeagent-plugin-session-management --test codeagent_context_attachments`，验证过滤空附件不阻挡后续有效项，收集器无需预先登记批次。
 - 使用 `x-codeagent-run-session` 查询状态，把响应头 `x-codeagent-active-run` 作为定向中断的 `x-codeagent-expected-run`。中断应产生 `session.error`（`result=aborted`），排队输入仍启动。旧 RunId 返回 409，不影响新 Run；Idle 时不再返回活动 Run 头。
-- 不指定 RunId 中断时，已领取但尚未写入的插队输入在原位恢复。它先于后到的 NextRun 启动，消费时沿用原来的 `commandUuid`。
+- 不指定 RunId 中断时，已领取但尚未写入的插队输入在原位恢复。它先于后到的不同配置输入启动，消费时沿用原来的 `commandUuid`。
 - 审批场景使用临时工作区的 Write 请求。客户端按 `permission.asked` 的 ID 拒绝，核对 `permission.replied`、文件未创建和同一 Run 的 `busy → requires_action → busy → idle` 迁移。
 
 ## 关闭与恢复

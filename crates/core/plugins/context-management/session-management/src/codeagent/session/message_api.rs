@@ -405,7 +405,7 @@ impl Session {
         self.complete(&mut messages, &now);
         let inline = inline_entries(&messages, &cwd, &entry.context.session_id);
         // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
-        // 供 `post_compact_only` / `keep_pre_compact` 使用；其余替换记为 `replace`。
+        // 供会话层的 `keep_pre_compact` 重放使用；其余替换记为 `replace`。
         let is_compact = messages
             .iter()
             .any(|message| matches!(message, Message::CompactBoundary(_)));

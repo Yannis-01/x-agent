@@ -104,20 +104,10 @@ pub struct CompactTriggeredArgs {
 /// `compact/manual-requested` 的输入，通过 `waterfall` 允许响应式策略接管手动压缩。
 #[derive(Clone)]
 pub struct CompactManualRequestedArgs {
-    /// 触发手动压缩的会话。
     pub session_id: SessionId,
-    /// 请求来源。
     pub trigger: CompactTrigger,
-    /// 调用方提供的摘要要求。
     pub custom_instructions: Option<String>,
-    /// 是否允许接管。
     pub interceptable: bool,
-    /// 与原请求及恢复日志一致的操作编号。
-    pub operation_id: String,
-    /// 本次压缩的截止时间，接管时不重新计时。
-    pub deadline: std::time::Instant,
-    /// 同一执行尝试的取消信号，接管后仍能响应中断。
-    pub cancellation: core_contracts::CancellationToken,
 }
 
 /// `compact/triggered` 的决策，决定是否使用预备摘要。

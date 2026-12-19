@@ -219,7 +219,10 @@ pub fn evaluator(root: &Context) -> EvaluatePermission {
         Arc::new(CordisGetPermissionMode(root.clone())),
         Arc::new(CordisGetPermissionCheckRules(root.clone())),
         session_modes(root),
-        PermissionConfig::default(),
+        PermissionConfig {
+            plan_mode_exit_context: Some(root.clone()),
+            ..Default::default()
+        },
     )
 }
 

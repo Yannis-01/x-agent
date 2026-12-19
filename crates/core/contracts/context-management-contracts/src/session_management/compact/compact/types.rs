@@ -20,6 +20,24 @@ pub enum CompactDirection {
     From,
 }
 
+/// 摘要引擎的产出：摘要正文与本次生成累计的模型输出 token。
+///
+/// `output_tokens` 为 0 表示模型未上报用量，由调用方按正文回退本地估算。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactSummary {
+    pub text: String,
+    pub output_tokens: u64,
+}
+
+impl From<String> for CompactSummary {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            output_tokens: 0,
+        }
+    }
+}
+
 /// 压缩结果的来源。
 ///
 /// 为何需要：预备摘要由预备插件在 `pre/compact` 事件链中途给出决策来交付，给出决策即结束
@@ -48,6 +66,8 @@ pub struct CompactionResult {
     pub pre_compact_token_count: u64,
     pub post_compact_token_count: u64,
     pub true_post_compact_token_count: u64,
+    /// 生成这条摘要时摘要模型消耗的输出 token（pass 1 + pass 2）；0 表示未知，记账时回退本地估算。
+    pub summary_output_tokens: u64,
     pub trigger: CompactTrigger,
     pub messages_summarized: u32,
     pub direction: Option<CompactDirection>,

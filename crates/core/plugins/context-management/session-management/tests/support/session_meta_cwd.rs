@@ -34,11 +34,13 @@ use context_management_contracts::session::{
     RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
     SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
+use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, Revision,
-    StoreError, TranscriptApi, TranscriptError, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, OperationId, ReadChunk,
+    ReadParams, ReadStreamParams, Revision, StoreError, TranscriptApi, TranscriptError,
+    TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::{SessionId, WorkspaceId};
@@ -549,6 +551,15 @@ impl TranscriptApi for CwdFakeTranscript {
         _params: &'a ReadParams,
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn read_events_stream<'a>(
+        &'a self,
+        _target: &'a TranscriptTarget,
+        _params: ReadStreamParams,
+        _chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
     }
 
     fn flush<'a>(

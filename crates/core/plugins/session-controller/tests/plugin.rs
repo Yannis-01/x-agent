@@ -1323,15 +1323,25 @@ async fn command_queue_recovers_and_removes_ready_command() {
     assert!(view["readyCommand"].is_null());
 }
 
+/// 普通 Prompt 的调度不取决于 queued；显式命令保留原有行为。
 #[tokio::test]
-async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved() {
+async fn prompt_scheduling_ignores_queued_without_changing_explicit_commands() {
     let host = start().await;
     host.mount().await;
-    for mode in [Some(true), Some(false), None] {
+    for (mode, input_type) in [
+        (Some(true), None),
+        (Some(false), None),
+        (None, None),
+        (Some(true), Some("prompt")),
+        (Some(true), Some("command")),
+    ] {
         let mut input: serde_json::Value =
             serde_json::from_str(&prompt_body("same content")).unwrap();
         if let Some(queued) = mode {
             input["queued"] = serde_json::json!(queued);
+        }
+        if let Some(kind) = input_type {
+            input["input_type"] = serde_json::json!(kind);
         }
         let reply = host
             .send(axum::http::Method::POST, PROMPT_PATH, &input.to_string())
@@ -1340,7 +1350,7 @@ async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved()
     }
     assert_eq!(
         *host.runtime.steering.lock().unwrap(),
-        [Some(false), Some(true), None]
+        [None, None, None, None, Some(false)]
     );
 }
 
@@ -2350,6 +2360,18 @@ async fn session_status_is_empty_without_live_instances() {
     assert_eq!(body_json(response).await, serde_json::json!({}));
 }
 
+/// `session.status` 的 v1 与 v2 契约由同一控制器提供，两个版本都返回空状态映射。
+#[tokio::test]
+async fn session_status_is_served_on_both_versions() {
+    let host = start().await;
+    host.mount().await;
+    for path in ["/api/v1/session/status", "/api/v2/session/status"] {
+        let response = host.send(axum::http::Method::GET, path, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(body_json(response).await, serde_json::json!({}), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn status_requests_without_a_principal_are_refused() {
     let host = start().await;
@@ -3120,7 +3142,7 @@ async fn blocked_session_ready_leaves_shared_settings_and_runtime_untouched() {
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(permissions.switches().len(), 1);
-    assert_eq!(*host.runtime.steering.lock().unwrap(), [Some(false)]);
+    assert_eq!(*host.runtime.steering.lock().unwrap(), [None]);
 }
 
 /// 输入里的 `permission_mode` 经共享契约交给权限插件，目标会话就是路径里的会话；

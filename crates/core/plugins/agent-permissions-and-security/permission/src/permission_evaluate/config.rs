@@ -89,6 +89,9 @@ pub struct PermissionConfig {
     /// 派发 permission.evaluate.decision 事件的上下文；由插件装配时按 Cordis 上下文填入。
     /// 没有上下文时跳过改写，原始结论直接生效。
     pub decision_rewrite_context: Option<cordis_plugin_sdk::Context>,
+    /// 派发 permission.plan_mode.exit 事件的上下文；由插件装配时按 Cordis 上下文填入。
+    /// 没有上下文时退出 plan 模式直接放行。
+    pub plan_mode_exit_context: Option<cordis_plugin_sdk::Context>,
     /// 这些策略缺失时必须报错。它不是执行白名单，其他已接入策略仍会参与判断。
     pub required_policies: Vec<String>,
     /// 工具运行时的授权范围：由装配方在挂载工具运行时后传入。
@@ -118,6 +121,7 @@ impl Default for PermissionConfig {
         Self {
             interactive: true,
             decision_rewrite_context: None,
+            plan_mode_exit_context: None,
             required_policies: Vec::new(),
             tool_scope: None,
             settings_reader: None,
@@ -138,6 +142,10 @@ impl fmt::Debug for PermissionConfig {
             .field(
                 "decision_rewrite_context",
                 &self.decision_rewrite_context.is_some(),
+            )
+            .field(
+                "plan_mode_exit_context",
+                &self.plan_mode_exit_context.is_some(),
             )
             .field("required_policies", &self.required_policies)
             .field("settings_reader", &self.settings_reader.is_some())

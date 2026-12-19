@@ -9,6 +9,7 @@ use crate::question::{
     QuestionAskedProperties, QuestionEvent, QuestionEvents, QuestionOrigin, QuestionRejected,
     QuestionRejectedProperties, QuestionReplied, QuestionRepliedProperties,
 };
+use codeagent_plugin_tool_runtime::{ToolPresentation, ToolSessionDiscoveryService};
 use cordis_plugin_sdk::{
     Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, Service,
 };
@@ -56,6 +57,7 @@ impl AskUserQuestionService {
         &self,
         context: &PluginRunContext,
         runtime: &Arc<tool_execution_contracts::ToolRuntimeService>,
+        discovery: &Arc<ToolSessionDiscoveryService>,
         scope: &ScopeKey,
         enabled: bool,
     ) -> Result<(), tool_execution_contracts::ToolRuntimeError> {
@@ -64,7 +66,13 @@ impl AskUserQuestionService {
             tool_execution_contracts::ToolSourceId::new(crate::PLUGIN_ID)?,
         );
         options.enabled = enabled;
-        let registration = runtime.register(scope, self.0.definition()?, options)?;
+        // 声明为可延迟：开启延迟加载后，模型先经 `ToolSearch` 发现它再调用。
+        let presentation = ToolPresentation {
+            search_hint: Some("ask the user a question and wait for the answer".to_owned()),
+            defer_loading: true,
+        };
+        let registration =
+            discovery.register(scope, self.0.definition()?, options, presentation)?;
         let runtime = runtime.clone();
         context
             .defer("ask-user-question", move || async move {
@@ -187,6 +195,7 @@ impl Plugin for AskUserQuestionToolPlugin {
         // 挂载后在本代次登记问答路由。
         InjectSpec::none()
             .optional::<tool_execution_contracts::ToolRuntimeService>()
+            .optional::<ToolSessionDiscoveryService>()
             .optional::<HttpServerService>()
             .optional::<PublicEventMappingService>()
     }
@@ -235,8 +244,11 @@ impl Plugin for AskUserQuestionToolPlugin {
             context.service_snapshot::<tool_execution_contracts::ToolRuntimeService>(),
             config.tool_scope.clone(),
         ) {
+            let Ok(discovery) = context.service_snapshot::<ToolSessionDiscoveryService>() else {
+                return Ok(());
+            };
             service
-                .register(&context, &runtime, &scope, config.enabled)
+                .register(&context, &runtime, &discovery, &scope, config.enabled)
                 .map_err(std::io::Error::other)?;
         }
         Ok(())

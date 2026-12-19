@@ -10,12 +10,22 @@ use std::{
     },
 };
 
+/// 首项释放后依然有效的 Run 领取条件，回到 Idle 时一并清除。
+pub(crate) struct ActiveRun {
+    /// 首条输入的认证主体。
+    pub principal: PrincipalKey,
+    /// 首条输入冻结的配置兼容键。
+    pub key: CompatibilityKey,
+    /// 本次 Run 的中断信号。
+    pub cancel: CancellationToken,
+}
+
 #[derive(Default)]
 pub(crate) struct Slot {
     /// 会话当前运行状态。
     pub status: SessionStatus,
     /// 从 StartPrompt 到回到 Idle 期间有效；单条输入的释放不结束 Run。
-    pub run_abort: Option<(PrincipalKey, CancellationToken)>,
+    pub active_run: Option<ActiveRun>,
     /// 按受理顺序存放输入和命令。
     pub works: VecDeque<Work>,
     /// 仅在本分区内有效的签发权。
@@ -70,7 +80,7 @@ impl Slot {
             return Err(StateError::InvalidTransition);
         }
         if to == Idle {
-            self.run_abort = None;
+            self.active_run = None;
         }
         self.status = to;
         Ok(())
@@ -280,9 +290,9 @@ impl SessionStateApi for Store {
         let principal = caller.as_deref();
         let signal = self.read(sid, |state| {
             let target = state
-                .run_abort
+                .active_run
                 .as_ref()
-                .map(|(p, token)| (p, token))
+                .map(|run| (&run.principal, &run.cancel))
                 .or_else(|| {
                     state.works.iter().find_map(|work| {
                         work.cancel

@@ -10,6 +10,7 @@ mod public_events;
 
 use std::{path::PathBuf, sync::Arc};
 
+use codeagent_plugin_tool_runtime::{ToolPresentation, ToolSessionDiscoveryService};
 use cordis_plugin_sdk::{
     Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, ResourceError,
 };
@@ -147,6 +148,7 @@ impl Plugin for TaskListPlugin {
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
+            .require::<ToolSessionDiscoveryService>()
             .optional::<CodeAgentHooksService>()
             .optional::<task_list_contracts::TaskHooksService>()
             .optional::<TaskTrackSelectorService>()
@@ -159,6 +161,7 @@ impl Plugin for TaskListPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let runtime = context.service_snapshot::<ToolRuntimeService>()?;
+        let discovery = context.service_snapshot::<ToolSessionDiscoveryService>()?;
         let tasks: Arc<dyn TaskList> = Arc::new(FileTaskList::new(config.task_root.clone()));
         context
             .provide(Arc::new(task_list_contracts::TaskListService::new(
@@ -203,7 +206,21 @@ impl Plugin for TaskListPlugin {
             // a caller that already holds a reference keeps a valid binding.
             let todo = definition.name.as_str() == crate::TODO_WRITE_TOOL_NAME;
             options.enabled = (track == TaskTrack::Tasks) != todo;
-            let receipt = runtime.register(&config.scope, definition, options)?;
+            // 四个 `Task*` 工具常驻；`TodoWrite` 可延迟，开启延迟加载后模型先经
+            // `ToolSearch` 发现它再调用。
+            let receipt = if todo {
+                discovery.register(
+                    &config.scope,
+                    definition,
+                    options,
+                    ToolPresentation {
+                        search_hint: Some("todo list track progress".to_owned()),
+                        defer_loading: true,
+                    },
+                )?
+            } else {
+                runtime.register(&config.scope, definition, options)?
+            };
             let runtime = runtime.clone();
             context
                 .defer(label, move || async move {

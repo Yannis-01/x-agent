@@ -4,6 +4,8 @@
 
 > 本文是 [AgentRuntime 详细设计 V1.3](../agent-runtime-design.md) 的一部分，包含原设计文档的第 8 章。各章内容原样保留，章节编号沿用拆分前的设计文档。
 
+普通 HTTP Prompt 不再由客户端的 `queued` 标记选择执行时机。Runtime 统一交给 State 排队；Run 仍接受输入时，由 State 按队首顺序、主体和配置决定能否在下一次上下文收集时插入。已经发出的模型请求不会被改写。
+
 ## 8. 调度：单实例串行、Followup、Abort、Dispose
 
 ### 8.1 RunWorker：单实例唯一写入者

@@ -37,6 +37,7 @@ use tower::ServiceExt;
 
 struct Fixture {
     _runtime: Runtime,
+    context: cordis_plugin_sdk::Context,
     router: Router,
 }
 
@@ -225,8 +226,97 @@ async fn start(with_services: bool) -> Fixture {
         .with_plugin_routes(Router::new());
     Fixture {
         _runtime: runtime,
+        context,
         router,
     }
+}
+
+/// 待审批列表携带与 asked 事件一致的 extras，消费者可以用同一份扩展数据处理列表和事件。
+#[tokio::test]
+async fn pending_list_carries_extras() {
+    use codeagent_plugin_permission_approval::contracts::permission_approval::{
+        AskCorrelation, AskPresentation, AskScope, CreateAskRequest, ManagePermissionApproval,
+    };
+    let fixture = start(true).await;
+    // 通过 will_ask waterfall 补充 extras，和真实流程一致。
+    fixture
+        .context
+        .spawn(
+            cordis_plugin_sdk::PreparedPlugin::prepare(
+                cordis_plugin_sdk::sdk::FunctionPlugin::new(
+                    "extras-listener",
+                    move |ctx: cordis_plugin_sdk::PluginRunContext, _: Arc<()>| async move {
+                        ctx.on::<permission_contracts::PermissionRequestWillAsk>(
+                            cordis_plugin_sdk::Listener::mapper(
+                                |_, mut args: permission_contracts::PermissionAskExtrasArgs| async move {
+                                    args.extras.insert(
+                                        "subagent".into(),
+                                        json!({ "team": "blue" }),
+                                    );
+                                    Ok(args)
+                                },
+                            )
+                            .options(cordis_plugin_sdk::ListenerOptions::global()),
+                        )
+                        .unwrap();
+                        Ok::<_, std::io::Error>(())
+                    },
+                ),
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let approval = fixture
+        .context
+        .get::<codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService>()
+        .unwrap();
+    approval
+        .call_async(|s, _| async move {
+            s.create_permission_ask(CreateAskRequest {
+                scope: AskScope {
+                    subject: "alice".into(),
+                    workspace: None,
+                    session: Some("s".into()),
+                    directory: None,
+                },
+                idempotency_key: "http-extras".into(),
+                correlation: AskCorrelation {
+                    category: "tool.execute".into(),
+                    operation_id: "call-1".into(),
+                    binding_digest: [1; 32],
+                },
+                presentation: AskPresentation {
+                    title: "Confirm Bash".into(),
+                    message: "Continue?".into(),
+                    details: json!({
+                        "tool": "Bash",
+                        "arguments": {"command": "ls"},
+                        "call_id": "call-1",
+                    }),
+                },
+                timeout: None,
+                always_plan: None,
+                identity: None,
+                extras: Default::default(),
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, pending) = request(
+        &fixture.router,
+        Method::GET,
+        "/api/v1/permission",
+        Some(device()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending.as_array().map(Vec::len), Some(1), "{pending}");
+    assert_eq!(pending[0]["extras"]["subagent"]["team"], "blue");
 }
 
 async fn request(

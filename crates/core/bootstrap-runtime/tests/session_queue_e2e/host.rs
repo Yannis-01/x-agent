@@ -139,7 +139,7 @@ impl Host {
         result["commandUuid"].as_str().unwrap().to_owned()
     }
 
-    /// 以显式排队模式提交并返回客户端 ID。
+    /// 模拟客户端在忙时携带 queued 标记提交普通 Prompt。
     pub async fn prompt(&self, text: &str) -> String {
         self.submit(text, Some(true)).await
     }
@@ -150,6 +150,11 @@ impl Host {
         if let Some(queued) = queued {
             body["queued"] = json!(queued);
         }
+        self.submit_body(body).await
+    }
+
+    /// 核对等待回执，返回可与消费事件对账的原始标识。
+    pub async fn submit_body(&self, body: Value) -> String {
         let result = self.request("POST", "prompt_async", body, 202).await;
         assert_eq!(result["status"], "queued", "{result}");
         result["commandUuid"]
@@ -169,7 +174,7 @@ impl Host {
         receipt.prompt_id
     }
 
-    /// 显式要求新 Run 时，空闲首项仍能直接启动。
+    /// 即使传入 queued=true，空闲首项仍能直接启动。
     pub async fn start_next_run(&self, text: &str) -> String {
         self.start_body(json!({
             "parts":[{"type":"text","text":text}],"model":model(),"queued":true

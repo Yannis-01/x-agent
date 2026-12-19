@@ -1,7 +1,7 @@
-//! transcript v2 的读侧：把「内容条目 + 操作条目」重放成当前视图。
+//! 会话视图重放：把转录的原始条目（内容 + 操作）重放成当前消息视图。
 //!
-//! v2 不再使用 `parentUuid` 链，也不再在编辑时重写后缀：编辑写一条 `type="op"` 的操作条目，
-//! 读侧按文件顺序重放 op 得到消息视图。本模块只做纯 JSON 运算，不读写文件。
+//! 转录层只负责事件的读取与记录；`op`（插入 / 删除 / 替换 / 回退 / 压缩）对视图的影响由
+//! 会话层在这里按文件顺序重放。本模块只做纯 JSON 运算，不读写文件。
 //!
 //! 视图规则：
 //! - 内容条目（`EntryType::TranscriptMessage`）按文件序追加到视图尾部；
@@ -13,9 +13,9 @@ use context_management_contracts::transcript::transcript::{EntryRecord, EntryVal
 use serde_json::Value;
 use std::collections::HashMap;
 
-use super::format::{RecordKind, entry_timestamp_millis, record_kind};
+use crate::codeagent::transcript_jsonl::format::{RecordKind, entry_timestamp_millis, record_kind};
 
-const LOG_TARGET: &str = "codeagent_transcript_jsonl";
+const LOG_TARGET: &str = "codeagent_session";
 
 /// 磁盘上 op 条目的 `op.kind` 取值。
 const KIND_INSERT: &str = "insert";
@@ -44,15 +44,11 @@ const FIELD_WITH: &str = "with";
 /// 会话 init 条目的 `message.subtype`；这类条目固定排在输出最前，且不受 op 影响。
 const PINNED_SUBTYPE: &str = "init";
 
-/// 重放开关，与 `ReadOptions` 一一对应。
+/// 视图重放开关。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayOptions {
     /// 历史视图：返回全部内容条目（含被删除/替换的旧消息与 op 内联条目），op 不生效。
     pub keep_dead_branches: bool,
-    /// 与 `keep_dead_branches` 同义（`ReadOptions` 的另一个开关）。
-    pub keep_all_leaves: bool,
-    /// 只保留最后一个 `compact` op 及其之后的内容。
-    pub post_compact_only: bool,
     /// 读压缩前的全量：压缩不执行消息替换，被压缩的区间原样保留，边界与摘要插在区间之后。
     pub keep_pre_compact: bool,
 }
@@ -102,28 +98,24 @@ struct OpSpec {
     with: Vec<EntryValue>,
 }
 
-/// 按文件顺序重放记录。文件格式由调用方在加载时校验（见 `LoadedTranscript::format`）。
+/// 按文件顺序重放记录，得到当前消息视图。
 pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Replayed {
-    let boundary = last_compact_index(records);
-    let start = if options.post_compact_only {
-        boundary.unwrap_or(0)
-    } else {
-        0
-    };
-    if options.keep_dead_branches || options.keep_all_leaves {
-        return history_view(records, start);
+    if options.keep_dead_branches {
+        return history_view(records);
     }
-    let start_is_compact = options.post_compact_only && boundary == Some(start);
-    replay_from(records, start, options.keep_pre_compact, start_is_compact)
+    replay_from(records, options.keep_pre_compact)
 }
 
-/// 历史视图：从 `start` 起的内容条目按文件序，随后是每个 op 的内联条目（按 op 顺序）。
-///
-/// `start` 是 `post_compact_only` 给出的压缩边界：全量视图同样从那里开始截断。
-fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
+/// 对读取到的原始条目应用视图重放，返回视图记录；诊断在重放内部记录。
+pub fn replay_view(records: &[EntryRecord], options: &ReplayOptions) -> Vec<EntryRecord> {
+    replay(records, options).records
+}
+
+/// 历史视图：内容条目按文件序，随后是每个 op 的内联条目（按 op 顺序）。
+fn history_view(records: &[EntryRecord]) -> Replayed {
     let mut out = Replayed::default();
     let mut pinned: Vec<EntryRecord> = Vec::new();
-    for record in records.iter().skip(start) {
+    for record in records {
         // 会话 init 条目始终排在最前（`load_init` 依赖第一条就是它）。
         if is_pinned(&record.entry) {
             pinned.push(record.clone());
@@ -157,20 +149,15 @@ fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
     out
 }
 
-/// 从 `start` 开始重放；`start_is_compact` 表示「视图从空开始，落在 compact op 上」。
-fn replay_from(
-    records: &[EntryRecord],
-    start: usize,
-    keep_pre_compact: bool,
-    start_is_compact: bool,
-) -> Replayed {
+/// 按文件顺序重放全部记录。
+fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
     let mut out = Replayed::default();
     let mut pinned: Vec<EntryRecord> = Vec::new();
     let mut view: Vec<EntryRecord> = Vec::new();
     let mut metadata: Vec<EntryRecord> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
-    for (position, record) in records.iter().enumerate().skip(start) {
+    for record in records {
         // 会话 init 条目不参与消息编辑：始终排在最前，op 也删不到它。
         if is_pinned(&record.entry) {
             pinned.push(record.clone());
@@ -225,11 +212,8 @@ fn replay_from(
                         .push(Diagnostic::new(record.revision, "unparsable op entry"));
                     continue;
                 };
-                // `keep_pre_compact`：压缩不执行消息替换，区间原样保留，边界与摘要插在区间之后；
-                // `post_compact_only` 从最后一个 compact op 起读时视图是空的，边界与摘要直接成为
-                // 视图开头，等价于追加。
-                let keep_range = spec.kind == OpKind::Compact
-                    && (keep_pre_compact || (start_is_compact && position == start));
+                // `keep_pre_compact`：压缩不执行消息替换，区间原样保留，边界与摘要插在区间之后。
+                let keep_range = spec.kind == OpKind::Compact && keep_pre_compact;
                 if let Err(reason) = apply_op(
                     &mut view,
                     &mut index,
@@ -496,8 +480,7 @@ fn text_at(entry: &EntryValue, key: &str) -> Option<String> {
 
 /// 旧格式 `revert_boundary` 条目 → 等价 op：回退到它的锚点（`anchor`，旧字段是 `parentUuid`）。
 ///
-/// 压缩边界不在这里翻译：它是普通元数据（视图里排在消息之后），只有 `post_compact_only`
-/// 会把它当作截断起点，那由 [`last_compact_index`] 负责。
+/// 压缩边界不在这里翻译：它是普通元数据（视图里排在消息之后），不参与消息编辑。
 fn legacy_boundary_op(entry: &EntryValue) -> Option<OpSpec> {
     if entry.get(FIELD_TYPE).and_then(Value::as_str) != Some("system") {
         return None;
@@ -520,50 +503,6 @@ fn legacy_boundary_op(entry: &EntryValue) -> Option<OpSpec> {
     })
 }
 
-/// 最后一个 `compact` op 在记录中的下标。
-pub fn last_compact_index(records: &[EntryRecord]) -> Option<usize> {
-    records
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, record)| {
-            let is_compact_op = record_kind(&record.entry) == Some(RecordKind::Op)
-                && parse_op(&record.entry).is_some_and(|spec| spec.kind == OpKind::Compact);
-            let is_legacy_boundary = record.entry.get(FIELD_SUBTYPE).and_then(Value::as_str)
-                == Some(SUBTYPE_COMPACT_BOUNDARY);
-            (is_compact_op || is_legacy_boundary).then_some(index)
-        })
-}
-
-/// fork 复制用的「从压缩边界开始」片段：边界条目原样保留，边界之后的记录也原样保留。
-///
-/// 压缩边界是一条 `compact` op：它的 `with` 内联了边界消息与摘要。新转录以这条 op 开头，
-/// 重放走「文件首条 op 只追加」的分支，把 `with` 落进视图——新会话的视图因此从压缩边界开始，
-/// 摘要还在。不要把 `with` 拆成独立的内容条目：`compact_boundary` 在读取侧按条目 `subtype`
-/// 归类为边界条目而不是消息条目，拆开会让边界与摘要排到视图末尾。
-///
-/// 没有压缩边界时原样返回（复制全部记录由调用方决定）。
-pub(crate) fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord> {
-    let Some(index) = last_compact_index(records) else {
-        return records.to_vec();
-    };
-    let mut tail = records[index..].to_vec();
-    // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
-    // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
-    // 新形态的区间端点平铺在条目顶层；升级前的写法放在 `op` 对象里，两种都要清。
-    if let Some(head) = tail.first_mut()
-        && let Value::Object(fields) = &mut head.entry
-    {
-        fields.remove(FIELD_FROM);
-        fields.remove(FIELD_TO);
-        if let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut) {
-            op.remove(FIELD_FROM);
-            op.remove(FIELD_TO);
-        }
-    }
-    tail
-}
-
 #[cfg(test)]
-#[path = "../../../tests/unit/codeagent/transcript_jsonl/replay/tests.rs"]
+#[path = "../../../tests/unit/codeagent/session/replay/tests.rs"]
 mod tests;

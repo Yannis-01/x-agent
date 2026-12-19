@@ -83,6 +83,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::Se
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_gitbranch::SessionMetaGitBranchPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_usage::SessionMetaUsagePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_statusline::SessionStatuslinePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -780,6 +781,14 @@ pub(super) async fn mount_context(
         .mount(
             core_contracts::PluginId::from("codeagent.session-meta-gitbranch"),
             SessionMetaGitBranchPlugin,
+            (),
+        )
+        .await?;
+    // 用量元数据插件订阅会话用量更新，首轮记录静态上下文开销，供压缩后 token 推导复用。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-meta-usage"),
+            SessionMetaUsagePlugin,
             (),
         )
         .await?;

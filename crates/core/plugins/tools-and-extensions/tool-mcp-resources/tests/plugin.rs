@@ -1,201 +1,28 @@
 //! Registration behaviour of the MCP resource tools.
 //!
-//! The tests drive [`register`] against a real `ToolRuntimeService` whose
-//! backend only records registrations. Invocation belongs to the Tool Runtime
-//! and is not exercised here.
+//! The tests drive [`register`] against a real Tool Runtime mounted through its
+//! provider plugin. The three tools declare themselves deferrable, so the tests
+//! also check that a session sees them only after it discovers them.
+//! Invocation belongs to the Tool Runtime and is not exercised here.
 
 use codeagent_plugin_tool_mcp_resources::{
     LIST_MCP_RESOURCES_TOOL_NAME, McpResourcesConfig, READ_MCP_RESOURCE_TOOL_NAME,
     REFRESH_MCP_TOOLS_TOOL_NAME,
 };
+use codeagent_plugin_tool_runtime::{
+    ToolRuntimeHost, ToolRuntimeProviderPlugin, ToolSessionDiscoveryService,
+};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use mcp_contracts::{
     McpAddOutcome, McpAddRequest, McpBackend, McpError, McpFuture, McpReadResult, McpRemovedServer,
     McpScope, McpServerStatus, McpService, McpToolInfo, McpToolResult,
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use observability_service_contracts::OperationRecorder;
+use std::{num::NonZeroUsize, sync::OnceLock, time::Duration};
 use tool_execution_contracts::{
-    ScopeKey, ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog,
-    ToolDefinition, ToolExecutionMode, ToolGateway, ToolInfo, ToolName, ToolPreparationFuture,
-    ToolPreparedCall, ToolRegistration, ToolRegistrationOptions, ToolRuntimeError,
-    ToolRuntimeFuture, ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
+    ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolEffect, ToolRegistrationOptions,
+    ToolRuntimeService,
 };
-
-#[derive(Default)]
-struct RecordingBackend {
-    registrations: Mutex<Vec<(ScopeKey, String, ToolDefinition)>>,
-    unregistered: Mutex<Vec<String>>,
-    next_generation: AtomicU64,
-}
-
-impl ToolCatalog for RecordingBackend {
-    fn register(
-        &self,
-        scope: &ScopeKey,
-        definition: ToolDefinition,
-        _options: ToolRegistrationOptions,
-    ) -> Result<ToolRegistration, ToolRuntimeError> {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let name = definition.name.as_str().to_owned();
-        self.registrations
-            .lock()
-            .unwrap()
-            .push((scope.clone(), name.clone(), definition));
-        Ok(ToolRegistration::new(
-            scope.clone(),
-            ToolName::new(&name).expect("registered names are valid"),
-            generation,
-        ))
-    }
-
-    fn unregister(&self, registration: &ToolRegistration) -> Result<bool, ToolRuntimeError> {
-        self.unregistered
-            .lock()
-            .unwrap()
-            .push(registration.name().as_str().to_owned());
-        Ok(true)
-    }
-
-    fn schemas(&self, _query: &ToolSchemaQuery) -> Result<ToolSchemaSnapshot, ToolRuntimeError> {
-        unimplemented!("not exercised by the registration tests")
-    }
-
-    fn lookup(
-        &self,
-        _name: &ToolName,
-        _access: &ToolAccessPolicy,
-    ) -> Result<Option<ToolInfo>, ToolRuntimeError> {
-        unimplemented!("not exercised by the registration tests")
-    }
-}
-
-impl ToolGateway for RecordingBackend {
-    fn prepare<'a>(
-        &'a self,
-        _call: ToolCall,
-        _context: ToolCallContext,
-    ) -> ToolPreparationFuture<'a> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-
-    fn execution_mode(
-        &self,
-        _prepared: &ToolPreparedCall,
-    ) -> Result<ToolExecutionMode, ToolRuntimeError> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-
-    fn invoke<'a>(
-        &'a self,
-        _prepared: ToolPreparedCall,
-    ) -> ToolRuntimeFuture<'a, Arc<tool_execution_contracts::ToolInvocationResult>> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-
-    fn reject<'a>(
-        &'a self,
-        _call: ToolCall,
-        _context: ToolCallContext,
-        _error: ToolRuntimeError,
-    ) -> ToolRuntimeFuture<'a, Arc<tool_execution_contracts::ToolInvocationResult>> {
-        unimplemented!("invocation belongs to the Tool Runtime")
-    }
-}
-
-impl tool_execution_contracts::ToolRuntimeBackend for RecordingBackend {
-    fn drain_registration<'a>(
-        &'a self,
-        _registration: &'a ToolRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
-        unimplemented!("drain belongs to the Tool Runtime")
-    }
-    fn register_guard(
-        &self,
-        _binding: tool_execution_contracts::ToolGuardBinding,
-    ) -> Result<tool_execution_contracts::ToolGuardRegistration, ToolRuntimeError> {
-        unimplemented!("guards belong to the Tool Runtime")
-    }
-    fn unregister_guard(
-        &self,
-        _registration: &tool_execution_contracts::ToolGuardRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("guards belong to the Tool Runtime")
-    }
-    fn register_after(
-        &self,
-        _binding: tool_execution_contracts::ToolAfterBinding,
-    ) -> Result<tool_execution_contracts::ToolAfterRegistration, ToolRuntimeError> {
-        unimplemented!("after hooks belong to the Tool Runtime")
-    }
-    fn unregister_after(
-        &self,
-        _registration: &tool_execution_contracts::ToolAfterRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("after hooks belong to the Tool Runtime")
-    }
-    fn drain_after<'a>(
-        &'a self,
-        _registration: &'a tool_execution_contracts::ToolAfterRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
-        unimplemented!("drain belongs to the Tool Runtime")
-    }
-    fn register_rewrite(
-        &self,
-        _binding: tool_execution_contracts::ToolInputRewriteBinding,
-    ) -> Result<tool_execution_contracts::ToolInputRewriteRegistration, ToolRuntimeError> {
-        unimplemented!("rewrites belong to the Tool Runtime")
-    }
-    fn unregister_rewrite(
-        &self,
-        _registration: &tool_execution_contracts::ToolInputRewriteRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("rewrites belong to the Tool Runtime")
-    }
-    fn register_execution(
-        &self,
-        _binding: tool_execution_contracts::ToolExecutionBinding,
-    ) -> Result<tool_execution_contracts::ToolExecutionRegistration, ToolRuntimeError> {
-        unimplemented!("execution policies belong to the Tool Runtime")
-    }
-    fn unregister_execution(
-        &self,
-        _registration: &tool_execution_contracts::ToolExecutionRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("execution policies belong to the Tool Runtime")
-    }
-    fn drain_execution<'a>(
-        &'a self,
-        _registration: &'a tool_execution_contracts::ToolExecutionRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
-        unimplemented!("drain belongs to the Tool Runtime")
-    }
-    fn register_ask(
-        &self,
-        _binding: tool_execution_contracts::ToolAskBinding,
-    ) -> Result<tool_execution_contracts::ToolAskRegistration, ToolRuntimeError> {
-        unimplemented!("ask policies belong to the Tool Runtime")
-    }
-    fn unregister_ask(
-        &self,
-        _registration: &tool_execution_contracts::ToolAskRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("ask policies belong to the Tool Runtime")
-    }
-    fn register_before(
-        &self,
-        _binding: tool_execution_contracts::ToolBeforeBinding,
-    ) -> Result<tool_execution_contracts::ToolBeforeRegistration, ToolRuntimeError> {
-        unimplemented!("before hooks belong to the Tool Runtime")
-    }
-    fn unregister_before(
-        &self,
-        _registration: &tool_execution_contracts::ToolBeforeRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
-        unimplemented!("before hooks belong to the Tool Runtime")
-    }
-}
 
 struct NoMcp;
 
@@ -252,11 +79,88 @@ impl McpBackend for NoMcp {
     }
 }
 
-fn runtime() -> (ToolRuntimeService, Arc<RecordingBackend>, ToolAuthority) {
-    let authority = ToolAuthority::new();
-    let backend = Arc::new(RecordingBackend::default());
-    let service = ToolRuntimeService::new(backend.clone());
-    (service, backend, authority)
+/// A limit profile sized for a single-tool test runtime.
+fn limits() -> codeagent_plugin_tool_runtime::ToolRuntimeLimits {
+    let n = |v| NonZeroUsize::new(v).unwrap();
+    codeagent_plugin_tool_runtime::ToolRuntimeLimits {
+        max_json_depth: n(32),
+        cancellation_poll: Duration::from_millis(2),
+        progress_interval: Duration::from_millis(20),
+        governance_timeout: Some(Duration::from_secs(2)),
+    }
+}
+
+/// One bounded process-lifetime recorder shared by the tests in this file.
+fn test_recorder() -> OperationRecorder {
+    static HOST: OnceLock<codeagent_plugin_observability_service::OperationRecordsHost> =
+        OnceLock::new();
+    HOST.get_or_init(|| {
+        let n = |v| NonZeroUsize::new(v).unwrap();
+        codeagent_plugin_observability_service::OperationRecordsHost::new(
+            codeagent_plugin_observability_service::OperationRecordLimits {
+                max_operations: n(256),
+                max_active: n(128),
+                max_marks: n(32),
+                max_query: n(256),
+                max_storage_bytes: n(4 * 1024 * 1024),
+            },
+        )
+        .unwrap()
+    })
+    .recorder()
+}
+
+/// A real Tool Runtime plus the access policy of one session.
+struct Mounted {
+    /// Keeps the runtime alive for as long as the tools are used.
+    _runtime: Runtime,
+    runtime: std::sync::Arc<ToolRuntimeService>,
+    discovery: std::sync::Arc<ToolSessionDiscoveryService>,
+    authority: std::sync::Arc<ToolAuthority>,
+    access: ToolAccessPolicy,
+}
+
+/// Mount the real Tool Runtime through its provider plugin.
+async fn mount() -> Mounted {
+    let authority = std::sync::Arc::new(ToolAuthority::new());
+    let host = std::sync::Arc::new(
+        ToolRuntimeHost::new(
+            std::sync::Arc::clone(&authority),
+            limits(),
+            tokio::runtime::Handle::current(),
+            test_recorder(),
+        )
+        .unwrap(),
+    );
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+        .await
+        .unwrap();
+    let service = root
+        .reflect()
+        .get::<ToolRuntimeService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
+    let discovery = root
+        .reflect()
+        .get::<ToolSessionDiscoveryService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
+    let caller = authority
+        .caller("agent".into(), "session".into(), Vec::new())
+        .unwrap();
+    let access =
+        ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default()).unwrap();
+    Mounted {
+        _runtime: runtime,
+        runtime: service,
+        discovery,
+        authority,
+        access,
+    }
 }
 
 fn config(authority: &ToolAuthority) -> McpResourcesConfig {
@@ -270,52 +174,76 @@ fn config(authority: &ToolAuthority) -> McpResourcesConfig {
     )
 }
 
-#[test]
-fn registers_all_three_tools_on_the_host_scope() {
-    let (runtime, backend, authority) = runtime();
-    let owned = codeagent_plugin_tool_mcp_resources::register(
-        &runtime,
-        &config(&authority),
+/// Names of the deferrable tools one session can discover, in stable order.
+fn deferrable_names(mounted: &Mounted) -> Vec<String> {
+    mounted
+        .discovery
+        .deferred(&mounted.access)
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.info.schema.name.to_string())
+        .collect()
+}
+
+/// Names of the tools one session is shown before it discovers anything.
+fn listed_names(mounted: &Mounted) -> Vec<String> {
+    let mut query = tool_execution_contracts::ToolSchemaQuery::new(mounted.access.clone());
+    query.defer_loading = true;
+    mounted
+        .runtime
+        .schemas(&query)
+        .unwrap()
+        .into_infos()
+        .into_iter()
+        .map(|info| info.schema.name.to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn registers_three_deferrable_tools_on_the_host_scope() {
+    let mounted = mount().await;
+    let _owned = codeagent_plugin_tool_mcp_resources::register(
+        &mounted.runtime,
+        &mounted.discovery,
+        &config(&mounted.authority),
         McpService::new(NoMcp),
     )
     .unwrap();
-    assert_eq!(owned.len(), 3);
 
-    let registrations = backend.registrations.lock().unwrap();
-    assert_eq!(registrations.len(), 3);
-    let names: Vec<_> = registrations
-        .iter()
-        .map(|(_, name, _)| name.as_str())
-        .collect();
+    // The tools are deferrable: a session that has discovered nothing is not
+    // shown them, and all three are offered to discovery.
+    assert!(listed_names(&mounted).is_empty());
     assert_eq!(
-        names,
+        deferrable_names(&mounted),
         [
             LIST_MCP_RESOURCES_TOOL_NAME,
             READ_MCP_RESOURCE_TOOL_NAME,
-            REFRESH_MCP_TOOLS_TOOL_NAME
+            REFRESH_MCP_TOOLS_TOOL_NAME,
         ]
     );
-    for (scope, _, _) in registrations.iter() {
-        assert_eq!(scope, &authority.root_scope());
-    }
-    assert!(
-        registrations
-            .iter()
-            .all(|(_, _, definition)| definition.effect()
-                == tool_execution_contracts::ToolEffect::ReadOnly)
-    );
+    let effects: Vec<_> = mounted
+        .discovery
+        .deferred(&mounted.access)
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.info.effect)
+        .collect();
+    assert!(effects.iter().all(|effect| *effect == ToolEffect::ReadOnly));
 }
 
-#[test]
-fn dropping_the_receipts_unregisters_every_tool() {
-    let (runtime, backend, authority) = runtime();
+#[tokio::test]
+async fn dropping_the_receipts_unregisters_every_tool() {
+    let mounted = mount().await;
     let owned = codeagent_plugin_tool_mcp_resources::register(
-        &runtime,
-        &config(&authority),
+        &mounted.runtime,
+        &mounted.discovery,
+        &config(&mounted.authority),
         McpService::new(NoMcp),
     )
     .unwrap();
+    assert_eq!(deferrable_names(&mounted).len(), 3);
+
     drop(owned);
-    let unregistered = backend.unregistered.lock().unwrap();
-    assert_eq!(unregistered.len(), 3);
+
+    assert!(deferrable_names(&mounted).is_empty());
 }

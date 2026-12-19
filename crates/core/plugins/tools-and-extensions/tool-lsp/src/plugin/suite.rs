@@ -2,7 +2,9 @@
 //! decides at assembly whether the tool is registered, and the language
 //! service decides per turn whether it is connected.
 use crate::lsp::{Gitignore, LspOptions, SharedGitignore};
-use codeagent_plugin_tool_runtime::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
+use codeagent_plugin_tool_runtime::{
+    ToolInputRewriterConfig, ToolInputRewriterPlugin, ToolPresentation, ToolSessionDiscoveryService,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use language_service_contracts::LanguageServiceHandle;
 use std::sync::Arc;
@@ -55,7 +57,9 @@ impl Plugin for LspPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<ToolRuntimeService>()
+        InjectSpec::none()
+            .require::<ToolRuntimeService>()
+            .require::<ToolSessionDiscoveryService>()
     }
 
     async fn apply(
@@ -67,6 +71,7 @@ impl Plugin for LspPlugin {
             return Ok(());
         }
         let runtime = context.service_snapshot::<ToolRuntimeService>()?;
+        let discovery = context.service_snapshot::<ToolSessionDiscoveryService>()?;
         let rewrite = ToolInputRewriterPlugin::install_owned(
             context.clone(),
             &ToolInputRewriterConfig {
@@ -84,7 +89,18 @@ impl Plugin for LspPlugin {
             Vec::new(),
             rewrite,
         )?;
-        let receipt = runtime.register(&config.scope, definition, config.registration.clone())?;
+        // 声明为可延迟：开启延迟加载后，模型先经 `ToolSearch` 发现它再调用。
+        let receipt = discovery.register(
+            &config.scope,
+            definition,
+            config.registration.clone(),
+            ToolPresentation {
+                search_hint: Some(
+                    "language server diagnostics hover definition and references".to_owned(),
+                ),
+                defer_loading: true,
+            },
+        )?;
         let owned = Registration {
             runtime,
             receipt: Some(receipt),
