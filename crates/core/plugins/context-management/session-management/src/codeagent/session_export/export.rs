@@ -23,12 +23,9 @@ use crate::codeagent::session_meta::flatten_by_name;
 
 use super::publish::StagedFile;
 use super::{
-    ExportError, ExportReceipt, ExportReference, ExportRequest, ExportRevision,
+    ExportError, ExportReceipt, ExportReference, ExportRequest, ExportRevision, LOG_TARGET,
     ReferenceAvailability, SessionExport, filename, render,
 };
-
-/// 日志 target。
-const LOG_TARGET: &str = "codeagent_session_export";
 
 /// 子代理转录缺失或不可读时写进章节的状态行。
 const SUBAGENT_UNAVAILABLE: &str = "[unavailable]\n";
@@ -154,14 +151,12 @@ impl SessionExport {
         {
             return Err(ExportError::NotFound);
         }
-        let directory = match (&request.directory, &self.sessions) {
-            (Some(directory), _) => directory.clone(),
-            (None, Some(sessions)) => match sessions.api.get_cwd(&request.session_id) {
-                Ok(cwd) => cwd,
-                // 未登记的会话退回到 init 条目记录的目录。
-                Err(_) => recorded_directory(init.as_ref())?,
-            },
-            (None, None) => recorded_directory(init.as_ref())?,
+        let directory = match &request.directory {
+            Some(directory) => directory.clone(),
+            // 未登记的会话退回到 init 条目记录的目录。
+            None => self
+                .session_directory(&request.session_id, init.as_ref())
+                .ok_or(ExportError::NotFound)?,
         };
 
         // 遇到第一条消息才创建暂存文件：没有可导出的消息时不触碰输出目录。
@@ -229,8 +224,11 @@ impl SessionExport {
             }
         }
         if !body.references.is_empty() {
+            let references = self
+                .resolve_references(&request.session_id, body.references)
+                .await;
             staged.write("## References\n").map_err(write_error)?;
-            for reference in &body.references {
+            for reference in &references {
                 staged
                     .write(&render::reference_line(reference))
                     .map_err(write_error)?;
@@ -296,6 +294,35 @@ impl SessionExport {
             None => HashMap::new(),
         };
         resolve_title(&metas, first_prompt)
+    }
+
+    /// 会话自己的工作目录：注册表登记优先，未登记时取 init 条目记录的目录。
+    fn session_directory(
+        &self,
+        session_id: &SessionId,
+        init: Option<&InitInfo>,
+    ) -> Option<PathBuf> {
+        let registered = self
+            .sessions
+            .as_ref()
+            .and_then(|sessions| sessions.api.get_cwd(session_id).ok());
+        registered.or_else(|| recorded_directory(init).ok())
+    }
+
+    /// 逐条补齐引用在导出时刻的可用性；没有接线判定端口时保持未验证。
+    async fn resolve_references(
+        &self,
+        session_id: &SessionId,
+        mut references: Vec<ExportReference>,
+    ) -> Vec<ExportReference> {
+        let Some(probe) = &self.references else {
+            return references;
+        };
+        for reference in &mut references {
+            let availability = probe.availability(session_id, reference).await;
+            reference.availability = availability;
+        }
+        references
     }
 }
 
