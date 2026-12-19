@@ -6,8 +6,8 @@
 //!
 //! [`SessionApi`] 只能有一个实现块，因此本模块的 `impl SessionApi for Session` 是一张转发表：
 //! 每个方法逐行转发到归属模块的固有方法（create/open/close、工作目录读写（`get_cwd` /
-//! `change_cwd` / `get_workspace` / `get_workspace_id` / `get_create_cwd` / `get_session_data_dir`）
-//! 与 reset 在 `lifecycle.rs`，消息读写与修订仲裁在 `message_api.rs`，
+//! `change_cwd` / `change_current_cwd` / `get_workspace` / `get_workspace_id` / `get_create_cwd` /
+//! `get_session_data_dir`）与 reset 在 `lifecycle.rs`，消息读写与修订仲裁在 `message_api.rs`，
 //! 会话列表/详情/存在性判定/导出与跨项目恢复判定在 `queries.rs`，代理式检索在 `search.rs`），实现不写在这里。
 //!
 //! 锁序恒为"会话写锁 → 注册表锁"：先取会话写锁再短暂持有注册表锁，绝不反过来，也绝不把注册表
@@ -436,6 +436,14 @@ impl SessionApi for Session {
         target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
         self.change_cwd(session_id, target_dir)
+    }
+
+    fn change_current_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        self.change_current_cwd(session_id, target_dir)
     }
 
     fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
