@@ -25,3 +25,33 @@
 
 - **WHEN** 批次 `outcome == Success` 且无任何可见事实
 - **THEN** 不发布 `session.hook_output`（延续 7236570c 的行为）
+
+## ADDED Requirements
+
+### Requirement: SSE 事件载荷为人类可读文本
+
+`session.hook_execution` 的 `output` SHALL 为原始 stdout+stderr 文本拼接；`session.hook_output` 的 `output` SHALL 为从批次提取的可读文本（system_message > display_content > blocking_errors），两者 SHALL NOT 携带 `HookResult` / `HookBatchResult` 的 JSON 序列化。
+
+#### Scenario: hook_execution 的 output 为文本拼接
+
+- **WHEN** hook 命令产出 stdout 与 stderr
+- **THEN** `session.hook_execution` 的 `output` 为两者拼接文本，`stdout` / `stderr` 分列字段照旧
+
+#### Scenario: hook_output 的 output 为可读文本
+
+- **WHEN** SessionStart 批次的某条结果带 `system_message`
+- **THEN** `session.hook_output` 的 `output` 为该文本，`source` 为 `"startup"`
+
+### Requirement: hook_output 按事件类型白名单发布
+
+`session.hook_output` SHALL 仅在 `SessionStart` / `Setup` 批次存在可展示内容时发布；其他声明式事件（PreToolUse / PostToolUse / Stop 等）的输出由 `session.hook_execution` 承担，SHALL NOT 发布 `session.hook_output`。
+
+#### Scenario: PreToolUse 批次不发布 hook_output
+
+- **WHEN** PreToolUse 批次带 system_message 或阻断
+- **THEN** 不发布 `session.hook_output`
+
+#### Scenario: SessionStart 批次有内容时发布
+
+- **WHEN** SessionStart 批次带 system_message
+- **THEN** 发布 `session.hook_output`，`source` 为 `"startup"`

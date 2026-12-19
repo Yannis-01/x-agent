@@ -22,3 +22,7 @@
 ## Impact
 
 改动位于 `crates/core/plugins/tools-and-extensions/hook-management`（`exec/runner.rs` 的 `hook_output_reportable` 及 `tests/unit/exec/runner.rs`）。不改契约（`HookOutputPayload`）、wire DTO、sdk-integration 适配器与外部契约仓。
+
+## 2. 对齐 CodeAgentCLI 的 SSE 事件语义
+
+`session.hook_output` 的触发范围、`source`、`output` 与 `session.hook_execution` 的 `output` 对齐 3.x 约定：`hook_output` 仅在 SessionStart/Setup 批次有可展示内容时发布且载荷为可读文本；`hook_execution.output` 为 stdout+stderr 文本拼接，不再序列化内部结构。

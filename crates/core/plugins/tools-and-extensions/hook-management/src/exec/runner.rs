@@ -1276,7 +1276,7 @@ impl HooksEngine {
                         hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
                     }
                     .into(),
-                    output: serde_json::to_string(&result).ok(),
+                    output: Some(format!("{raw_stdout}{raw_stderr}")).filter(|text| !text.is_empty()),
                     stdout: Some(raw_stdout),
                     stderr: Some(raw_stderr),
                     exit_code: Some(raw_exit),
@@ -1752,13 +1752,13 @@ impl HooksEngine {
                 .unwrap()
                 .remove(&request.session_id);
         }
-        if hook_output_reportable(&batch) {
+        if hook_output_reportable_for_sse(&request.hook_name, &batch) {
             self.emit_hook_output(
                 &request.session_id,
                 hook_management_contracts::services::HookOutputPayload {
                     session_id: Some(request.session_id.clone()).filter(|s| !s.is_empty()),
-                    source: request.hook_name.clone(),
-                    output: serde_json::to_string(&batch).ok(),
+                    source: hook_output_source(&request.hook_name).into(),
+                    output: hook_output_text(&batch),
                     succeeded: !matches!(
                         batch.outcome,
                         hook_management_contracts::HookOutcome::Failed
@@ -2054,6 +2054,39 @@ fn hook_output_reportable(batch: &HookBatchResult) -> bool {
                 || result.reason.is_some()
                 || result.system_message.is_some()
                 || result.effects.display_content.is_some()
+        })
+}
+
+/// SSE 口径的 `session.hook_output` 触发判定：对齐 CodeAgentCLI，只在
+/// SessionStart/Setup 批次有可展示内容时发布；PreToolUse/PostToolUse/Stop 等
+/// 声明式事件的输出由 `session.hook_execution` 承担。statusline 走独立路径不经此处。
+fn hook_output_reportable_for_sse(hook_name: &str, batch: &HookBatchResult) -> bool {
+    matches!(hook_name, "SessionStart" | "Setup") && hook_output_reportable(batch)
+}
+
+/// SSE 口径的 `source`：语义化来源标识而非声明式事件名。
+fn hook_output_source(hook_name: &str) -> &'static str {
+    match hook_name {
+        "SessionStart" | "Setup" => "startup",
+        _ => "hook",
+    }
+}
+
+/// SSE 口径的 `output`：从批次提取人类可读文本，不序列化批次 JSON。
+/// 优先 system_message，其次 display_content，最后 blocking_errors 拼接。
+fn hook_output_text(batch: &HookBatchResult) -> Option<String> {
+    batch
+        .results
+        .iter()
+        .find_map(|result| result.system_message.clone())
+        .or_else(|| {
+            batch
+                .results
+                .iter()
+                .find_map(|result| result.effects.display_content.clone())
+        })
+        .or_else(|| {
+            (!batch.blocking_errors.is_empty()).then(|| batch.blocking_errors.join("\n"))
         })
 }
 

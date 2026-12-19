@@ -75,3 +75,28 @@ batch.decision.is_some()
 ## Open Questions
 
 无。
+
+## 2. 对齐 CodeAgentCLI 的 SSE 事件语义
+
+### 2.1 `session.hook_output` 的触发范围（事件类型白名单）
+
+对齐 3.x：`session.hook_output` 不对所有声明式事件发射，只在 `SessionStart` / `Setup` 批次有可展示内容时发射；PreToolUse / PostToolUse / Stop 等的输出由 `session.hook_execution` 承担。Core 的 statusline 走 session-statusline 插件的独立 HTTP 路径，不经通用批次路径，不受影响。
+
+判定函数：
+
+```text
+hook_output_reportable_for_sse(hook_name, batch) =
+    matches!(hook_name, "SessionStart" | "Setup") && hook_output_reportable(batch)
+```
+
+### 2.2 `session.hook_output` 的 `source` 语义化
+
+`source` 从声明式事件名改为语义化来源标识：`SessionStart` / `Setup` → `"startup"`，其余（防御性）→ `"hook"`。`HookOutputPayload` 字段类型不变。
+
+### 2.3 `session.hook_output` 的 `output` 改为可读文本
+
+从批次中提取人类可读文本，优先级：`system_message` > `effects.display_content` > `blocking_errors` 拼接。不再序列化整份 `HookBatchResult`。
+
+### 2.4 `session.hook_execution` 的 `output` 改为 stdout+stderr 文本
+
+`emit_hook_execution` 的 `output` 从 `serde_json::to_string(&result)` 改为原始 stdout+stderr 文本拼接（`HookExecutionPayload` 字段类型不变，`stdout` / `stderr` 字段照旧分列）。
