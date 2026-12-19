@@ -49,7 +49,9 @@ use model_selection_contracts::{
     TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
 };
 use session_state_contracts::{
-    RuntimeQueueApi, RuntimeQueueService, RuntimeStatusView, SessionStatus,
+    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, RuntimeQueueApi,
+    RuntimeQueueService, RuntimeStatusView, SessionStatus, WorkDisplay, WorkKind, WorkPayload,
+    WorkSource,
 };
 use std::{
     convert::Infallible,
@@ -86,12 +88,15 @@ const MISSING_SESSION: &str = "missing-session";
 /// cwd 替身返回可选字段齐全的会话：`cd` 的会话映射必须原样搬运这些字段。
 const RICH_SESSION: &str = "session-rich";
 const CD_PATH: &str = "/api/v2/session/session-1/cd";
+const PREEMPT_CANCEL_PATH: &str =
+    "/api/v2/session/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/preempt_cancel";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
     steering: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
+    settled_prompts: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
     list_error: Option<AgentError>,
     run_error: Option<AgentError>,
@@ -105,6 +110,7 @@ impl Clone for FakeRuntime {
             runs: Arc::clone(&self.runs),
             steering: Arc::clone(&self.steering),
             aborts: Arc::clone(&self.aborts),
+            settled_prompts: Arc::clone(&self.settled_prompts),
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
             run_error: self.run_error,
@@ -119,6 +125,7 @@ impl FakeRuntime {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
             steering: Arc::default(),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            settled_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
             run_error: None,
@@ -239,7 +246,11 @@ impl RuntimeQueueApi for FakeRuntime {
     }
 
     /// 测试替身没有等待者。
-    fn settle_removed_prompt(&self, _: &SessionId, _: &str) -> Result<(), AgentError> {
+    fn settle_removed_prompt(&self, sid: &SessionId, id: &str) -> Result<(), AgentError> {
+        self.settled_prompts
+            .lock()
+            .expect("settled prompts lock")
+            .push((sid.to_string(), id.to_owned()));
         Ok(())
     }
 }
@@ -1224,6 +1235,30 @@ fn prompt_body_with_model(text: &str, provider: &str, model: &str) -> String {
     .to_string()
 }
 
+/// 向真实 SessionState 登记一条可由公开接口撤销的 Prompt。
+fn enqueue_pending_prompt(host: &Host, id: &str) {
+    host.runtime
+        .state
+        .api
+        .enqueue(EnqueueRequest {
+            session_id: SessionId::from(KNOWN),
+            id: id.to_owned(),
+            owner: "agent_runtime".to_owned(),
+            principal: "launcher".to_owned(),
+            source: WorkSource::Client,
+            kind: WorkKind::Prompt,
+            payload: WorkPayload::Prompt {
+                mode: PromptMode::NextRun,
+                key: "default".to_owned(),
+                data: Arc::new(()),
+            },
+            display: Some(WorkDisplay {
+                text: id.to_owned(),
+            }),
+        })
+        .expect("enqueue pending prompt");
+}
+
 /// 构造一份实例快照；`status` 即 Runtime 由实例事实与 Run/Loop 算出的 idle/busy。
 fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
     AgentSnapshot {
@@ -1321,6 +1356,126 @@ async fn command_queue_recovers_and_removes_ready_command() {
     assert_eq!(removed.status(), StatusCode::OK);
     let view = body_json(host.send(Method::GET, &path, "").await).await;
     assert!(view["readyCommand"].is_null());
+}
+
+/// 插队撤销接口按输入顺序逐条删除仍在等待区的 Prompt。
+#[tokio::test]
+async fn preempt_cancel_removes_pending_prompts_in_input_order() {
+    let host = start().await;
+    host.mount().await;
+    enqueue_pending_prompt(&host, "prompt-1");
+    enqueue_pending_prompt(&host, "prompt-2");
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PREEMPT_CANCEL_PATH,
+            r#"{"commandUuids":["prompt-1","prompt-2"]}"#,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({
+            "results": [
+                {"commandUuid": "prompt-1", "removed": true},
+                {"commandUuid": "prompt-2", "removed": true}
+            ]
+        })
+    );
+    assert_eq!(
+        *host.runtime.settled_prompts.lock().unwrap(),
+        [
+            (KNOWN.to_owned(), "prompt-1".to_owned()),
+            (KNOWN.to_owned(), "prompt-2".to_owned()),
+        ]
+    );
+}
+
+/// 批量撤销逐条返回结果，失败项不影响同一请求中的其他条目。
+#[tokio::test]
+async fn preempt_cancel_reports_missing_and_duplicate_ids_without_failing_batch() {
+    let host = start().await;
+    host.mount().await;
+    enqueue_pending_prompt(&host, "prompt-1");
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PREEMPT_CANCEL_PATH,
+            r#"{"commandUuids":["prompt-1","missing","prompt-1"]}"#,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({
+            "results": [
+                {"commandUuid": "prompt-1", "removed": true},
+                {"commandUuid": "missing", "removed": false, "reason": "not_found"},
+                {"commandUuid": "prompt-1", "removed": false, "reason": "not_found"}
+            ]
+        })
+    );
+}
+
+/// 已领取但尚未释放的 Prompt 不能再删除，并按契约报告为已消费。
+#[tokio::test]
+async fn preempt_cancel_reports_consumed_for_running_prompt() {
+    let host = start().await;
+    host.mount().await;
+    enqueue_pending_prompt(&host, "prompt-running");
+    host.runtime
+        .state
+        .api
+        .acquire(AcquireRequest {
+            session_id: SessionId::from(KNOWN),
+            owner: "agent_runtime".to_owned(),
+            principal: "launcher".to_owned(),
+            target: AcquireTarget::StartPrompt {
+                head: "prompt-running".to_owned(),
+                cancel: CancellationToken::new(),
+            },
+        })
+        .expect("acquire prompt");
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PREEMPT_CANCEL_PATH,
+            r#"{"commandUuids":["prompt-running"]}"#,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({
+            "results": [
+                {"commandUuid": "prompt-running", "removed": false, "reason": "consumed"}
+            ]
+        })
+    );
+}
+
+/// 空数组和未知字段按请求校验失败，不进入队列操作。
+#[tokio::test]
+async fn preempt_cancel_rejects_invalid_request_body() {
+    let host = start().await;
+    host.mount().await;
+
+    for body in [
+        r#"{"commandUuids":[]}"#,
+        r#"{"commandUuids":["x"],"extra":true}"#,
+    ] {
+        let response = host
+            .send(axum::http::Method::POST, PREEMPT_CANCEL_PATH, body)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "validation");
+    }
 }
 
 #[tokio::test]

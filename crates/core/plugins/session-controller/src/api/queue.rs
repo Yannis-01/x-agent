@@ -16,7 +16,11 @@ use context_management_contracts::session::SessionError;
 use cordis_plugin_sdk::{PluginRunContext, ServiceRef};
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::{ErrorResponse, requests::session::SessionSummarizeBody};
+use core_wire::{
+    ErrorResponse,
+    requests::{prompt::SessionPreemptCancelBody, session::SessionSummarizeBody},
+    responses::prompt::{PreemptCancelResponse, PreemptCancelResult, PreemptCancelResultReason},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use session_state_contracts::{
@@ -28,6 +32,7 @@ use std::{io, sync::Arc};
 
 const PATH: &str = "/api/v2/session/{session_id}/queue";
 const ITEM: &str = "/api/v2/session/{session_id}/queue/{id}";
+const PREEMPT_CANCEL: &str = "/api/v2/session/{session_id}/preempt_cancel";
 
 /// 只接收业务参数，执行者与工作标识由服务端决定。
 #[derive(Deserialize)]
@@ -194,6 +199,59 @@ impl Queue {
         }
         Ok(Json(true).into_response())
     }
+
+    /// 按输入顺序逐条撤销客户任务，Pending 成功删除，已领取任务报告为 consumed。
+    fn preempt_cancel(
+        self,
+        generation: &Generation,
+        command_uuids: Vec<String>,
+    ) -> ApiResult<Response> {
+        let runtime = generation.controls()?;
+        let mut results = Vec::with_capacity(command_uuids.len());
+        for command_uuid in command_uuids {
+            let outcome = self
+                .state
+                .call(|state, _| {
+                    session_state_contracts::with_queue_principal(&self.principal, || {
+                        state.api.remove(&self.sid, &command_uuid)
+                    })
+                })
+                .map_err(|_| Box::new(runtime_unavailable()))?;
+            match outcome {
+                Ok(removed) => {
+                    if removed.kind == WorkKind::Prompt {
+                        runtime
+                            .call(|runtime, _| {
+                                runtime.api.settle_removed_prompt(&self.sid, &removed.id)
+                            })
+                            .map_err(|_| Box::new(runtime_unavailable()))?
+                            .map_err(agent_error)?;
+                    }
+                    results.push(PreemptCancelResult {
+                        command_uuid,
+                        removed: true,
+                        reason: None,
+                    });
+                }
+                Err(StateError::NotFound) | Err(StateError::Forbidden) => {
+                    results.push(PreemptCancelResult {
+                        command_uuid,
+                        removed: false,
+                        reason: Some(PreemptCancelResultReason::NotFound),
+                    });
+                }
+                Err(StateError::NotReady) => {
+                    results.push(PreemptCancelResult {
+                        command_uuid,
+                        removed: false,
+                        reason: Some(PreemptCancelResultReason::Consumed),
+                    });
+                }
+                Err(error) => return Err(state_error(error)),
+            }
+        }
+        Ok(Json(PreemptCancelResponse { results }).into_response())
+    }
 }
 
 /// 显式投影公开字段，不能从展示文本推断命令类型。
@@ -251,9 +309,10 @@ pub(crate) fn register(
             }
         }
     })?;
+    let delete_generation = generation.clone();
     http.register(ctx, Method::DELETE, ITEM, {
         move |user: Option<Extension<RequestPrincipal>>, Path((sid, id)): Path<(String, String)>| {
-            let generation = generation.clone();
+            let generation = delete_generation.clone();
             async move {
                 let generation = generation
                     .active()
@@ -261,6 +320,24 @@ pub(crate) fn register(
                 Queue::open(&generation, user, sid)
                     .await
                     .and_then(|q| q.remove(&generation, &id))
+                    .map_err(error_response)
+            }
+        }
+    })?;
+    let preempt_generation = generation.clone();
+    http.register(ctx, Method::POST, PREEMPT_CANCEL, {
+        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>, body: Body| {
+            let generation = preempt_generation.clone();
+            async move {
+                let generation = generation
+                    .active()
+                    .ok_or_else(|| error_response(Box::new(runtime_unavailable())))?;
+                let request: SessionPreemptCancelBody = read_json(body, MAX_PROMPT_BYTES)
+                    .await
+                    .map_err(error_response)?;
+                Queue::open(&generation, user, sid)
+                    .await
+                    .and_then(|queue| queue.preempt_cancel(&generation, request.command_uuids))
                     .map_err(error_response)
             }
         }
