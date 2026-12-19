@@ -178,6 +178,47 @@ fn steering_during_approval_preserves_the_prefix_and_run_signal() {
     assert!(batch.iter().all(|w| w.cancellation_token.is_cancelled()));
 }
 
+/// 首项已释放时仍以活动 Run 为准，不因领取参数匹配等待项就跨主体或配置插队。
+#[test]
+fn incompatible_head_waits_for_idle_and_blocks_later_steers() {
+    use SessionStatus::{Busy, Idle};
+    for (principal, key) in [("other", "model"), ("launcher", "different")] {
+        let (state, events) = observed();
+        let sid = SessionId::from("sid");
+        state.enqueue(prompt("first")).unwrap();
+        let first = state.acquire(claim("first")).unwrap().pop().unwrap();
+        state.release(first.work_token).unwrap();
+        events.lock().unwrap().clear();
+        let mut next = prompt("next");
+        next.principal = principal.into();
+        if let WorkPayload::Prompt { key: value, .. } = &mut next.payload {
+            *value = key.into();
+        }
+        state.enqueue(next).unwrap();
+        state.enqueue(prompt("later")).unwrap();
+        let mut request = steer("next", key, &first.cancellation_token);
+        request.principal = principal.into();
+        assert_eq!(state.acquire(request).unwrap_err(), StateError::NotReady);
+        assert_eq!(
+            state
+                .acquire(steer("later", "model", &first.cancellation_token))
+                .unwrap_err(),
+            StateError::NotReady
+        );
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Notice::Ready(_)))
+        );
+        state.transition_status(&sid, Busy, Idle).unwrap();
+        let mut start = claim("next");
+        start.principal = principal.into();
+        assert_eq!(state.acquire(start).unwrap().len(), 1);
+    }
+}
+
 /// 已经中断的 Run 不再领取后续插队输入；旧信号也不能传递到下一轮。
 #[test]
 fn cancelled_run_leaves_late_steer_for_the_next_run() {

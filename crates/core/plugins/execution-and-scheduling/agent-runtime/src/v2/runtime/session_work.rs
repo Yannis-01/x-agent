@@ -3,8 +3,8 @@ use super::instance::{ActiveRun, InstanceState, RunStage};
 use super::*;
 use crate::v2::queue::{AcceptedInput, PromptData};
 use session_state_contracts::{
-    AcquireRequest, AcquireTarget, PromptMode, SessionStatus, SessionWorkReadyEvent, StateError,
-    WorkKind, WorkPayload, WorkStatus, WorkToken,
+    AcquireRequest, AcquireTarget, SessionStatus, SessionWorkReadyEvent, StateError, WorkKind,
+    WorkPayload, WorkStatus, WorkToken,
 };
 
 /// Controller 单独装配时也需监听命令释放及撤销后的就绪通知。
@@ -120,7 +120,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             return Ok(());
         }
         let hint = head.scheduling.ok_or(AgentError::InvalidInput)?;
-        let (target, start) = {
+        let (target, principal, start) = {
             let mut state = self.state.lock().unwrap();
             if !state
                 .report_waiters
@@ -129,19 +129,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 return Ok(());
             }
             if let Some(run) = &state.active_run {
-                if !run.accepts_input()
-                    || hint.mode != PromptMode::Steer
-                    || hint.key != run.compatibility
-                    || hint.principal != acceptance::principal_key(&run.principal)
-                {
+                // Runtime 只判断收集窗口，State 在领取时核对队首与活动 Run 的兼容性。
+                if !run.accepts_input() {
                     return Ok(());
                 }
                 (
                     AcquireTarget::Steer {
                         head: head.id,
-                        compatibility_key: hint.key.clone(),
+                        compatibility_key: run.compatibility.clone(),
                         cancel: run.cancellation_token.clone(),
                     },
+                    acceptance::principal_key(&run.principal),
                     None,
                 )
             } else {
@@ -156,6 +154,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                         head: head.id,
                         cancel: cancel.clone(),
                     },
+                    hint.principal,
                     Some((run_id, cancel)),
                 )
             }
@@ -163,7 +162,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let req = AcquireRequest {
             session_id: self.session_id.clone(),
             owner: crate::PLUGIN_ID.into(),
-            principal: hint.principal,
+            principal,
             target,
         };
         let acquired = queue_api::call(&self.ctx, |api| match api.acquire(req) {
