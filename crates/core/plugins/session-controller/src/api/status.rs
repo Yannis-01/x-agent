@@ -1,4 +1,4 @@
-//! `GET /api/v2/session/status`：返回全部已发布实例所属会话的忙闲状态。
+//! `GET /api/v1|v2/session/status`：返回全部已发布实例所属会话的忙闲状态。
 
 use super::{
     ApiResult, Generation, agent_error, error_response, runtime_unavailable, unauthenticated,
