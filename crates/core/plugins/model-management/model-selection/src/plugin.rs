@@ -499,9 +499,7 @@ impl Selection {
                 .as_ref()
                 .is_none_or(|scope| scope.owner_id == "local-user")
             && !session.memory_only().map_err(transcript_error)?;
-        let routes = self
-            .resolve_session_routes(session_id, caller.clone())
-            .await?;
+        let routes = self.resolve_session_routes(session_id, caller).await?;
         let model = match request {
             SessionModelRequest::Read => {
                 let model = self.resolve_initial_model(routes, true).await?;
@@ -528,10 +526,7 @@ impl Selection {
         let _permit = self.admit_write()?;
         session.set(&model, name).await.map_err(transcript_error)?;
         let sync = if promote {
-            Some(
-                self.remember_selection(session_id, caller, routes, &model)
-                    .await,
-            )
+            Some(self.remember_selection(session_id, routes, &model).await)
         } else {
             None
         };
