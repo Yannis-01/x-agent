@@ -195,12 +195,18 @@ impl CompactEngine for FakeEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let result = self.result;
         Box::pin(async move {
             match result {
-                EngineResult::Success => Ok(ENGINE_SUMMARY.to_owned()),
+                EngineResult::Success => Ok(ENGINE_SUMMARY.to_owned().into()),
                 EngineResult::Failed => Err(CompactError::Engine("engine failed".to_owned())),
                 EngineResult::Aborted => Err(CompactError::Aborted),
             }
@@ -832,7 +838,13 @@ impl CompactEngine for FailingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         let message = self.message.clone();
         Box::pin(async move { Err(CompactError::Engine(message)) })
     }

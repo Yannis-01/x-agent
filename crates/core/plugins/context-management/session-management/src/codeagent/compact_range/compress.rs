@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use context_management_contracts::ToolCatalogService;
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageExt, MessageHead,
@@ -18,7 +21,8 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::PluginRunContext;
-use core_contracts::SessionId;
+use core_contracts::{ModelRef, SessionId};
+use model_access_contracts::inference::ToolSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tool_execution_contracts::{
@@ -28,6 +32,11 @@ use tool_execution_contracts::{
 use uuid::Uuid;
 
 use super::state::RangeState;
+use crate::codeagent::context_token_meter::replacement::{
+    ReplacementInput, apply_replacement_accounting,
+};
+use crate::codeagent::model_service;
+use crate::codeagent::session_meta_usage;
 
 /// 工具名（用户指定；设计稿写作 `CompressRange`，改名只需改此常量）。
 pub(crate) const RANGE_COMPRESS_TOOL_NAME: &str = "range-compress";
@@ -94,6 +103,8 @@ struct PlannedRange {
     fingerprint: Vec<(MessageId, String)>,
     /// 本次写入生成的摘要消息标识。
     summary_id: Option<MessageId>,
+    /// 已写入 usage 锚点 meta 的摘要消息；替换时直接使用。
+    summary_message: Option<Message>,
 }
 
 /// 进度：尚未提交的区间；`fingerprint` 在首次规划时记录。
@@ -293,6 +304,18 @@ impl CompactRange {
             })
             .collect();
         let mut last_failure: Option<Value> = None;
+        let meter = self.run.service_snapshot::<ContextTokenMeterService>().ok();
+        let model =
+            model_service::session_model_or_transcript(&self.run.context().root(), session_id)
+                .await;
+        let tools = match model.as_ref() {
+            Some(model) => self.tool_schemas(session_id, model).await,
+            None => Vec::new(),
+        };
+        let static_usage = match self.run.service_snapshot::<SessionMetaService>() {
+            Ok(meta) => session_meta_usage::read_static_usage(&meta, session_id).await,
+            Err(_) => None,
+        };
         for attempt in 0..=COMMIT_RETRIES {
             let view = self.session_messages(session_id).await?;
             let anchor = match call_anchor(&view.messages, tool_message_id) {
@@ -342,6 +365,7 @@ impl CompactRange {
                     end_idx,
                     fingerprint,
                     summary_id: None,
+                    summary_message: None,
                 });
             }
             planned.sort_by(|left, right| right.start_idx.cmp(&left.start_idx));
@@ -352,6 +376,26 @@ impl CompactRange {
                         rejected("invalid_range", "ranges must not overlap"),
                     ));
                 }
+            }
+            for range in planned.iter_mut() {
+                let mut replacement = vec![compressed_message(
+                    &range.spec.start_id,
+                    &range.spec.end_id,
+                    &range.spec.summary,
+                )];
+                if let (Some(meter), Some(model)) = (meter.as_ref(), model.as_ref()) {
+                    let input = ReplacementInput {
+                        session_id,
+                        old_messages: &view.messages,
+                        range: (range.start_idx, range.end_idx),
+                        summary_output_tokens: None,
+                        model,
+                        tools: &tools,
+                        static_usage,
+                    };
+                    let _ = apply_replacement_accounting(&input, meter, &mut replacement);
+                }
+                range.summary_message = replacement.pop();
             }
             let mut revision = view.revision.clone();
             let mut failure: Option<(usize, ReplaceMessageError)> = None;
@@ -502,11 +546,13 @@ impl CompactRange {
         // 设计稿在发送前投影里把参数改写为 `<hide>`；本仓 PostToolUse hook 只支持
         // `updatedToolOutput`（工具输出），不提供改写已落盘 tool_use 参数的入口，
         // 因此这里不做改写，重复内容由模型侧摘要质量兜底。
-        let summary = compressed_message(
-            &range.spec.start_id,
-            &range.spec.end_id,
-            &range.spec.summary,
-        );
+        let summary = range.summary_message.take().unwrap_or_else(|| {
+            compressed_message(
+                &range.spec.start_id,
+                &range.spec.end_id,
+                &range.spec.summary,
+            )
+        });
         range.summary_id = Some(summary.head().id.clone());
         let sid = session_id.clone();
         let range_value = range.range.clone();
@@ -532,6 +578,19 @@ impl CompactRange {
         Ok(MessageRevision {
             revision_id: receipt.revision.to_string(),
         })
+    }
+
+    /// 会话当前模型的工具定义清单；目录缺席或查询失败按空清单估算。
+    async fn tool_schemas(&self, session_id: &SessionId, model: &ModelRef) -> Vec<ToolSchema> {
+        let catalog = match self.run.service_snapshot::<ToolCatalogService>() {
+            Ok(catalog) => catalog,
+            Err(_) => return Vec::new(),
+        };
+        catalog
+            .api
+            .list_tools(session_id, None, model)
+            .await
+            .unwrap_or_default()
     }
 }
 
