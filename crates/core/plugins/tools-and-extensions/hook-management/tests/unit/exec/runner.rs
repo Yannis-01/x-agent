@@ -172,12 +172,41 @@ fn only_startup_events_trigger_hook_output_sse() {
     };
     assert!(hook_output_reportable_for_sse("SessionStart", &startup));
     assert!(hook_output_reportable_for_sse("Setup", &startup));
-    assert!(!hook_output_reportable_for_sse("PreToolUse", &startup));
-    assert!(!hook_output_reportable_for_sse("PostToolUse", &startup));
-    assert!(!hook_output_reportable_for_sse("Stop", &startup));
+    // systemMessage 是面向用户的显式消息通道：任何事件都发布纯文本（修订 2.5）。
+    assert!(hook_output_reportable_for_sse("PreToolUse", &startup));
+    assert!(hook_output_reportable_for_sse("UserPromptSubmit", &startup));
+    assert!(hook_output_reportable_for_sse("Stop", &startup));
 
     let silent = HookBatchResult::default();
     assert!(!hook_output_reportable_for_sse("SessionStart", &silent));
+
+    // 阻断是用户可见事实：任何事件都发布（用户必须看到为什么被拦）。
+    let blocked = HookBatchResult {
+        blocking_errors: vec!["blocked".into()],
+        outcome: HookOutcome::Blocked,
+        ..Default::default()
+    };
+    assert!(hook_output_reportable_for_sse("PreToolUse", &blocked));
+    assert!(hook_output_reportable_for_sse("SessionStart", &blocked));
+
+    // 仅执行失败诊断、无用户消息：非启动事件不发布（走 debug 日志）。
+    let failed = HookBatchResult {
+        outcome: HookOutcome::Failed,
+        ..Default::default()
+    };
+    assert!(!hook_output_reportable_for_sse("UserPromptSubmit", &failed));
+
+    let display = HookBatchResult {
+        results: vec![HookResult {
+            effects: HookEffects {
+                display_content: Some("display".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(hook_output_reportable_for_sse("PostToolUse", &display));
 }
 
 /// SSE 口径：source 用语义化来源标识，不用声明式事件名。
