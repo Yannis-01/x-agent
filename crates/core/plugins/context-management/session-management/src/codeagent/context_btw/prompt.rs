@@ -28,8 +28,9 @@ INSTRUCTION: The text after </system-reminder> is the ONLY question to answer. D
 
 /// 参数缺失时的用法提示（AR-BTW-07 原文的界面文案）。
 ///
-/// `TODO(ar-btw-07)`：契约里没有 `prepare_btw_call`，因此命令层尚未接入这条提示；常量保留在
-/// 这里，避免命令层落地时再从设计稿抄一遍文案。
+/// 契约已提供 `prepare_btw_call`，但 3.1.6.6 的签名只带 `session_id`、拿不到待校验的提问
+/// （`BLOCKED(design)`），空问题判定仍在端点/业务层；常量保留在这里供命令层接入时复用，
+/// 避免再从设计稿抄一遍文案。
 pub const USAGE_HINT: &str = "Usage: /also(btw) your question";
 
 /// 把问题包裹成双锚定指令：开头锚定 + 结尾是唯一要回答的问题。
