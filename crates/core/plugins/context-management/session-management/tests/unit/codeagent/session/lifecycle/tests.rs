@@ -214,18 +214,44 @@ async fn only_cd_moves_the_real_directory() {
     assert_eq!(real(&h), stored_cwd(&work), "创建时真实目录就是创建目录");
 
     let temporary = directory(&h, "worktree");
-    h.session
-        .change_worktree_cwd(&"s".into(), temporary.clone())
+    let previous = h
+        .session
+        .change_current_cwd(&"s".into(), temporary.clone())
         .unwrap();
+    assert_eq!(previous, stored_cwd(&work));
     assert_eq!(
         h.session.get_cwd(&"s".into()).unwrap(),
         temporary,
-        "worktree 的临时切换改当前工作目录"
+        "当前目录切换改当前工作目录"
     );
-    assert_eq!(real(&h), stored_cwd(&work), "worktree 切换不改真实目录");
+    assert_eq!(real(&h), stored_cwd(&work), "当前目录切换不改真实目录");
+    assert_eq!(
+        h.session.get_session_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work),
+        "真实工作目录查询保持原目录"
+    );
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        stored_cwd(&work),
+        "当前目录切换不改创建目录"
+    );
+    assert_eq!(
+        h.session
+            .with_entry(&"s".into(), |entry| {
+                entry.context.session_project_dir.clone()
+            })
+            .unwrap(),
+        test_config(h._dir.path()).session_project_dir(&stored_cwd(&work)),
+        "当前目录切换不改数据目录"
+    );
 
     let next = directory(&h, "next");
     h.session.change_cwd(&"s".into(), next.clone()).unwrap();
+    assert_eq!(
+        h.session.get_session_cwd(&"s".into()).unwrap(),
+        next,
+        "cd 把真实目录切到新目录"
+    );
     assert_eq!(real(&h), next, "cd 把真实目录切到新目录");
 }
 
@@ -258,8 +284,6 @@ async fn session_data_dir_is_the_session_directory_under_the_project() {
 }
 
 /// 数据目录只认 `session_project_dir`：当前工作目录被临时切到别处（worktree 形态）时数据目录不动。
-///
-/// worktree 的临时切换入口尚未接入（`TODO(worktree-cwd)`），这里直接改注册表模拟它的效果。
 #[tokio::test]
 async fn session_data_dir_ignores_the_current_working_directory() {
     let h = harness();
@@ -267,13 +291,8 @@ async fn session_data_dir_ignores_the_current_working_directory() {
     create_in(&h, "s", &data).await;
     let run = directory(&h, "run");
     h.session
-        .write_registry()
-        .unwrap()
-        .get_mut(&"s".into())
-        .unwrap()
-        .context
-        .workspace
-        .cwd = Some(run.clone());
+        .change_current_cwd(&"s".into(), run.clone())
+        .unwrap();
     assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), run);
     assert_eq!(
         h.session.get_session_data_dir(&"s".into()).unwrap(),

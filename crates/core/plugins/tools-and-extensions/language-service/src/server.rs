@@ -183,7 +183,12 @@ impl Server {
         path: &Path,
         position: LspPosition,
     ) -> Result<Vec<SymbolLocation>, String> {
-        let value = self.call(method, at(path, position)?).await?;
+        let mut params = at(path, position)?;
+        // 引用查询必须声明是否包含声明本身；其余定位请求不接受这个字段。
+        if method == "textDocument/references" {
+            params["context"] = json!({ "includeDeclaration": true });
+        }
+        let value = self.call(method, params).await?;
         Ok(location_list(&value))
     }
 
@@ -309,6 +314,8 @@ fn call_item(value: &Value) -> Option<CallHierarchyItem> {
             .map(|kind| kind.to_string())
             .unwrap_or_default(),
         location: location_of(value.get("uri").and_then(Value::as_str), value.get("range"))?,
+        range: range_of(value.get("range")),
+        selection_range: range_of(value.get("selectionRange")),
     })
 }
 
@@ -317,16 +324,36 @@ fn item_json(item: &CallHierarchyItem) -> Result<Value, String> {
     let uri = Url::from_file_path(&item.location.path)
         .map(|url| url.to_string())
         .map_err(|_| "the call hierarchy item cannot be expressed as a file URI".to_owned())?;
-    let range = item.location.position.map_or(
-        json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }),
-        |position| {
-            json!({
-                "start": { "line": position.line, "character": position.character },
-                "end": { "line": position.line, "character": position.character }
-            })
-        },
-    );
-    Ok(json!({ "name": item.name, "kind": kind_of(&item.kind), "uri": uri, "range": range }))
+    // 服务器要求条目与它给出的一致，range 和 selectionRange 都要原样带回。
+    Ok(json!({
+        "name": item.name,
+        "kind": kind_of(&item.kind),
+        "uri": uri,
+        "range": range_json(item.range),
+        "selectionRange": range_json(item.selection_range)
+    }))
+}
+
+/// 把 LSP 的范围转成起止的行和列；缺失或格式不对时按文件开头处理。
+fn range_of(value: Option<&Value>) -> [u32; 4] {
+    let corner = |key: &str| -> Option<[u32; 2]> {
+        let corner = value?.get(key)?;
+        Some([
+            corner.get("line")?.as_u64()?.try_into().ok()?,
+            corner.get("character")?.as_u64()?.try_into().ok()?,
+        ])
+    };
+    match (corner("start"), corner("end")) {
+        (Some(start), Some(end)) => [start[0], start[1], end[0], end[1]],
+        _ => [0; 4],
+    }
+}
+
+fn range_json(range: [u32; 4]) -> Value {
+    json!({
+        "start": { "line": range[0], "character": range[1] },
+        "end": { "line": range[2], "character": range[3] }
+    })
 }
 
 /// 工具的类型名回到 LSP 的数字编码。

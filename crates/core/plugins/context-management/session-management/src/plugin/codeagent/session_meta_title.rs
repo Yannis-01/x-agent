@@ -36,6 +36,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent,
@@ -52,6 +53,7 @@ use core_contracts::CancellationToken;
 use model_access_contracts::services::LlmRuntime;
 use model_selection_contracts::services::ModelSelector;
 
+use crate::codeagent::context_recap::WorkspaceGlobalLanguage;
 use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session_meta_title::SessionMetaTitle;
 
@@ -91,6 +93,7 @@ impl Plugin for SessionMetaTitlePlugin {
             .require::<SessionService>()
             .optional::<LlmRuntime>()
             .optional::<ModelSelector>()
+            .optional::<SettingsProvider>()
     }
 
     async fn apply(
@@ -108,6 +111,21 @@ impl Plugin for SessionMetaTitlePlugin {
             None => title,
         };
         let session = ctx.service_snapshot::<SessionService>()?;
+        // 配置服务在场时按会话 cwd 读全局偏好语言 `language`，标题按该语言生成；缺席时沿用
+        // 用户消息的语言。
+        let title = match ctx.service_snapshot::<SettingsProvider>() {
+            Ok(provider) => title.with_global_language_gate(Arc::new(
+                WorkspaceGlobalLanguage::new((*provider).clone(), Arc::clone(&session)),
+            )),
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    error = %error,
+                    "session_meta_title_settings_unavailable"
+                );
+                title
+            }
+        };
         mount_create_title(&ctx, &title)?;
         mount_turn_start_generation(&ctx, title.clone(), session)?;
         mount_pre_write_gate(&ctx, &title)?;

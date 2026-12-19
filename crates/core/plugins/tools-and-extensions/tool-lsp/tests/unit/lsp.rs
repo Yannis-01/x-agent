@@ -106,6 +106,8 @@ fn item(name: &str) -> CallHierarchyItem {
         name: name.into(),
         kind: "function".into(),
         location: location("/work/lib.rs", 2),
+        range: [1, 0, 2, 1],
+        selection_range: [1, 4, 1, 10],
     }
 }
 

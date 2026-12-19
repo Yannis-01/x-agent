@@ -7,7 +7,7 @@
 use super::*;
 use context_management_contracts::session::session::SessionRestoreSource;
 use context_management_contracts::session_facts_tags;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn created_envelope(session: &str, parent: Option<&str>) -> EventEnvelope<SessionCreatedPayload> {
     EventEnvelope::new(
@@ -111,5 +111,37 @@ fn restored_events_prefer_the_transcript_creation_time() {
 #[test]
 fn unregistered_sessions_have_no_tags() {
     let index = SessionFactsIndex::default();
+    assert!(index.tags(&SessionId::from("unknown")).is_empty());
+}
+
+/// 目录切换只更新已登记会话的目录标签，创建时刻与父子事实保持不变。
+#[test]
+fn directory_changes_update_registered_sessions_only() {
+    let index = SessionFactsIndex::default();
+    index.record_created(&created_envelope("child", Some("parent")));
+    let before = index.tags(&SessionId::from("child"));
+    let created_at = before
+        .get(session_facts_tags::CREATED_AT)
+        .cloned()
+        .expect("created_at is recorded");
+
+    index.record_directory(&SessionId::from("child"), Path::new("/moved"));
+
+    let tags = index.tags(&SessionId::from("child"));
+    assert_eq!(
+        tags.get(session_facts_tags::DIRECTORY),
+        Some(&"/moved".to_owned())
+    );
+    assert_eq!(tags.get(session_facts_tags::CREATED_AT), Some(&created_at));
+    assert_eq!(
+        tags.get(session_facts_tags::PARENT_SESSION_ID),
+        Some(&"parent".to_owned())
+    );
+    assert_eq!(
+        tags.get(session_facts_tags::PARENT_TYPE),
+        Some(&"parent".to_owned())
+    );
+
+    index.record_directory(&SessionId::from("unknown"), Path::new("/moved"));
     assert!(index.tags(&SessionId::from("unknown")).is_empty());
 }

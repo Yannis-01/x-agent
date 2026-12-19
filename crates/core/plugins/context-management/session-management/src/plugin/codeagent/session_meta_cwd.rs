@@ -20,7 +20,7 @@
 //! 事件作用域：`cd` 成功后按新目录改绑会话的作用域（[`CwdScopeSwitch`] 的生产实现读宿主的
 //! `EventScopeRegistry`）。作用域在会话登记时由会话所有者绑定在真实工作目录上，worktree 的临时
 //! 切换不改绑；注册表拒绝同代次内的隐式改绑，因此这里先释放原绑定、再以同代次绑定到新目录，
-//! 绑定失败时回退到原工作区并记 warn——`cd` 本身已经成功，不因此回滚。
+//! 绑定失败时恢复原工作区并向上返回错误，由业务层回滚目录、转录与元数据后让 `cd` 失败。
 //!
 //! 信任判定：目标目录是否受信任由宿主经
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口注入（配置里携带，
@@ -195,34 +195,42 @@ struct CordisScopeSwitch {
 }
 
 impl CwdScopeSwitch for CordisScopeSwitch {
-    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) {
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) -> Result<(), String> {
         let Some(scopes) = &self.scopes else {
-            return;
+            return Ok(());
         };
         let session = session_id.as_str();
         // 加载会话当前绑定的作用域取代次：改绑必须保持代次，注册表拒绝同代次内的隐式改绑，
         // 所以先释放原绑定，再以同一代次绑定到新目录。
         let Some(binding) = scopes.session(session) else {
             // 会话还没有绑定（没有传输适配器，或登记时绑定失败）：没有作用域可改绑。
-            return;
+            return Ok(());
         };
         let Some(generation) = binding.origin().session_generation else {
-            return;
+            return Ok(());
         };
         let previous = binding.origin().workspace.clone();
         scopes.release_session(session, generation);
         if let Err(error) = scopes.bind_session(session, &directory.to_string_lossy(), generation) {
-            // 新工作区绑定失败时回到原工作区：会话归属短暂落后好过丢掉作用域、公开事件无处可发。
-            if let Some(previous) = previous.as_deref() {
-                let _ = scopes.bind_session(session, previous, generation);
+            let Some(previous) = previous.as_deref() else {
+                return Err(format!(
+                    "session workspace rebind failed and the original workspace is unknown: {error}"
+                ));
+            };
+            if let Err(restore_error) = scopes.bind_session(session, previous, generation) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session,
+                    error = %restore_error,
+                    "session_cwd_scope_restore_failed"
+                );
+                return Err(format!(
+                    "session workspace rebind failed ({error}) and the original workspace could not be restored ({restore_error})"
+                ));
             }
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = session,
-                error = %error,
-                "session_cwd_scope_switch_failed"
-            );
+            return Err(error);
         }
+        Ok(())
     }
 }
 

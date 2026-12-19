@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use context_management_contracts::session::SessionApi;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::session_meta_cwd::CwdError;
 use context_management_contracts::session::session_meta_cwd::SessionMetaCwdApi;
@@ -287,6 +288,69 @@ async fn cd_rebinds_the_session_scope_to_the_new_directory() {
         fixture.scope.switches(),
         vec![(fixture.session_id.clone(), to)],
         "目录切换后作用域绑到新目录，每个会话只改绑一次"
+    );
+}
+
+/// 作用域改绑失败：cd 返回错误，目录、转录与元数据回滚，不发布事件；撤掉失败后可重试。
+#[tokio::test]
+async fn a_scope_rebind_failure_rolls_back_and_allows_retry() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let to = fixture.directory("to");
+    fixture.register_at(&from);
+    fixture.scope.fail_switch("workspace observer rejected");
+
+    let error = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), false)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, CwdError::Migration(_)), "实得 {error:?}");
+    assert_eq!(fixture.cwd(), from);
+    assert_eq!(
+        fixture.transcript.relocations(),
+        vec![
+            (fixture.session_id.clone(), to.clone()),
+            (fixture.session_id.clone(), from.clone())
+        ],
+        "改绑失败后转录应迁回原目录"
+    );
+    assert_eq!(
+        fixture.meta.value(META_PLUGIN, META_CWD),
+        Some(meta_path(&from)),
+        "改绑失败后 cwd 元数据应回滚到原目录"
+    );
+    assert!(
+        fixture.events.payloads().is_empty(),
+        "改绑失败不得发布目录变更事件"
+    );
+    assert_eq!(
+        fixture.scope.switches(),
+        vec![(fixture.session_id.clone(), to.clone())],
+        "改绑失败路径只向端口发起一次目标目录改绑"
+    );
+
+    fixture.scope.clear_failure();
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), false)
+        .await
+        .unwrap();
+
+    assert_eq!(change.directory, to);
+    assert_eq!(fixture.cwd(), to);
+    assert_eq!(
+        fixture.meta.value(META_PLUGIN, META_CWD),
+        Some(meta_path(&to))
+    );
+    let events = fixture.events.payloads();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].directory, to);
+    assert_eq!(
+        fixture.scope.switches().last(),
+        Some(&(fixture.session_id.clone(), to)),
+        "重试成功应改绑到目标目录"
     );
 }
 
@@ -936,6 +1000,35 @@ async fn a_pending_session_defers_the_cwd_record_until_it_is_materialized() {
     assert_eq!(meta.writes(), vec![cwd_write(&to)]);
     business.on_session_message(&session_id).await;
     assert_eq!(meta.writes().len(), 1);
+}
+
+/// 已有 cwd 记录时消息补写不覆盖：worktree 的临时运行时目录切换（不动真实工作目录）后，
+/// 消息事件触发的 record_current_cwd 不把 cwd 元数据改成临时目录。
+#[tokio::test]
+async fn a_message_does_not_overwrite_an_existing_cwd_record() {
+    let fixture = Fixture::start();
+    let from = fixture.directory("from");
+    let temporary = fixture.directory("temporary");
+    fixture.register_at(&from);
+    fixture
+        .business
+        .on_session_created(&fixture.session_id)
+        .await;
+    assert_eq!(fixture.meta.writes(), vec![cwd_write(&from)]);
+
+    fixture
+        .session
+        .change_current_cwd(&fixture.session_id, temporary)
+        .unwrap();
+    fixture
+        .business
+        .on_session_message(&fixture.session_id)
+        .await;
+    assert_eq!(
+        fixture.meta.writes(),
+        vec![cwd_write(&from)],
+        "消息补写只补缺失记录，不覆盖已有 cwd 记录"
+    );
 }
 
 /// 会话删除后回收锁槽位：回收后再发 `cd` 照常串行执行。

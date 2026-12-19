@@ -801,6 +801,33 @@ fn reply_completed_envelope_translates_to_message_updated() {
         })
     );
 
+    // 运行中止后的回复收尾使用稳定的中止错误，不泄露内部流取消文案。
+    let aborted = reply_completed_payload(ev::LlmReplyOutcome::Failed {
+        error: "model stream cancelled before publication completed".into(),
+    });
+    let mut event = envelope(
+        ev::LlmReplyCompletedEvent::NAME,
+        "2026-12-17T00:00:03.000Z",
+        aborted,
+    );
+    event.source = Some("agent-runtime".into());
+    event.meta.tags = Some(BTreeMap::from([
+        ("reply_parent".to_owned(), "parent-1".to_owned()),
+        ("reply_aborted".to_owned(), "true".to_owned()),
+    ]));
+    let adapted = runtime::reply_completed(&event).unwrap().unwrap();
+    let (sdk_type, properties) = adapted.into_parts();
+    assert_eq!(sdk_type, "message.updated");
+    assert_eq!(properties["info"]["finish"], "failed");
+    assert_eq!(properties["info"]["parentID"], "parent-1");
+    assert_eq!(
+        properties["info"]["error"],
+        json!({
+            "message": "Request was aborted.",
+            "code": "MessageAbortedError_001",
+        })
+    );
+
     // 被放弃的尝试以记录的原因收尾。
     failed.outcome = ev::LlmReplyOutcome::Abandoned {
         reason: "replaced".into(),

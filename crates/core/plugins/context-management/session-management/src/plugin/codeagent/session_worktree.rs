@@ -15,7 +15,6 @@ use crate::codeagent::session_worktree::{
     SessionWorktreeState,
 };
 use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
-use crate::plugin::codeagent::session::SessionDirectoryLookup;
 use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
@@ -26,12 +25,12 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_worktree::{
-    SessionWorktreeEnterPayload, SessionWorktreeExitPayload, WorktreeError,
+    SessionWorktreeEnterPayload, SessionWorktreeExitPayload,
 };
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventRouting, FiberId, GenerationCancellation,
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
-    ServiceLookupError, ServiceRef, ServiceVisibility, sdk::PropertyContextExt,
+    ServiceLookupError, ServiceVisibility, sdk::PropertyContextExt,
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::HttpServerService;
@@ -42,7 +41,7 @@ use hook_management_contracts::{
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tool_execution_contracts::{PreToolDecision, ToolBeforeEvent, ToolBeforeRequest};
 
@@ -52,7 +51,6 @@ struct CordisWorktreeHost {
     ctx: Context,
     root: Context,
     generation: GenerationCancellation,
-    directories: Option<ServiceRef<SessionDirectoryLookup>>,
     settings: Option<Arc<SettingsProvider>>,
 }
 
@@ -75,22 +73,6 @@ impl SessionWorktreeHost for CordisWorktreeHost {
             .get::<SessionService>(ServiceVisibility::Published)
             .ok()
             .flatten()
-    }
-
-    fn change_worktree_cwd(
-        &self,
-        session_id: &SessionId,
-        target: &Path,
-    ) -> Option<Result<PathBuf, WorktreeError>> {
-        let directories = self.directories.as_ref()?;
-        Some(
-            directories
-                .call(|lookup, _| lookup.change_worktree_cwd(session_id, target.to_owned()))
-                .map_err(|_| WorktreeError::Io("session directory service unavailable".into()))
-                .and_then(|result| {
-                    result.map_err(|_| WorktreeError::Io("session cwd switch failed".into()))
-                }),
-        )
     }
 
     fn metas(&self) -> Option<Arc<SessionMetaService>> {
@@ -264,7 +246,6 @@ impl Plugin for SessionWorktree {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .optional::<SessionService>()
-            .optional::<SessionDirectoryLookup>()
             .optional::<SessionMetaService>()
             .optional::<GitService>()
             .optional::<WorkspaceService>()
@@ -293,11 +274,6 @@ impl Plugin for SessionWorktree {
             ctx: context.context().clone(),
             root: context.context().root(),
             generation: context.cancellation(),
-            directories: match context.get::<SessionDirectoryLookup>() {
-                Ok(directories) => Some(directories),
-                Err(ServiceLookupError::Missing { .. }) => None,
-                Err(err) => return Err(err.into()),
-            },
             settings: register_settings(&context),
         });
         let manager = Arc::new(SessionWorktreeManager::with_state(host, state));
