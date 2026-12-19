@@ -119,10 +119,14 @@ pub fn split_frontmatter(raw: &str) -> Result<FrontmatterText<'_>, AssetError> {
 fn quote_problematic_values(yaml: &str) -> String {
     yaml.lines()
         .map(|line| {
+            if line.starts_with(char::is_whitespace) || line.trim_start().starts_with('#') {
+                return line.to_owned();
+            }
             let Some(colon) = line.find(':') else {
                 return line.to_owned();
             };
             let (head, value) = line.split_at(colon + 1);
+            let (value, comment) = split_yaml_comment(value);
             let trimmed = value.trim();
             if trimmed.is_empty()
                 || trimmed.starts_with(['"', '\'', '[', '{', '|', '>', '&', '*', '!', '%', '`'])
@@ -133,10 +137,27 @@ fn quote_problematic_values(yaml: &str) -> String {
                 return line.to_owned();
             }
             let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("{head} \"{escaped}\"")
+            if comment.is_empty() {
+                format!("{head} \"{escaped}\"")
+            } else {
+                format!("{head} \"{escaped}\" {comment}")
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn split_yaml_comment(value: &str) -> (&str, &str) {
+    value
+        .match_indices('#')
+        .find(|(index, _)| {
+            *index > 0
+                && value[..*index]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+        })
+        .map_or((value, ""), |(index, _)| value.split_at(index))
 }
 /// 解析开头的 `---` 块。缺少该块属于正常、可恢复的跳过；
 /// YAML 格式错误会附带解析器的错误信息返回。
@@ -184,11 +205,12 @@ pub fn read_frontmatter_file(path: &Path, max_bytes: usize) -> Result<Frontmatte
 /// 读入内存的数据量也不会超过上限。
 pub fn read_text_file(path: &Path, max_bytes: usize) -> Result<String, AssetError> {
     let max_bytes = max_bytes.clamp(1, DEFAULT_MAX_FILE_BYTES);
+    // Reject already-present FIFOs and devices before open; check the opened
+    // handle again to avoid reading a non-regular file after a replacement.
+    if !fs::metadata(path).map_err(AssetError::Io)?.is_file() {
+        return Err(AssetError::NotRegularFile);
+    }
     let mut file = fs::File::open(path).map_err(AssetError::Io)?;
-    // 只读取普通文件。FIFO（命名管道）、设备等特殊文件不在这里处理：在 Unix
-    // 上打开一个没有写入端的 FIFO 会一直等待，大小上限和下面的读取循环都
-    // 轮不到执行；读设备则可能读不到尽头。路径在扫描时被并发替换成特殊文件
-    // 的情况也由这一步拒绝，因为检查的是打开后的文件本身，而不是路径。
     if !file.metadata().map_err(AssetError::Io)?.is_file() {
         return Err(AssetError::NotRegularFile);
     }

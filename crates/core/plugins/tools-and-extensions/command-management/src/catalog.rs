@@ -5,13 +5,14 @@
 //! [`CommandCatalog::register_provider`] / `skill_command_contracts::CommandCatalogService::register_provider` 接入新来源。
 
 use codeagent_extension_assets::{
-    AssetError, CommandFields, DEFAULT_MAX_FILE_BYTES, display_path, parse_command_fields,
-    placeholder_hints, read_frontmatter_file, validate_command_name,
+    AssetError, CommandFields, CompatFlags, CompatKind, DEFAULT_MAX_FILE_BYTES, display_path,
+    parse_command_fields, placeholder_hints, read_frontmatter_file, read_text_file,
+    validate_command_name,
 };
 use skill_command_contracts::{CommandCatalogBackend, ExtensionProviderId};
 use skill_command_contracts::{
-    CommandDefinition, CommandEdits, CommandProvider, CommandSummary, ExtensionError,
-    ExtensionScope, HookCommand, PluginScope, SourceScan, plan_command_edits,
+    CommandDefinition, CommandEdits, CommandProvider, CommandSummary, CompatSource, ExtensionError,
+    ExtensionScope, HookCommand, PluginScope, RunContext, SourceScan, plan_command_edits,
 };
 use skill_command_contracts::{FrontmatterHookRegistry, FrontmatterKind, frontmatter_hooks_of};
 use std::{
@@ -44,14 +45,27 @@ pub struct CommandConfig {
 }
 
 impl CommandConfig {
-    /// 按进程的工作目录得到默认配置，用户级目录取自用户主目录。
-    pub fn for_cwd(cwd: &Path) -> Self {
+    /// 按宿主数据目录和进程工作目录得到默认配置。
+    pub fn for_data_dir(data_dir: &Path, cwd: &Path) -> Self {
         Self {
-            user_root: home_dir().join(".cac").join("commands"),
+            user_root: data_dir.join("commands"),
             project_root: cwd.join(".cac").join("commands"),
             local_root: cwd.join(".cac").join("local").join("commands"),
-            additional_root: additional_root(),
+            additional_root: additional_root(data_dir),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        }
+    }
+
+    /// 按进程的工作目录得到默认配置，用户级目录取自用户主目录。
+    pub fn for_cwd(cwd: &Path) -> Self {
+        Self::for_data_dir(&home_dir().join(".cac"), cwd)
+    }
+
+    /// 当前工作目录无法解析时，使用宿主数据目录并停用项目级来源。
+    pub fn without_project_root_for_data_dir(data_dir: &Path) -> Self {
+        Self {
+            additional_root: additional_root(data_dir),
+            ..Self::new(data_dir.join("commands"), "")
         }
     }
 
@@ -60,7 +74,7 @@ impl CommandConfig {
     /// 项目级目录指向一个不存在的路径，扫描时会得到空列表而不是错误，
     /// 因此用户级命令照常可用，其余服务也不必因为一个目录而无法启动。
     pub fn without_project_root() -> Self {
-        Self::new(home_dir().join(".cac").join("commands"), "")
+        Self::without_project_root_for_data_dir(&home_dir().join(".cac"))
     }
 
     /// `project_root` 是一个现成的命令目录。给出工作目录的请求会改为扫描
@@ -77,10 +91,13 @@ impl CommandConfig {
 }
 
 /// 扩展配置目录下的命令目录，来自环境变量 [`ADDITIONAL_ASSETS_DIR`]。
-pub fn additional_root() -> Option<PathBuf> {
+pub fn additional_root(data_dir: &Path) -> Option<PathBuf> {
     crate::env_access::ENVIRONMENT
         .var_os(ADDITIONAL_ASSETS_DIR)
         .map(PathBuf::from)
+        .and_then(|directory| {
+            codeagent_extension_assets::distinct_additional_assets_dir(&directory, data_dir)
+        })
         .map(|directory| directory.join("commands"))
 }
 
@@ -178,24 +195,36 @@ impl FileSystemCommandProvider {
         let Some(relative) = &self.relative else {
             return scan_root(&self.root, self.scope, self.max_file_bytes);
         };
-        let Some(start) = directory else {
-            if self.root.as_os_str().is_empty() {
-                return (Vec::new(), Vec::new());
+        let default_directory = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|_| self.root.ends_with(".cac/commands"));
+        let roots = match (directory, self.upward, default_directory) {
+            (Some(start), true, _) | (None, true, Some(start)) => {
+                codeagent_extension_assets::discover_native_project_dirs(
+                    start,
+                    default_directory,
+                    "commands",
+                )
             }
-            return scan_root(&self.root, self.scope, self.max_file_bytes);
+            (Some(start), false, _) => vec![start.join(relative)],
+            (None, _, _) => vec![self.root.clone()],
         };
         let mut commands = Vec::new();
         let mut seen = BTreeSet::new();
         let mut skipped = Vec::new();
-        // 离工作目录近的一层优先：先扫描到的同名命令胜出。
-        for base in ancestors(start, self.upward) {
-            let (found, failed) = scan_root(&base.join(relative), self.scope, self.max_file_bytes);
+        for root in roots
+            .into_iter()
+            .filter(|root| !root.as_os_str().is_empty())
+        {
+            let (found, failed) = scan_root(&root, self.scope, self.max_file_bytes);
             skipped.extend(failed);
-            for command in found {
-                if seen.insert(command.name.clone()) {
-                    commands.push(command);
-                }
-            }
+            commands.extend(
+                found
+                    .into_iter()
+                    .filter(|command| seen.insert(command.name.clone())),
+            );
         }
         (commands, skipped)
     }
@@ -209,31 +238,14 @@ impl FileSystemCommandProvider {
             fields: command.fields.clone(),
         }
     }
-}
 
-/// 从 `start` 开始的目录序列。`upward` 为假时只有 `start` 自己；为真时逐级
-/// 向上，直到含有 `.git` 的目录（仓库根目录，包含它自己）。
-///
-/// 到达用户主目录时停止，并且不包括用户主目录：它下面的 `.cac` 是用户级的
-/// 配置，把它当作项目的一层会让用户级的资产以项目级的优先级出现。
-fn ancestors(start: &Path, upward: bool) -> Vec<PathBuf> {
-    let mut directories = vec![start.to_path_buf()];
-    if !upward {
-        return directories;
-    }
-    let home = home_dir();
-    let mut current = start;
-    while let Some(parent) = current.parent() {
-        if parent == current || parent == home {
-            break;
+    fn loaded_definition(command: LoadedCommand) -> CommandDefinition {
+        CommandDefinition {
+            summary: Self::summary(&command),
+            content: command.content,
+            directory: command.directory,
         }
-        directories.push(parent.to_path_buf());
-        if parent.join(".git").exists() || parent.parent().is_none() {
-            break;
-        }
-        current = parent;
     }
-    directories
 }
 
 impl CommandProvider for FileSystemCommandProvider {
@@ -259,8 +271,13 @@ impl CommandProvider for FileSystemCommandProvider {
     }
 
     fn remove_at(&self, name: &str, directory: Option<&Path>) -> Result<bool, ExtensionError> {
-        let command = self
-            .scan(directory)
+        // Discovery may include the main checkout. Never delete its inherited files.
+        let root = match (directory, &self.relative) {
+            (Some(directory), Some(relative)) => directory.join(relative),
+            _ => self.root.clone(),
+        };
+        let command = scan_root(&root, self.scope, self.max_file_bytes)
+            .0
             .into_iter()
             .find(|command| command.name == name)
             .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))?;
@@ -283,16 +300,235 @@ impl CommandProvider for FileSystemCommandProvider {
         self.scan(directory)
             .into_iter()
             .find(|command| command.name == name)
-            .map(|command| CommandDefinition {
-                summary: Self::summary(&command),
-                content: command.content,
-                directory: command.directory,
-            })
+            .map(Self::loaded_definition)
             .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))
     }
 
     fn scope(&self) -> ExtensionScope {
         self.scope
+    }
+}
+
+struct CompatCommandProvider {
+    default_directory: PathBuf,
+    kind: CompatKind,
+    source: CompatSource,
+    flags: Arc<CompatFlags>,
+    max_file_bytes: usize,
+}
+
+impl CompatCommandProvider {
+    fn scan(&self, directory: Option<&Path>) -> Vec<LoadedCommand> {
+        if !self.flags.enabled(self.kind) {
+            return Vec::new();
+        }
+        let cwd = directory.unwrap_or(&self.default_directory);
+        let config_dir = match self.kind {
+            CompatKind::OpenCode => ".opencode",
+            CompatKind::Claude => ".claude",
+            CompatKind::Agents => ".agents",
+        };
+        let mut roots = codeagent_extension_assets::discover_compat_dirs(
+            cwd,
+            Some(&self.default_directory),
+            config_dir,
+            "commands",
+        );
+        let opencode_config_dir = (self.kind == CompatKind::OpenCode)
+            .then(|| crate::env_access::ENVIRONMENT.var_os("OPENCODE_CONFIG_DIR"))
+            .flatten()
+            .map(PathBuf::from);
+        roots.extend(codeagent_extension_assets::discover_user_compat_dirs(
+            self.kind,
+            "commands",
+            opencode_config_dir.as_deref(),
+        ));
+        let scope = ExtensionScope::Compat(self.source);
+        let mut found = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        for root in roots {
+            for mut command in
+                scan_root_with_markdown_case(&root, scope, self.max_file_bytes, true).0
+            {
+                let identity = fs::canonicalize(&command.native_path)
+                    .unwrap_or_else(|_| command.native_path.clone());
+                if !files.insert(identity) {
+                    continue;
+                }
+                if let Some(name) = compat_command_name(&root, &command.native_path) {
+                    command.name = name;
+                }
+                if self.kind == CompatKind::OpenCode {
+                    self.convert_opencode(&mut command);
+                }
+                if names.insert(command.name.clone()) {
+                    found.push(command);
+                }
+            }
+        }
+        if self.kind == CompatKind::OpenCode {
+            self.inline_commands(cwd, scope, &names, &mut found);
+        }
+        found
+    }
+
+    fn convert_opencode(&self, command: &mut LoadedCommand) {
+        let Ok(frontmatter) = read_frontmatter_file(&command.native_path, self.max_file_bytes)
+        else {
+            return;
+        };
+        let model = frontmatter.text("model");
+        let is_opencode = frontmatter.values.contains_key("subtask")
+            || frontmatter.values.contains_key("variant")
+            || model.is_some_and(|model| model.contains('/'))
+            || (frontmatter.values.contains_key("agent")
+                && !frontmatter.values.contains_key("context"));
+        if !is_opencode {
+            return;
+        }
+        command.content = codeagent_extension_assets::convert_argument_indices(&command.content);
+        if let Some(model) = model {
+            command.fields.policy.model = Some(strip_provider(model));
+        }
+        if frontmatter.text("agent").is_some()
+            || matches!(
+                frontmatter.values.get("subtask"),
+                Some(serde_yaml::Value::Bool(true))
+            )
+        {
+            command.fields.policy.context = RunContext::Fork;
+        }
+        if let Some(variant) = frontmatter.text("variant") {
+            command.fields.policy.effort =
+                codeagent_extension_assets::map_effort(variant).map(str::to_owned);
+        }
+    }
+
+    fn inline_commands(
+        &self,
+        cwd: &Path,
+        scope: ExtensionScope,
+        names: &BTreeSet<String>,
+        commands: &mut Vec<LoadedCommand>,
+    ) {
+        for (config_path, _) in codeagent_extension_assets::discover_opencode_config_files(
+            cwd,
+            Some(&self.default_directory),
+            crate::env_access::ENVIRONMENT
+                .var_os("OPENCODE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .as_deref(),
+        ) {
+            let Ok(text) =
+                codeagent_extension_assets::read_text_file(&config_path, self.max_file_bytes)
+            else {
+                continue;
+            };
+            let Ok(root) = codeagent_extension_assets::parse_jsonc(&text) else {
+                continue;
+            };
+            let mut file_budget = self.max_file_bytes.min(DEFAULT_MAX_FILE_BYTES);
+            for (name, value) in codeagent_extension_assets::object_record(&root, "command") {
+                if names.contains(&name) || validate_command_name(&name).is_err() {
+                    continue;
+                }
+                let Some(object) = value.as_object() else {
+                    continue;
+                };
+                let Some(template) = object.get("template") else {
+                    continue;
+                };
+                let Some(content) = inline_text(template, config_path.parent(), &mut file_budget)
+                else {
+                    continue;
+                };
+                let content = codeagent_extension_assets::convert_argument_indices(&content);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let mut fields = CommandFields::default();
+                fields.policy.model = object
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(strip_provider);
+                fields.policy.agent = object
+                    .get("agent")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                if fields.policy.agent.is_some()
+                    || object.get("subtask").and_then(serde_json::Value::as_bool) == Some(true)
+                {
+                    fields.policy.context = RunContext::Fork;
+                }
+                fields.policy.effort = object
+                    .get("variant")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(codeagent_extension_assets::map_effort)
+                    .map(str::to_owned);
+                fields.hints = placeholder_hints(&content, &fields);
+                let description = object
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| first_line(&content));
+                commands.push(LoadedCommand {
+                    name: name.clone(),
+                    description,
+                    scope,
+                    path: format!("{}#command.{name}", display_path(&config_path)),
+                    content: content.trim().to_owned(),
+                    directory: config_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default(),
+                    native_path: config_path.clone(),
+                    fields,
+                });
+            }
+        }
+    }
+}
+
+impl CommandProvider for CompatCommandProvider {
+    fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError> {
+        Ok(self
+            .scan(None)
+            .iter()
+            .map(FileSystemCommandProvider::summary)
+            .collect())
+    }
+
+    fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError> {
+        self.scan(None)
+            .into_iter()
+            .find(|command| command.name == name)
+            .map(FileSystemCommandProvider::loaded_definition)
+            .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))
+    }
+
+    fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
+        Ok(self
+            .scan(directory)
+            .iter()
+            .map(FileSystemCommandProvider::summary)
+            .collect())
+    }
+
+    fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        self.scan(directory)
+            .into_iter()
+            .find(|command| command.name == name)
+            .map(FileSystemCommandProvider::loaded_definition)
+            .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))
+    }
+
+    fn scope(&self) -> ExtensionScope {
+        ExtensionScope::Compat(self.source)
     }
 }
 
@@ -345,6 +581,13 @@ impl CommandCatalog {
 
     /// 便捷构造函数：为每个来源挂载一个文件系统 Provider。
     pub fn load(config: &CommandConfig) -> Result<Self, ExtensionError> {
+        Self::load_with_compat(config, Arc::new(CompatFlags::default()))
+    }
+
+    pub fn load_with_compat(
+        config: &CommandConfig,
+        compat_flags: Arc<CompatFlags>,
+    ) -> Result<Self, ExtensionError> {
         let catalog = Self::new();
         catalog.register_provider(Arc::new(FileSystemCommandProvider::user(&config.user_root)));
         catalog.register_provider(Arc::new(FileSystemCommandProvider::project(
@@ -359,6 +602,25 @@ impl CommandCatalog {
             catalog.register_provider(Arc::new(FileSystemCommandProvider::additional(
                 additional_root,
             )));
+        }
+        let default_directory = config
+            .project_root
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        for (kind, source) in [
+            (CompatKind::OpenCode, CompatSource::OpenCode),
+            (CompatKind::Claude, CompatSource::Claude),
+            (CompatKind::Agents, CompatSource::Agents),
+        ] {
+            catalog.register_provider(Arc::new(CompatCommandProvider {
+                default_directory: default_directory.clone(),
+                kind,
+                source,
+                flags: compat_flags.clone(),
+                max_file_bytes: config.max_file_bytes,
+            }));
         }
         Ok(catalog)
     }
@@ -747,6 +1009,15 @@ fn scan_root(
     scope: ExtensionScope,
     max_file_bytes: usize,
 ) -> (Vec<LoadedCommand>, Vec<(String, String)>) {
+    scan_root_with_markdown_case(root, scope, max_file_bytes, false)
+}
+
+fn scan_root_with_markdown_case(
+    root: &Path,
+    scope: ExtensionScope,
+    max_file_bytes: usize,
+    case_insensitive_markdown: bool,
+) -> (Vec<LoadedCommand>, Vec<(String, String)>) {
     let mut commands = Vec::new();
     let mut skipped = Vec::new();
     walk(
@@ -754,6 +1025,7 @@ fn scan_root(
         root,
         scope,
         max_file_bytes,
+        case_insensitive_markdown,
         0,
         &mut commands,
         &mut skipped,
@@ -768,6 +1040,7 @@ fn walk(
     directory: &Path,
     scope: ExtensionScope,
     max_file_bytes: usize,
+    case_insensitive_markdown: bool,
     depth: usize,
     commands: &mut Vec<LoadedCommand>,
     skipped: &mut Vec<(String, String)>,
@@ -807,16 +1080,25 @@ fn walk(
                 &path,
                 scope,
                 max_file_bytes,
+                case_insensitive_markdown,
                 depth + 1,
                 commands,
                 skipped,
             );
             continue;
         }
-        if !metadata.is_file() || !path.extension().is_some_and(|extension| extension == "md") {
+        let is_markdown = path.extension().is_some_and(|extension| {
+            extension == "md" || (case_insensitive_markdown && extension.eq_ignore_ascii_case("md"))
+        });
+        if !metadata.is_file() || !is_markdown {
             continue;
         }
-        let Some(name) = command_name(root, &path) else {
+        let name = if case_insensitive_markdown {
+            compat_command_name(root, &path)
+        } else {
+            command_name(root, &path)
+        };
+        let Some(name) = name else {
             continue;
         };
         if validate_command_name(&name).is_err() {
@@ -857,6 +1139,57 @@ fn command_name(root: &Path, path: &Path) -> Option<String> {
     }
     parts.push(stem.to_owned());
     Some(parts.join(":"))
+}
+
+fn compat_command_name(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    let file = parts.pop()?;
+    let base = if file.eq_ignore_ascii_case("SKILL.md") {
+        parts.pop()?
+    } else {
+        Path::new(&file).file_stem()?.to_str()?.to_owned()
+    };
+    parts.push(base);
+    Some(parts.join(":"))
+}
+
+fn strip_provider(model: &str) -> String {
+    model
+        .split_once('/')
+        .map_or_else(|| model.to_owned(), |(_, model)| model.to_owned())
+}
+
+fn inline_text(
+    value: &serde_json::Value,
+    base: Option<&Path>,
+    file_budget: &mut usize,
+) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Object(object) => {
+            let path = object.get("file")?.as_str()?;
+            let path = Path::new(path);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base?.join(path)
+            };
+            if *file_budget == 0 {
+                return None;
+            }
+            let content = read_text_file(&path, *file_budget).ok()?;
+            *file_budget -= content.len();
+            Some(content)
+        }
+        _ => None,
+    }
 }
 
 fn load_command(

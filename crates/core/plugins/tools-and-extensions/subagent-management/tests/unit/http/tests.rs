@@ -28,6 +28,7 @@ fn definition() -> AgentDefinition {
             background: false,
             isolation: Some(AgentIsolation::Worktree),
             color: Some("blue".to_owned()),
+            user_invocable: true,
             initial_prompt: Some("Start here.".to_owned()),
         },
     }
@@ -106,6 +107,37 @@ fn detail_projection_adds_prompt_location_and_resolved_tools() {
     assert_eq!(detail.mcp_servers[0]["name"], "docs");
     assert!(detail.resolved_tools.has_wildcard);
     assert_eq!(detail.resolved_tools.valid_tools, vec!["Read".to_owned()]);
+}
+
+/// UT for compatibility source projection.
+///
+/// # Brief
+/// - Project compatibility sources stay in the project settings group.
+/// - User compatibility sources stay in the user settings group.
+#[test]
+fn ut_compatibility_sources_preserve_project_and_user_scope() {
+    for source in [
+        AgentSource::OpenCodeProject,
+        AgentSource::ClaudeProject,
+        AgentSource::AgentsProject,
+    ] {
+        assert_eq!(source_of(source), AgentInfoSource::ProjectSettings);
+        assert_eq!(
+            detail_source_of(source),
+            AgentDetailDataSource::ProjectSettings
+        );
+    }
+    for source in [
+        AgentSource::OpenCodeUser,
+        AgentSource::ClaudeUser,
+        AgentSource::AgentsUser,
+    ] {
+        assert_eq!(source_of(source), AgentInfoSource::UserSettings);
+        assert_eq!(
+            detail_source_of(source),
+            AgentDetailDataSource::UserSettings
+        );
+    }
 }
 
 #[tokio::test]

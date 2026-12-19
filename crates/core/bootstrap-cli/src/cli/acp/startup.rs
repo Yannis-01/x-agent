@@ -8,6 +8,7 @@ pub struct AcpStartup {
     environment: Vec<(&'static str, String)>,
     app_id: Option<String>,
     api_key: Option<String>,
+    mcp_args: Vec<OsString>,
 }
 
 impl AcpStartup {
@@ -26,6 +27,20 @@ impl AcpStartup {
                 startup
                     .environment
                     .push(("CODEAGENT3_ACP_ALLOW_BYPASS_PERMISSIONS", "true".into()));
+                continue;
+            }
+            if name == "--strict-mcp-config" && inline.is_none() {
+                startup.mcp_args.push(arg);
+                continue;
+            }
+            if name == "--mcp-config" {
+                startup.mcp_args.push("--mcp-config".into());
+                if let Some(value) = inline
+                    .map(OsString::from)
+                    .or_else(|| args.next_if(|arg| !arg.to_string_lossy().starts_with("--")))
+                {
+                    startup.mcp_args.push(value);
+                }
                 continue;
             }
             if !matches!(
@@ -88,7 +103,8 @@ impl AcpStartup {
     /// Runs the stdio host using the private SDK credentials for this invocation.
     pub fn run(self, build: BuildMetadata, connect: super::AcpConnect) -> ExitCode {
         let result = core_bootstrap_runtime::host::run(async move {
-            let mut options = options(std::iter::once("--acp".into()))?.expect("ACP options");
+            let mut options = options(std::iter::once("--acp".into()).chain(self.mcp_args))?
+                .expect("ACP options");
             options.acp_connect = Some(connect);
             options.acp_credentials = (self.app_id, self.api_key);
             run_service(options, None, false, None, None, build).await

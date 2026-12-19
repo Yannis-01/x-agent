@@ -54,6 +54,7 @@ async fn decided(
             name: "release",
             description: "Ship a release.",
             agent_type: Some("code-reviewer"),
+            model: Some("model-x"),
         },
         "Ship it.".to_owned(),
     )
@@ -109,6 +110,7 @@ async fn a_forked_body_is_handed_to_the_subagent_runner() {
             description: "Ship a release.".to_owned(),
             prompt: "Ship it.".to_owned(),
             agent_type: Some("code-reviewer".to_owned()),
+            model: Some("model-x".to_owned()),
         }
     );
 }

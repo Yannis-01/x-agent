@@ -33,6 +33,7 @@ use std::path::Path;
 
 /// 登记的名称，用于区分不同模块登记的字段；写入 `skillUsage` 时也以它为所有者。
 pub(crate) const REGISTRANT: &str = "skill_management";
+const COMPATIBILITY_ASSETS_OWNER: &str = "compatibility_assets";
 
 /// 让配置模块认识技能模块使用的配置项；没有登记的配置项不会出现在读取结果里。
 pub fn skill_field_registration() -> Registration {
@@ -51,6 +52,17 @@ pub fn skill_field_registration() -> Registration {
                 .open()
                 .in_cac_json()
                 .only_in([WritableSource::User]),
+        ],
+    )
+}
+
+fn compatibility_field_registration() -> Registration {
+    Registration::new(
+        COMPATIBILITY_ASSETS_OWNER,
+        [
+            FieldSpec::boolean("opencodeCompat").only_in([WritableSource::User]),
+            FieldSpec::boolean("claudeCompat").only_in([WritableSource::User]),
+            FieldSpec::boolean("agentsCompat").only_in([WritableSource::User]),
         ],
     )
 }
@@ -139,11 +151,45 @@ pub async fn read_skill_settings(
     Ok(settings_from_effective(&effective))
 }
 
+/// Read the effective document for compatibility feature flags.
+pub async fn read_compat_settings(
+    provider: &SettingsProvider,
+    directory: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    let directory = directory
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let workspace = provider
+        .bind_workspace(WorkspaceBinding {
+            root: directory.clone(),
+            directory,
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let read = provider
+        .read_config(&workspace, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let ConfigRead::Workspace(view) = read else {
+        return Ok(serde_json::Value::Object(Default::default()));
+    };
+    serde_json::to_value(&view.effective).map_err(|error| error.to_string())
+}
+
 /// 在配置模块中登记字段。登记失败只意味着读不到这些配置项，技能模块按
 /// 默认值继续工作。
 pub fn register_fields(registry: &ConfigSchemaRegistry) {
     if let Err(error) = registry.register_fields(skill_field_registration()) {
         tracing::warn!(error = %error, "skill settings could not be registered");
+    }
+    if registry
+        .register_fields(compatibility_field_registration())
+        .is_err()
+    {
+        tracing::warn!("compatibility asset settings could not be registered");
     }
 }
 

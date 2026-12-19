@@ -33,14 +33,44 @@ pub fn parse_agent_definition(
     path: &str,
     label: &str,
 ) -> Result<Option<AgentDefinition>, AgentCatalogError> {
+    parse_definition(frontmatter, source, path, label, false)
+}
+
+/// Parse a definition from a compatibility source. Compatibility names may be
+/// strings or numbers and are not restricted to lowercase, while native CRUD
+/// continues to use the stricter Core filename-safe policy.
+pub fn parse_compat_agent_definition(
+    frontmatter: &Frontmatter,
+    source: AgentSource,
+    path: &str,
+    label: &str,
+) -> Result<Option<AgentDefinition>, AgentCatalogError> {
+    parse_definition(frontmatter, source, path, label, true)
+}
+
+fn parse_definition(
+    frontmatter: &Frontmatter,
+    source: AgentSource,
+    path: &str,
+    label: &str,
+    compatibility: bool,
+) -> Result<Option<AgentDefinition>, AgentCatalogError> {
     let Some(declared) = frontmatter.values.get("name") else {
         return Ok(None);
     };
+    let owned_name;
     let name = match declared {
         Value::String(name) => name.trim(),
+        Value::Number(number) if compatibility => {
+            owned_name = number.to_string();
+            owned_name.as_str()
+        }
         _ => return Err(invalid(label, "name must be a string")),
     };
-    if codeagent_extension_assets::validate_agent_name(name).is_err() {
+    if name.is_empty() {
+        return Err(invalid(label, "name must not be empty"));
+    }
+    if !compatibility && codeagent_extension_assets::validate_agent_name(name).is_err() {
         return Err(invalid(
             name,
             "name must be 1 to 64 lowercase letters, digits or hyphens",
@@ -48,7 +78,7 @@ pub fn parse_agent_definition(
     }
     let description = match frontmatter.values.get("description") {
         None | Some(Value::Null) => name.to_owned(),
-        Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_owned(),
+        Some(Value::String(text)) if !text.trim().is_empty() => text.trim().replace("\\n", "\n"),
         Some(Value::String(_)) => name.to_owned(),
         Some(_) => return Err(invalid(name, "description must be a string")),
     };
@@ -76,9 +106,15 @@ struct Fields<'a>(&'a BTreeMap<String, Value>);
 
 impl Fields<'_> {
     fn config(&self) -> AgentConfig {
-        let (tools, denied_by_tools) = self.tools();
+        let (mut tools, denied_by_tools) = self.tools();
+        if let Some(tools) = &mut tools {
+            normalize_tool_rules(tools);
+            deduplicate(tools);
+        }
         let mut disallowed_tools = denied_by_tools;
         disallowed_tools.extend(self.string_list("disallowedTools").unwrap_or_default());
+        normalize_tool_rules(&mut disallowed_tools);
+        deduplicate(&mut disallowed_tools);
         AgentConfig {
             mode: self.one_of("mode", &["subagent", "primary", "all"]).map_or(
                 AgentMode::Subagent,
@@ -141,6 +177,7 @@ impl Fields<'_> {
                 .one_of("isolation", &["worktree"])
                 .map(|_| AgentIsolation::Worktree),
             color: self.text("color"),
+            user_invocable: self.flag("userInvocable").unwrap_or(true),
             initial_prompt: self.text("initialPrompt"),
         }
     }
@@ -298,6 +335,17 @@ impl Fields<'_> {
                 _ => None,
             })
             .collect()
+    }
+}
+
+fn deduplicate(values: &mut Vec<String>) {
+    let mut seen = std::collections::BTreeSet::new();
+    values.retain(|value| seen.insert(value.clone()));
+}
+
+fn normalize_tool_rules(values: &mut [String]) {
+    for value in values {
+        *value = codeagent_extension_assets::normalize_legacy_tool_rule(value);
     }
 }
 

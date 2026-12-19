@@ -3,13 +3,17 @@
 //! 配置文件里的条目按宽松的方式解析：认识的字段进入契约里的类型，取值不合法的
 //! 条目被记为无效并说明原因，不影响同一来源里的其他条目。
 
-use mcp_contracts::{McpScope, McpServerEntry, McpToolOverride, McpTransportConfig};
+use mcp_contracts::{
+    McpConfigOrigin, McpScope, McpServerEntry, McpToolOverride, McpTransportConfig,
+};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 /// 一个来源里的服务器条目。
 #[derive(Clone, Debug)]
 pub(crate) struct SourceServers {
+    /// Registration origin (if this source is not native).
+    pub origin: Option<McpConfigOrigin>,
     /// 这些条目所在的作用域。
     pub scope: McpScope,
     /// 配置文件的展示路径；运行时登记的来源没有。
@@ -47,6 +51,7 @@ pub(crate) struct MergedConfig {
 pub(crate) struct InvalidServer {
     /// 生效条目所在的作用域。
     pub scope: McpScope,
+    pub origin: Option<McpConfigOrigin>,
     /// 配置文件的展示路径。
     pub config_path: Option<String>,
     /// 不合法的原因。
@@ -69,11 +74,11 @@ pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
     let kind = match fields.get("type") {
         None if fields.contains_key("command") => "stdio",
         None => {
-            return Err("\"type\" must be one of stdio, http or sse".to_owned());
+            return Err("\"type\" must be one of stdio, http, sse or ws".to_owned());
         }
         Some(Value::String(kind)) => kind.as_str(),
         Some(_) => {
-            return Err("\"type\" must be one of stdio, http or sse".to_owned());
+            return Err("\"type\" must be one of stdio, http, sse or ws".to_owned());
         }
     };
     let transport = match kind {
@@ -90,9 +95,13 @@ pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
             url: non_empty_string(fields, "url")?,
             headers: string_map(fields, "headers")?,
         },
+        "ws" => McpTransportConfig::Ws {
+            url: non_empty_string(fields, "url")?,
+            headers: string_map(fields, "headers")?,
+        },
         other => {
             return Err(format!(
-                "\"type\" must be one of stdio, http or sse, found \"{other}\""
+                "\"type\" must be one of stdio, http, sse or ws, found \"{other}\""
             ));
         }
     };
@@ -120,19 +129,41 @@ pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
     })
 }
 
-#[allow(dead_code)]
 /// Parse a Claude/OpenCode compatibility entry after converting its transport
 /// shape to the native MCP schema. Native `.mcp.json` parsing stays strict.
+#[cfg(test)]
 pub(crate) fn parse_compat_server(value: &Value) -> Result<ParsedServer, String> {
+    parse_compat_server_at(value, None)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_compat_server_at(
+    value: &Value,
+    config_directory: Option<&std::path::Path>,
+) -> Result<ParsedServer, String> {
+    let mut budget = codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES;
+    parse_server(&normalize_compat_server(
+        value,
+        config_directory,
+        &mut budget,
+    )?)
+}
+
+fn normalize_compat_server(
+    value: &Value,
+    config_directory: Option<&std::path::Path>,
+    file_budget: &mut usize,
+) -> Result<Value, String> {
     let mut fields = value
         .as_object()
         .cloned()
         .ok_or_else(|| "the server entry must be an object".to_owned())?;
     if !fields.contains_key("type") {
-        if fields.contains_key("command") {
-            fields.insert("type".to_owned(), Value::String("stdio".to_owned()));
+        if let Some(command) = fields.get("command") {
+            let kind = if command.is_array() { "local" } else { "stdio" };
+            fields.insert("type".to_owned(), Value::String(kind.to_owned()));
         } else {
-            return Err("\"type\" must be one of stdio, http or sse".to_owned());
+            return Err("\"type\" must be one of stdio, http, sse or ws".to_owned());
         }
     }
     match fields.get("type").and_then(Value::as_str) {
@@ -154,59 +185,155 @@ pub(crate) fn parse_compat_server(value: &Value) -> Result<ParsedServer, String>
             fields.insert("command".to_owned(), executable);
             fields.insert("args".to_owned(), Value::Array(command));
         }
-        Some("remote") => {
-            let url = fields
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "\"url\" is required".to_owned())?;
-            fields.insert(
-                "type".to_owned(),
-                Value::String(codeagent_extension_assets::infer_remote_type(url).to_owned()),
-            );
-        }
         _ => {}
     }
-    if !fields.contains_key("env")
-        && let Some(environment) = fields.remove("environment")
-    {
-        fields.insert("env".to_owned(), expand_compat_values(environment));
+    match fields.remove("environment") {
+        Some(Value::Null) | None => {}
+        Some(environment) => {
+            fields.insert("env".to_owned(), environment);
+        }
     }
-    if let Some(environment) = fields.get_mut("env") {
-        *environment = expand_compat_values(environment.take());
+    fields.remove("cwd");
+    for key in ["env", "headers", "url"] {
+        if let Some(value) = fields.get_mut(key) {
+            *value = expand_compat_values(value.take(), config_directory, file_budget);
+        }
     }
-    parse_server(&Value::Object(fields))
+    // Classification applies to the URL that will actually be passed to the
+    // transport. In particular, a file reference may supply the scheme/path.
+    if fields.get("type").and_then(Value::as_str) == Some("remote") {
+        let url = fields
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "\"url\" is required".to_owned())?;
+        let kind = codeagent_extension_assets::infer_remote_type(url);
+        fields.insert("type".to_owned(), Value::String(kind.to_owned()));
+        fields.remove("oauth");
+        if kind == "ws" {
+            fields.remove("timeout");
+        }
+    }
+    Ok(Value::Object(fields))
 }
 
-fn expand_compat_values(value: Value) -> Value {
+/// Read an explicit launch input (native JSON or OpenCode). Detection is per
+/// entry for mixed documents so native fields are not reinterpreted.
+pub(crate) fn parse_launch_document(
+    text: &str,
+    directory: Option<&std::path::Path>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let root = codeagent_extension_assets::parse_jsonc(text)
+        .map_err(|_| "invalid JSON configuration".to_owned())?;
+    let (servers, compat_root) = match (root.get("mcpServers"), root.get("mcp")) {
+        (Some(native), _) => (native, false),
+        (None, Some(compat)) => (compat, true),
+        _ => return Err("an MCP configuration requires a servers object".to_owned()),
+    };
+    let servers = servers
+        .as_object()
+        .ok_or_else(|| "the MCP servers must be an object".to_owned())?;
+    let mut file_budget = codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES;
+    Ok(servers
+        .iter()
+        .filter_map(|(name, server)| {
+            let compat = compat_root
+                || matches!(
+                    server.get("type").and_then(Value::as_str),
+                    Some("local" | "remote")
+                )
+                || server.get("command").is_some_and(Value::is_array)
+                || server.get("environment").is_some();
+            if !compat {
+                Some((name.clone(), server.clone()))
+            } else if server.get("enabled").and_then(Value::as_bool) == Some(false) {
+                None
+            } else {
+                normalize_compat_server(server, directory, &mut file_budget)
+                    .ok()
+                    .map(|server| (name.clone(), server))
+            }
+        })
+        .collect())
+}
+
+fn expand_compat_values(
+    value: Value,
+    config_directory: Option<&std::path::Path>,
+    file_budget: &mut usize,
+) -> Value {
     match value {
         Value::Object(entries) => Value::Object(
             entries
                 .into_iter()
                 .map(|(key, value)| {
-                    let value = match value {
-                        Value::Object(mut object) if object.len() == 1 => {
-                            if let Some(Value::String(name)) = object.remove("env") {
-                                Value::String(format!("${{{name}}}"))
-                            } else if let Some(Value::String(path)) = object.remove("file") {
-                                std::fs::read_to_string(path)
-                                    .map(|text| {
-                                        Value::String(
-                                            text.trim_end_matches(['\r', '\n']).to_owned(),
-                                        )
-                                    })
-                                    .unwrap_or(Value::Null)
-                            } else {
-                                Value::Object(object)
-                            }
-                        }
-                        value => value,
-                    };
-                    (key, value)
+                    (
+                        key,
+                        expand_compat_values(value, config_directory, file_budget),
+                    )
                 })
                 .collect(),
         ),
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|value| expand_compat_values(value, config_directory, file_budget))
+                .collect(),
+        ),
+        Value::String(text) => {
+            Value::String(expand_compat_string(&text, config_directory, file_budget))
+        }
         value => value,
     }
+}
+
+fn expand_compat_string(
+    text: &str,
+    config_directory: Option<&std::path::Path>,
+    file_budget: &mut usize,
+) -> String {
+    let mut expanded = replace_braced(text, "env", |name| Some(format!("${{{}}}", name.trim())));
+    expanded = replace_braced(&expanded, "file", |path| {
+        let path = std::path::Path::new(path.trim());
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            config_directory?.join(path)
+        };
+        if *file_budget == 0 {
+            return None;
+        }
+        let contents = codeagent_extension_assets::read_text_file(&path, *file_budget).ok()?;
+        *file_budget -= contents.len();
+        Some(contents)
+    });
+    expanded
+}
+
+fn replace_braced(
+    text: &str,
+    kind: &str,
+    mut replacement: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let prefix = format!("{{{kind}:");
+    let mut rest = text;
+    let mut output = String::new();
+    while let Some(start) = rest.find(&prefix) {
+        output.push_str(&rest[..start]);
+        let token = &rest[start..];
+        let Some(end) = token.find('}') else {
+            output.push_str(token);
+            return output;
+        };
+        let inner = &token[prefix.len()..end];
+        if let Some(value) = replacement(inner) {
+            output.push_str(&value);
+        } else {
+            output.push_str(&token[..=end]);
+        }
+        rest = &token[end + 1..];
+    }
+    output.push_str(rest);
+    output
 }
 fn headers_contain_credentials(fields: &Map<String, Value>) -> bool {
     fields
@@ -267,16 +394,6 @@ fn scalar_string(value: &Value) -> Option<String> {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
         Value::Bool(flag) => Some(flag.to_string()),
-        Value::Object(object) => {
-            if let Some(name) = object.get("env").and_then(Value::as_str) {
-                return Some(format!("${{{name}}}"));
-            }
-            object
-                .get("file")
-                .and_then(Value::as_str)
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
-        }
         _ => None,
     }
 }
@@ -324,16 +441,97 @@ fn tool_overrides(fields: &Map<String, Value>) -> Result<Vec<McpToolOverride>, S
 /// 每个来源里无法解析的条目被记入 [`MergedConfig::invalid`]，不会遮蔽其他来源里
 /// 同名的有效条目。
 pub(crate) fn merge(sources: &[SourceServers]) -> MergedConfig {
-    merge_with(sources, parse_server)
+    let manual = sources
+        .iter()
+        .filter(|source| source.origin != Some(McpConfigOrigin::Plugin));
+    let registered = sources
+        .iter()
+        .filter(|source| source.origin == Some(McpConfigOrigin::Plugin));
+    let mut effective = merge_with(manual, parse_server);
+    let mut plugins = merge_with(registered, parse_server);
+    let signatures: std::collections::BTreeSet<_> = effective
+        .servers
+        .values()
+        .filter_map(command_signature)
+        .collect();
+    plugins.servers.retain(|name, server| {
+        !effective.servers.contains_key(name)
+            && !command_signature(server).is_some_and(|signature| signatures.contains(&signature))
+    });
+    for (name, server) in plugins.servers {
+        effective.invalid.remove(&name);
+        effective.servers.insert(name, server);
+    }
+    for (name, invalid) in plugins.invalid {
+        if !effective.servers.contains_key(&name) {
+            effective.invalid.entry(name).or_insert(invalid);
+        }
+    }
+    effective
 }
 
-#[allow(dead_code)]
-pub(crate) fn merge_compat(sources: &[SourceServers]) -> MergedConfig {
-    merge_with(sources, parse_compat_server)
+fn command_signature(server: &McpServerEntry) -> Option<(&str, &[String])> {
+    match &server.transport {
+        McpTransportConfig::Stdio { command, args, .. } => Some((command, args)),
+        _ => None,
+    }
 }
 
-fn merge_with(
+pub(crate) fn merge_with_compat(
     sources: &[SourceServers],
+    compat_sources: &[SourceServers],
+) -> MergedConfig {
+    let mut merged = merge(sources);
+    for source in compat_sources {
+        let directory = source
+            .config_path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).parent());
+        let mut file_budget = codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES;
+        for (name, raw) in &source.servers {
+            if merged.servers.contains_key(name) {
+                continue;
+            }
+            match normalize_compat_server(raw, directory, &mut file_budget)
+                .and_then(|normalized| parse_server(&normalized))
+            {
+                Ok(parsed) => {
+                    merged.invalid.remove(name);
+                    merged.servers.insert(
+                        name.clone(),
+                        McpServerEntry {
+                            name: name.clone(),
+                            scope: source.scope,
+                            origin: Some(McpConfigOrigin::OpenCode),
+                            transport: parsed.transport,
+                            tool_overrides: parsed.tool_overrides,
+                            declared_enabled: parsed.declared_enabled,
+                            call_timeout_ms: parsed.call_timeout_ms,
+                            needs_auth: parsed.needs_auth,
+                            config_path: source.config_path.clone(),
+                        },
+                    );
+                }
+                Err(reason) => {
+                    merged.invalid.insert(
+                        name.clone(),
+                        InvalidServer {
+                            scope: source.scope,
+                            origin: Some(McpConfigOrigin::OpenCode),
+                            config_path: source.config_path.clone(),
+                            reason,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    merged
+}
+
+fn merge_with<'a>(
+    sources: impl IntoIterator<Item = &'a SourceServers>,
     parser: fn(&Value) -> Result<ParsedServer, String>,
 ) -> MergedConfig {
     let mut merged = MergedConfig::default();
@@ -346,6 +544,7 @@ fn merge_with(
                         McpServerEntry {
                             name: name.clone(),
                             scope: source.scope,
+                            origin: source.origin,
                             transport: parsed.transport,
                             tool_overrides: parsed.tool_overrides,
                             declared_enabled: parsed.declared_enabled,
@@ -364,6 +563,7 @@ fn merge_with(
                             name.clone(),
                             InvalidServer {
                                 scope: source.scope,
+                                origin: source.origin,
                                 config_path: source.config_path.clone(),
                                 reason,
                             },
@@ -383,8 +583,7 @@ fn merge_with(
 ///
 /// 正文不是 JSON 对象，或者 `mcpServers` 不是对象时返回原因。
 pub(crate) fn parse_project_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
-    let root: Value =
-        serde_json::from_str(text).map_err(|error| format!("not valid JSON: {error}"))?;
+    let root: Value = serde_json::from_str(text).map_err(|_| "not valid JSON".to_owned())?;
     if !root.is_object() {
         return Err("the project file must contain a JSON object".to_owned());
     }

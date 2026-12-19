@@ -11,8 +11,8 @@
 //! 与模型对话的测试需要配置了模型的服务，只有设置了 `CODEAGENT_SDK_LIVE_URL`
 //! 和 `CODEAGENT_SDK_LIVE_TOKEN` 时才运行；未设置时直接通过，不做任何检查。
 //!
-//! 服务从环境变量推导用户级目录，所以启动前把 `USERPROFILE` 和 `HOME` 指向
-//! 临时目录。环境变量是进程级状态，测试之间用同一把锁串行执行。
+//! 原生用户资产在显式数据目录；同时用临时 HOME 隔离兼容资产。
+//! 环境变量及当前目录是进程级状态，测试之间用同一把锁串行执行。
 
 use codeagent_sdk::{
     ApiOpError, ClientOptions, SdkError,
@@ -43,7 +43,9 @@ const TOKEN: &str = "sdk-skill-command-fixture";
 static SERIAL: Mutex<()> = Mutex::const_new(());
 
 /// 运行期间 `USERPROFILE` / `HOME` 指向的临时目录，必须比服务活得久。
-struct IsolatedHome(tempfile::TempDir);
+struct IsolatedHome {
+    _directory: tempfile::TempDir,
+}
 
 impl IsolatedHome {
     fn new() -> Self {
@@ -53,7 +55,9 @@ impl IsolatedHome {
             std::env::set_var("USERPROFILE", directory.path());
             std::env::set_var("HOME", directory.path());
         }
-        Self(directory)
+        Self {
+            _directory: directory,
+        }
     }
 }
 
@@ -106,11 +110,11 @@ struct Running {
 
 impl Running {
     fn skills_dir(&self) -> PathBuf {
-        self._home.0.path().join(".cac").join("skills")
+        self._data.path().join("skills")
     }
 
     fn commands_dir(&self) -> PathBuf {
-        self._home.0.path().join(".cac").join("commands")
+        self._data.path().join("commands")
     }
 }
 
@@ -433,9 +437,10 @@ async fn every_skill_command_and_slash_command_operation_through_the_generated_s
     // 添加技能：规范中是公开操作，服务端没有这个路由，两个客户端的方法都
     // 得到“路由不存在”。
     let add = typed::<SkillAddRequest>(json!({ "id": "probe", "scope": "user" }));
-    // v1 没有这个路径，v2 的路径不允许这种请求方法。
+    // 两个版本都没有声明这个路径；插件路由经 declared-route 分发，
+    // 未声明的路径统一回答 404，而不是按 `/skill/{name}` 推断 405。
     refused!(sdk.v1.skill_add(&add), 404_u16);
-    refused!(sdk.v2.skill_add(&add), 405_u16);
+    refused!(sdk.v2.skill_add(&add), 404_u16);
     assert!(
         !server.skills_dir().join("probe").exists(),
         "no file is created"

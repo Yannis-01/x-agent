@@ -101,6 +101,14 @@ fn a_project_root_that_does_not_exist_disables_only_project_level_commands() {
         fallback.user_root,
         "both constructors resolve the same user-level root"
     );
+
+    let data_dir = Path::new("/custom/config");
+    let configured = CommandConfig::for_data_dir(data_dir, Path::new("/workspace"));
+    assert_eq!(configured.user_root, data_dir.join("commands"));
+    assert_eq!(
+        CommandConfig::without_project_root_for_data_dir(data_dir).user_root,
+        data_dir.join("commands")
+    );
 }
 
 #[tokio::test]

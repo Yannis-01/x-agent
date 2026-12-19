@@ -122,7 +122,7 @@ impl BuiltinRegistry {
         let mcp_connected = entry.skill.fields.required_mcp.iter().all(|server| {
             (self.probes.connected_mcp)()
                 .iter()
-                .any(|connected| connected == server)
+                .any(|connected| connected.eq_ignore_ascii_case(server))
         });
         condition_met && visible && mcp_connected
     }

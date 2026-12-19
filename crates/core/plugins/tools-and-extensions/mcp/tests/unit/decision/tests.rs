@@ -7,6 +7,7 @@ fn entry(name: &str, scope: McpScope, declared_enabled: Option<bool>) -> McpServ
     McpServerEntry {
         name: name.to_owned(),
         scope,
+        origin: None,
         transport: McpTransportConfig::Stdio {
             command: format!("run-{name}"),
             args: Vec::new(),
@@ -125,4 +126,24 @@ fn later_documents_replace_lists_but_keep_untouched_keys() {
     );
     assert_eq!(policy.disabled.iter().collect::<Vec<_>>(), vec!["b"]);
     assert!(!policy.approve_all_project);
+}
+
+/// List writes yield to I/O; same-name replacements and new denials must not start.
+#[test]
+fn ut_explicit_enable_does_not_admit_a_replaced_or_newly_denied_server() {
+    let original = entry("server", McpScope::Project, None);
+    let replaced = entry("server", McpScope::User, None);
+    let denied = policy(serde_json::json!({"deniedMcpServers": ["run-server"]}));
+    assert!(matches!(
+        after_enable(&original, Some(replaced), &Policy::default()),
+        Err(McpError::Conflict(_))
+    ));
+    assert!(matches!(
+        after_enable(&original, Some(original.clone()), &denied),
+        Err(McpError::PermissionDenied(_))
+    ));
+    assert_eq!(
+        after_enable(&original, Some(original.clone()), &Policy::default()).unwrap(),
+        original
+    );
 }

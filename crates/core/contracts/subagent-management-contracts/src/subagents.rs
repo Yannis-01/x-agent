@@ -14,8 +14,24 @@ pub enum AgentSource {
     Plugin,
     /// 项目级目录 `<项目>/.cac/agents/`。
     Project,
+    /// `CODEAGENT3_ADDITIONAL_ASSETS_DIR/agents` 只读来源。
+    Additional,
     /// 用户级目录 `~/.cac/agents/`。
     User,
+    /// 项目本地目录 `<工作目录>/.cac/local/agents/`。
+    Local,
+    /// Project-level OpenCode compatibility directories and inline configuration.
+    OpenCodeProject,
+    /// User-level OpenCode compatibility directories and inline configuration.
+    OpenCodeUser,
+    /// Project-level Claude compatibility directories.
+    ClaudeProject,
+    /// User-level Claude compatibility directories.
+    ClaudeUser,
+    /// Project-level generic `.agents` compatibility directories.
+    AgentsProject,
+    /// User-level generic `.agents` compatibility directories.
+    AgentsUser,
 }
 
 impl AgentSource {
@@ -24,7 +40,12 @@ impl AgentSource {
             Self::Builtin => "builtin",
             Self::Plugin => "plugin",
             Self::Project => "project",
+            Self::Additional => "additional",
             Self::User => "user",
+            Self::Local => "local",
+            Self::OpenCodeProject | Self::OpenCodeUser => "opencode",
+            Self::ClaudeProject | Self::ClaudeUser => "claude",
+            Self::AgentsProject | Self::AgentsUser => "agents",
         }
     }
 }
@@ -154,7 +175,7 @@ pub enum AgentMcpServer {
 ///
 /// 这些字段决定子代理运行时的行为，但它们的含义由执行子代理的一方解释。
 /// 这里只保证取值已经过基本的格式校验；定义里写了无效取值的字段按未声明处理。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentConfig {
     pub mode: AgentMode,
     /// 可用工具的白名单。`None` 表示未声明，即继承全部工具。
@@ -177,8 +198,33 @@ pub struct AgentConfig {
     pub background: bool,
     pub isolation: Option<AgentIsolation>,
     pub color: Option<String>,
+    /// Whether this definition may be selected directly by a user-facing picker.
+    pub user_invocable: bool,
     /// 作为主会话代理运行时的初始提示。
     pub initial_prompt: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            mode: AgentMode::default(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            effort: None,
+            max_turns: None,
+            memory: None,
+            permission_mode: None,
+            skills: Vec::new(),
+            mcp_servers: Vec::new(),
+            hooks: BTreeMap::new(),
+            background: false,
+            isolation: None,
+            color: None,
+            user_invocable: true,
+            initial_prompt: None,
+        }
+    }
 }
 
 /// 一个子代理的定义。
@@ -253,6 +299,22 @@ pub trait AgentProvider: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError>;
     /// 未提供该名称时返回 `NotFound`。
     fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError>;
+    /// Directory-aware listing. Providers whose contents do not depend on the
+    /// request directory inherit the ordinary listing behavior.
+    fn list_at(
+        &self,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        self.list()
+    }
+    /// Directory-aware lookup, analogous to [`Self::list_at`].
+    fn get_at(
+        &self,
+        name: &str,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        self.get(name)
+    }
     /// 这个来源在同名裁决中的层级。
     fn source(&self) -> AgentSource;
     /// 同一来源内的次级排序键，数值大的优先。默认为 `0`。

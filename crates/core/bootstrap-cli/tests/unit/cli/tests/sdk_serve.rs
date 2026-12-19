@@ -6,10 +6,7 @@ struct Home(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
 
 impl Home {
     fn set(path: &std::path::Path) -> Self {
-        let guard = Self(
-            std::env::var_os("HOME"),
-            std::env::var_os("USERPROFILE"),
-        );
+        let guard = Self(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
         unsafe {
             std::env::set_var("HOME", path);
             std::env::set_var("USERPROFILE", path);
