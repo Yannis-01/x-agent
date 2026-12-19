@@ -188,7 +188,8 @@ impl Connected {
 }
 
 enum Slot {
-    Connecting(u64),
+    /// 正在为这份配置建立连接，登记任务的代号用于识别过期的连接结果。
+    Connecting(u64, Arc<McpServerEntry>),
     Connected(Arc<Connected>),
     Failed(String),
 }
@@ -773,7 +774,7 @@ impl Actor {
     /// 登记表里记着的连接是否正是事件所说的那一条。
     fn is_current(&self, server: &str, generation: u64) -> bool {
         match self.slots.get(server) {
-            Some(Slot::Connecting(current)) => *current == generation,
+            Some(Slot::Connecting(current, _)) => *current == generation,
             Some(Slot::Connected(connected)) => connected.generation() == generation,
             _ => false,
         }
@@ -951,8 +952,10 @@ impl Actor {
         self.tear_down(&name);
         self.generation += 1;
         let generation = self.generation;
-        self.slots
-            .insert(name.clone(), Slot::Connecting(generation));
+        self.slots.insert(
+            name.clone(),
+            Slot::Connecting(generation, Arc::new(entry.clone())),
+        );
         let link = Link {
             server: name.clone(),
             generation,
@@ -1034,7 +1037,17 @@ impl Actor {
         directory: PathBuf,
         trusted: bool,
     ) -> Result<Reloaded, McpError> {
+        let unchanged =
+            same_directory(&directory, &self.directory) && self.directory_trusted == trusted;
         self.directory_trusted = trusted;
+        if unchanged {
+            // 目录和信任状态都没有变化：不重新加载，否则会打断正在建立的连接。
+            return Ok(Reloaded {
+                kept: 0,
+                pending: Vec::new(),
+                failures: Vec::new(),
+            });
+        }
         if !same_directory(&directory, &self.directory) {
             self.store.set_directory(directory.clone());
             self.directory = Arc::from(directory);
@@ -1111,6 +1124,13 @@ impl Actor {
                     );
                     if unchanged {
                         reloaded.kept += 1;
+                        continue;
+                    }
+                    // 这份配置的连接已经在建立中：重新加载不打断它，等它的结果。
+                    if matches!(
+                        self.slots.get(&entry.name),
+                        Some(Slot::Connecting(_, connecting)) if connecting.as_ref() == entry
+                    ) {
                         continue;
                     }
                     let (reply, result) = oneshot::channel();
