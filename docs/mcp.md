@@ -276,7 +276,7 @@ token：GET 接受 read 作用域，POST 和 DELETE 要求 write 作用域。令
 
 | 字段 | 适用传输 | 说明 |
 |---|---|---|
-| `type` | 全部 | 必填，`stdio`、`http` 或 `sse` |
+| `type` | stdio、http、sse | `stdio`、`http` 或 `sse`。条目里有 `command` 时可以省略，按 `stdio` 处理 |
 | `command`、`args`、`env` | `stdio` | 启动命令必填；子进程的工作目录是服务的工作目录 |
 | `url`、`headers` | `http`、`sse` | 地址必填 |
 | `timeout` | 全部 | 单次工具调用允许的毫秒数，缺省为 300000。建立连接的握手最多等待 60 秒，不随这个字段变化 |

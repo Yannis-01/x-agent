@@ -55,17 +55,27 @@ pub(crate) struct InvalidServer {
 
 /// 解析一台服务器的原始配置对象。
 ///
+/// 常见的 `.mcp.json` 写法不为本地服务器写 `type`：条目里有 `command` 时按 `stdio`
+/// 处理。其余条目要用 `type` 说明传输方式。
+///
 /// # Errors
 ///
-/// `type` 不是三种传输之一、缺少必需字段或者字段的类型不对时返回原因。
+/// 没有 `type` 也没有 `command`、`type` 不是三种传输之一、缺少必需字段或者字段的
+/// 类型不对时返回原因。
 pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
     let fields = value
         .as_object()
         .ok_or_else(|| "the server entry must be an object".to_owned())?;
-    let kind = fields
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "\"type\" must be one of stdio, http or sse".to_owned())?;
+    let kind = match fields.get("type") {
+        None if fields.contains_key("command") => "stdio",
+        None => {
+            return Err("\"type\" must be one of stdio, http or sse".to_owned());
+        }
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(_) => {
+            return Err("\"type\" must be one of stdio, http or sse".to_owned());
+        }
+    };
     let transport = match kind {
         "stdio" => McpTransportConfig::Stdio {
             command: non_empty_string(fields, "command")?,
