@@ -5,7 +5,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
@@ -110,22 +110,6 @@ impl Registry {
     /// 已登记的会话数。
     pub fn len(&self) -> usize {
         self.sessions.len()
-    }
-
-    /// 各已登记会话的当前工作目录；工作区只有标识、没有目录的会话不参与。
-    pub(super) fn live_directories(&self) -> Vec<PathBuf> {
-        self.sessions
-            .values()
-            .filter(|entry| !entry.disposed)
-            .filter_map(|entry| {
-                entry
-                    .context
-                    .workspace
-                    .cwd
-                    .as_deref()
-                    .map(Path::to_path_buf)
-            })
-            .collect()
     }
 
     /// 挂在 `root` 下面的全部已登记子代理会话，按「深层在前、直接下级最后」排列。
