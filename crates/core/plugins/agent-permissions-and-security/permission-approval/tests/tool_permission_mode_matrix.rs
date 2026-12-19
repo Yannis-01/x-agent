@@ -2,6 +2,7 @@
 //! 权限和审批插件；多个带入参改写的工具目前不能共用一个运行时，见
 //! `tool_permission_approval_chain.rs` 开头的说明。
 pub mod support;
+use codeagent_plugin_permission::PermissionConfig;
 use codeagent_plugin_permission::contracts::permission::DecisionVote;
 use codeagent_plugin_permission::contracts::permission_rules::{PermissionRuleSource, RuleSpec};
 use codeagent_plugin_permission_approval::contracts::permission_approval::ReplyChoice;
@@ -150,14 +151,39 @@ async fn every_permission_mode_routes_every_tool_as_designed() {
 
 /// SDV for auto mode without a classifier.
 /// # Brief
-/// With no model classifier auto mode runs read-only calls and denies everything else without asking.
+/// With no model classifier auto mode runs read-only calls and hands every write to the user.
 #[tokio::test]
-async fn auto_mode_without_a_classifier_allows_read_only_and_denies_the_rest() {
+async fn auto_mode_without_a_classifier_allows_read_only_and_asks_for_the_rest() {
     for (tool, read_only) in [("read", true), ("write", false), ("bash", false)] {
         let chain = Chain::mount_tool(tool).await;
         std::fs::write(chain.workspace.join("notes.txt"), "notes\n").unwrap();
         chain.set_mode("auto").await;
         let cell = format!("{tool} in auto mode without a classifier");
+        match probe(&chain, sample_call(&chain, tool)).await {
+            Decision::Allowed if read_only => {}
+            Decision::Asked if !read_only => {}
+            actual => panic!("{cell}: unexpected {actual:?}"),
+        }
+        support::tool_chain::assert_no_pending(&chain).await;
+    }
+}
+
+/// SDV for auto mode without a classifier in a non-interactive launch.
+/// # Brief
+/// With no model classifier and no interactive caller, auto mode runs read-only calls and denies
+/// everything else without asking.
+#[tokio::test]
+async fn auto_mode_without_a_classifier_denies_writes_when_not_interactive() {
+    for (tool, read_only) in [("read", true), ("write", false), ("bash", false)] {
+        let chain = Chain::mount_tools_with_launch(
+            PermissionConfig::default(),
+            &[tool],
+            core_runtime_services::LaunchMode::NonInteractiveCli,
+        )
+        .await;
+        std::fs::write(chain.workspace.join("notes.txt"), "notes\n").unwrap();
+        chain.set_mode("auto").await;
+        let cell = format!("{tool} in non-interactive auto mode without a classifier");
         match probe(&chain, sample_call(&chain, tool)).await {
             Decision::Allowed if read_only => {}
             Decision::Denied(reason) if !read_only => assert!(!reason.is_empty()),

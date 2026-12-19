@@ -103,11 +103,35 @@ async fn auto_classifier_denial_is_classified() {
     plugin.dispose().await.unwrap();
 }
 
-/// auto 模式分类器不可用时，写操作按拒绝处理，分类码是 `auto_classifier_no_verdict`。
+/// auto 模式分类器不可用时，交互场景的写操作交给用户确认，不产生拒绝。
 #[tokio::test]
-async fn missing_auto_classifier_is_classified_as_no_verdict() {
+async fn missing_auto_classifier_asks_instead_of_denying() {
     let (runtime, plugin) = mounted_with(config(), None).await;
     let root = runtime.context();
+    set_mode(&root, "auto").await;
+    let decision = evaluate_request(
+        &root,
+        config(),
+        request("ask-tool", json!({ "isReadOnly": false })),
+    )
+    .await;
+    assert!(matches!(decision, Ok(PermissionDecision::Ask(_))));
+    plugin.dispose().await.unwrap();
+}
+
+/// auto 模式分类器不可用时，非交互场景的写操作按拒绝处理，分类码是 `auto_classifier_no_verdict`。
+#[tokio::test]
+async fn missing_auto_classifier_is_classified_as_no_verdict_when_not_interactive() {
+    let runtime = runtime();
+    let root = runtime.context();
+    mount_launch_mode(&root, core_runtime_services::LaunchMode::NonInteractiveCli).await;
+    let plugin = mount_permission_with(&root, config()).await;
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("deny", "deny-tool", DecisionVote::Deny)],
+    )
+    .await;
     set_mode(&root, "auto").await;
     let decision = evaluate_request(
         &root,

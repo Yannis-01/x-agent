@@ -495,6 +495,20 @@ impl Chain {
 
     /// 只挂载指定的工具；工作目录和工具授权范围总是由这里填入。
     pub async fn mount_tools(permission: PermissionConfig, tools: &[&str]) -> Self {
+        Self::mount_tools_with_launch(
+            permission,
+            tools,
+            core_runtime_services::LaunchMode::Interactive,
+        )
+        .await
+    }
+
+    /// 只挂载指定的工具，并按给定的启动方式装配；非交互启动时需要确认的操作直接拒绝。
+    pub async fn mount_tools_with_launch(
+        permission: PermissionConfig,
+        tools: &[&str],
+        launch: core_runtime_services::LaunchMode,
+    ) -> Self {
         let workspace = tempfile::tempdir().unwrap();
         let settings = tempfile::tempdir().unwrap();
         let directory = workspace.path().to_path_buf();
@@ -512,6 +526,7 @@ impl Chain {
         );
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let root = runtime.context();
+        super::permission_evaluate::mount_launch_mode(&root, launch).await;
         let environment = super::permission_evaluate::mount_environment(&root).await;
         root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
             .await

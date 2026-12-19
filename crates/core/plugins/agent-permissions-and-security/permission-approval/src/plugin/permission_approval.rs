@@ -487,9 +487,11 @@ impl Plugin for PermissionApprovalPlugin {
             directories,
         ));
         let interactive = config.interactive;
+        let feedback_context = ctx.context().clone();
         ctx.on::<ToolAskEvent>(
             Listener::around(move |_, request: ToolAskRequest, next| {
                 let handler = handler.clone();
+                let feedback_context = feedback_context.clone();
                 Box::pin(async move {
                     // Only unresolved Ask reaches this listener. No private client can answer it.
                     if !interactive {
@@ -499,12 +501,25 @@ impl Plugin for PermissionApprovalPlugin {
                     }
                     // 这个事件是公共的。审批插件接管这次询问时直接给出结论，不再往下传，避免重复向用户询问；
                     // 不接管时让事件继续传给后面的监听。
-                    match crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
+                    match crate::permission_approval::handle_tool_execute_ask::handle_tool_ask_with_feedback(
                         &handler, &request,
                     )
                     .await
                     {
-                        Some(result) => Ok(result),
+                        Some((result, feedback)) => {
+                            if let (tool_execution_contracts::AskResolution::Allow, Some(feedback)) =
+                                (&result, feedback)
+                            {
+                                super::approval_feedback::record_approval_feedback(
+                                    &feedback_context,
+                                    request.input().execution().caller().session_id().as_str(),
+                                    request.input().execution().call().name.as_str(),
+                                    &feedback,
+                                )
+                                .await;
+                            }
+                            Ok(result)
+                        }
                         None => next.run(request).await,
                     }
                 })

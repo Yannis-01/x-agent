@@ -9,7 +9,10 @@ mod model_auto_classifier;
 pub mod plan_mode;
 use crate::contracts::permission::*;
 pub use accept_edits_mode::AcceptEditsMode;
-pub use auto_mode::{AutoClassifier, AutoClassify, AutoMode};
+pub use auto_mode::{
+    AutoClassifier, AutoClassify, AutoMode, CLASSIFIER_UNAVAILABLE_ASK,
+    CLASSIFIER_UNAVAILABLE_DENY, CLASSIFIER_UNAVAILABLE_READ_ONLY,
+};
 pub use bypass_permissions_mode::BypassPermissionsMode;
 pub use default_mode::DefaultMode;
 pub use dont_ask_mode::DontAskMode;

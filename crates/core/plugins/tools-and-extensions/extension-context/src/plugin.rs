@@ -17,6 +17,10 @@
 //! - [`MCP_SECTION_NAME`]：已连接的 MCP 服务器和各自的工具数。
 //! - [`AGENT_SECTION_NAME`]：可以派发的子代理。
 //!
+//! 四段之外，用户在最后一条消息里用 `@` 指定了子代理时，本插件在上下文管理的
+//! `post/context` 决策里为它直接派发（不经过模型），并把处理情况作为这次请求的一条附件
+//! 追加，见 `agent_mention` 模块。
+//!
 //! 技能与命令清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
 //! 每次请求不携带任何正文。只列出模型可以调用的扩展；每条描述最多
 //! 250 个字符。
@@ -48,14 +52,20 @@ use crate::agent_definition::DEFINITION_SECTION_NAME;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     AgentDisposedEvent, AgentLoopStartEvent,
 };
+use context_management_contracts::DecisionAction;
+use context_management_contracts::context::PostContextDecision;
 use context_management_contracts::context::context_attachments::{
     AttachmentContext, AttachmentSerializeService, attachment_subtype,
 };
+use context_management_contracts::context::service::ContextPostContextEvent;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::SessionError;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    ServiceVisibility,
 };
 use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use mcp_contracts::{McpServerSummary, McpService};
@@ -64,6 +74,7 @@ use skill_command_contracts::{
     SlashCommandRegistryService,
 };
 use std::{convert::Infallible, io, sync::Arc};
+use subagent_contracts::SubagentService;
 use subagent_management_contracts::{AgentMode, AgentSource, SubagentCatalogService};
 
 /// 技能与命令清单所在的静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
@@ -333,12 +344,14 @@ pub fn render_mcp(servers: &[McpServerSummary]) -> String {
 
 /// 子代理清单开头的说明：告诉模型怎样把任务交给其中的一项。
 ///
-/// 派发工具 `Agent` 由协同插件注册。这里只在文字里提到它的名字，不依赖那个
-/// 插件；工具改名时这段说明要跟着改。
+/// 派发工具 `Agent` 由 `subagent` 插件注册。这里只在文字里提到它的名字，不依赖那个
+/// 插件；工具改名时这段说明要跟着改。用户用 `@` 指定了子代理的那次请求另有
+/// `requested_subagents` 一段，它说明那次指定的处理情况，优先于这里的通用做法。
 const AGENT_HEADER: &str = "可用子代理。一项任务可以交给子代理在独立的上下文里完成，\
      并且下面有合适的子代理时，调用 Agent 工具，subagent_type 填写它的名称，\
      名称区分大小写。没有合适的子代理时不要填写 subagent_type，\
-     此时使用通用子代理。\n";
+     此时使用通用子代理。用户在消息里用 @ 指定了子代理时，\
+     按“用户指定的子代理”那一段的说明处理。\n";
 
 /// 可以作为子代理派发的定义，带截到单条上限的描述。
 ///
@@ -519,16 +532,24 @@ impl Plugin for ExtensionContextPlugin {
         // 代理定义：系统提示和预先载入的技能，按会话取用，见 `agent_definition` 模块。
         // 它排在各段清单之前。运行时的通知事件从运行时根上下文发出，订阅时要声明为
         // 全局监听才能收到。
+        //
+        // 同一个通知里还记下一个会话是不是主会话，供用户用 `@` 指定子代理时的直接派发
+        // 使用，见 `agent_mention` 模块。
         let definitions = Arc::new(crate::agent_definition::AgentDefinitions::default());
         let observing = Arc::clone(&definitions);
         let preloading = skills.clone();
+        let invocations = Arc::new(crate::agent_mention::Invocations::default());
+        let observing_sessions = Arc::clone(&invocations);
         context
             .on::<AgentLoopStartEvent>(
                 Listener::<AgentLoopStartEvent>::observer(move |_, payload| {
                     let definitions = Arc::clone(&observing);
                     let skills = preloading.clone();
+                    let invocations = Arc::clone(&observing_sessions);
                     async move {
-                        definitions.record(&payload.properties.agent_context, skills.as_ref());
+                        let agent = &payload.properties.agent_context;
+                        definitions.record(agent, skills.as_ref());
+                        invocations.observe(agent);
                         Ok::<(), CallbackError>(())
                     }
                 })
@@ -536,10 +557,13 @@ impl Plugin for ExtensionContextPlugin {
             )
             .map_err(io::Error::other)?;
         let forgetting = Arc::clone(&definitions);
+        let closing = Arc::clone(&invocations);
         context
             .on::<AgentDisposedEvent>(
                 Listener::<AgentDisposedEvent>::sync(move |_, payload| {
-                    forgetting.forget(&payload.properties.identity.session_id.to_string());
+                    let session = payload.properties.identity.session_id.to_string();
+                    forgetting.forget(&session);
+                    closing.forget(&session);
                     Ok(())
                 })
                 .options(ListenerOptions::global()),
@@ -562,6 +586,46 @@ impl Plugin for ExtensionContextPlugin {
             Ok(handle) => vec![handle],
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         };
+        // 用户用 `@` 指定的子代理：上下文管理组装每次请求时发出 `post/context` 决策，
+        // 这时用户这次的输入已经在会话消息里。在这个决策里直接派发，并把处理情况作为
+        // 这次请求的附件追加，见 `agent_mention` 模块。派发服务可能晚于本插件挂载，所以
+        // 在决策到达时再查找它。
+        let mentioning = agents.clone();
+        // 事件上下文在激活之后仍然可以用来查找已发布的服务。
+        let lookup = context.context().clone();
+        context
+            .on(
+                Listener::<ContextPostContextEvent>::around(move |_, payload, next| {
+                    let mentioning = mentioning.clone();
+                    let invocations = Arc::clone(&invocations);
+                    let lookup = lookup.clone();
+                    Box::pin(async move {
+                        // 先于下游取用会话编号：载荷交给下游之后就不能再读它。
+                        let session_id = payload.session_id.clone();
+                        let session = session_id.to_string();
+                        let note = mention_note(
+                            &lookup,
+                            &session_id,
+                            &session,
+                            mentioning.as_ref(),
+                            invocations.as_ref(),
+                        )
+                        .await;
+                        let mut decision: PostContextDecision = next.run(payload).await?;
+                        if decision.action == DecisionAction::Final
+                            && let Some(note) = note
+                        {
+                            decision.additional_attachments.extend(listing_attachment(
+                                attachment_subtype::SKILL_LISTING,
+                                note,
+                            ));
+                        }
+                        Ok(decision)
+                    })
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(io::Error::other)?;
         let extension = register(SECTION_NAME, {
             let (registry, skills, commands) = (registry.clone(), skills.clone(), commands.clone());
             Box::new(move || {
@@ -602,6 +666,45 @@ impl Plugin for ExtensionContextPlugin {
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+/// 组装请求时，处理用户这次输入里用 `@` 指定的子代理，返回应当交给模型的文字。
+///
+/// 只处理主会话：子代理的输入由模型撰写，其中的 `@` 不是用户写的。会话服务、子代理目录和
+/// 派发服务可能晚于本插件挂载，所以在决策到达时再查找它们。会话服务或子代理目录没有挂载
+/// 时无法判断；派发服务没有挂载时不派发，文字退回到提醒模型调用派发工具。判断与派发本身
+/// 在 [`crate::agent_mention::attachment`] 里。
+async fn mention_note(
+    lookup: &cordis_plugin_sdk::Context,
+    session_id: &core_contracts::SessionId,
+    session: &str,
+    catalogue: Option<&SubagentCatalogService>,
+    invocations: &crate::agent_mention::Invocations,
+) -> Option<String> {
+    if !invocations.is_main(session) {
+        return None;
+    }
+    let catalogue = catalogue?;
+    let sessions = lookup
+        .reflect()
+        .get::<SessionService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()?;
+    let dispatch = lookup
+        .reflect()
+        .get::<SubagentService>(ServiceVisibility::Published)
+        .ok()
+        .flatten();
+    // 用户这次的输入在组装请求之前已经写进会话。
+    let view = sessions.api.get_session_messages(session_id, None).ok()?;
+    crate::agent_mention::attachment(
+        &view.messages,
+        session,
+        catalogue,
+        dispatch.as_ref().map(|service| service.subagent.as_ref()),
+        invocations,
+    )
+    .await
 }
 
 /// 清单附件的序列化服务：清单全文作为一条用户侧文本发给模型。
