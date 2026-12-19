@@ -1,7 +1,6 @@
 //! 通过真实回环 HTTP 核对目录、会话选择和每次出站模型请求。
 //!
-//! CatalogUpdated 无生产写入方，其直写口随 SSE 死代码封门删除；本套件不再覆盖
-//! 该事件的发布与透传，目录强刷通知保留 providers.refreshed。
+//! 覆盖目录变更和分阶段强刷完成通知。
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
@@ -1209,6 +1208,76 @@ async fn empty_catalog_leaves_the_session_unselected_and_rejects_restore() {
 }
 
 #[tokio::test]
+async fn catalog_reloads_accepted_user_and_project_settings_without_restart() {
+    let Some(data) = isolated_settings_root() else {
+        return;
+    };
+    let project = data.join("reload");
+    std::fs::create_dir_all(project.join(".cac")).unwrap();
+    let user = data.join("settings.json");
+    let local = project.join(".cac/settings.local.json");
+    let write = |path: &std::path::Path, id: &str| {
+        std::fs::write(path,json!({"enterprise":{"providers":{(id):{
+            "protocol":"openai","mainModel":"chat","apiKey":"fixture","apiBaseUrl":"https://127.0.0.1:1/v1"
+        }}}}).to_string()).unwrap();
+    };
+    write(&user, "original");
+    let service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+        let _ = stopped.await;
+    }));
+    let (status, _) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({"cwd":project})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let query: String =
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect();
+    let url = format!("/api/v2/config/providers?directory={query}&refresh=false");
+    let expect = async |ids: &[&str]| {
+        timeout(DEADLINE, async {
+            loop {
+                let (status, body) = request(address, "GET", &url, None).await;
+                assert_eq!(status, 200);
+                let rows = body["providers"].as_array().unwrap();
+                if rows.len() == ids.len()
+                    && ids.iter().all(|id| {
+                        rows.iter()
+                            .any(|p| p["id"] == *id && p["models"]["chat"].is_object())
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("catalog did not follow Settings publication");
+    };
+    expect(&["original"]).await;
+    write(&local, "project");
+    expect(&["original", "project"]).await;
+    std::fs::write(&local, "{").unwrap();
+    expect(&["original", "project"]).await;
+    write(&local, "project");
+    std::fs::write(&user, "{}").unwrap();
+    expect(&["project"]).await;
+    write(&user, "replacement");
+    std::fs::remove_file(&local).unwrap();
+    expect(&["replacement"]).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn registered_project_selects_its_model_without_a_catalog_warmup() {
     let Some(root) = isolated_settings_root() else {
         return;
@@ -1845,7 +1914,8 @@ async fn global_config_sdk_receives_changes_from_both_model_endpoints() {
         item = timeout(Duration::from_secs(30), stream.next()) =>
             item.expect("timed out waiting for server.connected").unwrap().unwrap(),
     };
-    assert!(matches!(connected, EventData::Json(value) if value["epoch"].is_string()));
+    assert!(matches!(connected, EventData::Json(value)
+        if value["type"] == "server.connected" && value["properties"]["epoch"].is_string()));
 
     // A project change stays local. The first global notification below must be
     // the new model, even when the project and the service share an SDK client.
@@ -1999,7 +2069,7 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
         .unwrap();
     let address = service.local_addr().unwrap();
     service
-        .mount_plugin("fixture-catalog-source".into(), FakeCatalogPlugin, ())
+        .mount_plugin("fixture-catalog-source".into(), FakeCatalogPlugin(None), ())
         .await
         .unwrap();
     let gateway = service.artifact_gateway();
@@ -2046,8 +2116,7 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     assert_eq!(item["models"][MODEL]["max_context_tokens"], 4096.0);
     assert_eq!(item["models"][MODEL]["max_input_tokens"], 3072.0);
     assert!(item["models"].get("missing").is_none());
-    // CatalogUpdated 无生产写入方，直写口随 SSE 死代码封门删除；强刷通知只保留
-    // providers.refreshed（由 serving 层经 process binding 落账）。
+    // 旧同步来源仍通过统一的 providers.refreshed 事件通知。
     timeout(DEADLINE, async {
         loop {
             let frames = String::from_utf8_lossy(&event_bytes);
@@ -2375,6 +2444,107 @@ async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
     assert_session_model(address, id, "second", "b").await;
     let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
     assert_eq!(new["model"], first);
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pending_contributor_signals_each_successful_phase_only_after_publication() {
+    use catalog_contributor::{FakeCatalogPlugin, PendingSource};
+    use core_contracts::{
+        CatalogRefreshOutcome::{Failed, Success},
+        CatalogRefreshPhase::{AuxiliaryReady, CatalogReady},
+    };
+    const LIST: &str = "/api/v2/config/providers";
+    const FORCE: &str = "/api/v2/config/providers?refresh=true";
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = LocalService::open(home.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let source = Arc::new(PendingSource::default());
+    service
+        .mount_plugin(
+            "pending-source".into(),
+            FakeCatalogPlugin(Some(source.clone())),
+            (),
+        )
+        .await
+        .unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog_config(upstream.local_addr().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    assert_eq!(request(address, "GET", LIST, None).await.1["load"], 0);
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(format!("GET /api/v2/global/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\n\r\n").as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    async fn read_until(stream: &mut TcpStream, bytes: &mut Vec<u8>, pattern: &str, count: usize) {
+        while String::from_utf8_lossy(bytes).matches(pattern).count() < count {
+            assert!(stream.read_buf(bytes).await.unwrap() > 0);
+        }
+    }
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, "\r\n\r\n", 1))
+        .await
+        .unwrap();
+    const FINISHED: &str = "\"type\":\"providers.refreshed\"";
+    const CHANGED: &str = "\"type\":\"catalog.model.updated\"";
+    let quiet = std::time::Duration::from_millis(180);
+    let (status, initial) = request(address, "GET", FORCE, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(initial["load"], 0);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 1))
+            .await
+            .is_err()
+    );
+    source.publish_catalog();
+    source.publish_catalog();
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, CHANGED, 1))
+        .await
+        .unwrap();
+    assert_eq!(request(address, "GET", LIST, None).await.1["load"], 1);
+    assert!(!String::from_utf8_lossy(&bytes).contains(FINISHED));
+    source.finish(CatalogReady, Success);
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, FINISHED, 1))
+        .await
+        .unwrap();
+    source.finish(CatalogReady, Success);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 2))
+            .await
+            .is_err()
+    );
+    source.finish(AuxiliaryReady, Success);
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, FINISHED, 2))
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(CHANGED).count(), 1);
+    assert_eq!(request(address, "GET", FORCE, None).await.0, 200);
+    source.finish(CatalogReady, Failed);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 3))
+            .await
+            .is_err()
+    );
+    assert_eq!(request(address, "GET", FORCE, None).await.0, 200);
+    source.finish(CatalogReady, Success);
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, FINISHED, 3))
+        .await
+        .unwrap();
+    source.finish(AuxiliaryReady, Failed);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 4))
+            .await
+            .is_err()
+    );
+    drop(stream);
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

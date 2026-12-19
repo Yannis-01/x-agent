@@ -13,6 +13,26 @@ use tokio::runtime::Handle;
 
 const OWNER: TurnAdmissionScope<'static> = TurnAdmissionScope::Owner("local-user");
 
+#[test]
+fn explicit_turn_override_skips_the_session_selector_and_has_no_stored_revision() {
+    use codeagent_plugin_model_selection::choose_for_admission;
+    let requested = model_ref("custom", "requested");
+    let chosen = choose_for_admission(
+        || panic!("explicit overrides do not read session state"),
+        "session",
+        OWNER,
+        Some(&requested),
+    )
+    .unwrap();
+    assert_eq!(chosen.model, requested);
+    assert!(chosen.stored.is_none());
+    assert!(chosen.revision.is_none());
+    assert!(matches!(
+        choose_for_admission(|| None, "session", OWNER, None),
+        Err(ModelSelectionError::Unavailable)
+    ));
+}
+
 struct TestCatalog {
     default: ModelRef,
     alternatives: Vec<ModelRef>,

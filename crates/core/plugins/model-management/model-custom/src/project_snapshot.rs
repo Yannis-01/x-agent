@@ -80,6 +80,17 @@ impl ProjectModelSnapshots {
         }
     }
 
+    pub(super) fn has_snapshot(&self, scope: &ModelRouteScope) -> bool {
+        let Some(workspace) = &scope.workspace_id else {
+            return false;
+        };
+        self.entries.lock().is_ok_and(|entries| {
+            entries
+                .get(&(scope.owner_id.clone(), workspace.clone()))
+                .is_some_and(|entry| entry.revision.is_some())
+        })
+    }
+
     pub(super) fn selected_model(
         &self,
         scope: &ModelRouteScope,
@@ -248,9 +259,13 @@ impl ProjectModelSnapshots {
         )
     }
 
-    pub async fn refresh(&self, scope: ModelRouteScope) {
+    pub(super) async fn refresh(
+        &self,
+        scope: ModelRouteScope,
+        mode: crate::RefreshMode,
+    ) -> io::Result<crate::discovery::RefreshReport> {
         let Some(workspace) = scope.workspace_id else {
-            return;
+            return Ok(Default::default());
         };
         let key = (scope.owner_id, workspace);
         let Some((generation, discovery)) = self.entries.lock().ok().and_then(|entries| {
@@ -265,29 +280,37 @@ impl ProjectModelSnapshots {
                 )
             })
         }) else {
-            return;
+            return Ok(Default::default());
         };
-        futures_util::future::join_all(discovery.iter().map(|directory| {
-            directory.refresh_if_expired(|registration| {
-                let mut entries = self
-                    .entries
-                    .lock()
-                    .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
-                let entry = entries
-                    .get_mut(&key)
-                    .filter(|entry| Arc::ptr_eq(&entry.generation, &generation))
-                    .ok_or_else(|| io::Error::other("model settings snapshot has retired"))?;
-                let (provider, adapters) = registration.clone().into_parts();
-                entry
-                    .handle
-                    .update_catalog(provider, adapters)
-                    .map_err(|error| io::Error::other(error.code()))?;
-                if let Some(provider) = entry.providers.get_mut(registration.provider_id()) {
-                    provider.registration = registration;
-                }
-                Ok(())
-            })
-        }))
-        .await;
+        let mut results = crate::discovery::RefreshReport::default();
+        for chunk in discovery.chunks(4) {
+            results.add(
+                futures_util::future::join_all(chunk.iter().map(|directory| {
+                    directory.refresh(mode, |registration| {
+                        let mut entries = self.entries.lock().map_err(|_| {
+                            io::Error::other("model settings snapshot is unavailable")
+                        })?;
+                        let entry = entries
+                            .get_mut(&key)
+                            .filter(|entry| Arc::ptr_eq(&entry.generation, &generation))
+                            .ok_or_else(|| {
+                                io::Error::other("model settings snapshot has retired")
+                            })?;
+                        let (provider, adapters) = registration.clone().into_parts();
+                        entry
+                            .handle
+                            .update_catalog(provider, adapters)
+                            .map_err(|error| io::Error::other(error.code()))?;
+                        if let Some(provider) = entry.providers.get_mut(registration.provider_id())
+                        {
+                            provider.registration = registration;
+                        }
+                        Ok(())
+                    })
+                }))
+                .await,
+            );
+        }
+        Ok(results)
     }
 }
