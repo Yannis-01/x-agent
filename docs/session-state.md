@@ -10,7 +10,7 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 - 首项在用户消息接管后确认。TurnStart 只取一次本轮输入。附件收集器按原有规则逐条判断可见性、重复和预算，不登记或校验插队批次。Runtime 在写入后核对实际消息的类型、标识、正文、静默位和顺序，只确认连续写入的前缀。未写入的后缀排在新到输入之前。无下一轮时，有令牌的输入原位退回，直投的内部通知首次入队。
 - 队列按 FIFO 领取，但附件过滤不保证写入顺序。例如 P2 超出预算而 P3 能写入时，Runtime 发现写入有缺口会返回 `InstanceFaulted`，不会将这批输入确认为已消费。
 - State 不把内部通知投影给客户端。可见条目变化发布 `agent-runtime/queue.snapshot`，曾进入等待区的 Prompt 在确认接管后发布 `agent-runtime/queue.consumed`。这两种事件保留原有信封来源供 SDK 转换。立即启动的 Prompt 仍通过 FIFO 领取和确认，不占公开排位，也不产生队列事件。若未接管就退回等待区，State 此时才公开该项。命令首次就绪也发 consumed，用来唤醒客户端；这时命令仍是 Pending。
-- `Idle` 只表示没有活动 Run，不能用来判断命令是否正在压缩。命令占用由 Running 记录表达。Runtime 检查配置上限，State 对每个来源另按 Runtime 默认值限制未确认输入数（当前为 64）。
+- `Idle` 只表示没有活动 Run，不能用来判断命令是否正在压缩。命令占用由 Running 记录表达。输入队列不在 Session State 设置容量上限；如需限流，由 Runtime 的接纳层按自身配置执行。
 
 ## 命令与执行插件
 
@@ -40,7 +40,7 @@ V2 的非定向 HTTP Abort 由 Controller 绑定已认证主体，直接调用 `
 
 - 单元测试：`cargo test --locked -p codeagent-plugin-session-state --lib`。直接验证状态迁移、插队与命令互斥、令牌失效、批量确认的原子性、Abort、关闭和重开。
 - 事件顺序：`cargo test --locked -p codeagent-plugin-session-state --lib tests::events::`。通过通道暂停消费通知，在投递期间撤销后继输入，检查消费事件、原快照和撤销后快照的顺序。超时只用于检测卡死。
-- 加上服务、插件和契约集成测试：`cargo test --locked -p codeagent-plugin-session-state`。满队时并发撤销和领取同一首项，只允许一方成功；撤销或释放后恰好恢复一个名额。
+- 加上服务、插件和契约集成测试：`cargo test --locked -p codeagent-plugin-session-state`。并发撤销和领取同一首项只允许一方成功；撤销或释放后，队列仍可继续受理输入。
 
 ## 事件端到端验证
 

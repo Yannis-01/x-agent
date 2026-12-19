@@ -1,6 +1,5 @@
 //! 调度和领取共用同一套前缀判断，不跨越任一阻挡项。
 use crate::state::{ActiveRun, Slot};
-use agent_runtime_contracts::execution_and_scheduling::RuntimeConfig;
 use core_contracts::CancellationToken;
 use session_state_contracts::*;
 
@@ -59,7 +58,7 @@ impl Work {
 }
 
 impl Slot {
-    /// 校验来源、路由、标识和当前容量，拒绝时不改变队列。
+    /// 校验来源、路由和标识，拒绝时不改变队列。
     pub fn validate_enqueue(&self, req: &EnqueueRequest) -> StateResult<()> {
         self.ensure_open()?;
         if req.id.trim().is_empty()
@@ -73,17 +72,6 @@ impl Slot {
             (WorkKind::Prompt, WorkPayload::Prompt { key, .. }) if !key.is_empty() => {
                 if req.owner != "agent_runtime" {
                     return Err(StateError::Forbidden);
-                }
-                if self
-                    .works
-                    .iter()
-                    .filter(|w| {
-                        w.req.kind == WorkKind::Prompt && w.req.source == req.source && !w.consumed
-                    })
-                    .count()
-                    >= RuntimeConfig::default().max_pending_inputs
-                {
-                    return Err(StateError::QueueFull);
                 }
             }
             (WorkKind::Command(name), WorkPayload::Command { intent }) => {
