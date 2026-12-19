@@ -289,6 +289,7 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
             | agent_task_jobs_adapter::LOG_TARGET
             | AGENT_RUNTIME_LOG_TARGET
             | codeagent_plugin_tool_runtime::LOG_TARGET
+            | codeagent_plugin_language_service::LOG_TARGET
             | LOCAL_BACKGROUND_JOBS_TARGET
     )
 }

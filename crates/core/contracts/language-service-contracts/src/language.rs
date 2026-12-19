@@ -38,6 +38,10 @@ pub struct CallHierarchyItem {
     pub name: String,
     pub kind: String,
     pub location: SymbolLocation,
+    /// 条目在整个文件里的范围，四个数依次是起止的行和列。
+    pub range: [u32; 4],
+    /// 名称本身所在的范围；服务器要求后续请求原样带回，缺失时请求会被拒绝。
+    pub selection_range: [u32; 4],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +109,31 @@ pub trait LanguageService: Send + Sync + 'static {
 
 /// 语言服务的共享句柄。
 pub type SharedLanguageService = Arc<dyn LanguageService>;
+
+/// 按调用解析当前语言服务的句柄。
+///
+/// 宿主每次重新挂载都会发布一个新的服务槽。消费方如果在装配时保存服务对象，
+/// 之后会一直连到已退役的那一版宿主上；句柄在每次调用时重新查找，所以总是
+/// 得到当前生效的服务。宿主尚未发布或已经撤回时，[`Self::get`] 返回 [`None`]。
+#[derive(Clone)]
+pub struct LanguageServiceHandle {
+    context: cordis_rs::Context,
+}
+
+impl LanguageServiceHandle {
+    /// 用一个能看见服务槽的上下文构造句柄。
+    pub fn new(context: cordis_rs::Context) -> Self {
+        Self { context }
+    }
+
+    /// 取当前生效的语言服务；宿主未发布时返回空。
+    pub fn get(&self) -> Option<SharedLanguageService> {
+        let slot = self.context.get::<LanguageServiceSlot>().ok()?;
+        // 服务槽只是一个稳定的容器，取出其中的共享引用即可；真正的业务调用
+        // 发生在返回的服务对象上，不经过这次读取。
+        Some(slot.call(|slot, _| Arc::clone(&slot.0)).ok()?)
+    }
+}
 
 /// `LanguageService` 的 Cordis 服务槽。宿主发布它，`LSP` 工具按名查找。
 #[derive(Clone)]

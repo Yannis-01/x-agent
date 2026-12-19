@@ -11,6 +11,9 @@ mod plugin;
 mod server;
 mod stdio_launcher;
 
+/// 宿主诊断写入标准错误时使用的日志目标；装配层按它放行本机诊断。
+pub const LOG_TARGET: &str = "codeagent_language_service";
+
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory, LanguageServicePlugin};
 pub use stdio_launcher::StreamingServerLauncher;

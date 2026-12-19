@@ -6,7 +6,7 @@ use codeagent_plugin_tool_runtime::{
     ToolInputRewriterConfig, ToolInputRewriterPlugin, ToolPresentation, ToolSessionDiscoveryService,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
-use language_service_contracts::SharedLanguageService;
+use language_service_contracts::LanguageServiceHandle;
 use std::sync::Arc;
 use tool_execution_contracts::{
     ScopeKey, ToolCatalog, ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
@@ -18,7 +18,8 @@ pub struct LspConfig {
     pub scope: ScopeKey,
     pub registration: ToolRegistrationOptions,
     pub options: LspOptions,
-    pub language: SharedLanguageService,
+    /// 按调用解析当前的语言服务；宿主重新挂载后仍指向生效的那一版。
+    pub language: LanguageServiceHandle,
     pub ignore: SharedGitignore,
     /// Registration gate, corresponding to `ENABLE_LSP_TOOL`. When false the
     /// plugin mounts but registers nothing, so the model never sees the tool.
@@ -150,6 +151,9 @@ impl Gitignore for NoGitignore {
 /// Notify the language service that one document changed. The language service
 /// host subscribes to tool results itself; this helper only exists for hosts
 /// that forward file changes from their own event source.
-pub async fn forward_file_edited(language: &SharedLanguageService, path: &std::path::Path) {
-    language.did_change(path).await;
+pub async fn forward_file_edited(language: &LanguageServiceHandle, path: &std::path::Path) {
+    // 宿主未发布时没有需要同步的服务。
+    if let Some(language) = language.get() {
+        language.did_change(path).await;
+    }
 }

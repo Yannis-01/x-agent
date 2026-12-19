@@ -4,10 +4,12 @@
 mod fixture;
 
 use codeagent_plugin_tool_lsp::{
-    CallEdge, CallHierarchyItem, Hover, LSP_TOOL_NAME, LanguageFuture, LanguageService, LspConfig,
-    LspOptions, LspPlugin, LspPosition, LspResult, NoGitignore, Symbol, SymbolLocation,
+    CallEdge, CallHierarchyItem, Hover, LSP_TOOL_NAME, LanguageFuture, LanguageService,
+    LanguageServiceHandle, LspConfig, LspOptions, LspPlugin, LspPosition, LspResult, NoGitignore,
+    Symbol, SymbolLocation,
 };
 use fixture::*;
+use language_service_contracts::LanguageServiceSlot;
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -148,30 +150,140 @@ fn item(name: &str) -> CallHierarchyItem {
         name: name.into(),
         kind: "function".into(),
         location: location("/work/lib.rs", 3),
+        range: [2, 0, 3, 1],
+        selection_range: [2, 4, 2, 10],
     }
 }
 
+/// 把一个语言服务发布成宿主的服务槽。再次调用等于宿主重新挂载：新的服务取代
+/// 旧的，按句柄解析的调用方会看到它，持有旧对象的调用方不会。
+async fn publish(
+    context: &cordis_plugin_sdk::Context,
+    language: Arc<StubLanguage>,
+) -> cordis_plugin_sdk::FiberHandle {
+    let owner = context
+        .plugin(
+            SlotHost {
+                slot: Arc::new(LanguageServiceSlot(language)),
+            },
+            (),
+        )
+        .await
+        .unwrap();
+    owner.ready().await.unwrap();
+    owner
+}
+
+/// 测试用插件：挂载后发布给定的语言服务槽。
+struct SlotHost {
+    slot: Arc<LanguageServiceSlot>,
+}
+
+impl cordis_plugin_sdk::Plugin for SlotHost {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.tool-lsp.slot-host"
+    }
+
+    fn prepare(&self, (): ()) -> Result<(), std::convert::Infallible> {
+        Ok(())
+    }
+
+    async fn apply(
+        &self,
+        context: cordis_plugin_sdk::PluginRunContext,
+        (): &(),
+    ) -> Result<(), std::io::Error> {
+        context
+            .provide(Arc::clone(&self.slot))
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    }
+}
 async fn mount(
     f: &Fixture,
     language: Arc<StubLanguage>,
     enabled: bool,
 ) -> cordis_plugin_sdk::FiberHandle {
-    f.context
+    let publisher = publish(&f.context, language).await;
+    let owner = f
+        .context
         .plugin(
             LspPlugin,
             LspConfig {
                 scope: f.authority.root_scope(),
                 registration: f.registration(),
                 options: LspOptions::new(f.main.clone()),
-                language,
+                language: LanguageServiceHandle::new(f.context.clone()),
                 ignore: Arc::new(NoGitignore),
                 enabled,
             },
         )
         .await
-        .unwrap()
+        .unwrap();
+    // 发布方与工具同寿命：用例释放工具时一并释放它。
+    let _ = publisher;
+    owner
 }
 
+/// 宿主重新挂载后，工具必须连到新的服务。装配时把服务对象保存进配置的写法
+/// 会一直停在旧的那一版上，这里固定住按调用解析的行为。
+#[tokio::test]
+async fn the_tool_follows_a_republished_language_service() {
+    let f = Fixture::new().await;
+    let first = Arc::new(StubLanguage::default());
+    let publisher = publish(&f.context, Arc::clone(&first)).await;
+    let owner = f
+        .context
+        .plugin(
+            LspPlugin,
+            LspConfig {
+                scope: f.authority.root_scope(),
+                registration: f.registration(),
+                options: LspOptions::new(f.main.clone()),
+                language: LanguageServiceHandle::new(f.context.clone()),
+                ignore: Arc::new(NoGitignore),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            LSP_TOOL_NAME,
+            json!({"operation":"hover","filePath": f.main.join("lib.rs"), "line":1, "character":1}),
+        ))
+        .await;
+    assert!(
+        result(&invocation)
+            .content
+            .contains("No language server is connected"),
+        "the first host has no server: {:?}",
+        result(&invocation).structured
+    );
+    // 宿主重新挂载：旧实例退役，新的、已连接的服务发布。
+    publisher.dispose().await.unwrap();
+    let second = Arc::new(StubLanguage::default());
+    *second.connected.lock().unwrap() = true;
+    publish(&f.context, Arc::clone(&second)).await;
+    let invocation = f
+        .invoke(call(
+            LSP_TOOL_NAME,
+            json!({"operation":"hover","filePath": f.main.join("lib.rs"), "line":1, "character":1}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.structured);
+    // 内容来自第二个桩：只有它报告已连接，第一个桩始终返回未连接。
+    assert_eq!(out.content, "hover: fn stub() -> u32");
+    assert_eq!(first.calls.load(Ordering::SeqCst), 0);
+    owner.dispose().await.unwrap();
+    f.close().await;
+}
 #[tokio::test]
 async fn lsp_factory_reports_its_logical_plugin_identity() {
     let factory = codeagent_plugin_tool_lsp::Factory;
