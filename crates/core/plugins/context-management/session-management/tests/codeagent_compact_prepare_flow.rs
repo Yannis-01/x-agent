@@ -251,7 +251,6 @@ async fn harness(engine_result: EngineResult) -> Harness {
     .await
     .unwrap();
     let events = mount_event_listeners(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     let engine_calls = Arc::new(AtomicUsize::new(0));
     let engine = FakeEngine {
@@ -780,7 +779,6 @@ async fn compaction_failure_log_records_only_the_error_kind() {
     )
     .await
     .unwrap();
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     root.get::<CompactService>()
         .unwrap()

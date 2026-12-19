@@ -36,10 +36,6 @@ impl Plugin for CompactPlugin {
         // 摘要生成时解析 ContextService；提交边界时写回 SessionService。
         InjectSpec::none()
             .require::<SessionService>()
-            .require::<session_state_contracts::SessionStateService>()
-            .optional::<session_state_contracts::QueueRecoveryService>()
-            .optional::<core_runtime_services::event_scopes::EventScopesService>()
-            .optional::<core_runtime_services::recovery::WorkspaceReviewService>()
             .optional::<ContextService>()
             .optional::<HttpServerService>()
     }

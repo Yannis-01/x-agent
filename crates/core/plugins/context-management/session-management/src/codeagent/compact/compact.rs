@@ -284,9 +284,10 @@ impl Compact {
     async fn ask_manual_requested(
         &self,
         session_id: &SessionId,
-        request: &CompactRequest,
+        custom_instructions: &Option<String>,
+        directed: bool,
     ) -> ManualTakeover {
-        if request.direction.is_some() || request.message_id.is_some() {
+        if directed {
             return ManualTakeover::NotTaken;
         }
         let decision = self
@@ -296,10 +297,7 @@ impl Compact {
                 CompactManualRequestedArgs {
                     session_id: session_id.clone(),
                     trigger: CompactTrigger::Manual,
-                    custom_instructions: request.custom_instructions.clone(),
-                    operation_id: request.operation_id.clone(),
-                    deadline: request.deadline,
-                    cancellation: request.cancellation.clone(),
+                    custom_instructions: custom_instructions.clone(),
                     interceptable: true,
                 },
                 |_| async move { Ok::<_, CallbackError>(CompactManualRequestedDecision::Continue) },
@@ -836,7 +834,12 @@ impl CompactApi for Compact {
                 // 手动压缩在发布 `compaction/started` 之前先发布 `compact/manual-requested`：
                 // 被响应式路径接管时不发布手动触发的过程事件，只把接管的结果交给提交步骤。
                 let takeover = if manual {
-                    self.ask_manual_requested(session_id, &request).await
+                    self.ask_manual_requested(
+                        session_id,
+                        &request.custom_instructions,
+                        request.direction.is_some() || request.message_id.is_some(),
+                    )
+                    .await
                 } else {
                     ManualTakeover::NotTaken
                 };

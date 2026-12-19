@@ -188,7 +188,6 @@ async fn request_compaction_writes_boundary_and_summary() {
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -269,7 +268,6 @@ async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Messa
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -432,7 +430,6 @@ async fn pre_compact_provided_result_skips_the_engine() {
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -507,7 +504,6 @@ async fn commit_provided(
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
     let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
     let engine = Arc::clone(&seen_message_counts);
@@ -607,7 +603,6 @@ async fn pre_compact_abort_stops_before_the_engine() {
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -674,7 +669,6 @@ async fn post_compact_result_override_replaces_the_committed_result() {
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -751,7 +745,6 @@ async fn post_compact_payload_carries_the_compaction_summary() {
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
@@ -848,7 +841,6 @@ async fn post_compact_replaced_summary_drives_the_receipt_events_and_persisted_m
         .await
         .unwrap();
     mount_context(&root).await;
-    root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ()).await.unwrap();
     root.plugin(CompactPlugin, ()).await.unwrap();
 
     let service = root.get::<CompactService>().unwrap();
