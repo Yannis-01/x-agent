@@ -167,6 +167,22 @@ async fn session_and_context_endpoints_follow_the_api_design() {
     stop_server(stop, server).await;
 }
 
+/// `session.status` 的 v1 与 v2 都按 `core-openapi` 契约提供服务，且不能被参数化的会话详情路由遮蔽。
+#[tokio::test]
+async fn session_status_is_served_on_both_versions() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+
+    for prefix in ["/api/v1", "/api/v2"] {
+        let path = format!("{prefix}/session/status");
+        let (status, body) = request(address, "GET", &path, None, Some(AUTH)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(body.is_object(), "{path}: {body}");
+    }
+
+    stop_server(stop, server).await;
+}
+
 /// `/context` 的响应必须能按 `core-openapi` 的 `SessionContextResponse` 解码：该结构启用了
 /// `deny_unknown_fields`，字段名或嵌套结构有偏差都会解码失败。V1 与 V2 返回同样的结构。
 #[tokio::test]

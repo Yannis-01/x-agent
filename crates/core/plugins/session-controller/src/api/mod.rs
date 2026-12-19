@@ -38,8 +38,8 @@ pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 /// `POST /api/v2/session/{session_id}/abort` 的 HTTP 路径。
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
-/// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
-pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
+/// `session.status` 契约在 v1 与 v2 的 HTTP 路径；两个版本共用同一处理器。
+pub const SESSION_STATUS_PATHS: [&str; 2] = ["/api/v1/session/status", "/api/v2/session/status"];
 /// 一次插件代次持有的依赖：受理输入的 Runtime、`agent` 的类型定义、会话、宿主根上下文与
 /// 代次的存活信号。
 ///

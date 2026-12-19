@@ -2350,6 +2350,18 @@ async fn session_status_is_empty_without_live_instances() {
     assert_eq!(body_json(response).await, serde_json::json!({}));
 }
 
+/// `session.status` 的 v1 与 v2 契约由同一控制器提供，两个版本都返回空状态映射。
+#[tokio::test]
+async fn session_status_is_served_on_both_versions() {
+    let host = start().await;
+    host.mount().await;
+    for path in ["/api/v1/session/status", "/api/v2/session/status"] {
+        let response = host.send(axum::http::Method::GET, path, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(body_json(response).await, serde_json::json!({}), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn status_requests_without_a_principal_are_refused() {
     let host = start().await;
