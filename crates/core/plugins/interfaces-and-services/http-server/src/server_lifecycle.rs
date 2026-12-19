@@ -232,14 +232,9 @@ pub(crate) async fn reload(
                     errors.extend(output.errors);
                 }
             }
-            // A domain without a registered participant is skipped, not failed: the
-            // sidecar is optional, so its absence must not turn a reload into an error.
-            Ok(_) => {
-                errors.push(format!(
-                    "reload participant unavailable: {}",
-                    domain.as_str()
-                ));
-            }
+            // A domain without a registered participant is skipped silently: the
+            // sidecar is optional, so its absence is neither a failure nor a diagnostic.
+            Ok(_) => {}
             Err(failures) => {
                 failed = u64::try_from(failures.len()).unwrap_or(u64::MAX);
                 errors.extend(
