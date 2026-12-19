@@ -590,16 +590,16 @@ impl CompactAuto {
     }
 
     fn publish_started(&self, session_id: &SessionId, operation_id: &str) {
-        if let Err(error) = self
-            .run
-            .context()
-            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
-                session_id,
-                CompactionStarted {
-                    operation_id: operation_id.to_owned(),
-                    trigger: CompactTrigger::Auto,
-                },
-            ))
+        if let Err(error) =
+            self.run
+                .context()
+                .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
+                    session_id,
+                    CompactionStarted {
+                        operation_id: operation_id.to_owned(),
+                        trigger: CompactTrigger::Auto,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -688,12 +688,12 @@ impl CompactAuto {
                 operation_id: operation_id.to_owned(),
                 text: text.clone(),
             };
-            if let Err(error) = self
-                .run
-                .context()
-                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                    session_id, delta,
-                ))
+            if let Err(error) =
+                self.run
+                    .context()
+                    .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                        session_id, delta,
+                    ))
             {
                 tracing::warn!(
                     target: LOG_TARGET,
@@ -715,10 +715,12 @@ impl CompactAuto {
             post_tokens: None,
             summary_text,
         };
-        if let Err(error) =
-            self.run.context().emit::<CompactionEndedEvent>(
-                public_envelope_for::<CompactionEndedEvent, _>(session_id, ended),
-            )
+        if let Err(error) = self
+            .run
+            .context()
+            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                session_id, ended,
+            ))
         {
             tracing::warn!(
                 target: LOG_TARGET,

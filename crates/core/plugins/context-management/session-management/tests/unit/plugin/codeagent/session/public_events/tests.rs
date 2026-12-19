@@ -5,29 +5,27 @@
 //! 状态依赖事实——登记、标题观察、父子消息与关闭/删除后的保留窗口。
 
 use super::*;
-use crate::plugin::codeagent::session::session_facts::{
-    self, SessionFactsCache, DEFAULT_TITLE,
+use crate::plugin::codeagent::session::session_facts::{self, DEFAULT_TITLE, SessionFactsCache};
+use context_management_contracts::session::service::message_notification::{
+    MessageBodyUpdatedEvent, MessageTextPartEvent,
 };
 use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
-use context_management_contracts::session::session::SessionCreatedPayload;
-use context_management_contracts::session::session::SessionStateRestoredPayload;
-use context_management_contracts::session::session_meta::SessionMetaUpdatedPayload;
 use context_management_contracts::session::service::session_revert::events::SessionRevertedEvent;
 use context_management_contracts::session::service::{
     MessageCreatedEvent, SessionClosedEvent, SessionDeletedEvent,
 };
-use context_management_contracts::session::service::message_notification::{
-    MessageBodyUpdatedEvent, MessageTextPartEvent,
-};
+use context_management_contracts::session::session::SessionCreatedPayload;
+use context_management_contracts::session::session::SessionStateRestoredPayload;
+use context_management_contracts::session::session_meta::SessionMetaUpdatedPayload;
 
+use context_management_contracts::context::context_usage::ContextUsageEvent;
+use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
+use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent as MetaEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
     SessionCompactedEvent,
 };
-use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
-use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent as MetaEvent;
 use context_management_contracts::{EventEnvelope, SessionId, session_facts_tags};
-use context_management_contracts::context::context_usage::ContextUsageEvent;
 use cordis_plugin_sdk::{Event as _, Runtime};
 use core_runtime_services::public_events::EventVisibility;
 use serde_json::json;
@@ -168,19 +166,21 @@ async fn meta_title_observer_refreshes_display_title() {
     .unwrap();
     let plugin_ctx = rx.await.unwrap();
     plugin_ctx
-        .parallel::<SessionMetaUpdatedEvent>(EventEnvelope::new(
-            "0192f0a1-0000-7000-8000-00000000a006",
-            SessionMetaUpdatedEvent::NAME,
-            "2026-12-18T00:00:01.000Z",
-            SessionMetaUpdatedPayload {
-                transcript_revision: 1,
-                metadata_projection_revision: 1,
-                projection_version: 1,
-                title: "新标题".into(),
-                changed_entries: Vec::new(),
-            },
+        .parallel::<SessionMetaUpdatedEvent>(
+            EventEnvelope::new(
+                "0192f0a1-0000-7000-8000-00000000a006",
+                SessionMetaUpdatedEvent::NAME,
+                "2026-12-18T00:00:01.000Z",
+                SessionMetaUpdatedPayload {
+                    transcript_revision: 1,
+                    metadata_projection_revision: 1,
+                    projection_version: 1,
+                    title: "新标题".into(),
+                    changed_entries: Vec::new(),
+                },
+            )
+            .with_session_id(SESSION),
         )
-        .with_session_id(SESSION))
         .await
         .unwrap();
     assert_eq!(cache.title(SESSION).as_deref(), Some("新标题"));
@@ -247,8 +247,14 @@ fn display_tags_carry_registered_facts_only() {
         .with_session_id(SESSION),
     );
     let tags = session_facts::session_display_tags(&cache, &SessionId::new(SESSION));
-    assert_eq!(tags.get(session_facts_tags::DIRECTORY).map(String::as_str), Some("/proj"));
-    assert_eq!(tags.get(session_facts_tags::TITLE).map(String::as_str), Some("标签标题"));
+    assert_eq!(
+        tags.get(session_facts_tags::DIRECTORY).map(String::as_str),
+        Some("/proj")
+    );
+    assert_eq!(
+        tags.get(session_facts_tags::TITLE).map(String::as_str),
+        Some("标签标题")
+    );
     assert!(tags.contains_key(session_facts_tags::CREATED_AT));
     assert!(!tags.contains_key(session_facts_tags::PARENT_SESSION_ID));
 

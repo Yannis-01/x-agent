@@ -14,11 +14,11 @@ use super::support::http::{FakeHttpPlugin, RecordedRoutes};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use codeagent_plugin_plugin_framework::EventScopesPlugin;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::event_envelope::unpack;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
-use codeagent_plugin_plugin_framework::EventScopesPlugin;
 use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
 use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use context_management_contracts::EventEnvelope;
@@ -260,11 +260,7 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
         .0
         .session(session_id.as_str())
         .and_then(|binding| binding.origin().workspace.clone());
-    assert_eq!(
-        bound,
-        Some(to_key),
-        "cd 成功后会话作用域改绑到新目录"
-    );
+    assert_eq!(bound, Some(to_key), "cd 成功后会话作用域改绑到新目录");
 
     for fiber in fibers {
         let _ = fiber.dispose().await;

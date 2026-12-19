@@ -743,8 +743,7 @@ fn resolve_cwd_rejects_input_that_is_not_an_existing_directory() {
 async fn create_rejects_an_id_that_already_holds_a_transcript() {
     let h = harness();
     let id = SessionId::from("existing");
-    h.backend
-        .seed(&id, vec![init_on_disk(&id, "/proj", None)]);
+    h.backend.seed(&id, vec![init_on_disk(&id, "/proj", None)]);
     let cwd = directory(&h, "proj");
 
     let result = h
@@ -773,8 +772,7 @@ async fn create_rejects_an_id_that_already_holds_a_transcript() {
 async fn create_reuses_an_id_that_is_being_disposed() {
     let h = harness();
     let id = SessionId::from("switch");
-    h.backend
-        .seed(&id, vec![init_on_disk(&id, "/proj", None)]);
+    h.backend.seed(&id, vec![init_on_disk(&id, "/proj", None)]);
     let cwd = directory(&h, "proj");
 
     let handle = h

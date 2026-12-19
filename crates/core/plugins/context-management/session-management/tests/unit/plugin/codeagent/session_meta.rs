@@ -51,7 +51,10 @@ fn created_events_record_directory_parent_and_registration_time() {
     let index = SessionFactsIndex::default();
     index.record_created(&created_envelope("child", Some("parent")));
     let tags = index.tags(&SessionId::from("child"));
-    assert_eq!(tags.get(session_facts_tags::DIRECTORY), Some(&"/proj".to_owned()));
+    assert_eq!(
+        tags.get(session_facts_tags::DIRECTORY),
+        Some(&"/proj".to_owned())
+    );
     let created_at = tags
         .get(session_facts_tags::CREATED_AT)
         .expect("registration time is recorded");
@@ -71,7 +74,10 @@ fn created_events_without_parent_leave_the_parent_tags_out() {
     let index = SessionFactsIndex::default();
     index.record_created(&created_envelope("root", None));
     let tags = index.tags(&SessionId::from("root"));
-    assert_eq!(tags.get(session_facts_tags::DIRECTORY), Some(&"/proj".to_owned()));
+    assert_eq!(
+        tags.get(session_facts_tags::DIRECTORY),
+        Some(&"/proj".to_owned())
+    );
     assert!(tags.get(session_facts_tags::PARENT_SESSION_ID).is_none());
     // 形态仍按载荷记录（与旧登记表同口径）；无父会话时读侧不带出 `parentID` / `parentType`。
     assert_eq!(

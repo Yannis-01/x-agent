@@ -344,36 +344,36 @@ impl Compact {
     /// 操作标识取接管结果的标识，与响应式插件在生成摘要前发布的 `started` 相同。
     fn publish_taken_over_success(&self, session_id: &SessionId, committed: &CompactionCommitted) {
         let summary_text = committed.summary_text.clone();
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                session_id,
-                CompactionDelta {
-                    operation_id: committed.operation_id.clone(),
-                    text: summary_text.clone(),
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                    session_id,
+                    CompactionDelta {
+                        operation_id: committed.operation_id.clone(),
+                        text: summary_text.clone(),
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
         }
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: committed.operation_id.clone(),
-                    message_id: None,
-                    reason: CompactionEndReason::Auto,
-                    trigger: CompactTrigger::Reactive,
-                    recent: recent_interaction_trace(&summary_text),
-                    error: None,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text: Some(summary_text),
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: committed.operation_id.clone(),
+                        message_id: None,
+                        reason: CompactionEndReason::Auto,
+                        trigger: CompactTrigger::Reactive,
+                        recent: recent_interaction_trace(&summary_text),
+                        error: None,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text: Some(summary_text),
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -402,23 +402,23 @@ impl Compact {
                 Some(compact_error_kind(failure).to_owned()),
             ),
         };
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: takeover_operation_id.to_owned(),
-                    message_id: None,
-                    reason,
-                    trigger: CompactTrigger::Reactive,
-                    recent: None,
-                    error,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text: None,
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: takeover_operation_id.to_owned(),
+                        message_id: None,
+                        reason,
+                        trigger: CompactTrigger::Reactive,
+                        recent: None,
+                        error,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text: None,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -474,16 +474,16 @@ impl Compact {
 
     /// 手动压缩开始时发布 `compaction/started`（auto 路径由 compact-auto 自己发布）。
     fn publish_started(&self, session_id: &SessionId, operation_id: &str, trigger: CompactTrigger) {
-        if let Err(error) = self
-            .run
-            .context()
-            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
-                session_id,
-                CompactionStarted {
-                    operation_id: operation_id.to_owned(),
-                    trigger,
-                },
-            ))
+        if let Err(error) =
+            self.run
+                .context()
+                .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
+                    session_id,
+                    CompactionStarted {
+                        operation_id: operation_id.to_owned(),
+                        trigger,
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?error, "compaction_started_publish_failed");
         }
@@ -514,37 +514,37 @@ impl Compact {
         // 成功时先发一条全文 delta（与 compact-auto 一致：不做真实增量，
         // 提交完成后把整段摘要作为单条 delta 推送），再发 ended。
         if let Some(text) = &summary_text
-            && let Err(publish) = self
-                .run
-                .context()
-                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                    session_id,
-                    CompactionDelta {
-                        operation_id: operation_id.to_owned(),
-                        text: text.clone(),
-                    },
-                ))
+            && let Err(publish) =
+                self.run
+                    .context()
+                    .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                        session_id,
+                        CompactionDelta {
+                            operation_id: operation_id.to_owned(),
+                            text: text.clone(),
+                        },
+                    ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
         }
         let recent = summary_text.as_deref().and_then(recent_interaction_trace);
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: operation_id.to_owned(),
-                    message_id: None,
-                    reason,
-                    trigger,
-                    recent,
-                    error,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text,
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: operation_id.to_owned(),
+                        message_id: None,
+                        reason,
+                        trigger,
+                        recent,
+                        error,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text,
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_ended_publish_failed");
         }

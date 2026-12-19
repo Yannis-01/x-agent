@@ -166,11 +166,7 @@ impl Fixture {
     }
 
     /// 装配实现：`register` 为假时不给会话服务登记该会话。
-    fn build(
-        messages: Vec<Message>,
-        events: Arc<dyn FileBackupEvents>,
-        register: bool,
-    ) -> Self {
+    fn build(messages: Vec<Message>, events: Arc<dyn FileBackupEvents>, register: bool) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let store =
             FileHistoryStore::open(&temp.path().join("file-history.db")).expect("open store");
