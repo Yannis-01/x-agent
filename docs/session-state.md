@@ -20,9 +20,15 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 1. 向 `POST /api/v2/session/{sessionID}/queue` 提交 `kind: "command"`、`name: "compact"` 和 `arguments`（原 summarize 请求体）。202 返回 `commandUuid` 和可见排位。每个会话最多一个未完成命令。
 2. 收到就绪事件或从 `GET /api/v2/session/{sessionID}/queue` 看到匹配的 `readyCommand` 后，用相同主体、相同业务参数调用原 v1 或 v2 summarize。不要在 summarize 请求中传队列 ID。v1 返回 true 后后台继续执行；v2 等待并返回摘要。未登记、未到队首或重复领取不能执行。外部 auto 标志不提供绕过路径。
 3. `DELETE /api/v2/session/{sessionID}/queue/{id}` 只撤销本人尚未领取的客户项；撤销 Prompt 后由 Runtime 结算等待者。查询和撤销的主体取自宿主鉴权信息。内部调度读取受信视图。
-4. 定向 Abort 只调用 `abort_run(sid, expected)`，旧 RunId 不会中断命令。非定向 HTTP Abort 绑定已认证主体，调用原有 `Runtime.abort(sid)`。Runtime 在会话串行区选择一次目标：有 Run 时只取消该 Run，否则调用 State 的 `abort(sid)`。取消不会移除 Pending 项，也不等于释放；命令任务安全退出后才释放令牌。
+4. 已领取的命令用普通 Abort 请求取消。取消不等于释放；命令任务安全退出后才释放令牌。
 
-HTTP 返回的是本次是否命中执行。State 捕获当前命令的取消信号时，在本次调用作用域记录命中，不需要重新查询队列。命令正在执行时即使没有 Agent 实例也能返回 `true`；只有等待项或没有执行时返回 `false`。原有 `AbortReceipt` 只描述 Agent 实例和 Run。内部实例处置仍只中断 Run。
+## 中断当前执行
+
+V2 的非定向 HTTP Abort 由 Controller 绑定已认证主体，直接调用 `SessionStateApi::abort(sid)`。State 在会话锁内选定当前 Run 或 Running 命令并核验主体，只复制该次执行的取消令牌，锁外触发。HTTP 返回的是本次是否命中执行，不表示已退出。没有 Agent 实例也能取消命令；只有 Pending 项或没有执行时返回 `false`，不会撤销任何等待项。
+
+- Run：State 在 `StartPrompt` 领取时保存 Runtime 提供的令牌和主体，插队、审批等待、输入确认和释放都不会替换它，回到 Idle 时才清除。取消后不再向旧 Run 交付新输入。Worker 监听令牌并按本次 RunId 执行中断，等待 Loop 交回报告再结算。
+- Command：State 在每次命令领取时单独签发令牌。取消后占用持续到安全释放，不会把迟到的信号传给后继。
+- 指定 `x-codeagent-expected-run` 时只调用 `abort_run(sid, expected)`，旧 RunId 不会中断当前 Run 或命令。内部实例处置和未接入 V2 队列的旧内核仍只通过 Runtime 中断 Run。
 
 例如 P1、P2、Compact、P3 依次受理，若 P2 错过 P1 的最后一次收集，P2 先成为下一 Run。Compact 就绪后即使客户端断线，P3 也不能越过它；只有命令执行完毕或授权撤销后 P3 才能启动。
 

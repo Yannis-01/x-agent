@@ -13,6 +13,7 @@ use axum::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use session_state_contracts::{SessionStateService, with_session_abort};
 use std::sync::Arc;
 
 /// 只分派一次中断；排队输入不动，返回是否命中执行。
@@ -27,15 +28,19 @@ async fn abort_active_run(
     }
     let id = SessionId::from(session_id.to_owned());
     let Some(run) = expected else {
-        let key = super::queue::principal_key(principal);
-        let (run, command) =
-            session_state_contracts::with_command_abort(&key, generation.runtime.api.abort(&id))
-                .await;
-        // 命令命中由 State 在本次调用中记录，无需实例回执或二次查询。
-        if command {
-            return Ok(true);
+        if generation.controls.is_some() {
+            let key = super::queue::principal_key(principal);
+            let (result, matched) = generation
+                .root
+                .get::<SessionStateService>()
+                .map_err(|_| Box::new(runtime_unavailable()))?
+                .call(|state, _| with_session_abort(&key, || state.api.abort(&id)))
+                .map_err(|_| Box::new(runtime_unavailable()))?;
+            result.map_err(super::queue::state_error)?;
+            return Ok(matched);
         }
-        return match run {
+        // 旧内核未通过 State 领取 Run，仍使用自身的中断入口。
+        return match generation.runtime.api.abort(&id).await {
             Ok(receipt) => Ok(matches!(
                 receipt.disposition,
                 AbortDisposition::Accepted | AbortDisposition::AlreadyInterrupting

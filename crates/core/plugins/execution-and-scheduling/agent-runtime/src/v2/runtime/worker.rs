@@ -87,14 +87,30 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 .as_ref()
                 .and_then(|extras| extras.get(PROFILE_IDENTITY)?.as_str())
                 .map(|profile| (input.session_id.as_str().to_owned(), profile.to_owned()));
-            let task = tokio::spawn(core_runtime_services::llm::with_model_route_principal(
+            let run_id = input.run_id.clone();
+            let cancel = input.cancellation.clone();
+            let mut task = tokio::spawn(core_runtime_services::llm::with_model_route_principal(
                 principal,
                 with_profile(
                     pin,
                     execute_run(agent_instance.clone(), loop_factory.clone(), input),
                 ),
             ));
-            let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
+            // State 只发本次 Run 的取消信号。Loop 即使不监听令牌也要收到中断并交回报告。
+            let completed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = &mut task => Some(result),
+            };
+            // 也覆盖检查取消后、读取任务结果前两者同时就绪的情况。
+            if cancel.is_cancelled() {
+                agent_instance.on_run_cancelled(&run_id);
+            }
+            let joined = match completed {
+                Some(result) => result,
+                None => task.await,
+            };
+            let result = joined.unwrap_or(Err(AgentError::WorkerFaulted));
             settle_run(&agent_instance, result).await;
         }
     }

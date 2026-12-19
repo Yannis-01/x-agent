@@ -125,30 +125,60 @@ fn mismatched_command_claims_preserve_the_ready_attempt() {
     assert_eq!(state.acquire(claim("C")).unwrap()[0].id, "C");
 }
 
-/// 无目标、越权和重复 Abort 分别核对本次调用命中标志，不得提前释放或发事件。
-#[tokio::test]
-async fn abort_only_matches_the_authorized_running_command() {
+/// Prompt 交接完成后仍有活动 Run；直到 Idle 才撤销信号，不能取消后继命令。
+#[test]
+fn abort_targets_the_run_until_idle_even_after_prompt_release() {
     let (state, events) = observed();
     let sid = SessionId::from("sid");
-    let abort = |principal| with_command_abort(principal, async { state.abort(&sid) });
-    assert_eq!(abort("launcher").await, (Ok(()), false));
+    state.enqueue(prompt("P")).unwrap();
+    let run = state.acquire(claim("P")).unwrap().pop().unwrap();
+    state.consume(&[&run.work_token]).unwrap();
+    state.release(run.work_token).unwrap();
+    state.enqueue(command()).unwrap();
+    state.transition_status(&sid, Busy, RequiresAction).unwrap();
+    let before = state.list(&sid).unwrap();
+    events.lock().unwrap().clear();
+    assert_eq!(
+        with_queue_principal("other", || state.abort(&sid)),
+        Err(StateError::Forbidden)
+    );
+    assert!(!run.cancellation_token.is_cancelled());
+    with_queue_principal("launcher", || state.abort(&sid)).unwrap();
+    assert!(run.cancellation_token.is_cancelled());
+    assert_eq!(state.list(&sid).unwrap(), before);
+    assert!(events.lock().unwrap().is_empty());
+    state.transition_status(&sid, RequiresAction, Idle).unwrap();
+    let cmd = state.acquire(claim("C")).unwrap().pop().unwrap();
+    assert!(!cmd.cancellation_token.is_cancelled());
+    state.abort(&sid).unwrap();
+    assert!(cmd.cancellation_token.is_cancelled());
+    state.release(cmd.work_token).unwrap();
+}
+
+/// 无目标、越权和重复 Abort 分别核对本次调用命中标志，不得提前释放或发事件。
+#[test]
+fn abort_only_matches_the_authorized_running_command() {
+    let (state, events) = observed();
+    let sid = SessionId::from("sid");
+    let abort = |principal| with_session_abort(principal, || state.abort(&sid));
+    assert_eq!(abort("launcher"), (Ok(()), false));
     state.enqueue(command()).unwrap();
     state.enqueue(prompt("P")).unwrap();
     events.lock().unwrap().clear();
-    assert_eq!(abort("launcher").await, (Ok(()), false));
+    assert_eq!(abort("launcher"), (Ok(()), false));
     let work = state.acquire(claim("C")).unwrap().pop().unwrap();
     let before = state.list(&sid).unwrap();
     assert_eq!(state.get_status(&sid).unwrap().status, Idle);
-    assert_eq!(abort("other").await, (Err(StateError::Forbidden), false));
+    assert_eq!(abort("other"), (Err(StateError::Forbidden), false));
     assert!(!work.cancellation_token.is_cancelled());
     for _ in 0..2 {
-        assert_eq!(abort("launcher").await, (Ok(()), true));
+        assert_eq!(abort("launcher"), (Ok(()), true));
         assert!(work.cancellation_token.is_cancelled());
         assert_eq!(state.acquire(claim("P")).unwrap_err(), StateError::NotReady);
         assert_eq!(state.list(&sid).unwrap(), before);
     }
     assert!(events.lock().unwrap().is_empty());
     state.release(work.work_token).unwrap();
-    assert_eq!(abort("launcher").await, (Ok(()), false));
+    assert_eq!(abort("launcher"), (Ok(()), false));
     assert!(matches!(&events.lock().unwrap()[..], [Notice::Ready(r)] if r.head == "P"));
 }

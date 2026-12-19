@@ -111,7 +111,12 @@ impl Slot {
     /// 返回可领取区间，运行中只略过连续已领取的输入。
     pub fn claim_prefix(&self) -> Option<std::ops::Range<usize>> {
         self.ensure_open().ok()?;
-        if self.finishing {
+        if self.finishing
+            || self
+                .run_abort
+                .as_ref()
+                .is_some_and(|(_, token)| token.is_cancelled())
+        {
             return None;
         }
         let start = if self.status == SessionStatus::Idle {
@@ -189,6 +194,7 @@ impl Slot {
             .checked_add(1)
             .ok_or(StateError::Unavailable)?;
         if first.kind == WorkKind::Prompt && self.status == SessionStatus::Idle {
+            self.run_abort = Some((first.principal.clone(), cancel.clone()));
             self.status = SessionStatus::Busy;
         }
         let mut result = Vec::with_capacity(prefix.len());

@@ -49,8 +49,8 @@ async fn abort_command_without_instance_preserves_occupancy() {
     let sid = SessionId::from("session");
     compact(&state);
     let agent = ctx.lease::<AgentRuntimeService>().unwrap();
-    let (_, pending) = with_command_abort("launcher", agent.api.abort(&sid)).await;
-    assert!(!pending);
+    let abort = |principal| with_session_abort(principal, || state.api.abort(&sid));
+    assert_eq!(abort("launcher"), (Ok(()), false));
     let command = state
         .api
         .acquire(AcquireRequest {
@@ -68,15 +68,15 @@ async fn abort_command_without_instance_preserves_occupancy() {
     let stale = agent.api.abort_run(&sid, "old-run".into()).await;
     assert_eq!(stale.unwrap_err(), AgentError::NotFound);
     assert!(!command.cancellation_token.is_cancelled());
-    let (denied, matched) = with_command_abort("device:2", agent.api.abort(&sid)).await;
-    assert_eq!(denied.unwrap_err(), AgentError::InvalidInput);
-    assert!(!matched);
+    assert_eq!(
+        agent.api.abort(&sid).await.unwrap_err(),
+        AgentError::NotFound
+    );
+    assert_eq!(abort("device:2"), (Err(StateError::Forbidden), false));
     assert!(!command.cancellation_token.is_cancelled());
-    let (_, matched) = with_command_abort("launcher", agent.api.abort(&sid)).await;
-    assert!(matched);
+    assert_eq!(abort("launcher"), (Ok(()), true));
     assert!(command.cancellation_token.is_cancelled());
-    let (_, repeated) = with_command_abort("launcher", agent.api.abort(&sid)).await;
-    assert!(repeated);
+    assert_eq!(abort("launcher"), (Ok(()), true));
     let view = runtime.api.runtime_status(&sid).unwrap();
     assert_eq!(view.active_run, None);
     assert_eq!(view.status, SessionStatus::Idle);
@@ -85,8 +85,57 @@ async fn abort_command_without_instance_preserves_occupancy() {
         WorkStatus::Running
     );
     state.api.release(command.work_token).unwrap();
-    let (_, after) = with_command_abort("launcher", agent.api.abort(&sid)).await;
-    assert!(!after);
+    assert_eq!(abort("launcher"), (Ok(()), false));
+}
+
+/// State 取消令牌后，Worker 必须中断不主动监听令牌的 Loop，并等报告后再启动下一轮。
+#[tokio::test]
+async fn state_abort_interrupts_only_the_current_loop_and_waits_for_cleanup() {
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, timeout};
+    let fixture = support::context_test_context().await;
+    let state = fixture
+        .host
+        .context()
+        .lease::<SessionStateService>()
+        .unwrap();
+    let (runtime, mut calls) =
+        support::controlled_loop::controlled(&fixture, RuntimeConfig::default());
+    let sid = SessionId::from("session");
+    let first = runtime.run_agent(request("first")).await.unwrap();
+    let active = calls.recv().await.unwrap();
+    let handle = runtime.get(&sid).unwrap();
+    let next = runtime.run_agent(request("next")).await.unwrap();
+    for _ in 0..2 {
+        with_queue_principal("launcher", || state.api.abort(&sid)).unwrap();
+    }
+    assert!(active.input.cancellation.is_cancelled());
+    timeout(Duration::from_secs(5), async {
+        while active.aborts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Loop must be interrupted before it returns");
+    assert!(calls.try_recv().is_err());
+    let interrupts = active.aborts.clone();
+    active.complete();
+    assert!(
+        handle
+            .wait(first.submission_id)
+            .await
+            .unwrap()
+            .abort_requested
+    );
+    assert_eq!(interrupts.load(Ordering::SeqCst), 1);
+    let following = timeout(Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(following.input.submission_id, next.submission_id);
+    assert!(!following.input.cancellation.is_cancelled());
+    following.complete();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
 /// 尚未领取的首项也有 waiter，撤销后再次结算不会覆盖终态。

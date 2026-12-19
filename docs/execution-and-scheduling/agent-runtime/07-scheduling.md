@@ -103,21 +103,23 @@ sequenceDiagram
 
 ### 8.3 Abort
 
-定向请求只调用 `abort_run`。非定向 HTTP 请求沿用 `AgentRuntimeApi::abort`，在与实例发布相同的会话串行区选择一次目标。存在 Run 时按下图处理；否则调用 `SessionStateApi::abort`，只向当前执行的命令发出取消信号。命令是否命中通过本次调用作用域单独返回，不写进 `AbortReceipt`，无需创建实例。仅有 Pending 命令时不取消也不撤销。
+定向请求只调用 `abort_run`。V2 非定向 HTTP 请求直接交给 `SessionStateApi::abort`。State 在会话锁内选定本次执行并鉴权，在锁外触发令牌，不撤销 Pending 项。命令由执行插件自行响应，不需要 Agent 实例。下图展示命中 Run 的路径：
 
 ```mermaid
 sequenceDiagram
-    participant H as Host
-    participant R as AgentRuntime
+    participant H as SessionController
+    participant S as SessionState
+    participant R as Runtime Worker
     participant I as AgentInstance
     participant D as LoopHandle
-    H->>R: abort(sessionId)
-    R->>I: 目标实例与当前 Run 校验
+    H->>S: abort(sessionId)
+    S->>S: 选定已领取的 Run，触发其取消令牌
+    S-->>H: 命中本次执行
+    R->>I: 监听到取消，按本次 RunId 请求中断
     I->>I: abort_requested = true；只作用于当前 Run，不动队列
-    I->>D: abort() + 触发取消令牌
-    I-->>R: Accepted / AlreadyInterrupting / NotRunning / StaleRun
-    R-->>H: AbortReceipt
-    D-->>I: run() 返回 LoopReport（Interrupted）
+    I->>D: 已运行且首次中断时调用 abort()
+    D-->>R: run() 返回实际 LoopReport
+    R->>I: 按报告与清理结果结算
     I->>I: 折算后再回收 ActiveRun；队列非空则启动新 Run，否则派生 Idle
 ```
 
@@ -130,7 +132,7 @@ pub struct AbortReceipt { pub instance_id: AgentInstanceId, pub run_id: Option<R
 |---|---|
 | Run 已预留但 worker 未取到 | 置 `abort_requested`，触发令牌；worker 在调用 `create` / `run()` 前检查，按 `CancelledBeforeStart` 结算，不产生 Run |
 | Run 已进入 Loop | `handle.abort()` + 令牌双发；以 Loop 的实际收尾为准 |
-| Run 已进入 Finishing | 返回 `NotRunning`，不改写已有 `RunReport`，不再尝试取消命令 |
+| Run 已进入 Finishing | Runtime 的定向中断返回 `NotRunning`。普通 Abort 至 Idle 前仍可命中旧令牌，但不会改写已有报告或尝试取消下一项 |
 | 队列中的输入 | 不属于当前 Run，Abort 不取消它们；当前 Run 结算后按 FIFO 继续启动 |
 | Abort 期间的新 `runAgent` | 正常受理并排队（`Queued`）；当前 Run 结算后进入下一次 Run，不因中断被拒 |
 | 无活动 Run | HTTP 只对已领取的命令请求取消，命令安全退出前仍阻挡后继；无命令时不预置取消状态 |

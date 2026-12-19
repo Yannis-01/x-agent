@@ -587,7 +587,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let Some(run) = state
             .active_run
             .as_mut()
-            .filter(|run| run.stage == RunStage::Running && run.input_open)
+            .filter(|run| run.stage == RunStage::Running && run.accepts_input())
         else {
             return false;
         };
@@ -623,7 +623,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let state = self.state.lock().unwrap();
         let run = state.active_run.as_ref()?;
         (run.stage == RunStage::Running
-            && run.input_open
+            && run.accepts_input()
             && run.permission_requests.contains(request_id)
             && state.agent_state.agent_status == AgentStatus::Pending)
             .then(|| {
@@ -642,7 +642,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let state = self.state.lock().unwrap();
         if self.permission_wait_epoch.load(Ordering::SeqCst) != observed_epoch
             || !state.active_run.as_ref().is_some_and(|run| {
-                run.run_id == run_id && run.stage == RunStage::Running && run.input_open
+                run.run_id == run_id && run.stage == RunStage::Running && run.accepts_input()
             })
             || state.agent_state.agent_status != AgentStatus::Pending
         {
@@ -815,6 +815,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             disposition,
         })
     }
+    /// 与定向中断串行；重复信号由 request_abort 去重，关闭和故障由各自的收尾路径负责。
+    pub(super) fn on_run_cancelled(&self, run_id: &RunId) {
+        let _serial = self.serial.lock().unwrap();
+        if self.state.lock().unwrap().fault.is_none() {
+            let _ = self.request_abort(Some(run_id));
+        }
+    }
+
     /// 关闭受理门禁。立即关闭需结算队列并取消当前 Run，平滑关闭由 worker 排空。
     pub fn begin_shutdown(&self, mode: ShutdownMode) {
         let _serial = self.serial.lock().unwrap();
@@ -830,8 +838,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             state
                 .active_run
                 .as_mut()
-                .filter(|run| !run.cancellation_token.is_cancelled())
-                .and_then(|run| run.interrupt())
+                .filter(|run| !run.abort_requested)
+                .and_then(|run| {
+                    // 信号已触发不代表 Worker 已通知 Loop；退役时只接管一次句柄。
+                    run.cancellation_token.cancel();
+                    run.loop_handle.take()
+                })
         } else {
             None
         };
@@ -926,6 +938,11 @@ impl<H> InstanceState<H> {
     }
 }
 impl<H> ActiveRun<H> {
+    /// State 可在 Worker 收到唤醒之前取消本次 Run，此时也不能再接收新输入。
+    pub(super) fn accepts_input(&self) -> bool {
+        self.input_open && !self.cancellation_token.is_cancelled()
+    }
+
     /// 请求终止当前执行，调用者在锁外通知句柄。
     fn interrupt(&mut self) -> Option<Arc<H>> {
         self.cancellation_token.cancel();

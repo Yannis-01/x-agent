@@ -60,7 +60,7 @@ pub(super) fn principal_key(principal: &RequestPrincipal) -> String {
 }
 
 /// 将协调错误转换为稳定的 HTTP 状态，避免暴露其他主体的参数。
-fn state_error(error: StateError) -> Box<ErrorResponse> {
+pub(super) fn state_error(error: StateError) -> Box<ErrorResponse> {
     let (status, code, detail): (u16, _, _) = match error {
         StateError::NotFound => (404, "not_found", "queue item not found"),
         StateError::Forbidden => (403, "permission_denied", "access denied"),

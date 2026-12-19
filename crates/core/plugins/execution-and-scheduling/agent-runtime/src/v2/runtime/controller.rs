@@ -146,35 +146,10 @@ where
             .collect())
     }
 
-    /// 在与实例发布相同的串行区内选定唯一目标。Run 回执只描述真实实例。
+    /// Runtime 内部调用只中断当前实例的 Run，不再选择或取消队列命令。
     pub async fn abort(&self, session_id: &SessionId) -> Result<AbortReceipt, AgentError> {
         self.serialized(session_id, |instance| {
-            // 实例处置等内部调用仍只针对 Run，保留原有生命周期检查。
-            let Some(principal) = session_state_contracts::queue_principal() else {
-                return instance.ok_or(AgentError::NotFound)?.request_abort(None);
-            };
-            if let Some(agent) = &instance {
-                let target = agent.state.lock().unwrap().active_run.as_ref().map(|run| {
-                    (
-                        run.run_id.clone(),
-                        acceptance::principal_key(&run.principal),
-                    )
-                });
-                if let Some((run, owner)) = target {
-                    if principal != owner {
-                        return Err(AgentError::NotFound);
-                    }
-                    return agent.request_abort(Some(&run));
-                }
-            }
-            // 命令命中与否由 State 单独记录，下面只报告观察到的实例状态。
-            queue_api::call(&self.ctx, |state| state.abort(session_id))?;
-            let agent = instance.ok_or(AgentError::NotFound)?;
-            Ok(AbortReceipt {
-                instance_id: agent.identity.agent_instance_id.clone(),
-                run_id: None,
-                disposition: AbortDisposition::NotRunning,
-            })
+            instance.ok_or(AgentError::NotFound)?.request_abort(None)
         })
     }
 

@@ -129,7 +129,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 return Ok(());
             }
             if let Some(run) = &state.active_run {
-                if !run.input_open
+                if !run.accepts_input()
                     || hint.mode != PromptMode::Steer
                     || hint.key != run.compatibility
                     || hint.principal != acceptance::principal_key(&run.principal)

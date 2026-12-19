@@ -130,7 +130,9 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let _serial = self.serial.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         let Some(run) = state.active_run.as_ref().filter(|run| {
-            run.input_open && run.collecting.as_ref() == Some(turn) && run.in_flight_turn.is_none()
+            run.accepts_input()
+                && run.collecting.as_ref() == Some(turn)
+                && run.in_flight_turn.is_none()
         }) else {
             return vec![];
         };

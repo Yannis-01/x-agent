@@ -1,6 +1,6 @@
 //! 每个会话独立提交变更，声明发送权后在锁外排空通知。
 use crate::{events::Notice, queue::Work};
-use core_contracts::SessionId;
+use core_contracts::{CancellationToken, SessionId};
 use session_state_contracts::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -14,6 +14,8 @@ use std::{
 pub(crate) struct Slot {
     /// 会话当前运行状态。
     pub status: SessionStatus,
+    /// 从 StartPrompt 到回到 Idle 期间有效；单条输入的释放不结束 Run。
+    pub run_abort: Option<(PrincipalKey, CancellationToken)>,
     /// 按受理顺序存放输入和命令。
     pub works: VecDeque<Work>,
     /// 仅在本分区内有效的签发权。
@@ -66,6 +68,9 @@ impl Slot {
         };
         if from != self.status || !legal {
             return Err(StateError::InvalidTransition);
+        }
+        if to == Idle {
+            self.run_abort = None;
         }
         self.status = to;
         Ok(())
@@ -269,21 +274,32 @@ impl SessionStateApi for Store {
         self.read(sid, |s| Ok(s.view(queue_principal().as_deref())))
     }
 
-    /// 取消当前运行的命令，不释放占用。
+    /// 锁内只选定一次并校验主体，锁外取消该次执行；Pending 不参与选择。
     fn abort(&self, sid: &SessionId) -> StateResult<()> {
         let caller = queue_principal();
         let principal = caller.as_deref();
         let signal = self.read(sid, |state| {
-            let Some(work) = state.works.iter().find(|w| w.cancel.is_some()) else {
+            let target = state
+                .run_abort
+                .as_ref()
+                .map(|(p, token)| (p, token))
+                .or_else(|| {
+                    state.works.iter().find_map(|work| {
+                        work.cancel
+                            .as_ref()
+                            .map(|token| (&work.req.principal, token))
+                    })
+                });
+            let Some((owner, token)) = target else {
                 return Ok(None);
             };
-            if principal.is_some_and(|p| p != work.req.principal) {
+            if principal.is_some_and(|p| p != owner) {
                 return Err(StateError::Forbidden);
             }
-            Ok(work.cancel.clone())
+            Ok(Some(token.clone()))
         })?;
         if let Some(signal) = signal {
-            mark_command_abort();
+            mark_abort_matched();
             signal.cancel();
         }
         Ok(())

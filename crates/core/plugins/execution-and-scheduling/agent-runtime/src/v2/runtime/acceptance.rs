@@ -101,7 +101,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             }
             state.next_submission_seq += 1;
             let (options, principal, direct) = match &state.active_run {
-                Some(run) => (run.options.clone(), run.principal.clone(), run.input_open),
+                Some(run) => (
+                    run.options.clone(),
+                    run.principal.clone(),
+                    run.accepts_input(),
+                ),
                 None => (state.options.clone(), state.principal.clone(), false),
             };
             (

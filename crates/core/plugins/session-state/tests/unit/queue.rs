@@ -174,9 +174,33 @@ fn steering_during_approval_preserves_the_prefix_and_run_signal() {
     assert_eq!(state.acquire(claim("C")).unwrap_err(), StateError::NotReady);
     assert!(events.lock().unwrap().is_empty());
     state.abort(&sid).unwrap();
-    assert!(batch.iter().all(|w| !w.cancellation_token.is_cancelled()));
-    signal.cancel();
+    assert!(signal.is_cancelled());
     assert!(batch.iter().all(|w| w.cancellation_token.is_cancelled()));
+}
+
+/// 已经中断的 Run 不再领取后续插队输入；旧信号也不能传递到下一轮。
+#[test]
+fn cancelled_run_leaves_late_steer_for_the_next_run() {
+    use SessionStatus::{Busy, Idle};
+    let (state, _) = observed();
+    let sid = SessionId::from("sid");
+    state.enqueue(prompt("first")).unwrap();
+    let first = state.acquire(claim("first")).unwrap().pop().unwrap();
+    state.abort(&sid).unwrap();
+    state.enqueue(prompt("next")).unwrap();
+    assert_eq!(
+        state
+            .acquire(steer("next", "model", &first.cancellation_token))
+            .unwrap_err(),
+        StateError::NotReady
+    );
+    state.release(first.work_token).unwrap();
+    state.transition_status(&sid, Busy, Idle).unwrap();
+    let next = state.acquire(claim("next")).unwrap().pop().unwrap();
+    first.cancellation_token.cancel();
+    assert!(!next.cancellation_token.is_cancelled());
+    state.abort(&sid).unwrap();
+    assert!(next.cancellation_token.is_cancelled());
 }
 
 /// 在 Slot 层借用旧凭证退回，模拟迟到的同会话回调，不为测试复制 WorkToken。

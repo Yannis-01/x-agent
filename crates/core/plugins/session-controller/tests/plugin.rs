@@ -95,9 +95,8 @@ struct FakeRuntime {
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
     list_error: Option<AgentError>,
     run_error: Option<AgentError>,
-    abort_disposition: AbortDisposition,
-    /// 无实例场景下，使用真实的 State 接收命令取消。
-    command_state: Option<Arc<session_state_contracts::SessionStateService>>,
+    /// HTTP 与测试共同使用真实的会话队列，Runtime 替身不代为取消。
+    state: Arc<session_state_contracts::SessionStateService>,
 }
 
 impl Clone for FakeRuntime {
@@ -109,8 +108,7 @@ impl Clone for FakeRuntime {
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
             run_error: self.run_error,
-            abort_disposition: self.abort_disposition,
-            command_state: self.command_state.clone(),
+            state: self.state.clone(),
         }
     }
 }
@@ -124,8 +122,7 @@ impl FakeRuntime {
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
             run_error: None,
-            abort_disposition: AbortDisposition::NotRunning,
-            command_state: None,
+            state: Arc::new(codeagent_plugin_session_state::service()),
         }
     }
 }
@@ -197,17 +194,10 @@ impl AgentRuntimeApi for FakeRuntime {
                 .lock()
                 .expect("aborts lock")
                 .push(session_id.to_string());
-            if let Some(state) = &self.command_state {
-                state
-                    .api
-                    .abort(session_id)
-                    .map_err(|_| AgentError::InvalidInput)?;
-                return Err(AgentError::NotFound);
-            }
             Ok(AbortReceipt {
                 instance_id: "instance-1".into(),
                 run_id: None,
-                disposition: self.abort_disposition,
+                disposition: AbortDisposition::NotRunning,
             })
         })
     }
@@ -276,14 +266,8 @@ impl Plugin for Dependencies {
     }
 
     async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
-        ctx.provide(
-            dependencies
-                .0
-                .command_state
-                .clone()
-                .unwrap_or_else(|| Arc::new(codeagent_plugin_session_state::service())),
-        )
-        .map_err(io::Error::other)?;
+        ctx.provide(dependencies.0.state.clone())
+            .map_err(io::Error::other)?;
         ctx.provide(Arc::new(RuntimeQueueService {
             api: Box::new(dependencies.0.clone()),
         }))
@@ -1563,8 +1547,8 @@ async fn malformed_input_is_rejected_without_echoing_its_content() {
 }
 
 #[tokio::test]
-/// 路由不再核对会话：会话由 Runtime 获取，不存在时创建。
-async fn any_session_id_reaches_the_runtime_for_both_routes() {
+/// 新会话由 Runtime 创建；没有领取任何工作时，Abort 不转发给 Runtime。
+async fn prompt_creates_session_but_abort_only_checks_active_work() {
     let host = start().await;
     host.mount().await;
     let prompt = host
@@ -1584,10 +1568,8 @@ async fn any_session_id_reaches_the_runtime_for_both_routes() {
         .send(axum::http::Method::POST, OTHER_SESSION_ABORT_PATH, "")
         .await;
     assert_eq!(abort.status(), StatusCode::OK);
-    assert_eq!(
-        host.runtime.aborts.lock().expect("aborts lock").as_slice(),
-        ["session-2"]
-    );
+    assert_eq!(body_json(abort).await, false);
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
 /// `session_update` 在 v1 和 v2 都已注册：会话不存在时返回 404，而不是报告更新成功；
@@ -1861,10 +1843,8 @@ async fn requests_without_a_principal_are_refused() {
 async fn abort_reports_command_cancellation_without_a_run_receipt() {
     use axum::http::Method;
     use session_state_contracts::{AcquireRequest, AcquireTarget, compact::compact_intent};
-    let state = Arc::new(codeagent_plugin_session_state::service());
-    let mut runtime = FakeRuntime::new();
-    runtime.command_state = Some(state.clone());
-    let host = start_with(runtime).await;
+    let host = start().await;
+    let state = &host.runtime.state;
     host.mount().await;
     let queue = format!("/api/v2/session/{KNOWN}/queue");
     let abort = format!("/api/v2/session/{KNOWN}/abort");
@@ -1894,6 +1874,7 @@ async fn abort_reports_command_cancellation_without_a_run_receipt() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, true);
     assert!(command.cancellation_token.is_cancelled());
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
     state.api.release(command.work_token).unwrap();
     assert_eq!(
         body_json(host.send(Method::POST, &abort, "").await).await,
@@ -1908,8 +1889,7 @@ async fn abort_reports_an_inactive_session_as_not_accepted() {
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, serde_json::Value::Bool(false));
-    let aborts = host.runtime.aborts.lock().expect("aborts lock");
-    assert_eq!(aborts.as_slice(), [SESSION.to_owned()]);
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1944,15 +1924,53 @@ async fn capacity_exhaustion_is_reported_as_resource_exhausted() {
     assert_eq!(body["retryable"], true);
 }
 
+/// 普通 HTTP Abort 通过 State 命中 Run，不借助 Runtime 回执。
 #[tokio::test]
 async fn abort_reports_an_accepted_interruption() {
-    let mut runtime = FakeRuntime::new();
-    runtime.abort_disposition = AbortDisposition::Accepted;
-    let host = start_with(runtime).await;
+    use session_state_contracts::*;
+    let host = start().await;
     host.mount().await;
+    let state = &host.runtime.state.api;
+    let sid = SessionId::from(SESSION);
+    state
+        .enqueue(EnqueueRequest {
+            session_id: sid.clone(),
+            id: "p1".into(),
+            owner: "agent_runtime".into(),
+            principal: "launcher".into(),
+            source: WorkSource::Client,
+            kind: WorkKind::Prompt,
+            payload: WorkPayload::Prompt {
+                mode: PromptMode::NextRun,
+                key: "model".into(),
+                data: Arc::new(()),
+            },
+            display: None,
+        })
+        .unwrap();
+    let cancel = core_contracts::CancellationToken::new();
+    let item = state
+        .acquire(AcquireRequest {
+            session_id: sid.clone(),
+            owner: "agent_runtime".into(),
+            principal: "launcher".into(),
+            target: AcquireTarget::StartPrompt {
+                head: "p1".into(),
+                cancel: cancel.clone(),
+            },
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, serde_json::Value::Bool(true));
+    assert!(cancel.is_cancelled());
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
+    state.release(item.work_token).unwrap();
+    state
+        .transition_status(&sid, SessionStatus::Busy, SessionStatus::Idle)
+        .unwrap();
 }
 
 #[tokio::test]

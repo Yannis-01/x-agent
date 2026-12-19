@@ -27,7 +27,7 @@ pub trait SessionStateApi: Send + Sync {
     fn remove(&self, sid: &SessionId, id: &WorkId) -> StateResult<RemovedWork>;
     /// 按调用主体读取客户队列，内部调度者读取完整视图。
     fn list(&self, sid: &SessionId) -> StateResult<QueueView>;
-    /// 仅向正在运行的命令请求取消。
+    /// 向当前 Run 或执行中的命令请求取消，不撤销等待项。
     fn abort(&self, sid: &SessionId) -> StateResult<()>;
 }
 
