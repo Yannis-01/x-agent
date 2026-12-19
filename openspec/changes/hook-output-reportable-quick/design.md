@@ -1,0 +1,77 @@
+# 收窄 session.hook_output 的发布条件
+
+## Context
+
+声明式 Hook 批次在 `exec/runner.rs` 归并完成后，`hook_output_reportable(&batch)` 决定是否发布 `session.hook_output`。该谓词当前把 `additional_contexts`、`custom_instructions`、`additional_context` 等**模型侧事实**也算作发布理由；而 `output` 字段是整份 `HookBatchResult` 的 JSON 序列化，TUI 收到后原样展示，导致页面出现内部批次 JSON。
+
+这些模型侧事实在 Core 内已由 `host.deliver`（逐条 `HookResult` 投递给会话）与 `record`（`additional_contexts` 进会话上下文）消费，`session.hook_output` 对它们是重复广播。`session.hook_execution` 承担单条执行的审计通知，不受本 change 影响。
+
+### 横切约定
+
+策略: 自主设计
+参考源: `exec/runner.rs::hook_output_reportable` 与 `tests/unit/exec/runner.rs::blocking_and_informative_batches_are_reported`；旧 codeagent `AttachmentMessage.tsx`（`hook_success` 不渲染、`additionalContext` 只送模型）的分层口径。
+
+- 业务代码只改 `crates/core/plugins/tools-and-extensions/hook-management` 的 `exec/runner.rs` 与 `tests/unit/exec/runner.rs`；不改契约、wire DTO 与 sdk-integration。
+- 测试放在 crate 的 `tests/`；`src/` 不放内联用例（沿用现有 `#[path]` 挂载）。
+- 发布判定是纯函数，不引入日志与状态。
+
+## Goals / Non-Goals
+
+目标：`session.hook_output` 只在批次存在用户可见事实时发布；成功且只携带模型侧上下文（`additionalContext` / `customInstructions`）的批次不再发布。
+
+边界：不改 `HookOutputPayload` 形状（`output` 仍为批次 JSON，避免破坏现有消费方与读侧适配）；不改变 `session.hook_execution` 的发布；不调整 `statusline` 的独立消费路径；不处理 TUI 侧渲染（另仓职责）。
+
+## Decisions
+
+### 文件结构
+
+路径缩写仅用于本表：H=`crates/core/plugins/tools-and-extensions/hook-management`。
+
+| 文件 | 职责 | 依据 | 归属任务 |
+|---|---|---|---|
+| H/src/exec/runner.rs | 收窄 `hook_output_reportable`，只认用户可见事实 | D1 | 1.2 |
+| H/tests/unit/exec/runner.rs | 覆盖静默上下文不发布、阻断/失败/消息/stop_loop/display_content 仍发布 | D1、D2 | 1.1 |
+
+### D1. 发布理由只认用户可见事实
+
+`hook_output_reportable` 的分支收敛为：
+
+```text
+batch.decision.is_some()
+    || !batch.blocking_errors.is_empty()
+    || batch.outcome != HookOutcome::Success
+    || batch.stop_loop
+    || batch.updated_input.is_some()
+    || batch.updated_tool_output.is_some()
+    || batch.updated_mcp_tool_output.is_some()
+    || batch.results.iter().any(|result| {
+        !result.succeeded
+            || result.reason.is_some()
+            || result.system_message.is_some()
+            || result.effects.display_content.is_some()
+    })
+```
+
+移除的三项：`!batch.additional_contexts.is_empty()`、`result.additional_context.is_some()`、`result.custom_instructions.is_some()`。它们是模型侧通道（已由 `host.deliver` / `record` 消费），不是用户可见输出；Claude 风格 hook 的纯文本 stdout 会稳定产生 `additional_context`，保留该项会让"成功即发布"重新出现。
+
+`updated_input` / `updated_tool_output` / `updated_mcp_tool_output` / `result.reason` 保留：改写输入与替换工具输出是调用方可感知的行为变更，阻断 reason 与 `blocking_errors` 对应，均属用户可见事实。
+
+### D2. 测试口径
+
+单测直接断言谓词，延续 `7236570c` 的 `silent_success_is_not_reported_as_hook_output` / `blocking_and_informative_batches_are_reported` 结构：
+
+- 不发布：带 `additional_contexts` 的成功批次；`results` 里带 `additional_context` / `custom_instructions` 的成功批次。
+- 发布：`decision == Deny`、`blocking_errors` 非空、`outcome == Failed`、`system_message`、`stop_loop`、`effects.display_content`、`updated_input`（各一条）。
+
+## Risks / Trade-offs
+
+- 依赖 `session.hook_output` 接收"成功但带 additionalContext"批次的客户端不再收到该事件；这类客户端应改用 `session.hook_execution` 或模型侧上下文通道，旧 codeagent 也没有等价的用户可见事件。
+- `HookOutputPayload.output` 仍是批次 JSON，泄漏内部结构的问题本 change 不解决（见 Non-Goals），后续可单独调整载荷形状。
+
+## Migration Plan
+
+一次性合入；无数据迁移。`HookOutputPayload` 形状不变，现有消费方无需改动。
+
+## Open Questions
+
+无。

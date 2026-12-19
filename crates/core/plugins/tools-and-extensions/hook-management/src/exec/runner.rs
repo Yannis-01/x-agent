@@ -2037,12 +2037,13 @@ fn legacy_event_listed(event: &str) -> bool {
 
 /// 批次里是否有值得向客户端展示的事实。
 ///
-/// `session.hook_output` 的载荷是整份归并批次；没有任何 hook 匹配或全部静默成功时，
-/// 这份结构只包含内部记账字段，客户端不该把它当作 hook 输出显示出来。
+/// 只认用户可见事实：阻断、失败、系统消息、停止续推、改写输入/替换工具输出与展示内容。
+/// `additionalContext` / `customInstructions` 是模型侧通道，已由 `host.deliver` / `record`
+/// 投递给会话与模型，不作为发布理由——否则成功且带上下文的批次会把整份内部批次 JSON
+/// 当作 hook 输出广播给客户端。
 fn hook_output_reportable(batch: &HookBatchResult) -> bool {
     batch.decision.is_some()
         || !batch.blocking_errors.is_empty()
-        || !batch.additional_contexts.is_empty()
         || batch.outcome != HookOutcome::Success
         || batch.stop_loop
         || batch.updated_input.is_some()
@@ -2052,8 +2053,6 @@ fn hook_output_reportable(batch: &HookBatchResult) -> bool {
             !result.succeeded
                 || result.reason.is_some()
                 || result.system_message.is_some()
-                || result.additional_context.is_some()
-                || result.custom_instructions.is_some()
                 || result.effects.display_content.is_some()
         })
 }
