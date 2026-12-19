@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QueueItemPath {
-    /// 会话标识。
+    // 会话标识。
     #[serde(rename = "sessionID")]
     session_id: String,
-    /// 被撤销的排队项。
+    // 被撤销的排队项。
     id: String,
 }
 

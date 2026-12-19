@@ -34,6 +34,24 @@ fn queue_routes_are_scoped_to_v2() {
 }
 
 #[test]
+fn queue_removal_path_parameters_keep_plain_string_schemas() {
+    let document = export_openapi(Version::V2).unwrap();
+    let parameters = document["paths"]["/session/{sessionID}/queue/{id}"]["delete"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parameters.len(), 2);
+    for name in ["sessionID", "id"] {
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == name)
+            .unwrap();
+        assert_eq!(parameter["in"], "path");
+        assert_eq!(parameter["required"], true);
+        assert_eq!(parameter["schema"], serde_json::json!({"type": "string"}));
+    }
+}
+
+#[test]
 fn prompt_status_matches_the_typescript_contract_fields() {
     for contract in [
         v1::prompt::SESSION_PROMPT_STATUS,
