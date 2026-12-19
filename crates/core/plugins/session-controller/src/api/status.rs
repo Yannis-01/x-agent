@@ -68,14 +68,20 @@ fn session_statuses(
             statuses.insert(sid.to_string(), status_value(status));
             continue;
         };
-        let view = controls
-            .call(|runtime, _| runtime.api.runtime_status(&sid))
+        let status = generation
+            .state
+            .call(|state, _| state.api.get_status(&sid))
             .map_err(|_| Box::new(runtime_unavailable()))?
-            .map_err(agent_error)?;
+            .map_err(|_| Box::new(runtime_unavailable()))?
+            .status;
         if target == Some(sid.as_str()) {
-            active_run = view.active_run;
+            active_run = controls
+                .call(|runtime, _| runtime.api.active_run(&sid))
+                .map_err(|_| Box::new(runtime_unavailable()))?
+                .map_err(agent_error)?
+                .active_run;
         }
-        statuses.insert(sid.to_string(), status_value(view.status));
+        statuses.insert(sid.to_string(), status_value(status));
     }
     Ok((statuses, active_run))
 }

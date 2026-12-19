@@ -10,6 +10,7 @@ logical_plugins = ["session_controller"]
 
 [dependencies]
 session-state-contracts.workspace = true
+agent-runtime-control-contracts.workspace = true
 uuid = { version = "1", features = ["v4"] }
 core-plugin-catalog = { path = "../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../contracts/core-runtime-services" }

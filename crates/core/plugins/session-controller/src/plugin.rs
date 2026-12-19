@@ -90,7 +90,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
             .require::<session_state_contracts::SessionStateService>()
-            .optional::<session_state_contracts::RuntimeQueueService>()
+            .optional::<agent_runtime_control_contracts::RuntimeSessionControlService>()
             .require::<SessionService>()
             // 带 `agent` 的输入按名称从子代理目录取定义；目录缺席时这类输入按不可用拒绝，
             // 其余输入照常受理。

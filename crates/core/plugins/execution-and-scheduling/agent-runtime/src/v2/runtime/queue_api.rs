@@ -1,10 +1,10 @@
 //! 组合视图、撤销及单目标取消，统一使用会话串行权。
 use super::*;
-use core_runtime_services::http_server::RequestPrincipal;
-use session_state_contracts::{
-    RuntimeCancelPromptResult, RuntimeQueueApi, RuntimeStatusView, SessionStateApi,
-    SessionStateService, StateError, StateResult,
+use agent_runtime_control_contracts::{
+    RuntimeRunView, RuntimeSessionControlApi, WorkCancelDecision, WorkCancelRequest,
 };
+use core_runtime_services::http_server::RequestPrincipal;
+use session_state_contracts::{SessionStateApi, SessionStateService, StateError, StateResult};
 
 /// 当前代次控制器的附加服务。
 pub(crate) struct QueueControl<F: LoopFactory + 'static>(
@@ -55,14 +55,13 @@ where
     }
 }
 
-impl<F: LoopFactory + 'static> RuntimeQueueApi for QueueControl<F>
+impl<F: LoopFactory + 'static> RuntimeSessionControlApi for QueueControl<F>
 where
     F::Handle: 'static,
 {
     /// 从一次串行读取生成状态正文和响应头。
-    fn runtime_status(&self, sid: &SessionId) -> Result<RuntimeStatusView, AgentError> {
+    fn active_run(&self, sid: &SessionId) -> Result<RuntimeRunView, AgentError> {
         self.0.serialized(sid, |instance| {
-            let status = call(&self.0.ctx, |api| api.get_status(sid))?.status;
             let active_run = instance.and_then(|instance| {
                 instance
                     .state
@@ -72,18 +71,17 @@ where
                     .as_ref()
                     .map(|run| run.run_id.clone())
             });
-            Ok(RuntimeStatusView { status, active_run })
+            Ok(RuntimeRunView {
+                session_id: sid.clone(),
+                active_run,
+            })
         })
     }
 
     /// 先处理 Runtime 本地缓冲，再由 Controller 回退到 State 删除 Pending 项。
-    fn cancel_unconfirmed_prompt(
-        &self,
-        sid: &SessionId,
-        id: &str,
-        principal: &str,
-    ) -> Result<RuntimeCancelPromptResult, AgentError> {
-        self.0.cancel_unconfirmed_prompt(sid, id, principal)
+    fn cancel_work(&self, request: WorkCancelRequest) -> Result<WorkCancelDecision, AgentError> {
+        self.0
+            .cancel_unconfirmed_prompt(&request.session_id, &request.work_id, &request.principal)
     }
 
     /// 只结算由 State 明确确认撤销的编号。
@@ -105,27 +103,22 @@ where
         sid: &SessionId,
         id: &str,
         principal: &str,
-    ) -> Result<RuntimeCancelPromptResult, AgentError> {
+    ) -> Result<WorkCancelDecision, AgentError> {
         self.serialized(sid, |instance| {
             let Some(instance) = instance else {
-                return Ok(RuntimeCancelPromptResult::NotFound);
+                return Ok(WorkCancelDecision::NotFound);
             };
 
             let (local, first_unconfirmed, consumed) = {
                 let mut state = instance.state.lock().unwrap();
                 let local = state.steer.remove_for(id, principal);
-                let first_unconfirmed = state
-                    .active_run
-                    .as_ref()
-                    .is_some_and(|run| {
-                        run.first_work
-                            .as_ref()
-                            .is_some_and(|token| {
-                                token.work_id() == id
-                                    && !run.first_written
-                                    && runtime_principal_key(&run.principal) == principal
-                            })
-                    });
+                let first_unconfirmed = state.active_run.as_ref().is_some_and(|run| {
+                    run.first_work.as_ref().is_some_and(|token| {
+                        token.work_id() == id
+                            && !run.first_written
+                            && runtime_principal_key(&run.principal) == principal
+                    })
+                });
                 let consumed = state.active_run.as_ref().is_some_and(|run| {
                     runtime_principal_key(&run.principal) == principal
                         && run
@@ -142,20 +135,20 @@ where
                     return Err(error);
                 }
                 self.settle_removed_prompt_locked(&instance, sid, id)?;
-                return Ok(RuntimeCancelPromptResult::Removed);
+                return Ok(WorkCancelDecision::Removed);
             }
 
             if first_unconfirmed {
                 if let Some(run) = instance.state.lock().unwrap().active_run.as_ref() {
                     run.cancellation_token.cancel();
                 }
-                return Ok(RuntimeCancelPromptResult::Removed);
+                return Ok(WorkCancelDecision::Removed);
             }
 
             Ok(if consumed {
-                RuntimeCancelPromptResult::Consumed
+                WorkCancelDecision::Consumed
             } else {
-                RuntimeCancelPromptResult::NotFound
+                WorkCancelDecision::NotFound
             })
         })
     }

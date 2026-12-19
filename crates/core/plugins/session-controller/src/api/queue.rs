@@ -7,6 +7,7 @@ use super::{
     read_json, runtime_unavailable, unauthenticated, valid_session_id,
 };
 use agent_plugin_http::{HttpRegistrar, Method};
+use agent_runtime_control_contracts::{WorkCancelDecision, WorkCancelRequest};
 use axum::{
     Json,
     body::Body,
@@ -210,36 +211,6 @@ impl Queue {
         let runtime = generation.controls()?;
         let mut results = Vec::with_capacity(command_uuids.len());
         for command_uuid in command_uuids {
-            let runtime_outcome = runtime
-                .call(|runtime, _| {
-                    runtime
-                        .api
-                        .cancel_unconfirmed_prompt(&self.sid, &command_uuid, &self.principal)
-                })
-                .map_err(|_| Box::new(runtime_unavailable()))?
-                .map_err(agent_error)?;
-            if matches!(
-                runtime_outcome,
-                session_state_contracts::RuntimeCancelPromptResult::Removed
-            ) {
-                results.push(PreemptCancelResult {
-                    command_uuid,
-                    removed: true,
-                    reason: None,
-                });
-                continue;
-            }
-            if matches!(
-                runtime_outcome,
-                session_state_contracts::RuntimeCancelPromptResult::Consumed
-            ) {
-                results.push(PreemptCancelResult {
-                    command_uuid,
-                    removed: false,
-                    reason: Some(PreemptCancelResultReason::Consumed),
-                });
-                continue;
-            }
             let outcome = self
                 .state
                 .call(|state, _| {
@@ -272,10 +243,33 @@ impl Queue {
                     });
                 }
                 Err(StateError::NotReady) => {
-                    results.push(PreemptCancelResult {
-                        command_uuid,
-                        removed: false,
-                        reason: Some(PreemptCancelResultReason::Consumed),
+                    let decision = runtime
+                        .call(|runtime, _| {
+                            runtime.api.cancel_work(WorkCancelRequest {
+                                session_id: self.sid.clone(),
+                                work_id: command_uuid.clone(),
+                                principal: self.principal.clone(),
+                            })
+                        })
+                        .map_err(|_| Box::new(runtime_unavailable()))?
+                        .map_err(agent_error)?;
+                    results.push(match decision {
+                        WorkCancelDecision::Removed => PreemptCancelResult {
+                            command_uuid,
+                            removed: true,
+                            reason: None,
+                        },
+                        WorkCancelDecision::Consumed | WorkCancelDecision::NotFound => {
+                            PreemptCancelResult {
+                                command_uuid,
+                                removed: false,
+                                reason: Some(if decision == WorkCancelDecision::Consumed {
+                                    PreemptCancelResultReason::Consumed
+                                } else {
+                                    PreemptCancelResultReason::NotFound
+                                }),
+                            }
+                        }
                     });
                 }
                 Err(error) => return Err(state_error(error)),

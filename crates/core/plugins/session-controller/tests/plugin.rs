@@ -9,6 +9,10 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
+use agent_runtime_control_contracts::{
+    RuntimeRunView, RuntimeSessionControlApi, RuntimeSessionControlService, WorkCancelDecision,
+    WorkCancelRequest,
+};
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
@@ -49,9 +53,8 @@ use model_selection_contracts::{
     TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
 };
 use session_state_contracts::{
-    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, RuntimeCancelPromptResult,
-    RuntimeQueueApi, RuntimeQueueService, RuntimeStatusView, SessionStatus, WorkDisplay, WorkKind,
-    WorkPayload, WorkSource,
+    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, WorkDisplay, WorkKind, WorkPayload,
+    WorkSource,
 };
 use std::{
     convert::Infallible,
@@ -231,27 +234,22 @@ impl AgentRuntimeApi for FakeRuntime {
     }
 }
 
-impl RuntimeQueueApi for FakeRuntime {
-    /// 以同一份快照确定本次组合读的状态和运行标识。
-    fn runtime_status(&self, sid: &SessionId) -> Result<RuntimeStatusView, AgentError> {
-        let status = match self.status(sid)?.agent_state.status {
-            VisibilityStatus::Idle => SessionStatus::Idle,
-            VisibilityStatus::Busy => SessionStatus::Busy,
-            VisibilityStatus::RequiresAction => SessionStatus::RequiresAction,
-        };
-        Ok(RuntimeStatusView {
-            status,
-            active_run: (status == SessionStatus::Busy).then(|| "observed-run".into()),
+impl RuntimeSessionControlApi for FakeRuntime {
+    /// 只返回 Runtime 当前持有的活动 Run。
+    fn active_run(&self, sid: &SessionId) -> Result<RuntimeRunView, AgentError> {
+        let status = self.status(sid)?.agent_state.status;
+        Ok(RuntimeRunView {
+            session_id: sid.clone(),
+            active_run: (status == VisibilityStatus::Busy).then(|| "observed-run".into()),
         })
     }
 
-    fn cancel_unconfirmed_prompt(
-        &self,
-        _sid: &SessionId,
-        _id: &str,
-        _principal: &str,
-    ) -> Result<RuntimeCancelPromptResult, AgentError> {
-        Ok(RuntimeCancelPromptResult::NotFound)
+    fn cancel_work(&self, request: WorkCancelRequest) -> Result<WorkCancelDecision, AgentError> {
+        Ok(if request.work_id == "prompt-running" {
+            WorkCancelDecision::Consumed
+        } else {
+            WorkCancelDecision::NotFound
+        })
     }
 
     /// 测试替身没有等待者。
@@ -288,7 +286,7 @@ impl Plugin for Dependencies {
     async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
         ctx.provide(dependencies.0.state.clone())
             .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(RuntimeQueueService {
+        ctx.provide(Arc::new(RuntimeSessionControlService {
             api: Box::new(dependencies.0.clone()),
         }))
         .map_err(io::Error::other)?;
@@ -2465,10 +2463,10 @@ async fn session_status_uses_composite_read_for_run_header() {
     let response = host.router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.headers()["x-codeagent-active-run"], "observed-run");
     assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(body_json(response).await[SESSION]["type"], "busy");
+    assert_eq!(body_json(response).await[SESSION]["type"], "idle");
 }
 
-/// 状态接口投影 Runtime 的组合查询结果。
+/// 状态接口投影 State 保存的会话状态；Runtime 快照只用于枚举会话。
 #[tokio::test]
 async fn session_status_reads_agent_state_status() {
     let mut runtime = FakeRuntime::new();
@@ -2491,12 +2489,12 @@ async fn session_status_reads_agent_state_status() {
         body,
         serde_json::json!({
             "session-1": { "type": "idle" },
-            "session-2": { "type": "busy" },
-            "session-3": { "type": "busy" },
-            "session-4": { "type": "busy" },
+            "session-2": { "type": "idle" },
+            "session-3": { "type": "idle" },
+            "session-4": { "type": "idle" },
             "session-5": { "type": "idle" },
             "session-6": { "type": "idle" },
-            "session-7": { "type": "requires_action" },
+            "session-7": { "type": "idle" },
         })
     );
     // 响应体必须能被契约类型原样解码，避免只靠 JSON 字面量自洽。
@@ -2508,11 +2506,11 @@ async fn session_status_reads_agent_state_status() {
     ));
     assert!(matches!(
         statuses["session-2"],
-        core_wire::responses::session::SessionStatusMapValueValue::Busy(_)
+        core_wire::responses::session::SessionStatusMapValueValue::Idle(_)
     ));
     assert!(matches!(
         statuses["session-7"],
-        core_wire::responses::session::SessionStatusMapValueValue::RequiresAction(_)
+        core_wire::responses::session::SessionStatusMapValueValue::Idle(_)
     ));
 }
 

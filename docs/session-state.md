@@ -21,8 +21,12 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 1. 向 `POST /api/v2/session/{sessionID}/queue` 提交 `kind: "command"`、`name: "compact"` 和 `arguments`（原 summarize 请求体）。202 返回 `commandUuid` 和可见排位。每个会话最多一个未完成命令。
 2. 收到就绪事件或从 `GET /api/v2/session/{sessionID}/queue` 看到匹配的 `readyCommand` 后，用相同主体、相同业务参数调用原 v1 或 v2 summarize。不要在 summarize 请求中传队列 ID。v1 返回 true 后后台继续执行；v2 等待并返回摘要。未登记、未到队首或重复领取不能执行。外部 auto 标志不提供绕过路径。
 3. `DELETE /api/v2/session/{sessionID}/queue/{id}` 只撤销本人尚未领取的客户项；撤销 Prompt 后由 Runtime 结算等待者。查询和撤销的主体取自宿主鉴权信息。内部调度读取受信视图。
-4. TUI 批量撤销插队消息使用 `POST /api/v2/session/{sessionID}/preempt_cancel`，请求体为非空的 `commandUuids` 数组。接口按输入顺序逐条返回结果：Pending 项为 `removed: true`；已领取但仍停留在 Runtime 本地缓冲、尚未确认进入模型上下文的 Prompt 也为 `removed: true`；真正已确认进入模型上下文的项为 `removed: false, reason: "consumed"`；不存在、重复或无权访问的标识为 `removed: false, reason: "not_found"`。Runtime 会在串行区内移除本地缓冲并结算撤回等待者，单条失败不会阻断同批其他项。
+4. TUI 批量撤销插队消息使用 `POST /api/v2/session/{sessionID}/preempt_cancel`，请求体为非空的 `commandUuids` 数组。接口按输入顺序逐条返回结果：State 先判断并删除 Pending 项；只有 Running 项才通过 Runtime 控制契约请求移除本地未确认资源。已领取但仍停留在 Runtime 本地缓冲、尚未确认进入模型上下文的 Prompt 为 `removed: true`；真正已确认进入模型上下文的项为 `removed: false, reason: "consumed"`；不存在、重复或无权访问的标识为 `removed: false, reason: "not_found"`。
 5. 已领取的命令用普通 Abort 请求取消。取消不等于释放；命令任务安全退出后才释放令牌。
+
+## Runtime 控制边界
+
+`session-state-contracts` 只定义队列状态事实，不再承载 Runtime 控制接口。Runtime 控制契约位于 `agent-runtime-control-contracts`：只提供活动 `RunId` 查询、工作撤销请求和已删除 Prompt 的等待者结算。`session.status` 的忙闲状态从 Session State 读取；`x-codeagent-active-run` 仅在请求指定会话时单独查询 Runtime 的活动 Run。
 
 ## 中断当前执行
 
