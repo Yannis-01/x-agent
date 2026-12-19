@@ -899,3 +899,60 @@ async fn scan_sub_summaries_is_empty_without_subagents_directories() {
             .is_empty()
     );
 }
+
+#[test]
+fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
+    use crate::codeagent::transcript_jsonl::format::encode_line;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.v2.jsonl");
+    let lines = vec![
+        encode_line(&json!({
+            "type": "system",
+            "subtype": "init",
+            "uuid": "init",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "_codeagentRevision": 0,
+            "format": 2,
+            "cwd": "/w"
+        })),
+        encode_line(&json!({
+            "type": "user",
+            "uuid": "u-1",
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "_codeagentRevision": 1,
+            "cwd": "D:\\work",
+            "message": {"role": "user", "content": "first question"}
+        })),
+        encode_line(&json!({
+            "type": "system",
+            "subtype": "metadata_changed",
+            "uuid": "m-1",
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "_codeagentRevision": 2,
+            "plugin_name": "p",
+            "name": "n",
+            "value": "v"
+        })),
+        encode_line(&json!({
+            "type": "user",
+            "uuid": "u-2",
+            "timestamp": "2026-01-01T00:00:03.000Z",
+            "_codeagentRevision": 3,
+            "cwd": "D:\\work",
+            "message": {"role": "user", "content": "second question"}
+        })),
+        // 末尾没有换行但仍是完整 JSON 的一行：read_until 到 EOF 仍会返回它，计数语义与旧实现一致。
+        b"{\"type\":\"user\",\"uuid\":\"tail\",\"_codeagentRevision\":4}".to_vec(),
+    ];
+    let mut bytes = Vec::new();
+    for line in lines {
+        bytes.extend_from_slice(&line);
+    }
+    fs::write(&path, bytes).unwrap();
+    let session_id = SessionId::from(SESSION_A);
+    let summary = scan_file(&path, &session_id).expect("summary should be produced");
+    assert_eq!(summary.message_count, 3);
+    assert_eq!(summary.first_prompt.as_deref(), Some("first question"));
+    assert_eq!(summary.created_at, at(0));
+    assert_eq!(summary.updated_at, at(3));
+}

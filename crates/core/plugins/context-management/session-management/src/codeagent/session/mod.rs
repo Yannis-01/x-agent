@@ -34,7 +34,7 @@ pub mod ids;
 mod lifecycle;
 mod list_filter;
 pub(crate) mod message_api;
-pub mod message_log;
+pub(crate) mod message_store;
 pub(crate) mod pre_compact;
 pub mod queries;
 pub mod registry;
@@ -42,6 +42,7 @@ pub mod replay;
 pub mod search;
 mod session;
 pub mod view;
+pub mod view_log;
 mod worktrees;
 
 pub use session::{Clock, Random, Session};

@@ -1,5 +1,7 @@
 //! `session` 插件的配置：配置根目录。
 
+use super::message_store::DEFAULT_SWAP_RAM_BUDGET_BYTES;
+use core_contracts::SessionId;
 use std::path::{Path, PathBuf};
 
 /// 日志 target。
@@ -63,6 +65,21 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
+    /// 所有会话 swap 目录的根：`{config_home}/swap`。
+    pub fn swap_root(&self) -> PathBuf {
+        self.config_home.join("swap")
+    }
+
+    /// 每会话 swap 页目录：`{config_home}/swap/{session_id}`。
+    pub fn swap_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.swap_root().join(session_id.as_str())
+    }
+
+    /// 每会话 mmap 段缓存预算（默认 32MiB）。
+    pub fn swap_ram_budget(&self) -> usize {
+        DEFAULT_SWAP_RAM_BUDGET_BYTES
+    }
+
     /// 从进程环境读取配置。
     pub fn from_env() -> Self {
         Self {
