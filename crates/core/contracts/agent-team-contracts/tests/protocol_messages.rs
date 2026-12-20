@@ -1,8 +1,6 @@
 //! 13 类协议消息中新增的 7 类：标签与必填字段必须稳定。
 
-use agent_team_contracts::team::{
-    ApprovalReply, PlanApprovalResult, StructuredMessage,
-};
+use agent_team_contracts::team::{ApprovalReply, PlanApprovalResult, StructuredMessage};
 use serde_json::json;
 
 #[test]

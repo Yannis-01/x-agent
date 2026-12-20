@@ -708,7 +708,12 @@ impl TeamCoordinator {
         );
         // 同进程成员：写邮箱后直接唤醒。分屏成员在各自进程里由 watcher 轮询自己的邮箱；
         // 这里失败或返回 false 都不影响消息已经写入邮箱。
-        if let Err(error) = self.ports.lifecycle.wake_member(&team_name, &recipient).await {
+        if let Err(error) = self
+            .ports
+            .lifecycle
+            .wake_member(&team_name, &recipient)
+            .await
+        {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,

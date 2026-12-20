@@ -261,7 +261,8 @@ const WAKE_PROMPT: &str = "A teammate finished a turn. Read your mailbox and dec
 const WAKE_SCAN_LIMIT: usize = 32;
 
 /// 成员被邮箱消息唤醒时提交的固定 prompt；消息正文仍由 `TurnStart` 附件注入。
-const WAKE_MEMBER_PROMPT: &str = "Read your mailbox and continue. Do not reply with only an acknowledgment.";
+const WAKE_MEMBER_PROMPT: &str =
+    "Read your mailbox and continue. Do not reply with only an acknowledgment.";
 /// 结算时"这一轮没有做完"的固定说明（`Failed` 与兜底共用）：上游错误只保留稳定错误码，不带上游
 /// 原文。
 const ROUND_FAILED: &str = "the round failed";
