@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 from release_assets import (
     MAX_METADATA, TUI_REVISION, ReleaseError, executable_names, package, public_roots, reader,
     release_timestamp, resource_name, tui_executable_names, valid_release_version, validate_expiration,
+    ripgrep_name, vendored_ripgrep,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +83,12 @@ def build_executables(target, roots, revision, build_time, offline, with_update_
     binaries = compile_binaries(ROOT, target, targets, offline, release_environment(roots, revision, build_time, version),
                                 target_root / "cargo" if target_root is not None else None, toolchain="stable")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
-    return {f"bin/{name}{suffix}": path for name, path in binaries.items()}
+    assets = {f"bin/{name}{suffix}": path for name, path in binaries.items()}
+    ripgrep = vendored_ripgrep(target)
+    if ripgrep is None:
+        raise ReleaseError(f"the vendored ripgrep for {target} is missing from vendor/ripgrep")
+    assets[ripgrep_name(target)] = ripgrep
+    return assets
 
 
 def release_environment(roots, revision, build_time, version):
