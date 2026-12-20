@@ -293,6 +293,8 @@ impl TeamEventSink {
 
 /// 显式强制终止的退出原因：与团队解散分开取值，界面据此区分"被终止"与"团队没了"。
 pub const TERMINATED_REASON: &str = "terminated";
+/// 成员接受关闭并完成收尾后的退出原因。
+pub const NORMAL_EXIT_REASON: &str = "normal_exit";
 /// 团队解散时成员的退出原因。
 pub const DISBANDED_REASON: &str = "disbanded";
 

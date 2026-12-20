@@ -71,6 +71,28 @@ async fn a_negotiated_close_writes_one_close_request_and_marks_the_member() {
 }
 
 #[tokio::test]
+async fn accepting_a_close_request_terminates_with_normal_exit() {
+    let harness = ShutdownHarness::new();
+    harness.seed().await;
+    let coordinator = harness.coordinator();
+    coordinator
+        .request_shutdown(TEAM, MEMBER)
+        .await
+        .expect("the close request is registered");
+
+    let result = coordinator
+        .handle_close_accept(TEAM, MEMBER)
+        .await
+        .expect("an idle member accepts the close");
+
+    assert_eq!(result.status, MemberOperationStatus::Terminated);
+    assert!(
+        harness.manifest_member(MEMBER).await.is_none(),
+        "the accepted member leaves the roster"
+    );
+}
+
+#[tokio::test]
 async fn a_second_close_request_is_idempotent() {
     let harness = ShutdownHarness::new();
     harness.seed().await;
