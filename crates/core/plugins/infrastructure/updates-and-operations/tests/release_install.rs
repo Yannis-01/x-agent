@@ -153,6 +153,70 @@ fn offline_prepare_rejects_a_different_installed_release_key() {
     assert_ne!(install.status().unwrap().state, Phase::Staged);
 }
 
+/// The bundled ripgrep travels in the archive as an ordinary `bin/` member.
+/// `prepare` parses the archive and runs the full layout check, which is the
+/// step that rejected the member before the layout allowed it; extraction into
+/// the version directory happens later, at activation.
+#[test]
+fn an_archive_carrying_the_bundled_ripgrep_passes_the_layout_check() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let build = build("3.1.0", 'c');
+    let key = signing_key().verifying_key().to_bytes();
+    let (zip, signature) =
+        signed_archive_with_tools(&build, b"fixture", Some("product-layout"), &["rg"]);
+
+    assert_eq!(
+        install
+            .prepare(zip.as_slice(), &signature, &key, None, Some(&build))
+            .unwrap(),
+        PrepareOutcome::Staged
+    );
+}
+
+/// Archives published before ripgrep was bundled must still install, so a
+/// rollback to them keeps working.
+#[test]
+fn an_archive_without_the_bundled_ripgrep_still_installs() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let build = build("3.1.1", 'd');
+    let key = signing_key().verifying_key().to_bytes();
+    let (zip, signature) = signed_archive(&build, b"fixture", Some("product-layout"));
+
+    assert_eq!(
+        install
+            .prepare(zip.as_slice(), &signature, &key, None, Some(&build))
+            .unwrap(),
+        PrepareOutcome::Staged
+    );
+}
+
+/// Only ripgrep itself is accepted as an extra executable; the allowance must
+/// not open the layout to arbitrary `bin/` members.
+#[test]
+fn an_unrelated_executable_beside_the_product_is_still_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let build = build("3.1.2", 'e');
+    let key = signing_key().verifying_key().to_bytes();
+    let (zip, signature) =
+        signed_archive_with_tools(&build, b"fixture", Some("product-layout"), &["not-rg"]);
+
+    assert!(
+        install
+            .prepare(zip.as_slice(), &signature, &key, None, Some(&build))
+            .is_err()
+    );
+    assert_eq!(install.status().unwrap().state, Phase::Failed);
+    assert!(
+        fs::read_dir(root.path().join("versions"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
 #[test]
 fn signed_traversal_and_signed_wrong_platform_do_not_publish_any_files() {
     let root = tempfile::tempdir().unwrap();

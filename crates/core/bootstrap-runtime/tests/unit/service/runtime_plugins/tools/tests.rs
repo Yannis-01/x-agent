@@ -179,5 +179,44 @@ async fn sdv_catalog_survives_meter_retirement() {
     assert_eq!(window(), None, "the reader must not hold the retired meter");
 }
 
+/// A directory holding an executable named like ripgrep.
+fn rg_dir() -> std::path::PathBuf {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(RG_PROGRAM), b"not a real executable").unwrap();
+    directory.into_path()
+}
+
+#[test]
+fn the_ripgrep_bundled_next_to_the_executable_wins_over_path() {
+    let exe_dir = rg_dir();
+    let path_dir = rg_dir();
+    let chosen = select_rg(Some(&exe_dir), [path_dir.clone()]).expect("a ripgrep is present");
+    assert_eq!(chosen, exe_dir.join(RG_PROGRAM).into_os_string());
+    let _ = std::fs::remove_dir_all(exe_dir);
+    let _ = std::fs::remove_dir_all(path_dir);
+}
+
+#[test]
+fn ripgrep_is_taken_from_path_when_nothing_is_bundled() {
+    let path_dir = rg_dir();
+    let chosen = select_rg(Some(std::path::Path::new("")), [path_dir.clone()])
+        .expect("a ripgrep is on PATH");
+    assert_eq!(chosen, path_dir.join(RG_PROGRAM).into_os_string());
+    let _ = std::fs::remove_dir_all(path_dir);
+}
+
+#[test]
+fn ripgrep_is_absent_when_it_is_neither_bundled_nor_on_path() {
+    assert_eq!(select_rg(None, Vec::new()), None);
+}
+
+#[test]
+fn a_relative_path_entry_is_ignored() {
+    // A relative entry would resolve against the current directory, where a
+    // file named like ripgrep could be planted.
+    let chosen = select_rg(None, [std::path::PathBuf::from(".")]);
+    assert_eq!(chosen, None);
+}
+
 #[path = "language_service.rs"]
 mod language_service;

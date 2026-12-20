@@ -22,9 +22,22 @@ class ReleaseError(Exception):
 
 
 MANIFEST = "release.json"
+ROOT = Path(__file__).resolve().parents[1]
 BUILD_TIME_COMMENT = b"CodeAgent-Build-Time: "
 LEGACY_BINARIES = ("codeagent-server", "codeagent-client", "codeagent-tui")
 UPDATE_TOOLS = ("codeagent-launcher", "codeagent-updater")
+# Glob and Grep run the bundled ripgrep. Archives built before it was bundled
+# stay valid, so the entry is optional; when present it must match the copy in
+# this repository for the archive's target.
+VENDORED_RIPGREP = ROOT / "vendor" / "ripgrep"
+RIPGREP_PLATFORM_DIR = {
+    "x86_64-pc-windows-msvc": "x64-win32",
+    "aarch64-pc-windows-msvc": "arm64-win32",
+    "x86_64-apple-darwin": "x64-darwin",
+    "aarch64-apple-darwin": "arm64-darwin",
+    "x86_64-unknown-linux-gnu": "x64-linux",
+    "aarch64-unknown-linux-gnu": "arm64-linux",
+}
 TRUST_ROOTS = "config/plugin-trust-roots.json"
 DESCRIPTOR = "proto/codeagent/v1/descriptor.pb"
 DESCRIPTOR_HASH = "proto/codeagent/v1/descriptor.sha256"
@@ -131,6 +144,22 @@ def core_executable_name(manifest):
     return next(name for name in names if Path(name).stem == "codeagent-server")
 
 
+def ripgrep_name(target):
+    """The archive entry that carries the bundled ripgrep for `target`."""
+    executable_names(target)
+    return "bin/rg.exe" if target.endswith("-windows-msvc") else "bin/rg"
+
+
+def vendored_ripgrep(target):
+    """The ripgrep executable this repository ships for `target`, or None."""
+    directory = RIPGREP_PLATFORM_DIR.get(target)
+    if directory is None:
+        return None
+    name = "rg.exe" if target.endswith("-windows-msvc") else "rg"
+    path = VENDORED_RIPGREP / directory / name
+    return path.read_bytes() if path.is_file() else None
+
+
 def tui_executable_names(target):
     executable_names(target)
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
@@ -149,7 +178,7 @@ def resource_name(name):
             or name.startswith("resources/sidecar/") and name.endswith((".ts", ".js", ".mjs", ".json")))
 
 
-def validate_layout(names, target, *, tui=False, format_version=1):
+def validate_layout(names, target, *, tui=False, format_version=1, contents=None):
     if tui:
         if len(names) != len(set(names)):
             raise ReleaseError("unexpected, missing, duplicate, or unsafe release entries")
@@ -167,6 +196,13 @@ def validate_layout(names, target, *, tui=False, format_version=1):
     if files & tools:
         # Bootstrapping requires both tools. Updates may omit the stable tools.
         expected |= tools
+    ripgrep = ripgrep_name(target)
+    if ripgrep in files:
+        # Only the copy this repository ships for the target may be bundled.
+        shipped = vendored_ripgrep(target)
+        if tui or shipped is None or contents is None or contents.get(ripgrep) != shipped:
+            raise ReleaseError("the bundled ripgrep does not match the vendored copy for this target")
+        expected = expected | {ripgrep}
     if (len(files) != len(names) or len({name.casefold() for name in files}) != len(files)
             or len(files) > MAX_ENTRIES or not expected <= files
             or not any(name.startswith("migrations/") for name in files)
@@ -288,7 +324,8 @@ def require_release_validity(manifest, *, require_expiry=False):
 
 def package(output, assets, meta, *, build_time=None, expires_at=None, format_version=1):
     validate_metadata(meta)
-    validate_layout(list(assets), meta["target"], tui=TUI_REVISION in meta, format_version=format_version)
+    validate_layout(list(assets), meta["target"], tui=TUI_REVISION in meta, format_version=format_version,
+                    contents=assets)
     meta = {**meta, "format_version": format_version}
     built = release_timestamp(build_time, "build time") if build_time is not None else None
     if expires_at is not None:
@@ -526,7 +563,10 @@ def inspect_archive(path):
             files = manifest["files"]
             names.remove(MANIFEST)
             is_tui = TUI_REVISION in manifest
-            validate_layout(names, manifest["target"], tui=is_tui, format_version=manifest["format_version"])
+            bundled = ripgrep_name(manifest["target"])
+            contents = {bundled: archive.read(bundled)} if bundled in names else None
+            validate_layout(names, manifest["target"], tui=is_tui, format_version=manifest["format_version"],
+                            contents=contents)
             if not isinstance(files, dict) or sorted(files) != sorted(names):
                 raise ReleaseError("release manifest does not cover the exact archive contents")
             for name in names:
