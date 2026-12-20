@@ -18,7 +18,9 @@ use context_management_contracts::session::service::session_meta::events::{
     SessionMetaChangePostEvent, SessionMetaChangePreEvent, SessionMetaCreateEvent,
     SessionMetaResumeEvent, SessionMetaUpdatedEvent,
 };
-use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::{
+    SessionCwdChangeEvent, SessionCwdChangeSyncEvent,
+};
 use context_management_contracts::session::service::session_revert::events::{
     MessageRemovedEvent, SessionRevertedEvent,
 };
@@ -29,7 +31,9 @@ use context_management_contracts::session::session_meta::{
     MetaChangeAppliedPayload, MetaChangePayload, MetaChangeSource, MetaCreatePayload,
     MetaResumePayload, SessionMetaUpdatedPayload,
 };
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use context_management_contracts::session::session_revert::events::{
     MessageRemovedPayload, SessionRevertedPayload,
 };
@@ -143,6 +147,10 @@ fn session_and_message_events_use_session_management_names() {
         "session-management/session/cwd_change"
     );
     assert_eq!(
+        SessionCwdChangeSyncEvent::NAME,
+        "session-management/session/cwd_change_sync"
+    );
+    assert_eq!(
         SessionWorktreeEnterEvent::NAME,
         "session-management/session/worktree_enter"
     );
@@ -195,6 +203,9 @@ fn notification_events_wrap_properties_in_the_envelope() {
         |_: EventEnvelope<FileHistoryUpdatedPayload>| {},
     );
     assert_envelope_args::<SessionCwdChangeEvent>(|_: EventEnvelope<SessionCwdChangePayload>| {});
+    assert_envelope_args::<SessionCwdChangeSyncEvent>(
+        |_: EventEnvelope<SessionCwdChangePayload>| {},
+    );
     assert_envelope_args::<SessionWorktreeEnterEvent>(
         |_: EventEnvelope<SessionWorktreeEnterPayload>| {},
     );
@@ -248,6 +259,7 @@ fn session_less_payloads_construct_without_a_session_id() {
         },
     };
     let _cwd = SessionCwdChangePayload {
+        kind: CwdChangeKind::SessionDirectory,
         previous_directory: std::path::PathBuf::from("/a"),
         directory: std::path::PathBuf::from("/b"),
         trusted: true,

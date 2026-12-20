@@ -4,7 +4,9 @@ use codeagent_compatibility_plugin_host_manager::{
 };
 use codeagent_compatibility_plugin_host_manager::{JsonRpcError, SidecarErrorKind};
 use context_management_contracts::session::session::SessionRestoreSource;
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PreparedPlugin, Runtime};
 use external_wire::boundary as wire;
 use std::collections::BTreeMap;
@@ -78,6 +80,7 @@ fn cwd_changed(
     session_envelope(
         session,
         SessionCwdChangePayload {
+            kind: CwdChangeKind::SessionDirectory,
             previous_directory: previous.to_path_buf(),
             directory: directory.to_path_buf(),
             trusted: true,

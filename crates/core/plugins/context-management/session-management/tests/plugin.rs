@@ -39,6 +39,8 @@ mod session_get_projection;
 mod session_history;
 #[path = "plugin/session_media.rs"]
 mod session_media;
+#[path = "plugin/session_meta_gitbranch.rs"]
+mod session_meta_gitbranch;
 #[path = "plugin/storage.rs"]
 mod storage;
 #[path = "plugin/transcript_jsonl.rs"]

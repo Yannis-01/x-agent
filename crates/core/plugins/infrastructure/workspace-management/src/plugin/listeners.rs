@@ -1,7 +1,8 @@
 //! 订阅会话事件，自动维护 Workspace 与会话的关联。
 //!
 //! - `session-management/session/created`：按创建时的工作目录建立关联。
-//! - `session-management/session/cwd_change`：按切换后的工作目录换绑关联。
+//! - `session-management/session/cwd_change`：仅在真实会话目录切换（`SessionDirectory`）时按切换后
+//!   的工作目录换绑关联；Worktree 的运行时目录切换（`RuntimeDirectory`）不改变会话归属。
 //! - `session-management/session/next/deleted`：会话永久删除后移除关联。
 //!
 //! 会话恢复不改变关联，因此不订阅恢复事件；缺失或过期的关联由启动对账修复。
@@ -15,7 +16,9 @@ use context_management_contracts::session::service::{SessionCreatedEvent, Sessio
 use context_management_contracts::session::session::{
     SessionCreatedPayload, SessionDeletedPayload,
 };
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 use std::{io, sync::Arc};
@@ -46,8 +49,12 @@ pub(super) fn mount(ctx: &PluginRunContext, state: Arc<WorkspaceState>) -> io::R
         move |_ctx, envelope: EventEnvelope<SessionCwdChangePayload>| {
             let state = moved.clone();
             let session_id = envelope.session_id();
+            let kind = envelope.properties.kind;
             let directory = envelope.properties.directory;
             async move {
+                if kind != CwdChangeKind::SessionDirectory {
+                    return Ok(());
+                }
                 record(
                     state.attach(&session_id, &directory).await,
                     "session_cwd_change_association_failed",
