@@ -113,8 +113,12 @@ impl FakeResponse {
     }
 }
 
-/// Shared request handler used by the fake model.
-pub type ModelHandler = Arc<dyn Fn(&Value) -> FakeResponse + Send + Sync>;
+/// Shared asynchronous request handler used by the fake model.
+pub type AsyncModelHandler = Arc<
+    dyn Fn(Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = FakeResponse> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// A local fake OpenAI Chat Completions upstream.
 pub struct FakeModel {
@@ -125,15 +129,32 @@ pub struct FakeModel {
 }
 
 impl FakeModel {
-    /// Start the fake upstream using the given response callback.
+    /// Start the fake upstream using the given synchronous response callback.
     pub async fn start(handler: impl Fn(&Value) -> FakeResponse + Send + Sync + 'static) -> Self {
+        Self::start_async(move |input| {
+            let response = handler(&input);
+            Box::pin(async move { response })
+        })
+        .await
+    }
+
+    /// Start the fake upstream using the given asynchronous response callback.
+    pub async fn start_async(
+        handler: impl Fn(
+            Value,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = FakeResponse> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind(loopback())
             .await
             .expect("bind fake model");
         let addr = listener.local_addr().expect("fake model address");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let sink = requests.clone();
-        let handler: ModelHandler = Arc::new(handler);
+        let handler: AsyncModelHandler = Arc::new(handler);
         let router = Router::new().route(
             "/v1/chat/completions",
             post(move |Json(input): Json<Value>| {
@@ -143,7 +164,7 @@ impl FakeModel {
                     sink.lock()
                         .expect("fake model request log")
                         .push(input.clone());
-                    let response = handler(&input);
+                    let response = handler(input).await;
                     axum::response::Response::builder()
                         .status(200)
                         .header("content-type", "text/event-stream")
@@ -215,7 +236,31 @@ fn test_data_dir() -> tempfile::TempDir {
 impl TestHost {
     /// Start a full host with the settings model path and one registered workspace.
     pub async fn start(handler: impl Fn(&Value) -> FakeResponse + Send + Sync + 'static) -> Self {
-        let data = test_data_dir();
+        let model = FakeModel::start(handler).await;
+        Self::start_with_model(model).await
+    }
+
+    /// Start a full host whose fake model responses may await test gates.
+    pub async fn start_async(
+        handler: impl Fn(
+            Value,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = FakeResponse> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let model = FakeModel::start_async(handler).await;
+        Self::start_with_model(model).await
+    }
+
+    /// Start a full host with a pre-created fake model and default data directory.
+    pub async fn start_with_model(model: FakeModel) -> Self {
+        Self::start_with_model_and_data(model, test_data_dir()).await
+    }
+
+    /// Start a full host with a pre-created fake model and explicit data directory.
+    pub async fn start_with_model_and_data(model: FakeModel, data: tempfile::TempDir) -> Self {
         let data_path = data.path().canonicalize().expect("canonical data path");
         let workspace = data_path.join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace directory");
@@ -228,7 +273,6 @@ impl TestHost {
         unsafe {
             std::env::set_var("CODEAGENT_ALLOW_INSECURE_MODEL_HTTP", "1");
         }
-        let model = FakeModel::start(handler).await;
         write_settings(&config_dir, model.addr());
         let core =
             assemble(AssemblyRequest::new(&data_path, loopback(), TOKEN).with_settings_models())
@@ -311,9 +355,32 @@ impl TestHost {
         text: &str,
         model: Option<(&str, &str)>,
     ) -> Value {
+        self.prompt_async_with(session_id, text, model, None, None)
+            .await
+    }
+
+    /// Submit one prompt with optional queueing and input type fields.
+    ///
+    /// Ordinary prompts enter the unified runtime queue and may be injected as steer input
+    /// into the current Run. To schedule a follow-up Run after the active Run finishes, pass
+    /// `queued = Some(true)` together with `input_type = Some("command")`.
+    pub async fn prompt_async_with(
+        &self,
+        session_id: &str,
+        text: &str,
+        model: Option<(&str, &str)>,
+        queued: Option<bool>,
+        input_type: Option<&str>,
+    ) -> Value {
         let mut body = json!({
             "parts": [{"type": "text", "text": text}],
         });
+        if let Some(queued) = queued {
+            body["queued"] = json!(queued);
+        }
+        if let Some(input_type) = input_type {
+            body["input_type"] = json!(input_type);
+        }
         if let Some((provider, id)) = model {
             body["model"] = json!({"providerID": provider, "modelID": id});
         }
@@ -327,6 +394,12 @@ impl TestHost {
             &[200, 202],
         )
         .await
+    }
+
+    /// Abort the active Run of a session.
+    pub async fn abort(&self, session_id: &str) -> Value {
+        let path = format!("/api/v2/session/{session_id}/abort");
+        request_json(self.addr, "POST", &path, &self.auth, "", &[200]).await
     }
 
     /// Call the public Goal action endpoint.
