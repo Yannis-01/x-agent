@@ -18,7 +18,6 @@ mod queue_api;
 mod registry;
 mod session_work;
 pub use confirmation::{InputObserver, RuntimeLoopFactory};
-pub(crate) use queue_api::QueueControl;
 pub mod state;
 mod task_notification;
 

@@ -3,7 +3,7 @@
 use super::{
     ApiResult, Generation, agent_error, error_response, runtime_unavailable, unauthenticated,
 };
-use agent_runtime_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::execution_and_scheduling::{AgentError, RunId};
 use axum::{
     Json,
     extract::Extension,
@@ -49,7 +49,7 @@ fn busy() -> SessionStatusMapValueValue {
     })
 }
 
-/// 由原目录确定查询范围，同一会话的状态和响应头来自同一次串行读取。
+/// 由原目录确定查询范围：忙闲状态来自 Session State，活动 Run 单独查询 Runtime。
 fn session_statuses(
     generation: &Generation,
     target: Option<&str>,
@@ -59,23 +59,20 @@ fn session_statuses(
     let mut active_run = None;
     for snapshot in snapshots {
         let sid = snapshot.identity.session_id;
-        let Some(controls) = &generation.controls else {
-            // 旧内核的实例快照没有 V2 控制服务，保持其原协议。
-            let status = crate::event::kernel_status(snapshot.agent_state.status);
-            if target == Some(sid.as_str()) {
-                active_run = generation.runtime.api.active_run(&sid).ok().flatten();
-            }
-            statuses.insert(sid.to_string(), status_value(status));
-            continue;
-        };
-        let view = controls
-            .call(|runtime, _| runtime.api.runtime_status(&sid))
+        let status = generation
+            .state
+            .call(|state, _| state.api.get_status(&sid))
             .map_err(|_| Box::new(runtime_unavailable()))?
-            .map_err(agent_error)?;
+            .map_err(|_| Box::new(runtime_unavailable()))?
+            .status;
         if target == Some(sid.as_str()) {
-            active_run = view.active_run;
+            active_run = match generation.runtime.api.active_run(&sid) {
+                Ok(run) => run,
+                Err(AgentError::NotFound) => None,
+                Err(error) => return Err(agent_error(error)),
+            };
         }
-        statuses.insert(sid.to_string(), status_value(view.status));
+        statuses.insert(sid.to_string(), status_value(status));
     }
     Ok((statuses, active_run))
 }

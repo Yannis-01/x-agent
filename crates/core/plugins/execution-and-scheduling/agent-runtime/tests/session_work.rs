@@ -45,7 +45,6 @@ async fn abort_command_without_instance_preserves_occupancy() {
     let ctx = fixture.host.context();
     let _activation = ctx.plugin(AgentRuntimePlugin, None).await.unwrap();
     let state = ctx.lease::<SessionStateService>().unwrap();
-    let runtime = ctx.lease::<RuntimeQueueService>().unwrap();
     let sid = SessionId::from("session");
     compact(&state);
     let agent = ctx.lease::<AgentRuntimeService>().unwrap();
@@ -77,9 +76,10 @@ async fn abort_command_without_instance_preserves_occupancy() {
     assert_eq!(abort("launcher"), (Ok(()), true));
     assert!(command.cancellation_token.is_cancelled());
     assert_eq!(abort("launcher"), (Ok(()), true));
-    let view = runtime.api.runtime_status(&sid).unwrap();
-    assert_eq!(view.active_run, None);
-    assert_eq!(view.status, SessionStatus::Idle);
+    assert_eq!(
+        state.api.get_status(&sid).unwrap().status,
+        SessionStatus::Idle
+    );
     assert_eq!(
         state.api.list(&sid).unwrap().items[0].status,
         WorkStatus::Running
@@ -156,17 +156,21 @@ async fn cancel_unconfirmed_steer_removes_local_buffered_input() {
     let steer = runtime.run_agent(request("steer")).await.unwrap();
     assert!(matches!(steer.disposition, RunDisposition::Queued { .. }));
 
-    let outcome = runtime
-        .cancel_unconfirmed_prompt(&sid, steer.submission_id.as_str(), "launcher")
-        .unwrap();
-    assert_eq!(outcome, RuntimeCancelPromptResult::Removed);
-    assert!(!state
+    let outcome = state
         .api
-        .list(&sid)
-        .unwrap()
-        .items
-        .iter()
-        .any(|item| item.id == steer.submission_id.as_str()));
+        .preempt_cancel(&sid, &steer.submission_id.to_string(), "launcher")
+        .await
+        .unwrap();
+    assert_eq!(outcome, WorkCancelDecision::Removed);
+    assert!(
+        !state
+            .api
+            .list(&sid)
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| item.id == steer.submission_id.as_str())
+    );
     let report = runtime
         .get(&sid)
         .unwrap()
@@ -193,20 +197,26 @@ async fn pending_first_prompt_has_a_waiter_before_it_owns_a_run() {
     let _activation = ctx.plugin(AgentRuntimePlugin, None).await.unwrap();
     let state = ctx.lease::<SessionStateService>().unwrap();
     let runtime = ctx.lease::<AgentRuntimeService>().unwrap();
-    let queue = ctx.lease::<RuntimeQueueService>().unwrap();
     let sid = SessionId::from("session");
     compact(&state);
     let receipt = runtime.api.run_agent(request("pending")).await.unwrap();
     assert_eq!(receipt.disposition, RunDisposition::Queued { position: 1 });
-    assert_eq!(queue.api.runtime_status(&sid).unwrap().active_run, None);
+    assert_eq!(runtime.api.active_run(&sid).unwrap(), None);
     let mut wait = runtime.api.wait_submission(&sid, &receipt.submission_id);
     assert!(futures_util::poll!(&mut wait).is_pending());
-    let removed = with_queue_principal("launcher", || {
-        state.api.remove(&sid, &receipt.submission_id.to_string())
-    })
-    .unwrap();
-    queue.api.settle_removed_prompt(&sid, &removed.id).unwrap();
-    queue.api.settle_removed_prompt(&sid, &removed.id).unwrap();
+    let decision = state
+        .api
+        .preempt_cancel(&sid, &receipt.submission_id.to_string(), "launcher")
+        .await
+        .unwrap();
+    assert_eq!(decision, WorkCancelDecision::Removed);
+    assert_eq!(
+        state
+            .api
+            .settle_removed_prompt(&sid, &receipt.submission_id.to_string(), "launcher")
+            .await,
+        Ok(())
+    );
     let report = wait.await.unwrap();
     assert_eq!(report.outcome, SubmissionOutcome::CancelledBeforeStart);
     assert!(report.run_id.is_none());
