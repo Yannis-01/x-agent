@@ -8,7 +8,7 @@ use context_management_contracts::{
     session::service::{SessionClosedEvent, SessionStateRestoredEvent},
 };
 use cordis_plugin_sdk::{
-    Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+    CallbackError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
 use core_runtime_services::public_events::{
     ErasedMapping, EventDelivery, EventMapping, PublicEventMappingService,
@@ -49,8 +49,28 @@ impl Plugin for SessionStatePlugin {
             .ok()
             .map(|r| r.0.clone());
         let publisher = ctx.clone();
+        let dispatcher = ctx.clone();
         let state = Store::new(recovery, move |notice| publish(&publisher, notice))
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+            .with_work_cancel_dispatch(Arc::new(move |request| {
+                let dispatcher = dispatcher.clone();
+                Box::pin(async move {
+                    dispatcher
+                        .waterfall::<WorkCancelWaterfall, _, _>(
+                            request.clone(),
+                            |request| async move {
+                                Ok::<WorkCancelDecision, CallbackError>(match request.action {
+                                    WorkCancelAction::SettleRemoved => WorkCancelDecision::Settled,
+                                    WorkCancelAction::CancelUnconfirmed => {
+                                        WorkCancelDecision::NotFound
+                                    }
+                                })
+                            },
+                        )
+                        .await
+                        .map_err(|_| StateError::Unavailable)
+                })
+            }));
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
             registry.register(&ctx, public_event_mappings())?;
         }

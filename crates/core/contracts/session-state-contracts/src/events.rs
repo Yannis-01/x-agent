@@ -80,3 +80,48 @@ impl Event for QueueConsumedEvent {
     type Args = EventEnvelope<QueueConsumed>;
     type Output = ();
 }
+
+/// Session State 发起、Runtime 监听的同步撤销事件。
+pub struct WorkCancelWaterfall;
+
+impl Event for WorkCancelWaterfall {
+    /// 事件名归属 Session State。
+    const NAME: &'static str = "session-state/work.cancel";
+    type Args = WorkCancelRequest;
+    type Output = WorkCancelDecision;
+}
+
+/// 撤销请求要执行的动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WorkCancelAction {
+    /// Runtime 移除本地尚未确认进入模型上下文的资源。
+    CancelUnconfirmed,
+    /// Runtime 结算已被 State 删除的等待者。
+    SettleRemoved,
+}
+
+/// State 向 Runtime 发出的撤销请求。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkCancelRequest {
+    /// 目标会话。
+    pub session_id: SessionId,
+    /// 工作标识。
+    pub work_id: String,
+    /// 发起撤销的主体。
+    pub principal: String,
+    /// 请求 Runtime 执行的动作。
+    pub action: WorkCancelAction,
+}
+
+/// Runtime 对撤销请求的同步判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkCancelDecision {
+    /// Runtime 已移除本地未确认资源。
+    Removed,
+    /// 工作已经确认进入模型上下文。
+    Consumed,
+    /// Runtime 没有该工作项的本地资源。
+    NotFound,
+    /// State 已删除的 Prompt 等待者已经结算；重复结算保持幂等。
+    Settled,
+}

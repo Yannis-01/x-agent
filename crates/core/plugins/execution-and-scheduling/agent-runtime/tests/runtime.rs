@@ -58,9 +58,17 @@ async fn muted_request_writes_a_muted_user_message() {
     let persisted = sessions
         .appended()
         .into_iter()
-        .find(|message| matches!(message, context_management_contracts::session::Message::User(_)))
+        .find(|message| {
+            matches!(
+                message,
+                context_management_contracts::session::Message::User(_)
+            )
+        })
         .expect("the muted input must still be persisted");
-    assert!(persisted.head().is_mute, "the muted request must write a muted message");
+    assert!(
+        persisted.head().is_mute,
+        "the muted request must write a muted message"
+    );
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
@@ -1359,7 +1367,7 @@ fn gated_tool_model(
 #[tokio::test]
 async fn only_current_permission_epoch_resumes_the_active_run() {
     use permission_contracts::events::*;
-    use session_state_contracts::{RuntimeQueueService, SessionStatus};
+    use session_state_contracts::{SessionStateService, SessionStatus};
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let host = Runtime::new(tokio::runtime::Handle::current());
@@ -1374,7 +1382,7 @@ async fn only_current_permission_epoch_resumes_the_active_run() {
     let ctx = host.context();
     let _activation = ctx.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = ctx.lease::<AgentRuntimeService>().unwrap();
-    let queue = ctx.lease::<RuntimeQueueService>().unwrap();
+    let state = ctx.lease::<SessionStateService>().unwrap();
     let sid = SessionId::from("approval");
     let receipt = runtime
         .api
@@ -1421,7 +1429,7 @@ async fn only_current_permission_epoch_resumes_the_active_run() {
         ))
         .unwrap();
     };
-    let status = || queue.api.runtime_status(&sid).unwrap().status;
+    let status = || state.api.get_status(&sid).unwrap().status;
     ask("a");
     assert_eq!(status(), SessionStatus::RequiresAction);
     reply("old-run");

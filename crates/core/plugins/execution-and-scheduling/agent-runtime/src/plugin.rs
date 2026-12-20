@@ -64,12 +64,6 @@ impl Plugin for AgentRuntimePlugin {
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
             public_events::register(&ctx, &registry)?;
         }
-        ctx.provide(Arc::new(session_state_contracts::RuntimeQueueService {
-            api: Box::new(crate::v2::runtime::QueueControl(Arc::clone(
-                api.controller(),
-            ))),
-        }))
-        .map_err(io::Error::other)?;
         ctx.provide(Arc::new(AgentRuntimeService { api: Box::new(api) }))
             .map_err(io::Error::other)?;
         Ok(())

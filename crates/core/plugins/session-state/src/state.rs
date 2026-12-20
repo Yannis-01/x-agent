@@ -99,6 +99,12 @@ pub(crate) struct Store {
     pub recovery: Option<Arc<dyn QueueRecoveryApi>>,
     /// 锁外投递到 Cordis 或测试收集器。
     publish: Arc<dyn Fn(Notice) + Send + Sync>,
+    /// 将撤销请求投递给 Runtime，并接收 Waterfall 判定。
+    dispatch_work_cancel: Arc<
+        dyn Fn(WorkCancelRequest) -> StateFuture<'static, StateResult<WorkCancelDecision>>
+            + Send
+            + Sync,
+    >,
 }
 
 impl Store {
@@ -118,7 +124,26 @@ impl Store {
             retired: Default::default(),
             recovery,
             publish: Arc::new(publish),
+            dispatch_work_cancel: Arc::new(default_work_cancel_dispatch),
         })
+    }
+
+    /// 替换撤销 Waterfall 的派发器，只在插件装配阶段使用。
+    pub fn with_work_cancel_dispatch(
+        mut self,
+        dispatch: Arc<
+            dyn Fn(WorkCancelRequest) -> StateFuture<'static, StateResult<WorkCancelDecision>>
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        self.dispatch_work_cancel = dispatch;
+        self
+    }
+
+    /// 向当前代次监听者发出撤销 Waterfall；无监听时采用安全默认值。
+    async fn dispatch_cancel(&self, request: WorkCancelRequest) -> StateResult<WorkCancelDecision> {
+        (self.dispatch_work_cancel)(request).await
     }
 
     /// 取现有分区；只读访问不为陌生会话分配记录。
@@ -226,6 +251,18 @@ pub fn service() -> SessionStateService {
     }
 }
 
+/// 无 Runtime 监听时，结算保持幂等成功，未确认资源按未找到处理。
+fn default_work_cancel_dispatch(
+    request: WorkCancelRequest,
+) -> StateFuture<'static, StateResult<WorkCancelDecision>> {
+    Box::pin(async move {
+        Ok(match request.action {
+            WorkCancelAction::SettleRemoved => WorkCancelDecision::Settled,
+            WorkCancelAction::CancelUnconfirmed => WorkCancelDecision::NotFound,
+        })
+    })
+}
+
 impl SessionStateApi for Store {
     /// 查询运行状态。
     fn get_status(&self, sid: &SessionId) -> StateResult<StatusView> {
@@ -274,9 +311,63 @@ impl SessionStateApi for Store {
             .map_err(|error| TokenError { error, token })
     }
 
-    /// 只撤销主体自己的等待任务。
+    /// 只撤销主体自己的等待任务，不触发 Runtime 等待者结算。
     fn remove(&self, sid: &SessionId, id: &WorkId) -> StateResult<RemovedWork> {
         self.detach(sid, |s| s.remove(id, queue_principal().as_deref()))
+    }
+
+    /// Pending 项直接删除；已领取项经 Waterfall 交给 Runtime 判断，再完成 State 侧后处理。
+    fn preempt_cancel<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        id: &'a WorkId,
+        principal: &'a str,
+    ) -> StateFuture<'a, StateResult<WorkCancelDecision>> {
+        Box::pin(async move {
+            let removed = with_queue_principal(principal, || {
+                self.detach(sid, |s| s.remove(id, Some(principal)))
+            });
+            match removed {
+                Ok(removed) if removed.kind == WorkKind::Prompt => {
+                    self.settle_removed_prompt(sid, &removed.id, principal)
+                        .await?;
+                    Ok(WorkCancelDecision::Removed)
+                }
+                Ok(_) => Ok(WorkCancelDecision::Removed),
+                Err(StateError::NotReady) => {
+                    self.dispatch_cancel(WorkCancelRequest {
+                        session_id: sid.clone(),
+                        work_id: id.clone(),
+                        principal: principal.to_owned(),
+                        action: WorkCancelAction::CancelUnconfirmed,
+                    })
+                    .await
+                }
+                Err(StateError::NotFound | StateError::Forbidden) => {
+                    Ok(WorkCancelDecision::NotFound)
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    /// 由 State 明确发起结算，Runtime 监听后更新等待者终态。
+    fn settle_removed_prompt<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        id: &'a WorkId,
+        principal: &'a str,
+    ) -> StateFuture<'a, StateResult<()>> {
+        Box::pin(async move {
+            self.dispatch_cancel(WorkCancelRequest {
+                session_id: sid.clone(),
+                work_id: id.clone(),
+                principal: principal.to_owned(),
+                action: WorkCancelAction::SettleRemoved,
+            })
+            .await
+            .map(|_| ())
+        })
     }
 
     /// 依据调用主体选择受信或公开视图。
