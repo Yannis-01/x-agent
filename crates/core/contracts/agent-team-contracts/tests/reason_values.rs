@@ -17,7 +17,10 @@ fn idle_reason_exposes_the_three_required_values() {
     );
     assert_eq!(serde_json::to_value(IdleReason::Failed).unwrap(), "failed");
     // 现状额外值保留，避免旧档案与旧客户端失效。
-    assert_eq!(serde_json::to_value(IdleReason::Blocked).unwrap(), "blocked");
+    assert_eq!(
+        serde_json::to_value(IdleReason::Blocked).unwrap(),
+        "blocked"
+    );
 }
 
 #[test]

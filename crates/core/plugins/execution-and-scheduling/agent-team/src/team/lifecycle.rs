@@ -958,7 +958,7 @@ impl LifecycleInner {
                     recipient: LEADER_MAILBOX.to_owned(),
                     body: None,
                     structured: Some(StructuredMessage::IdleReport {
-                        reason: IdleReason::TurnFinished,
+                        reason: idle_reason(completion),
                         completion,
                         failure_reason,
                         task_id: member.task_id,
@@ -1171,6 +1171,17 @@ impl MemberLifecycle for LifecycleLayer {
     }
 }
 
+/// 把一轮的完成情况映射为空闲原因。
+///
+/// 规格要求空闲原因覆盖「可用 / 被打断 / 失败」：正常完成、被中止、执行失败分别对应
+/// `turn_finished`、`interrupted`、`failed`；`blocked` 只用于等待输入或审批。
+fn idle_reason(completion: CompletionStatus) -> IdleReason {
+    match completion {
+        CompletionStatus::Completed => IdleReason::TurnFinished,
+        CompletionStatus::Stopped => IdleReason::Interrupted,
+        CompletionStatus::Failed => IdleReason::Failed,
+    }
+}
 /// 成员的 `AgentOptions`：同一实例的后续提交必须逐字段一致，因此这里只做一次性翻译。
 fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> AgentOptions {
     AgentOptions {

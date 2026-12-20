@@ -228,8 +228,13 @@ pub(crate) fn register(
                 let team = Arc::clone(&team);
                 let cache = Arc::clone(&cache);
                 async move {
-                    if let Err(error) =
-                        collect(identity.as_ref(), team.as_ref(), cache.as_ref(), &mut payload).await
+                    if let Err(error) = collect(
+                        identity.as_ref(),
+                        team.as_ref(),
+                        cache.as_ref(),
+                        &mut payload,
+                    )
+                    .await
                     {
                         tracing::warn!(
                             target: crate::LOG_TARGET,
