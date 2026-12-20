@@ -706,6 +706,17 @@ impl TeamCoordinator {
             &message_text,
             &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         );
+        // 同进程成员：写邮箱后直接唤醒。分屏成员在各自进程里由 watcher 轮询自己的邮箱；
+        // 这里失败或返回 false 都不影响消息已经写入邮箱。
+        if let Err(error) = self.ports.lifecycle.wake_member(&team_name, &recipient).await {
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                team_name,
+                member_name = %recipient,
+                code = error.code(),
+                "the message was written but the member wake-up failed"
+            );
+        }
         Ok(SendMessageResult {
             success: true,
             recipient_name: recipient,
