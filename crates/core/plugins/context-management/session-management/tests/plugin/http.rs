@@ -7,11 +7,12 @@
 //! 挂载的是真实插件栈与真实转录存储，会话由会话服务直接创建（创建端点已移到
 //! `session-controller`）。
 
-use super::codeagent_session::mount_all_with_http;
+use super::codeagent_session::{mount_all_with_http, mount_all_with_http_and_backend};
 use super::support;
 use super::support::http::call;
 use agent_plugin_http::Method;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use context_management_contracts::session::Message;
 use context_management_contracts::session::service::{
     SessionDeletedEvent, SessionInfoGetEvent, SessionService, SessionStateRestoredEvent,
 };
@@ -22,7 +23,7 @@ use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     FiberState, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
-use core_contracts::SessionId;
+use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -561,4 +562,315 @@ async fn session_plugin_publishes_its_service_without_http() {
         .context()
         .service_snapshot::<SessionService>()
         .expect("SessionService should be published without an HTTP service");
+}
+
+/// 挂载真实插件栈并同时拿到内存转录后端，供需要布置子代理转录的用例使用。
+async fn mount_with_backend() -> (
+    tempfile::TempDir,
+    support::http::RecordedRoutes,
+    Runtime,
+    support::InMemoryBackend,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = support::http::RecordedRoutes::default();
+    let (runtime, _fibers, _seen, backend) = mount_all_with_http_and_backend(
+        dir.path(),
+        support::test_config(dir.path()),
+        Some(routes.clone()),
+    )
+    .await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2_usize).await,
+        "the session plugin did not register its endpoints twice"
+    );
+    (dir, routes, runtime, backend)
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+async fn append_messages(runtime: &Runtime, id: &SessionId, messages: Vec<Message>) {
+    let sessions = runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap();
+    for message in messages {
+        sessions
+            .api
+            .append_message(id, message, None)
+            .await
+            .unwrap();
+    }
+}
+
+fn message_ids(body: &Value) -> Vec<String> {
+    body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data is an array: {body}"))
+        .iter()
+        .map(|entry| entry["info"]["id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn messages_apply_role_filter_and_cursor_pagination() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    append_messages(
+        &runtime,
+        &id,
+        vec![
+            support::user_message("m1", "u1"),
+            support::assistant_message("m2", "a1"),
+            support::user_message("m3", "u2"),
+            support::assistant_message("m4", "a2"),
+            support::user_message("m5", "u3"),
+            support::assistant_message("m6", "a3"),
+        ],
+    )
+    .await;
+    let path = format!("/api/v1/session/{id}/message");
+
+    let (status, all) = call(&routes, MESSAGES, &path, None).await;
+    assert_eq!(status, 200_u16, "{all}");
+    assert_eq!(message_ids(&all), vec!["m1", "m2", "m3", "m4", "m5", "m6"]);
+    assert!(all["cursor"]["previous"].is_null(), "{all}");
+    assert!(all["cursor"]["next"].is_null(), "{all}");
+
+    let (status, users) = call(&routes, MESSAGES, &format!("{path}?role=user"), None).await;
+    assert_eq!(status, 200_u16, "{users}");
+    assert_eq!(message_ids(&users), vec!["m1", "m3", "m5"]);
+    assert!(
+        users["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["info"]["role"] == "user"),
+        "{users}"
+    );
+
+    let (status, latest) = call(&routes, MESSAGES, &format!("{path}?limit=2"), None).await;
+    assert_eq!(status, 200_u16, "{latest}");
+    assert_eq!(message_ids(&latest), vec!["m5", "m6"]);
+    assert_eq!(latest["cursor"]["previous"], "m5", "{latest}");
+    assert!(latest["cursor"]["next"].is_null(), "{latest}");
+
+    let (status, earlier) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?before=m5&limit=2"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{earlier}");
+    assert_eq!(message_ids(&earlier), vec!["m3", "m4"]);
+    assert_eq!(earlier["cursor"]["previous"], "m3", "{earlier}");
+    assert_eq!(earlier["cursor"]["next"], "m4", "{earlier}");
+
+    let (status, later) = call(&routes, MESSAGES, &format!("{path}?after=m3&limit=2"), None).await;
+    assert_eq!(status, 200_u16, "{later}");
+    assert_eq!(message_ids(&later), vec!["m4", "m5"]);
+    assert_eq!(later["cursor"]["previous"], "m4", "{later}");
+    assert_eq!(later["cursor"]["next"], "m5", "{later}");
+
+    let (status, around) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?around=m3&limit=3"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{around}");
+    assert_eq!(message_ids(&around), vec!["m2", "m3", "m4"]);
+
+    let (status, empty) = call(&routes, MESSAGES, &format!("{path}?limit=0"), None).await;
+    assert_eq!(status, 200_u16, "{empty}");
+    assert_eq!(message_ids(&empty), Vec::<String>::new());
+    assert!(empty["cursor"]["previous"].is_null(), "{empty}");
+    assert!(empty["cursor"]["next"].is_null(), "{empty}");
+
+    for query in [
+        "before=m2&after=m4",
+        "before=ghost",
+        "after=ghost",
+        "around=ghost",
+        "limit=-1",
+        "limit=9007199254740992",
+        "limit=abc",
+        "limit=1.5",
+        "role=assistant",
+    ] {
+        let (status, body) = call(&routes, MESSAGES, &format!("{path}?{query}"), None).await;
+        assert_eq!(status, 400_u16, "{query}: {body}");
+        assert_error(&body, "invalid_request", "session.invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn messages_validate_directory_and_workspace_bindings() {
+    let (dir, routes, runtime) = mount().await;
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let sessions = runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap();
+    let id = sessions
+        .api
+        .create_session(CreateSessionParams {
+            cwd: Some(work.clone()),
+            workspace_id: Some(WorkspaceId::from("ws-1")),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .context
+        .session_id;
+    let path = format!("/api/v1/session/{id}/message");
+    let directory = percent_encode(&work.to_string_lossy());
+
+    let (status, body) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?directory={directory}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+
+    let (status, body) = call(&routes, MESSAGES, &format!("{path}?workspace=ws-1"), None).await;
+    assert_eq!(status, 200_u16, "{body}");
+
+    let other = percent_encode(&dir.path().join("other").to_string_lossy());
+    for query in [
+        format!("directory={other}"),
+        "directory=relative/path".to_owned(),
+        format!("directory={directory}&workspace=ws-1"),
+        "workspace=ws-other".to_owned(),
+        "workspace=+".to_owned(),
+    ] {
+        let (status, body) = call(&routes, MESSAGES, &format!("{path}?{query}"), None).await;
+        assert_eq!(status, 400_u16, "{query}: {body}");
+        assert_error(&body, "invalid_request", "session.invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn skip_global_scan_does_not_recover_an_unregistered_session() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    append_messages(&runtime, &id, vec![support::user_message("m1", "earlier")]).await;
+    let sessions = runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap();
+    sessions.api.close_session(&id, None).await.unwrap();
+    let path = format!("/api/v1/session/{id}/message");
+
+    let (status, body) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?skipGlobalScan=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404_u16, "{body}");
+    assert_error(&body, "not_found", "session.not_found");
+
+    let (status, body) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?skipGlobalScan=false"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(message_ids(&body), vec!["m1"]);
+}
+
+#[tokio::test]
+async fn expand_subagent_includes_child_session_messages() {
+    let (_dir, routes, runtime, backend) = mount_with_backend().await;
+    let sessions = runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap();
+    let parent = create_session(&runtime).await;
+    let child = sessions
+        .api
+        .create_session(CreateSessionParams {
+            parent_session_id: Some(parent.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .context
+        .session_id;
+    backend.set_parent(&child, &parent);
+    append_messages(
+        &runtime,
+        &parent,
+        vec![
+            support::user_message("p1", "parent prompt"),
+            support::assistant_message("p2", "parent reply"),
+        ],
+    )
+    .await;
+    append_messages(
+        &runtime,
+        &child,
+        vec![
+            support::user_message("c1", "child prompt"),
+            support::assistant_message("c2", "child reply"),
+        ],
+    )
+    .await;
+    let path = format!("/api/v1/session/{parent}/message");
+
+    let (status, body) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?expandSubagent=false"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(message_ids(&body), vec!["p1", "p2"]);
+
+    let (status, body) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?expandSubagent=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(message_ids(&body), vec!["p1", "p2", "c1", "c2"]);
+    let entries = body["data"].as_array().unwrap();
+    assert_eq!(entries[0]["info"]["sessionID"], parent.as_str(), "{body}");
+    assert_eq!(entries[2]["info"]["sessionID"], child.as_str(), "{body}");
+    assert_eq!(entries[3]["info"]["sessionID"], child.as_str(), "{body}");
+    assert_eq!(entries[3]["info"]["parentID"], "c1", "{body}");
+
+    let (status, body) = call(
+        &routes,
+        MESSAGES,
+        &format!("{path}?expandSubagent=true&role=user&limit=2"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(message_ids(&body), vec!["p1", "c1"]);
+    assert!(body["cursor"]["previous"].is_null(), "{body}");
+    assert!(body["cursor"]["next"].is_null(), "{body}");
 }

@@ -178,6 +178,21 @@ pub(super) async fn mount_all_with_http(
     config: SessionConfig,
     http: Option<support::http::RecordedRoutes>,
 ) -> (Runtime, Vec<FiberHandle>, Arc<Mutex<Vec<String>>>) {
+    let (runtime, fibers, seen, _) = mount_all_with_http_and_backend(dir, config, http).await;
+    (runtime, fibers, seen)
+}
+
+/// 同 [`mount_all_with_http`]，同时返回内存转录后端的句柄，供需要布置子代理转录的用例使用。
+pub(super) async fn mount_all_with_http_and_backend(
+    dir: &Path,
+    config: SessionConfig,
+    http: Option<support::http::RecordedRoutes>,
+) -> (
+    Runtime,
+    Vec<FiberHandle>,
+    Arc<Mutex<Vec<String>>>,
+    support::InMemoryBackend,
+) {
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
     let mut fibers = Vec::new();
@@ -195,10 +210,11 @@ pub(super) async fn mount_all_with_http(
             .await
             .unwrap(),
     );
+    let backend = support::InMemoryBackend::new();
     ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
-        .register_store(Box::new(support::InMemoryBackend::new()))
+        .register_store(Box::new(backend.clone()))
         .unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     fibers.push(
@@ -237,7 +253,7 @@ pub(super) async fn mount_all_with_http(
         .await
         .unwrap(),
     );
-    (runtime, fibers, seen)
+    (runtime, fibers, seen, backend)
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {
