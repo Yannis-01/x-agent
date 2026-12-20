@@ -342,7 +342,9 @@ impl PendingPermission {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         };
-        let agent = details.and_then(|d| d.get("agent"));
+        let agent = details
+            .and_then(|d| d.get("agent"))
+            .or_else(|| view.extras.get("agent"));
         Self {
             id: view.id.clone(),
             session_id: view.scope.session.clone(),
