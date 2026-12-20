@@ -10,6 +10,7 @@ logical_plugins = ["agent_runtime"]
 source_components = ["agent-runtime"]
 
 [dependencies]
+session-state-contracts = { workspace = true }
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
 core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
@@ -17,6 +18,7 @@ cordis-plugin-sdk = { workspace = true }
 core-wire = { workspace = true }
 model-access-contracts = { workspace = true }
 
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
@@ -27,6 +29,7 @@ default = ["cordis"]
 cordis = []
 
 [dev-dependencies]
+codeagent-plugin-session-state = { path = "../../session-state" }
 agent-event-journal = { path = "../../../../common/event-journal" }
 codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
 codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }

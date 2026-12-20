@@ -20,6 +20,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future};
 
+#[cfg(test)]
+#[path = "../tests/unit/provider_api.rs"]
+mod tests;
+
 /// A request authenticated and scoped by the host. Domain logic and wire formats live here.
 pub trait ProviderRequest: Send + 'static {
     fn mutate(
@@ -262,6 +266,17 @@ fn mutation(
             } else {
                 let request: ModelEditRequest = decode(body)?;
                 let fields = model_fields(serde_json::to_value(&request).map_err(|_| invalid())?)?;
+                if let Some(id) = request.new_model_id.filter(|id| id != &request.model_id) {
+                    return Ok((
+                        request.provider_id,
+                        Some(id.clone()),
+                        ProviderMutation::RenameModel {
+                            previous: request.model_id,
+                            id,
+                            fields,
+                        },
+                    ));
+                }
                 (request.provider_id, request.model_id, fields)
             };
             return Ok((

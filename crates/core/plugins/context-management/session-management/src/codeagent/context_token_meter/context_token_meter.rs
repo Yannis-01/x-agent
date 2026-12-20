@@ -305,17 +305,9 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         _session_id: &SessionId,
         messages: &[Message],
     ) -> Result<Option<NormalizedTokenUsage>, MeterError> {
-        // 压缩边界之前的历史不再属于当前上下文：回溯到边界即停止，不返回旧用量。
-        for message in messages.iter().rev() {
-            if matches!(message, Message::CompactBoundary(_)) {
-                return Ok(None);
-            }
-            if Self::is_usage_anchor(message) {
-                let usage = message.conversation().and_then(|body| body.usage);
-                return Ok(usage);
-            }
-        }
-        Ok(None)
+        // 压缩边界之前的历史不再属于当前上下文：回溯到边界即停止；
+        // 摘要消息记录的绝对 usage 与对尾部旧锚点的修正量一并计入。
+        Ok(Self::last_api_usage(messages))
     }
 
     fn get_effective_context_window_size(

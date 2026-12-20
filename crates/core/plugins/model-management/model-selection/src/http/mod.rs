@@ -33,7 +33,8 @@ use std::{collections::BTreeMap, future::Future, io, pin::Pin, sync::Arc};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 
-const CATALOG: &str = "/api/v2/config/providers";
+const CATALOG_V1: &str = "/api/v1/config/providers";
+const CATALOG_V2: &str = "/api/v2/config/providers";
 const MODELS: &str = "/api/v1/models";
 const DEFAULT_MODEL: &str = "/api/v1/preferences/default-model";
 
@@ -41,11 +42,22 @@ const CATALOG_UNAVAILABLE: &str = "model catalog is unavailable";
 const SELECTION_UNAVAILABLE: &str = "model selection is unavailable";
 const BODY_LIMIT: usize = 4096;
 
+/// Both versions of config.providers share catalog and desktop authorization rules.
+pub fn is_config_providers_path(path: &str) -> bool {
+    matches!(path, CATALOG_V1 | CATALOG_V2)
+}
+
 /// Routes served by this plugin even while it is not mounted.
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     DeclaredRoute {
         method: Method::GET,
-        path: CATALOG,
+        path: CATALOG_V1,
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: CATALOG_UNAVAILABLE,
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: CATALOG_V2,
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: CATALOG_UNAVAILABLE,
     },
@@ -110,47 +122,13 @@ pub enum CatalogScopeError {
 pub type CatalogScopeFuture =
     Pin<Box<dyn Future<Output = Result<CatalogAuthorization, CatalogScopeError>> + Send>>;
 /// Resolves the authorized model scope for a catalog request.
+/// The final argument is true for either version of config.providers and false for /models.
 pub type CatalogScopeResolver =
     Arc<dyn Fn(CatalogCaller<'_>, &ModelCatalogQuery, bool) -> CatalogScopeFuture + Send + Sync>;
 
-/// A catalog entry as published by the host's provider management.
-#[derive(Debug)]
-pub struct CatalogProviderRead {
-    pub id: String,
-    pub name: String,
-    pub custom: bool,
-    pub model_ids: Vec<String>,
-    pub unavailable_reason: Option<&'static str>,
-}
-
-/// The disabled-provider classification kept by the host's provider management.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeclaredUnavailable {
-    Disabled,
-    MissingCredential,
-    MissingModel,
-    Other,
-}
-
-/// A declared-but-unavailable provider row.
-#[derive(Debug)]
-pub struct DeclaredProviderRead {
-    pub name: String,
-    pub model_ids: Vec<String>,
-    pub model_names: BTreeMap<String, String>,
-    pub base_url: Option<String>,
-    pub credential_configured: bool,
-    pub read_only: bool,
-    pub unavailable: DeclaredUnavailable,
-}
-
-/// A consistent catalog publication read.
-#[derive(Debug)]
-pub struct CatalogRead {
-    pub providers: Vec<CatalogProviderRead>,
-    pub defaults: BTreeMap<String, String>,
-    pub declared: BTreeMap<String, DeclaredProviderRead>,
-}
+pub use model_selection_contracts::{
+    CatalogProviderRead, CatalogRead, DeclaredProviderRead, DeclaredUnavailable,
+};
 
 pub type CatalogReadFuture = Pin<Box<dyn Future<Output = io::Result<CatalogRead>> + Send>>;
 /// Reads the catalog publication for an authorized scope.
@@ -188,7 +166,7 @@ pub(crate) struct HttpState {
     pub(crate) context: Context,
     pub(crate) catalog_reader: Option<CatalogReader>,
     pub(crate) scope_resolver: Option<CatalogScopeResolver>,
-    pub(crate) refresh: Option<RefreshPublisher>,
+    pub(crate) refresh: crate::refresh::Coordinator,
     pub(crate) providers_read: Option<ProvidersReadCheck>,
     pub(crate) default_model_updater: Option<DefaultModelUpdater>,
 }
@@ -199,53 +177,28 @@ pub(crate) fn register(
     registrar: &HttpRegistrar,
     state: Arc<HttpState>,
 ) -> io::Result<()> {
-    let catalog = state.clone();
-    registrar.register(
-        ctx,
-        Method::GET,
-        CATALOG,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              native: Option<Extension<NativeResidentClient>>,
-              headers: HeaderMap,
-              query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
-            let state = catalog.clone();
-            async move {
+    for path in [CATALOG_V1, CATALOG_V2, MODELS] {
+        let catalog = state.clone();
+        let config_providers = is_config_providers_path(path);
+        registrar.register(
+            ctx,
+            Method::GET,
+            path,
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  native: Option<Extension<NativeResidentClient>>,
+                  headers: HeaderMap,
+                  query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
                 catalog_response(
-                    state,
+                    catalog.clone(),
                     principal.map(|Extension(principal)| principal),
                     native.is_some(),
                     headers,
                     query,
-                    true,
+                    config_providers,
                 )
-                .await
-            }
-        },
-    )?;
-
-    let models = state.clone();
-    registrar.register(
-        ctx,
-        Method::GET,
-        MODELS,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              native: Option<Extension<NativeResidentClient>>,
-              headers: HeaderMap,
-              query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
-            let state = models.clone();
-            async move {
-                catalog_response(
-                    state,
-                    principal.map(|Extension(principal)| principal),
-                    native.is_some(),
-                    headers,
-                    query,
-                    false,
-                )
-                .await
-            }
-        },
-    )?;
+            },
+        )?;
+    }
 
     let defaulting = state.clone();
     registrar.register(
@@ -300,7 +253,7 @@ async fn catalog_response(
     native_resident: bool,
     headers: HeaderMap,
     query: Result<Query<ModelCatalogQuery>, QueryRejection>,
-    is_v2: bool,
+    config_providers: bool,
 ) -> Response {
     let Some(principal) = principal else {
         return unauthorized();
@@ -329,7 +282,7 @@ async fn catalog_response(
                     native_resident,
                 },
                 &query,
-                is_v2,
+                config_providers,
             )
             .await
             {
@@ -347,40 +300,53 @@ async fn catalog_response(
         return missing_catalog_scope();
     }
 
-    let force = is_v2 && query.refresh;
+    let force = config_providers && query.refresh;
     let scope = authorization.scope.clone();
-    let contributors = is_v2
+    state.refresh.observe(scope.clone(), force).await;
+    let contributors = config_providers
         .then(|| state.context.get::<CatalogContributorService>().ok())
         .flatten();
-    if let Some(contributors) = contributors.clone() {
-        let scope = scope.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            contributors.call(|service, _| {
-                for contributor in &service.0 {
-                    contributor.refresh_if_cold(scope.as_ref(), force);
-                }
-            })
-        })
-        .await;
-    }
+
+    let pending = if force {
+        match state.refresh.begin(scope.clone()) {
+            Ok(pending) => pending,
+            Err(_) => return unavailable(),
+        }
+    } else {
+        None
+    };
+    let batch = if let Some(sources) = contributors.clone()
+        && (!force || pending.is_some())
+    {
+        match state
+            .refresh
+            .contributors(sources, scope.clone(), force)
+            .await
+        {
+            Ok(batch) => batch,
+            Err(_) if !force => Default::default(),
+            Err(_) => return unavailable(),
+        }
+    } else {
+        Default::default()
+    };
     let Some(reader) = state.catalog_reader.clone() else {
         return unavailable();
     };
-    let read = match reader(scope).await {
+    let read = match reader(scope.clone()).await {
         Ok(read) => read,
         Err(_) => return unavailable(),
     };
     let selector = state.selector.clone();
     let owner = owner.map(str::to_owned);
     let result = tokio::task::spawn_blocking(move || {
-        let mut response = ProviderConfigProvidersResult {
-            providers: read.providers.into_iter().map(catalog_provider).collect(),
-            default: read.defaults,
-            source_fields: BTreeMap::new(),
-        };
-        if is_v2 {
-            project_configuration(&mut response.providers, read.declared);
-        }
+        let mut response = project_catalog(
+            read,
+            contributors,
+            authorization.scope.as_ref(),
+            config_providers,
+        );
+        let digest = config_providers.then(|| catalog_digest(&response));
         if authorization.desktop_default && !response.default.contains_key("default") {
             let scope = owner
                 .as_deref()
@@ -399,29 +365,60 @@ async fn catalog_response(
                 Err(error) => return Err(ModelError::from(error)),
             }
         }
-        if let Some(contributors) = contributors {
-            let _ = contributors.call(|service, _| {
-                for contributor in &service.0 {
-                    merge_catalog_contribution(
-                        &mut response,
-                        contributor.contribute(authorization.scope.as_ref()),
-                    );
-                }
-            });
-        }
-        Ok::<_, ModelError>(response)
+        Ok::<_, ModelError>((response, digest))
     })
     .await;
     match result {
-        Ok(Ok(response)) => {
-            if force && let Some(publish) = state.refresh.clone() {
-                publish().await;
+        Ok(Ok((response, digest))) => {
+            if let Some(digest) = digest {
+                state.refresh.record(scope.clone(), digest).await;
+            }
+            if let Some(pending) = pending
+                && state.refresh.submit(pending, batch).await.is_err()
+            {
+                return unavailable();
             }
             ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
         }
         Ok(Err(error)) => error.into_response(),
         Err(_) => unavailable(),
     }
+}
+
+// Compare exactly the visible provider fields, including flattened metadata.
+// Launcher-specific fallback choices are added only after the comparison.
+pub(crate) fn project_catalog(
+    read: CatalogRead,
+    contributors: Option<cordis_plugin_sdk::ServiceRef<CatalogContributorService>>,
+    scope: Option<&ModelRouteScope>,
+    config_providers: bool,
+) -> ProviderConfigProvidersResult {
+    let mut response = ProviderConfigProvidersResult {
+        providers: read.providers.into_iter().map(catalog_provider).collect(),
+        default: read.defaults,
+        source_fields: BTreeMap::new(),
+    };
+    if config_providers {
+        project_configuration(&mut response.providers, read.declared);
+    }
+    if let Some(contributors) = contributors {
+        let _ = contributors.call(|service, _| {
+            for contributor in &service.0 {
+                merge_catalog_contribution(&mut response, contributor.contribute(scope));
+            }
+        });
+    }
+    response
+}
+
+pub(crate) fn catalog_digest(response: &ProviderConfigProvidersResult) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    // Serialize through the wire DTO so filtered and reserved keys are ignored.
+    serde_json::to_value(response)
+        .expect("provider responses contain JSON values")
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 fn catalog_provider(provider: CatalogProviderRead) -> ProviderInfo {
@@ -527,7 +524,7 @@ fn project_configuration(
     }
 }
 
-fn merge_catalog_contribution(
+pub(super) fn merge_catalog_contribution(
     response: &mut ProviderConfigProvidersResult,
     contribution: CatalogContribution,
 ) {

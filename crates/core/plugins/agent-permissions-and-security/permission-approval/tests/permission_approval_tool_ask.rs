@@ -172,7 +172,7 @@ async fn sdv_tool_ask_allow() {
     m.reply_permission_approval(reply(&page.requests[0].id, "r", ReplyChoice::Once))
         .await
         .unwrap();
-    assert_eq!(pending.await, ToolExecuteAskResolution::Allow);
+    assert_eq!(pending.await, ToolExecuteAskResolution::Allow { feedback: None });
     owner.dispose().await.unwrap();
 }
 
@@ -331,8 +331,8 @@ async fn sdv_tool_ask_repeated_call() {
     m.reply_permission_approval(reply(&items[0].id, "r", ReplyChoice::Once))
         .await
         .unwrap();
-    assert_eq!(a.await, ToolExecuteAskResolution::Allow);
-    assert_eq!(b.await, ToolExecuteAskResolution::Allow);
+    assert_eq!(a.await, ToolExecuteAskResolution::Allow { feedback: None });
+    assert_eq!(b.await, ToolExecuteAskResolution::Allow { feedback: None });
     owner.dispose().await.unwrap();
 }
 
@@ -418,7 +418,7 @@ async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     m.reply_permission_approval(reply(&page.requests[0].id, "r", ReplyChoice::Always))
         .await
         .unwrap();
-    assert_eq!(pending.await, ToolExecuteAskResolution::Allow);
+    assert_eq!(pending.await, ToolExecuteAskResolution::Allow { feedback: None });
     let stored = m
         .get_permission_ask(page.requests[0].id.clone())
         .await
@@ -485,7 +485,7 @@ async fn dropping_tool_waiter_withdraws_only_its_own_pending_request() {
     m.reply_permission_approval(reply(&rows[0].id, "other", ReplyChoice::Once))
         .await
         .unwrap();
-    assert_eq!(other.await, ToolExecuteAskResolution::Allow);
+    assert_eq!(other.await, ToolExecuteAskResolution::Allow { feedback: None });
     owner.dispose().await.unwrap();
 }
 

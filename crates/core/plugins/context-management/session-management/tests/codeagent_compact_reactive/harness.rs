@@ -99,10 +99,12 @@ pub(crate) fn failure(result: FakeResult, operation_id: &str) -> CompactionFailu
             operation_id: operation_id.to_owned(),
         },
         FakeResult::TooLarge => CompactionFailure::Failed {
+            kind: "prompt_too_long",
             error: PROMPT_TOO_LONG.to_owned(),
             operation_id: operation_id.to_owned(),
         },
         _ => CompactionFailure::Failed {
+            kind: "engine",
             error: ERROR_MARKER.to_owned(),
             operation_id: operation_id.to_owned(),
         },
@@ -262,9 +264,15 @@ impl CompactApi for FakeCompact {
         &'a self,
         _session_id: &'a SessionId,
         request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.record(&request, false);
-        let summary = self.summary(self.next_result());
+        let summary = self.summary(self.next_result()).map(Into::into);
         Box::pin(async move { summary })
     }
 

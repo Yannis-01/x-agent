@@ -9,35 +9,20 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::sse_event::EventAppendError;
 use core_domain_events::EventEnvelope;
-use core_runtime_services::public_events::{
-    EventDelivery, EventVisibility, Notification, PublicEventPublisher,
-};
+use core_runtime_services::public_events::{EventDelivery, EventVisibility, PublicEventPublisher};
 use language_service_contracts::{LspStatus, LspUpdatedEvent, LspUpdatedProperties};
 use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-/// 把两种发布口的调用分开记账：信封路径与旧通知路径互不掩盖。
+/// 记录信封发布口的调用。
 #[derive(Default)]
 struct Recording {
     envelopes: Mutex<Vec<(EventEnvelope<serde_json::Value>, EventDelivery)>>,
-    notifications: Mutex<Vec<Notification>>,
 }
 
 impl PublicEventPublisher for Recording {
-    fn publish<'a>(
-        &'a self,
-        notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        self.notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(notification);
-        Box::pin(std::future::ready(Ok(())))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<serde_json::Value>,
@@ -116,10 +101,6 @@ async fn envelopes_reach_the_publisher_without_shaping() {
     assert_eq!(
         published.properties,
         json!({"workspace": "/w", "status": "reinitializing", "error": null})
-    );
-    assert!(
-        take(&recording.notifications).is_empty(),
-        "the mapping no longer projects notifications"
     );
 }
 

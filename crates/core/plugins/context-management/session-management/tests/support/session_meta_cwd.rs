@@ -34,18 +34,20 @@ use context_management_contracts::session::{
     RewindMessageError, SessionApi, SessionCloseReason, SessionContext, SessionDirectory,
     SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionTime,
 };
+use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, Revision,
-    StoreError, TranscriptApi, TranscriptError, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, OperationId, ReadChunk,
+    ReadParams, ReadStreamParams, Revision, StoreError, TranscriptApi, TranscriptError,
+    TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::{SessionId, WorkspaceId};
 use tokio::sync::Notify;
 
 use codeagent_plugin_session_management::codeagent::session_meta_cwd::{
-    CwdEventSink, SessionMetaCwd, SystemClock,
+    CwdEventSink, CwdScopeSwitch, SessionMetaCwd, SystemClock,
 };
 use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use codeagent_plugin_session_management::codeagent::workspace_trust::DirectoryTrust;
@@ -65,6 +67,7 @@ fn fake_handle(session_id: &SessionId, cwd: PathBuf) -> SessionHandle {
                 cwd: Some(cwd.clone()),
             },
             original_cwd: cwd.clone(),
+            session_cwd: cwd.clone(),
             session_project_dir: cwd,
             parent_session_id: None,
         },
@@ -77,8 +80,10 @@ fn fake_handle(session_id: &SessionId, cwd: PathBuf) -> SessionHandle {
 /// 一个替身会话的工作目录状态。
 #[derive(Clone, Debug, Default)]
 struct FakeWorkspace {
-    /// 当前工作目录：`change_cwd` 只改它。
+    /// 当前工作目录（`workspace.cwd`）：`change_cwd` 与 `change_current_cwd` 都改它。
     cwd: PathBuf,
+    /// 真实工作目录（`session_cwd`）：只有 `change_cwd` 改它，`change_current_cwd` 不改。
+    session_cwd: PathBuf,
     /// 创建会话时的工作目录：登记后不再改变。
     created_cwd: PathBuf,
     /// 是否禁用持久化：`is_persistence_disabled` 读这里，覆盖"会话没有转录"分支。
@@ -90,6 +95,7 @@ impl FakeWorkspace {
     fn registered(cwd: PathBuf) -> Self {
         Self {
             created_cwd: cwd.clone(),
+            session_cwd: cwd.clone(),
             cwd,
             persistence_disabled: false,
         }
@@ -205,6 +211,14 @@ impl SessionApi for CwdFakeSession {
             .ok_or(SessionError::NotFound)
     }
 
+    fn get_session_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.locked()
+            .sessions
+            .get(session_id)
+            .map(|workspace| workspace.session_cwd.clone())
+            .ok_or(SessionError::NotFound)
+    }
+
     fn change_cwd(
         &self,
         session_id: &SessionId,
@@ -215,8 +229,22 @@ impl SessionApi for CwdFakeSession {
             .sessions
             .get_mut(session_id)
             .ok_or(SessionError::NotFound)?;
-        let previous = std::mem::replace(&mut workspace.cwd, target_dir);
+        let previous = std::mem::replace(&mut workspace.cwd, target_dir.clone());
+        workspace.session_cwd = target_dir;
         Ok(previous)
+    }
+
+    fn change_current_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut state = self.locked();
+        let workspace = state
+            .sessions
+            .get_mut(session_id)
+            .ok_or(SessionError::NotFound)?;
+        Ok(std::mem::replace(&mut workspace.cwd, target_dir))
     }
 
     fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
@@ -550,6 +578,15 @@ impl TranscriptApi for CwdFakeTranscript {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn read_events_stream<'a>(
+        &'a self,
+        _target: &'a TranscriptTarget,
+        _params: ReadStreamParams,
+        _chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
+    }
+
     fn flush<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -669,6 +706,61 @@ impl CwdEventSink for RecordingEvents {
     }
 }
 
+/// 记录 `cd` 之后的会话作用域改绑：会话标识与新目录。
+#[derive(Clone, Default)]
+pub struct RecordingScope {
+    switches: Arc<Mutex<Vec<(SessionId, PathBuf)>>>,
+    failure: Arc<Mutex<Option<String>>>,
+}
+
+impl RecordingScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 已收到的作用域改绑，按调用顺序。
+    pub fn switches(&self) -> Vec<(SessionId, PathBuf)> {
+        self.switches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 让之后的改绑失败并返回 `reason`。
+    pub fn fail_switch(&self, reason: &str) {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason.to_owned());
+    }
+
+    /// 撤掉失败注入。
+    pub fn clear_failure(&self) {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+impl CwdScopeSwitch for RecordingScope {
+    fn switch_workspace(&self, session_id: &SessionId, directory: &Path) -> Result<(), String> {
+        self.switches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((session_id.clone(), directory.to_path_buf()));
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+}
+
 // ---- 装配辅助 ----
 
 /// 装配一个使用替身的业务实例（事件出口由调用方持有以便断言）。
@@ -708,6 +800,19 @@ pub fn business_with_pending(
     trust: Option<Arc<dyn DirectoryTrust>>,
     pending: PendingInits,
 ) -> Arc<SessionMetaCwd> {
+    business_with_scope(session, transcript, meta, events, trust, pending, None)
+}
+
+/// 同 [`business_with_pending`]，并可注入 `cd` 之后的作用域改绑端口。
+pub fn business_with_scope(
+    session: &Arc<CwdFakeSession>,
+    transcript: &CwdFakeTranscript,
+    meta: &CwdFakeMeta,
+    events: &RecordingEvents,
+    trust: Option<Arc<dyn DirectoryTrust>>,
+    pending: PendingInits,
+    scope: Option<Arc<dyn CwdScopeSwitch>>,
+) -> Arc<SessionMetaCwd> {
     Arc::new(
         SessionMetaCwd::new(
             Arc::new(SessionService {
@@ -724,7 +829,8 @@ pub fn business_with_pending(
             Arc::new(events.clone()),
             Arc::new(SystemClock),
         )
-        .with_directory_trust(trust),
+        .with_directory_trust(trust)
+        .with_scope_switch(scope),
     )
 }
 

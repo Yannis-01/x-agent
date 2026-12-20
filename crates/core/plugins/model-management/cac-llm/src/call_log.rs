@@ -18,12 +18,23 @@ pub(super) fn observe_stream(
     context: CallContext,
     purpose: CallPurpose,
     signal: CancellationToken,
+    request_id: uuid::Uuid,
 ) -> ChunkStream {
     Box::pin(async_stream::stream! {
-        let mut log = CallLog::start(&model, &context, purpose);
+        let mut log = CallLog::start(&model, &context, purpose, request_id);
         log.signal = Some(&signal);
         let mut attempt = None;
-        while let Some(chunk) = log.wire.scope(source.next()).await {
+        while let Some(mut chunk) = log.wire.scope(source.next()).await {
+            if let Chunk::Finish(Err(error)) = &mut chunk {
+                let mut diagnostics = error.diagnostics().copied().unwrap_or_default();
+                diagnostics.request_id = Some(log.request_id.as_u128());
+                diagnostics.attempt = diagnostics.attempt
+                    .or_else(|| attempt.and_then(std::num::NonZeroU32::new))
+                    .or(Some(std::num::NonZeroU32::MIN));
+                error.set_diagnostics(diagnostics);
+                log.diagnostics = Some(diagnostics);
+                log.mapped_status = Some(error.public_http_status());
+            }
             match &chunk {
                 Chunk::Start(header) => {
                     if attempt != Some(header.attempt_id) {
@@ -40,7 +51,7 @@ pub(super) fn observe_stream(
                 Chunk::Finish(result) => {
                     match result {
                         Ok(reply) => log.success(&reply.usage, Some(&reply.finish)),
-                        Err(error) => log.failure(error.category, error.usage.as_ref()),
+                        Err(error) => log.failure(error.category, error.usage.as_ref(), error.to_public_error()),
                     }
                     yield chunk;
                     return;
@@ -49,7 +60,8 @@ pub(super) fn observe_stream(
             }
             yield chunk;
         }
-        log.finish("failed", Some("truncated"));
+        let error = agent_model_inference_support::observation::Truncation::InternalStream.failure();
+        log.model_failure(&error);
     })
 }
 
@@ -72,6 +84,21 @@ pub(super) fn query_source(context: &CallContext, purpose: CallPurpose) -> &'sta
     }
 }
 
+// AgentLoop binds the model before submitting the request. Its trace ID is
+// the run identifier, not a turn ID. Never log arbitrary external trace values.
+fn runtime_run_id(context: &CallContext) -> Option<&str> {
+    let id = context.trace_id.as_str();
+    if id.len() > 80 {
+        return None;
+    }
+    let (runtime, rest) = id.strip_prefix("runtime-")?.split_once("-i")?;
+    let (instance, run) = rest.split_once("-r")?;
+    [runtime, instance, run]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(id)
+}
+
 pub(super) struct CallLog<'a> {
     model: &'a ModelRef,
     context: &'a CallContext,
@@ -84,6 +111,9 @@ pub(super) struct CallLog<'a> {
     pub(super) wire: ObserveWire,
     response_model_id: Option<String>,
     usage: Option<ModelUsage>,
+    request_id: uuid::Uuid,
+    diagnostics: Option<core_contracts::ModelFailureDiagnostics>,
+    mapped_status: Option<u16>,
     finished: bool,
 }
 
@@ -92,6 +122,7 @@ impl<'a> CallLog<'a> {
         model: &'a ModelRef,
         context: &'a CallContext,
         purpose: CallPurpose,
+        request_id: uuid::Uuid,
     ) -> Self {
         Self {
             model,
@@ -105,6 +136,9 @@ impl<'a> CallLog<'a> {
             wire: ObserveWire::default(),
             response_model_id: None,
             usage: None,
+            request_id,
+            diagnostics: None,
+            mapped_status: None,
             finished: false,
         }
     }
@@ -122,10 +156,25 @@ impl<'a> CallLog<'a> {
     pub(super) fn success(&mut self, usage: &ModelUsage, stop_reason: Option<&StopReason>) {
         self.usage = Some(usage.clone());
         self.stop_reason = stop_reason.map(stop_label);
-        self.finish("success", None);
+        self.finish("success", None, None);
     }
 
-    pub(super) fn failure(&mut self, category: ErrorCategory, usage: Option<&ModelUsage>) {
+    pub(super) fn model_failure(&mut self, error: &core_contracts::ModelFailure) {
+        self.diagnostics = error.diagnostics().copied();
+        self.mapped_status = Some(error.public_http_status());
+        self.failure(
+            error.category,
+            error.usage.as_ref(),
+            error.to_public_error(),
+        );
+    }
+
+    fn failure(
+        &mut self,
+        category: ErrorCategory,
+        usage: Option<&ModelUsage>,
+        error: core_contracts::PublicModelError,
+    ) {
         if let Some(usage) = usage {
             self.usage = Some(usage.clone());
         }
@@ -134,14 +183,29 @@ impl<'a> CallLog<'a> {
             ErrorCategory::Timeout => "timeout",
             _ => "failed",
         };
-        self.finish(outcome, Some(category.code()));
+        self.finish(outcome, Some(category.code()), Some(error));
     }
 
-    fn finish(&mut self, outcome: &str, error_type: Option<&str>) {
+    fn finish(
+        &mut self,
+        outcome: &str,
+        error_type: Option<&str>,
+        error: Option<core_contracts::PublicModelError>,
+    ) {
         self.finished = true;
         let usage = self.usage.as_ref();
         let source = query_source(self.context, self.purpose);
         let wire = self.wire.snapshot();
+        let diagnostics = (outcome == "failed").then_some(wire.diagnostics);
+        let stage = self
+            .diagnostics
+            .and_then(|d| d.stage)
+            .and_then(|s| serde_json::to_value(s).ok());
+        let failure_stage = stage
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| diagnostics.and_then(|d| d.failure_stage));
+        let error = error.filter(|_| outcome == "failed");
         let ttft = (wire.streaming != Some(false))
             .then(|| {
                 [wire.first_token, self.first_token]
@@ -151,8 +215,20 @@ impl<'a> CallLog<'a> {
             })
             .flatten()
             .map(|first| millis(first.saturating_duration_since(self.started)));
+        let cause = self
+            .diagnostics
+            .and_then(|p| p.cause)
+            .and_then(|cause| serde_json::to_value(cause).ok());
         tracing::info!(
             target: MODEL_API_CALL_LOG_TARGET,
+            request_id = self.request_id.to_string().as_str(),
+            run_id = runtime_run_id(self.context),
+            attempt = self.diagnostics.and_then(|d| d.attempt).map(|n| u64::from(n.get())),
+            mapped_status = self.mapped_status.map(u64::from),
+            cause = cause.as_ref().and_then(serde_json::Value::as_str),
+            mapping_source = error.map(|_| {
+                if self.diagnostics.is_some_and(|d| d.provider_mapped) { "provider" } else { "common" }
+            }),
             source,
             model = wire.model.as_deref().unwrap_or(&self.model.model_id),
             provider_id = self.model.provider_id.as_deref(),
@@ -167,6 +243,13 @@ impl<'a> CallLog<'a> {
             enable_thinking = wire.enable_thinking,
             outcome,
             error_type,
+            error_detail = error.map(|e| e.code),
+            failure_stage,
+            http_status = diagnostics.and_then(|d| d.http_status.or(error.and_then(|e| e.status))).map(u64::from),
+            io_error_kind = diagnostics.and_then(|d| d.io_error_kind),
+            received_sse_frames = diagnostics.and_then(|d| d.sse_frames),
+            last_frame_elapsed_ms = diagnostics.and_then(|d| d.last_frame).map(|last| millis(last.elapsed())),
+            terminal_received = diagnostics.and_then(|d| d.terminal_received),
             token_in = usage.map(|usage| usage.input_tokens),
             token_out = usage.map(|usage| usage.output_tokens),
             token_cache_read = usage.map(|usage| usage.cached_input_tokens),
@@ -200,11 +283,11 @@ impl Drop for CallLog<'_> {
             return;
         }
         if self.context.is_cancelled() || self.signal.is_some_and(CancellationToken::is_cancelled) {
-            self.failure(ErrorCategory::Cancelled, None);
+            self.finish("cancelled", Some(ErrorCategory::Cancelled.code()), None);
         } else if Instant::now() >= self.context.deadline {
-            self.failure(ErrorCategory::Timeout, None);
+            self.finish("timeout", Some(ErrorCategory::Timeout.code()), None);
         } else {
-            self.finish("abandoned", None);
+            self.finish("abandoned", None, None);
         }
     }
 }

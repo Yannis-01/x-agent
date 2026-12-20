@@ -8,6 +8,7 @@
 pub mod agent_runtime_events;
 pub mod btw_context;
 pub mod btw_model;
+pub mod btw_settings;
 pub mod compat_slot;
 pub use compat_slot::*;
 pub mod env_lock;
@@ -154,6 +155,7 @@ impl FakeSession {
                     cwd: Some(state.cwd.clone()),
                 },
                 original_cwd: state.cwd.clone(),
+                session_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,
             },
@@ -218,6 +220,15 @@ impl SessionApi for FakeSession {
             }
         };
         Box::pin(async move { result })
+    }
+
+    /// 存在性：与登记表一致（未登记的会话按不存在回答）。
+    fn session_exists<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        let exists = self.locked().sessions.contains(session_id);
+        Box::pin(async move { Ok(exists) })
     }
 
     fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {

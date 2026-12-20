@@ -16,6 +16,7 @@ fn ready_scope() -> PrepareScope {
     PrepareScope {
         state: ScopeState::Ready {
             summary_text: summary(),
+            summary_output_tokens: 0,
             completed_at: Instant::now(),
         },
         // 预备时锚点 `b` 是最后一条消息：指纹只覆盖锚点之前的 `a`。
@@ -267,6 +268,7 @@ fn validate_rejects_expired_summary() {
     let mut scope = ready_scope();
     scope.state = ScopeState::Ready {
         summary_text: summary(),
+        summary_output_tokens: 0,
         completed_at: Instant::now() - Duration::from_secs(7_200),
     };
 

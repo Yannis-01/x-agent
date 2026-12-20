@@ -26,6 +26,7 @@ use context_management_contracts::context::service::{
 use context_management_contracts::context::system_prompt_request::{
     SYSTEM_PROMPT_REQUEST_KEY, SystemPromptRequest,
 };
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
     SessionStateRestoredEvent,
@@ -345,14 +346,17 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
         move |_, envelope| {
             let (session_id, payload) = unpack(envelope);
             api.register_session(&session_id);
-            api.register_public_facts(&session_id, SessionPublicFacts {
-                directory: payload.cwd.to_string_lossy().into_owned(),
-                parent_session_id: payload
-                    .parent_session_id
-                    .as_ref()
-                    .map(|parent| parent.as_str().to_owned()),
-                parent_type: parent_type_text(Some(payload.parent_type)),
-            });
+            api.register_public_facts(
+                &session_id,
+                SessionPublicFacts {
+                    directory: payload.cwd.to_string_lossy().into_owned(),
+                    parent_session_id: payload
+                        .parent_session_id
+                        .as_ref()
+                        .map(|parent| parent.as_str().to_owned()),
+                    parent_type: parent_type_text(Some(payload.parent_type)),
+                },
+            );
             async { Ok(()) }
         }
     })
@@ -362,14 +366,17 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
         move |_, envelope| {
             let (session_id, payload) = unpack(envelope);
             api.register_session(&session_id);
-            api.register_public_facts(&session_id, SessionPublicFacts {
-                directory: payload.cwd.to_string_lossy().into_owned(),
-                parent_session_id: payload
-                    .parent_session_id
-                    .as_ref()
-                    .map(|parent| parent.as_str().to_owned()),
-                parent_type: parent_type_text(payload.parent_type),
-            });
+            api.register_public_facts(
+                &session_id,
+                SessionPublicFacts {
+                    directory: payload.cwd.to_string_lossy().into_owned(),
+                    parent_session_id: payload
+                        .parent_session_id
+                        .as_ref()
+                        .map(|parent| parent.as_str().to_owned()),
+                    parent_type: parent_type_text(payload.parent_type),
+                },
+            );
             async { Ok(()) }
         }
     })
@@ -380,6 +387,16 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
             let (session_id, _) = unpack(envelope);
             api.unregister_session(&session_id);
             async { Ok(()) }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    // 目录切换同步刷新会话公开事实里的目录，用量增量信封据此带上新工作区。
+    context.on(Listener::<SessionCwdChangeEvent>::observer_sync({
+        let api = Arc::clone(api);
+        move |_, envelope| {
+            let (session_id, payload) = unpack(envelope);
+            api.update_public_directory(&session_id, payload.directory.as_path());
+            Ok(())
         }
     })
     .options(ListenerOptions::global()))?;

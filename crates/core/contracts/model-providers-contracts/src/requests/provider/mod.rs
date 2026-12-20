@@ -245,6 +245,15 @@ pub struct ModelEditRequest {
     #[schemars(extend("minLength" = 1))]
     #[serde(rename = "modelID")]
     pub model_id: String,
+    #[doc = "修改后的 Model ID，省略时保持原 ID"]
+    #[schemars(required, extend("minLength" = 1))]
+    #[serde(
+        rename = "newModelID",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "core_wire::openapi_support::present"
+    )]
+    pub new_model_id: Option<String>,
     #[doc = "Model 显示名称"]
     #[schemars(required)]
     #[serde(

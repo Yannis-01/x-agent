@@ -10,6 +10,10 @@ pub mod mocks;
 #[path = "publication.rs"]
 pub mod publication;
 
+#[path = "journal_publication_bus.rs"]
+pub mod journal_publication_bus;
+pub use journal_publication_bus::JournalPublicationBus;
+
 #[path = "conformance.rs"]
 pub mod conformance;
 
@@ -93,7 +97,6 @@ pub fn new_fact(fact_id: &str, payload: DurableFact) -> NewFact {
 
 pub fn admit_request(turn: &str, run: &str, op: &str, expected_revision: Option<u64>) -> AdmitRun {
     AdmitRun {
-        confirmed_input: None,
         schema_version: 1,
         turn_id: TurnId::new(turn),
         run_id: RunId::new(run),

@@ -11,7 +11,7 @@ use crate::status::{
 };
 use cordis_rs::Service;
 use serde_json::Value;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 /// Service 槽里异步操作返回的将来。
 pub type McpFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, McpError>> + Send + 'a>>;
@@ -27,6 +27,13 @@ pub trait McpBackend: Send + Sync + 'static {
     }
     /// 重新读取配置，返回每台服务器当前的状态，按服务器名排序。
     fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>>;
+    /// 让项目级的配置改从 `directory` 读取，并在后台让连接与新的配置一致。调用方
+    /// 可以接着调用 [`McpBackend::servers`]，此时新连接的服务器可能还在连接中。
+    /// 只提供固定配置的实现可以不改变来源目录。
+    fn switch_directory(&self, directory: PathBuf) -> McpFuture<'_, ()> {
+        let _ = directory;
+        Box::pin(async { Ok(()) })
+    }
     /// 添加一台服务器并连接它。
     fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome>;
     /// 从 `scope` 里移除名为 `name` 的服务器。`scope` 为空时移除生效的那一个。
@@ -139,6 +146,14 @@ impl McpService {
         self.0.remove(name, scope).await
     }
 
+    /// 让项目级的配置改从 `directory` 读取，并在后台让连接与新的配置一致。
+    ///
+    /// # Errors
+    ///
+    /// 登记表已经停止处理请求时返回错误。
+    pub async fn switch_directory(&self, directory: PathBuf) -> Result<(), McpError> {
+        self.0.switch_directory(directory).await
+    }
     /// 连接或重新连接一台服务器，返回它的状态。
     ///
     /// # Errors

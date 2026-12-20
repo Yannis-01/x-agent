@@ -7,7 +7,8 @@
 //! - [`ToolCompletion`]：两条事件来源共用的归一化工具输入（含 `(session, tool_use)` 去重键）。
 //! - [`FileBackupConfig`]：插件配置（文件历史数据库路径、备份根目录）。
 //! - [`FileBackupSettings`]：从 Settings 读到的配置（检查点开关、备份根目录），键常量集中在
-//!   [`settings`] 模块一处。
+//!   [`settings`] 模块一处：`fileCheckpointingEnabled` 归配置域的 settings catalog；备份目录
+//!   键在配置总表里没有条目，按 `BLOCKED(design)` 未注册（见 [`settings`] 文档）。
 //! - [`FileHistoryStore`]：`file_history_changes` / `file_history_reads` 两张表的 SQLite 存储。
 //! - [`file_history_enabled`] / [`file_history_enabled_with`]：总开关判定链（环境变量 + ACP
 //!   权限模式 + Settings 的 `fileCheckpointingEnabled`）。

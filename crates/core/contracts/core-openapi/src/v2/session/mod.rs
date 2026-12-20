@@ -30,7 +30,9 @@ mod session_revert;
 pub use session_revert::SESSION_REVERT;
 mod session_turn_diffs;
 pub use session_turn_diffs::SESSION_TURN_DIFFS;
+mod session_queue;
 mod session_summarize;
+pub use session_queue::{SESSION_QUEUE_ENQUEUE, SESSION_QUEUE_LIST, SESSION_QUEUE_REMOVE};
 pub use session_summarize::SESSION_SUMMARIZE;
 mod session_set_active;
 pub use session_set_active::SESSION_SET_ACTIVE;
@@ -95,6 +97,9 @@ pub const CONTRACTS: &[&crate::SdkContract] = &[
     &SESSION_REVERT,
     &SESSION_TURN_DIFFS,
     &SESSION_SUMMARIZE,
+    &SESSION_QUEUE_LIST,
+    &SESSION_QUEUE_ENQUEUE,
+    &SESSION_QUEUE_REMOVE,
     &SESSION_SET_ACTIVE,
     &SESSION_ADD_WORKING_DIRECTORY,
     &SESSION_REMOVE_DIRECTORY,

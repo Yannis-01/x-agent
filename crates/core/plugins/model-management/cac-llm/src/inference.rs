@@ -1,5 +1,6 @@
 //! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
+use agent_model_inference_support::observation::Truncation;
 use agent_model_inference_support::{CONTEXT_ATTACHMENT_BLOCK, context_attachment_text};
 use agent_runtime_contracts::TurnAdmissionScope;
 use cac_llm_contracts::request_log::{AttemptEvent, RequestInfo, observe_attempt};
@@ -36,7 +37,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::HttpsCodecRegistry;
+use crate::{
+    HttpsCodecRegistry,
+    agent_model_config::{AgentModelConfig, AgentModelConfigs},
+};
 
 #[cfg(test)]
 #[path = "../tests/unit/inference.rs"]
@@ -128,6 +132,7 @@ pub(crate) enum SessionDefault {
 #[derive(Clone)]
 struct CatalogScope<'a> {
     session_default: SessionDefault,
+    agent_models: Option<&'a AgentModelConfigs>,
     catalog: &'a LlmRuntime,
     selector: Option<CatalogSelector<'a>>,
     routes: Option<&'a ModelRouteScope>,
@@ -191,6 +196,7 @@ impl<'a> ScopedModelRuntime<'a> {
             request_log: None,
             source: RouteSource::Catalog(CatalogScope {
                 session_default,
+                agent_models: None,
                 catalog,
                 selector: selector.map(CatalogSelector::Borrowed),
                 routes,
@@ -201,6 +207,13 @@ impl<'a> ScopedModelRuntime<'a> {
             context,
             codecs,
         }
+    }
+
+    pub(crate) fn with_agent_models(mut self, configs: &'a AgentModelConfigs) -> Self {
+        if let RouteSource::Catalog(scope) = &mut self.source {
+            scope.agent_models = Some(configs);
+        }
+        self
     }
 
     /// Resolve model selection through the published plugin service.
@@ -297,6 +310,12 @@ impl CatalogScope<'_> {
             routes: project.as_ref().or(self.routes),
             ..self.clone()
         }
+    }
+
+    fn agent_config(&self, context: &CallContext) -> AgentModelConfig {
+        self.agent_models
+            .and_then(|store| store.for_call(context))
+            .unwrap_or_default()
     }
 
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
@@ -442,6 +461,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             }
             let options = options.unwrap_or_default();
             let controls = options.controls.unwrap_or_default();
+            let mut preference = None;
             if controls.tool_choice.is_some() {
                 return Err(CoreError::Unavailable {
                     code: "TOOL_CHOICE_UNSUPPORTED",
@@ -464,7 +484,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 RouteSource::Catalog(scope) => {
                     let project = scope.local_project(&self.context).await?;
                     let scope = scope.with_project(&project);
-                    let model = scope.target(options.target, &self.context).await?;
+                    let config = scope.agent_config(&self.context);
+                    preference = config.preference(&controls);
+                    let target = config.resolve_target(options.target);
+                    let model = scope.target(target, &self.context).await?;
                     if let Some(project) = &project {
                         context.subject_id = project.owner_id.clone().into();
                         context.workspace_id = project.workspace_id.clone().map(Into::into);
@@ -527,6 +550,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     defaults.thinking = None;
                 }
             }
+            let explicit_thinking = controls.thinking;
             let controls = merge_controls(controls, defaults);
             if controls.stop.is_some() && !route.supports_stop_sequences() {
                 return Err(CoreError::Unavailable {
@@ -550,12 +574,27 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     }
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
+                    let mut controls = controls;
+                    let policy =
+                        preference
+                            .filter(|_| purpose == CallPurpose::Primary)
+                            .map(|effort| {
+                                crate::reasoning_policy::AgentPreference::apply(
+                                    &context,
+                                    &model,
+                                    route.publication_revision(),
+                                    &mut controls,
+                                    explicit_thinking,
+                                    effort,
+                                )
+                            });
                     // Share the pre-codec request with the writer, including large images.
                     let call = Arc::new(call);
+                    let request_id = uuid::Uuid::new_v4();
                     let recording = request_log.as_ref().and_then(|log| {
                         let session = context.session_id.as_ref()?;
                         let agent = core_runtime_services::llm::model_call_subagent();
-                        let request = uuid::Uuid::new_v4().to_string();
+                        let request = request_id.to_string();
                         log.call(|log, _| {
                             log.for_call(RequestInfo {
                                 session,
@@ -585,7 +624,15 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         Some(wrap) => wrap(source),
                         None => source,
                     };
-                    crate::call_log::observe_stream(source, model, context, purpose, call_signal)
+                    let source = crate::reasoning_policy::scope_stream(policy, source);
+                    crate::call_log::observe_stream(
+                        source,
+                        model,
+                        context,
+                        purpose,
+                        call_signal,
+                        request_id,
+                    )
                 },
             ))
         })
@@ -601,6 +648,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 RouteSource::Catalog(scope) => {
                     let project = scope.local_project(&self.context).await?;
                     let scope = scope.with_project(&project);
+                    let target = scope.agent_config(&self.context).resolve_target(target);
                     let model = scope.target(target, &self.context).await?;
                     let capabilities = scope
                         .catalog
@@ -690,6 +738,7 @@ fn stream_route(
             context.deadline = context.deadline.min(budget.deadline);
             budget.max_attempts.min(route.retry_max_attempts())
         });
+        let attempts = context.model_max_attempts().map_or(attempts, |limit| limit.min(attempts));
         context.set_model_max_attempts(attempts);
         if call.purpose != CallPurpose::Primary {
             context.enforce_model_single_shot();
@@ -777,7 +826,7 @@ fn stream_route(
                         _ = input_signal.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
                         _ = &mut deadline => Chunk::Finish(Err(ErrorCategory::Timeout.into())),
                         item = overrides.scope(source.next()) => item.unwrap_or_else(|| {
-                            Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()))
+                            Chunk::Finish(Err(Truncation::InternalStream.failure().into()))
                         }),
                     };
                     match &mut chunk {
@@ -891,7 +940,7 @@ fn dispatch_bound(
                 _ = cancelled(input_signal.as_ref()) => ModelChunk::Finish(Err(ErrorCategory::Cancelled.into())),
                 _ = &mut deadline => ModelChunk::Finish(Err(ErrorCategory::Timeout.into())),
                 item = source.next() => item.unwrap_or_else(|| {
-                    ModelChunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)))
+                    ModelChunk::Finish(Err(Truncation::InternalStream.failure()))
                 }),
             };
             if emit_tokens && let ModelChunk::TextDelta { text, .. } = &chunk {

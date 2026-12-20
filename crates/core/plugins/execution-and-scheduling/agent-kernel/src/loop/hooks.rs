@@ -22,8 +22,6 @@ pub struct LoopHostContext {
     pub session_id: SessionId,
     /// 内核 Run 标识。
     pub run_id: RunId,
-    /// 与本次 Run 对应的公开用户消息编号。
-    pub input_message_id: Option<String>,
     /// 会话归属的工作区作用域（公开事件 workspace 绑定）；None 表示宿主未绑定。
     pub workspace: Option<String>,
     /// 旧 LoopPayload 所需的宿主 AgentContext。

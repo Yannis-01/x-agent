@@ -1,5 +1,6 @@
 //! 模型运行时的 Cordis 插件，拥有模型注册表及其生命周期。
 
+mod agent_model_config;
 mod call_log;
 mod catalog;
 mod descriptor;
@@ -11,6 +12,7 @@ pub mod model_port;
 mod model_registry;
 mod plugin;
 mod prepared_call;
+mod reasoning_policy;
 mod request_log;
 mod transport;
 

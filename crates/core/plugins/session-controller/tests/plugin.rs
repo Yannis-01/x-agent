@@ -48,6 +48,11 @@ use model_access_contracts::ModelSelectionError;
 use model_selection_contracts::{
     TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
 };
+use session_state_contracts::{
+    AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, WorkCancelAction,
+    WorkCancelDecision, WorkCancelRequest, WorkCancelWaterfall, WorkDisplay, WorkKind, WorkPayload,
+    WorkSource,
+};
 use std::{
     convert::Infallible,
     io,
@@ -83,16 +88,20 @@ const MISSING_SESSION: &str = "missing-session";
 /// cwd 替身返回可选字段齐全的会话：`cd` 的会话映射必须原样搬运这些字段。
 const RICH_SESSION: &str = "session-rich";
 const CD_PATH: &str = "/api/v2/session/session-1/cd";
+const PREEMPT_CANCEL_PATH: &str =
+    "/api/v2/session/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/preempt_cancel";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
     steering: Arc<std::sync::Mutex<Vec<Option<bool>>>>,
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
+    /// 收到的未确认撤销请求。
+    cancel_works: Arc<std::sync::Mutex<Vec<WorkCancelRequest>>>,
+    settled_prompts: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
     list_error: Option<AgentError>,
     run_error: Option<AgentError>,
-    abort_disposition: AbortDisposition,
 }
 
 impl Clone for FakeRuntime {
@@ -101,10 +110,11 @@ impl Clone for FakeRuntime {
             runs: Arc::clone(&self.runs),
             steering: Arc::clone(&self.steering),
             aborts: Arc::clone(&self.aborts),
+            cancel_works: Arc::clone(&self.cancel_works),
+            settled_prompts: Arc::clone(&self.settled_prompts),
             snapshots: Arc::clone(&self.snapshots),
             list_error: self.list_error,
             run_error: self.run_error,
-            abort_disposition: self.abort_disposition,
         }
     }
 }
@@ -115,10 +125,11 @@ impl FakeRuntime {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
             steering: Arc::default(),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            cancel_works: Arc::new(std::sync::Mutex::new(Vec::new())),
+            settled_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
             list_error: None,
             run_error: None,
-            abort_disposition: AbortDisposition::NotRunning,
         }
     }
 }
@@ -130,7 +141,8 @@ impl AgentRuntimeApi for FakeRuntime {
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(async move {
             self.steering.lock().unwrap().push(request.steer);
-            self.runs.lock().expect("runs lock").push((
+            let mut runs = self.runs.lock().expect("runs lock");
+            runs.push((
                 request.session_id.to_string(),
                 request.prompt,
                 request.agent_options,
@@ -139,10 +151,10 @@ impl AgentRuntimeApi for FakeRuntime {
                 return Err(error);
             }
             Ok(RunAgentReceipt {
-                submission_id: "submission-1".into(),
+                submission_id: format!("submission-{}", runs.len()).into(),
                 instance_id: "instance-1".into(),
-                disposition: RunDisposition::Started {
-                    run_id: "run-1".into(),
+                disposition: RunDisposition::Queued {
+                    position: runs.len(),
                 },
             })
         })
@@ -192,9 +204,27 @@ impl AgentRuntimeApi for FakeRuntime {
             Ok(AbortReceipt {
                 instance_id: "instance-1".into(),
                 run_id: None,
-                disposition: self.abort_disposition,
+                disposition: AbortDisposition::NotRunning,
             })
         })
+    }
+
+    /// 模拟用户看到的执行已被替换，不能退化成当前目标中断。
+    fn abort_run<'a>(
+        &'a self,
+        _sid: &'a SessionId,
+        _expected: agent_runtime_contracts::execution_and_scheduling::RunId,
+    ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
+        Box::pin(async { Err(AgentError::NotFound) })
+    }
+
+    /// 只返回 Runtime 当前持有的活动 Run。
+    fn active_run(
+        &self,
+        sid: &SessionId,
+    ) -> Result<Option<agent_runtime_contracts::execution_and_scheduling::RunId>, AgentError> {
+        let status = self.status(sid)?.agent_state.status;
+        Ok((status == VisibilityStatus::Busy).then(|| "observed-run".into()))
     }
 
     fn dispose<'a>(&'a self, _session_id: &'a SessionId) -> BoxFuture<'a, Result<(), AgentError>> {
@@ -232,6 +262,40 @@ impl Plugin for Dependencies {
     }
 
     async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
+        let runtime = dependencies.0.clone();
+        ctx.on(cordis_plugin_sdk::Listener::<WorkCancelWaterfall>::around(
+            move |_, request: WorkCancelRequest, _next| {
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    let decision = match request.action {
+                        WorkCancelAction::SettleRemoved => {
+                            runtime
+                                .settled_prompts
+                                .lock()
+                                .expect("settled prompts lock")
+                                .push((request.session_id.to_string(), request.work_id));
+                            WorkCancelDecision::Settled
+                        }
+                        WorkCancelAction::CancelUnconfirmed => {
+                            let consumed = request.work_id == "prompt-running";
+                            runtime
+                                .cancel_works
+                                .lock()
+                                .expect("cancel works lock")
+                                .push(request);
+                            if consumed {
+                                WorkCancelDecision::Consumed
+                            } else {
+                                WorkCancelDecision::NotFound
+                            }
+                        }
+                    };
+                    Ok::<_, cordis_plugin_sdk::CallbackError>(decision)
+                })
+            },
+        )
+        .options(cordis_plugin_sdk::ListenerOptions::global()))
+            .map_err(io::Error::other)?;
         ctx.provide(Arc::new(AgentRuntimeService {
             api: Box::new(dependencies.0.clone()),
         }))
@@ -734,6 +798,8 @@ impl SessionMetaTitleApi for FakeTitles {
 struct Host {
     host: Runtime,
     runtime: Arc<FakeRuntime>,
+    /// 真实 Session State 服务，供测试预置和核对队列。
+    state: Arc<session_state_contracts::SessionStateService>,
     router: Router,
 }
 
@@ -819,6 +885,13 @@ async fn start_with(runtime: FakeRuntime) -> Host {
 async fn start_with_sessions(runtime: FakeRuntime, sessions: NoSessions) -> Host {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context = host.context();
+    codeagent_plugin_session_state::SessionStatePlugin
+        .activate(&context)
+        .await
+        .expect("session state plugin")
+        .ready()
+        .await
+        .expect("session state ready");
     let runtime = Arc::new(runtime);
     let http = context
         .plugin(
@@ -843,9 +916,15 @@ async fn start_with_sessions(runtime: FakeRuntime, sessions: NoSessions) -> Host
         .0
         .clone()
         .with_plugin_routes(Router::new());
+    let state = context
+        .reflect()
+        .get::<session_state_contracts::SessionStateService>(ServiceVisibility::Published)
+        .expect("session state lookup")
+        .expect("session state published");
     Host {
         host,
         runtime,
+        state,
         router,
     }
 }
@@ -1184,6 +1263,29 @@ fn prompt_body_with_model(text: &str, provider: &str, model: &str) -> String {
     .to_string()
 }
 
+/// 向真实 SessionState 登记一条可由公开接口撤销的 Prompt。
+fn enqueue_pending_prompt(host: &Host, id: &str) {
+    host.state
+        .api
+        .enqueue(EnqueueRequest {
+            session_id: SessionId::from(KNOWN),
+            id: id.to_owned(),
+            owner: "agent_runtime".to_owned(),
+            principal: "launcher".to_owned(),
+            source: WorkSource::Client,
+            kind: WorkKind::Prompt,
+            payload: WorkPayload::Prompt {
+                mode: PromptMode::NextRun,
+                key: "default".to_owned(),
+                data: Arc::new(()),
+            },
+            display: Some(WorkDisplay {
+                text: id.to_owned(),
+            }),
+        })
+        .expect("enqueue pending prompt");
+}
+
 /// 构造一份实例快照；`status` 即 Runtime 由实例事实与 Run/Loop 算出的 idle/busy。
 fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
     AgentSnapshot {
@@ -1209,15 +1311,227 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
     }
 }
 
+/// 不接受伪造执行者，对其他主体隐藏就绪记录且拒绝跨主体撤销。
 #[tokio::test]
-async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved() {
+async fn command_queue_checks_identity_and_command_allowlist() {
+    use axum::http::Method;
     let host = start().await;
     host.mount().await;
-    for mode in [Some(true), Some(false), None] {
+    let path = format!("/api/v2/session/{KNOWN}/queue");
+    let body = r#"{"kind":"command","name":"compact","arguments":{"providerID":"provider","modelID":"model"}}"#;
+    for invalid in [
+        body.replace("compact", "other"),
+        body.replace("command", "prompt"),
+        body.replace("provider\"", "\""),
+        body.replace("\"model\"", "\"model\",\"direction\":\"from\""),
+        body.replace("\"model\"", "\"model\",\"messageID\":\"m1\""),
+        body.replace("\"kind\"", "\"owner\":\"compact\",\"kind\""),
+    ] {
+        assert_eq!(
+            host.send(Method::POST, &path, &invalid).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let accepted = body_json(host.send(Method::POST, &path, body).await).await;
+    let id = accepted["commandUuid"].as_str().unwrap();
+    let get = Request::builder()
+        .uri(&path)
+        .extension(RequestPrincipal::Device {
+            owner_id: "other".into(),
+        })
+        .body(Body::empty())
+        .unwrap();
+    let view = body_json(host.router.clone().oneshot(get).await.unwrap()).await;
+    assert!(view["readyCommand"].is_null());
+    assert_eq!(view["items"], serde_json::json!([]));
+    let delete = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("{path}/{id}"))
+        .extension(RequestPrincipal::Device {
+            owner_id: "other".into(),
+        })
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        host.router.clone().oneshot(delete).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let view = body_json(host.send(Method::GET, &path, "").await).await;
+    assert_eq!(view["readyCommand"], id);
+}
+
+/// 就绪命令可通过排队回执重连查询，在执行前可撤销且不能重复登记。
+#[tokio::test]
+async fn command_queue_recovers_and_removes_ready_command() {
+    use axum::http::Method;
+    let host = start().await;
+    host.mount().await;
+    let path = format!("/api/v2/session/{KNOWN}/queue");
+    let body = r#"{"kind":"command","name":"compact","arguments":{"providerID":"provider","modelID":"model"}}"#;
+    let accepted = host.send(Method::POST, &path, body).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let receipt = body_json(accepted).await;
+    let id = receipt["commandUuid"].as_str().unwrap();
+    assert_eq!(
+        host.send(Method::POST, &path, body).await.status(),
+        StatusCode::CONFLICT
+    );
+    let view = body_json(host.send(Method::GET, &path, "").await).await;
+    assert_eq!(view["readyCommand"], id);
+    assert_eq!(view["items"], serde_json::json!([]));
+    let removed = host.send(Method::DELETE, &format!("{path}/{id}"), "").await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    let view = body_json(host.send(Method::GET, &path, "").await).await;
+    assert!(view["readyCommand"].is_null());
+}
+
+/// 插队撤销接口按输入顺序逐条删除仍在等待区的 Prompt。
+#[tokio::test]
+async fn preempt_cancel_removes_pending_prompts_in_input_order() {
+    let host = start().await;
+    host.mount().await;
+    enqueue_pending_prompt(&host, "prompt-1");
+    enqueue_pending_prompt(&host, "prompt-2");
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PREEMPT_CANCEL_PATH,
+            r#"{"commandUuids":["prompt-1","prompt-2"]}"#,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({
+            "results": [
+                {"commandUuid": "prompt-1", "removed": true},
+                {"commandUuid": "prompt-2", "removed": true}
+            ]
+        })
+    );
+    assert_eq!(
+        *host.runtime.settled_prompts.lock().unwrap(),
+        [
+            (KNOWN.to_owned(), "prompt-1".to_owned()),
+            (KNOWN.to_owned(), "prompt-2".to_owned()),
+        ]
+    );
+}
+
+/// 批量撤销逐条返回结果，失败项不影响同一请求中的其他条目。
+#[tokio::test]
+async fn preempt_cancel_reports_missing_and_duplicate_ids_without_failing_batch() {
+    let host = start().await;
+    host.mount().await;
+    enqueue_pending_prompt(&host, "prompt-1");
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PREEMPT_CANCEL_PATH,
+            r#"{"commandUuids":["prompt-1","missing","prompt-1"]}"#,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({
+            "results": [
+                {"commandUuid": "prompt-1", "removed": true},
+                {"commandUuid": "missing", "removed": false, "reason": "not_found"},
+                {"commandUuid": "prompt-1", "removed": false, "reason": "not_found"}
+            ]
+        })
+    );
+}
+
+/// 已领取但尚未释放的 Prompt 不能再删除，并按契约报告为已消费。
+#[tokio::test]
+async fn preempt_cancel_reports_consumed_for_running_prompt() {
+    let host = start().await;
+    host.mount().await;
+    enqueue_pending_prompt(&host, "prompt-running");
+    host.state
+        .api
+        .acquire(AcquireRequest {
+            session_id: SessionId::from(KNOWN),
+            owner: "agent_runtime".to_owned(),
+            principal: "launcher".to_owned(),
+            target: AcquireTarget::StartPrompt {
+                head: "prompt-running".to_owned(),
+                cancel: CancellationToken::new(),
+            },
+        })
+        .expect("acquire prompt");
+
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PREEMPT_CANCEL_PATH,
+            r#"{"commandUuids":["prompt-running"]}"#,
+        )
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({
+            "results": [
+                {"commandUuid": "prompt-running", "removed": false, "reason": "consumed"}
+            ]
+        })
+    );
+    assert_eq!(
+        *host.runtime.cancel_works.lock().unwrap(),
+        [WorkCancelRequest {
+            session_id: SessionId::from(KNOWN),
+            work_id: "prompt-running".into(),
+            principal: "launcher".into(),
+            action: WorkCancelAction::CancelUnconfirmed,
+        }]
+    );
+}
+
+/// 空数组和未知字段按请求校验失败，不进入队列操作。
+#[tokio::test]
+async fn preempt_cancel_rejects_invalid_request_body() {
+    let host = start().await;
+    host.mount().await;
+
+    for body in [
+        r#"{"commandUuids":[]}"#,
+        r#"{"commandUuids":["x"],"extra":true}"#,
+    ] {
+        let response = host
+            .send(axum::http::Method::POST, PREEMPT_CANCEL_PATH, body)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "validation");
+    }
+}
+
+/// 普通 Prompt 的调度不取决于 queued；显式命令保留原有行为。
+#[tokio::test]
+async fn prompt_scheduling_ignores_queued_without_changing_explicit_commands() {
+    let host = start().await;
+    host.mount().await;
+    for (mode, input_type) in [
+        (Some(true), None),
+        (Some(false), None),
+        (None, None),
+        (Some(true), Some("prompt")),
+        (Some(true), Some("command")),
+    ] {
         let mut input: serde_json::Value =
             serde_json::from_str(&prompt_body("same content")).unwrap();
         if let Some(queued) = mode {
             input["queued"] = serde_json::json!(queued);
+        }
+        if let Some(kind) = input_type {
+            input["input_type"] = serde_json::json!(kind);
         }
         let reply = host
             .send(axum::http::Method::POST, PROMPT_PATH, &input.to_string())
@@ -1226,30 +1540,33 @@ async fn queue_and_steer_reach_the_session_owner_with_legacy_default_preserved()
     }
     assert_eq!(
         *host.runtime.steering.lock().unwrap(),
-        [Some(false), Some(true), None]
+        [None, None, None, None, Some(false)]
     );
 }
 
+/// 首条与后续输入统一返回带稳定提交编号的排队回执。
 #[tokio::test]
 async fn prompt_async_accepts_input() {
     let host = start().await;
     host.mount().await;
-    let response = host
-        .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body("hello"))
-        .await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let receipt: core_wire::responses::prompt::AcceptedPromptResponse =
-        serde_json::from_value(body_json(response).await)
-            .expect("body is an accepted prompt response");
-    assert_eq!(
-        receipt.status,
-        core_wire::responses::prompt::AcceptedPromptResponseStatus::Started
-    );
-    assert_eq!(receipt.session_id, SESSION);
-    assert_eq!(receipt.prompt_id, "run-1");
+    for (text, id) in [("hello", "submission-1"), ("next", "submission-2")] {
+        let response = host
+            .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body(text))
+            .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let receipt: core_wire::responses::prompt::AcceptedPromptResponse =
+            serde_json::from_value(body_json(response).await).expect("accepted prompt response");
+        assert_eq!(
+            receipt.status,
+            core_wire::responses::prompt::AcceptedPromptResponseStatus::Queued
+        );
+        assert_eq!(receipt.session_id, SESSION);
+        assert_eq!(receipt.command_uuid.as_deref(), Some(id));
+        assert!(receipt.prompt_id.is_empty());
+    }
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (session, prompt, options) = &runs[0];
-    assert_eq!(runs.len(), 1);
+    assert_eq!(runs.len(), 2);
     assert_eq!(session, SESSION);
     assert_eq!(
         prompt,
@@ -1430,8 +1747,8 @@ async fn malformed_input_is_rejected_without_echoing_its_content() {
 }
 
 #[tokio::test]
-/// 路由不再核对会话：会话由 Runtime 获取，不存在时创建。
-async fn any_session_id_reaches_the_runtime_for_both_routes() {
+/// 新会话由 Runtime 创建；没有领取任何工作时，Abort 不转发给 Runtime。
+async fn prompt_creates_session_but_abort_only_checks_active_work() {
     let host = start().await;
     host.mount().await;
     let prompt = host
@@ -1451,10 +1768,8 @@ async fn any_session_id_reaches_the_runtime_for_both_routes() {
         .send(axum::http::Method::POST, OTHER_SESSION_ABORT_PATH, "")
         .await;
     assert_eq!(abort.status(), StatusCode::OK);
-    assert_eq!(
-        host.runtime.aborts.lock().expect("aborts lock").as_slice(),
-        ["session-2"]
-    );
+    assert_eq!(body_json(abort).await, false);
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
 /// `session_update` 在 v1 和 v2 都已注册：会话不存在时返回 404，而不是报告更新成功；
@@ -1723,6 +2038,51 @@ async fn requests_without_a_principal_are_refused() {
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }
 
+/// 没有实例回执时，HTTP 只按本次 State 是否命中运行命令答复。
+#[tokio::test]
+async fn abort_reports_command_cancellation_without_a_run_receipt() {
+    use axum::http::Method;
+    use codeagent_plugin_session_controller::compact_intent;
+    use session_state_contracts::{AcquireRequest, AcquireTarget};
+    let host = start().await;
+    let state = &host.state;
+    host.mount().await;
+    let queue = format!("/api/v2/session/{KNOWN}/queue");
+    let abort = format!("/api/v2/session/{KNOWN}/abort");
+    let arguments = serde_json::json!({"providerID": "provider", "modelID": "model"});
+    let body = serde_json::json!({"kind":"command", "name":"compact", "arguments":arguments});
+    let response = host.send(Method::POST, &queue, &body.to_string()).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        body_json(host.send(Method::POST, &abort, "").await).await,
+        false
+    );
+    let command = state
+        .api
+        .acquire(AcquireRequest {
+            session_id: KNOWN.into(),
+            owner: "compact".into(),
+            principal: "launcher".into(),
+            target: AcquireTarget::Command {
+                name: "compact".into(),
+                intent: compact_intent(&serde_json::from_value(arguments).unwrap()),
+            },
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    let response = host.send(Method::POST, &abort, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await, true);
+    assert!(command.cancellation_token.is_cancelled());
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
+    state.api.release(command.work_token).unwrap();
+    assert_eq!(
+        body_json(host.send(Method::POST, &abort, "").await).await,
+        false
+    );
+}
+
 #[tokio::test]
 async fn abort_reports_an_inactive_session_as_not_accepted() {
     let host = start().await;
@@ -1730,8 +2090,7 @@ async fn abort_reports_an_inactive_session_as_not_accepted() {
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, serde_json::Value::Bool(false));
-    let aborts = host.runtime.aborts.lock().expect("aborts lock");
-    assert_eq!(aborts.as_slice(), [SESSION.to_owned()]);
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1766,15 +2125,53 @@ async fn capacity_exhaustion_is_reported_as_resource_exhausted() {
     assert_eq!(body["retryable"], true);
 }
 
+/// 普通 HTTP Abort 通过 State 命中 Run，不借助 Runtime 回执。
 #[tokio::test]
 async fn abort_reports_an_accepted_interruption() {
-    let mut runtime = FakeRuntime::new();
-    runtime.abort_disposition = AbortDisposition::Accepted;
-    let host = start_with(runtime).await;
+    use session_state_contracts::*;
+    let host = start().await;
     host.mount().await;
+    let state = &host.state.api;
+    let sid = SessionId::from(SESSION);
+    state
+        .enqueue(EnqueueRequest {
+            session_id: sid.clone(),
+            id: "p1".into(),
+            owner: "agent_runtime".into(),
+            principal: "launcher".into(),
+            source: WorkSource::Client,
+            kind: WorkKind::Prompt,
+            payload: WorkPayload::Prompt {
+                mode: PromptMode::NextRun,
+                key: "model".into(),
+                data: Arc::new(()),
+            },
+            display: None,
+        })
+        .unwrap();
+    let cancel = core_contracts::CancellationToken::new();
+    let item = state
+        .acquire(AcquireRequest {
+            session_id: sid.clone(),
+            owner: "agent_runtime".into(),
+            principal: "launcher".into(),
+            target: AcquireTarget::StartPrompt {
+                head: "p1".into(),
+                cancel: cancel.clone(),
+            },
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, serde_json::Value::Bool(true));
+    assert!(cancel.is_cancelled());
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
+    state.release(item.work_token).unwrap();
+    state
+        .transition_status(&sid, SessionStatus::Busy, SessionStatus::Idle)
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2057,7 +2454,47 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     assert_eq!(options.presenter.model, None);
 }
 
-/// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。
+/// 迟到的定向中断不应取消新的运行或命令。
+#[tokio::test]
+async fn stale_abort_does_not_fall_back_to_current_target() {
+    let host = start().await;
+    host.mount().await;
+    let request = Request::builder()
+        .method("POST")
+        .uri(ABORT_PATH)
+        .extension(RequestPrincipal::Launcher)
+        .header("x-codeagent-expected-run", "previous-run")
+        .body(Body::empty())
+        .unwrap();
+    let response = host.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(host.runtime.aborts.lock().unwrap().is_empty());
+}
+
+/// 响应体忙闲状态读取 Session State，活动 Run 响应头单独读取 Runtime。
+#[tokio::test]
+async fn session_status_reads_state_and_active_run_separately() {
+    let runtime = FakeRuntime::new();
+    runtime
+        .snapshots
+        .lock()
+        .unwrap()
+        .push(snapshot(SESSION, VisibilityStatus::Busy));
+    let host = start_with(runtime).await;
+    host.mount().await;
+    let request = Request::builder()
+        .uri(STATUS_PATH)
+        .extension(RequestPrincipal::Launcher)
+        .header("x-codeagent-run-session", SESSION)
+        .body(Body::empty())
+        .unwrap();
+    let response = host.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["x-codeagent-active-run"], "observed-run");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(body_json(response).await[SESSION]["type"], "idle");
+}
+
+/// 状态接口投影 State 保存的会话状态；Runtime 快照只用于枚举会话。
 #[tokio::test]
 async fn session_status_reads_agent_state_status() {
     let mut runtime = FakeRuntime::new();
@@ -2080,12 +2517,12 @@ async fn session_status_reads_agent_state_status() {
         body,
         serde_json::json!({
             "session-1": { "type": "idle" },
-            "session-2": { "type": "busy" },
-            "session-3": { "type": "busy" },
-            "session-4": { "type": "busy" },
+            "session-2": { "type": "idle" },
+            "session-3": { "type": "idle" },
+            "session-4": { "type": "idle" },
             "session-5": { "type": "idle" },
             "session-6": { "type": "idle" },
-            "session-7": { "type": "requires_action" },
+            "session-7": { "type": "idle" },
         })
     );
     // 响应体必须能被契约类型原样解码，避免只靠 JSON 字面量自洽。
@@ -2097,11 +2534,11 @@ async fn session_status_reads_agent_state_status() {
     ));
     assert!(matches!(
         statuses["session-2"],
-        core_wire::responses::session::SessionStatusMapValueValue::Busy(_)
+        core_wire::responses::session::SessionStatusMapValueValue::Idle(_)
     ));
     assert!(matches!(
         statuses["session-7"],
-        core_wire::responses::session::SessionStatusMapValueValue::RequiresAction(_)
+        core_wire::responses::session::SessionStatusMapValueValue::Idle(_)
     ));
 }
 
@@ -2112,6 +2549,18 @@ async fn session_status_is_empty_without_live_instances() {
     let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, serde_json::json!({}));
+}
+
+/// `session.status` 的 v1 与 v2 契约由同一控制器提供，两个版本都返回空状态映射。
+#[tokio::test]
+async fn session_status_is_served_on_both_versions() {
+    let host = start().await;
+    host.mount().await;
+    for path in ["/api/v1/session/status", "/api/v2/session/status"] {
+        let response = host.send(axum::http::Method::GET, path, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(body_json(response).await, serde_json::json!({}), "{path}");
+    }
 }
 
 #[tokio::test]
@@ -2884,7 +3333,7 @@ async fn blocked_session_ready_leaves_shared_settings_and_runtime_untouched() {
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(permissions.switches().len(), 1);
-    assert_eq!(*host.runtime.steering.lock().unwrap(), [Some(false)]);
+    assert_eq!(*host.runtime.steering.lock().unwrap(), [None]);
 }
 
 /// 输入里的 `permission_mode` 经共享契约交给权限插件，目标会话就是路径里的会话；

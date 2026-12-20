@@ -1,9 +1,10 @@
+//! Synchronous and pending catalog sources for HTTP and SSE tests.
 use cordis_rs::{InjectSpec, Plugin, PluginRunContext, Service, ServiceRef};
 use core_contracts::{ModelAdapter, ModelProviderInfo, ModelRef, ModelRouteScope};
-use core_runtime_services::event_scopes::{EventScopeBinding, EventScopesService};
 use model_access_contracts::services::{
     AdapterHandle, CatalogContribution, CatalogContributor, CatalogContributorService,
-    ContributionModel, LlmRuntime,
+    CatalogRefreshRequest, CatalogRefreshTrigger, ContributionModel, LlmRuntime,
+    RefreshDisposition,
 };
 use serde_json::json;
 use std::{
@@ -15,7 +16,7 @@ use std::{
 pub const PROVIDER: &str = "fixture-source";
 pub const MODEL: &str = "fixture-model";
 
-pub struct FakeCatalogPlugin;
+pub struct FakeCatalogPlugin(pub Option<Arc<PendingSource>>);
 
 impl Plugin for FakeCatalogPlugin {
     type Config = ();
@@ -32,26 +33,23 @@ impl Plugin for FakeCatalogPlugin {
     }
 
     fn inject(&self, (): &()) -> InjectSpec {
-        InjectSpec::none()
-            .require::<LlmRuntime>()
-            .require::<EventScopesService>()
+        InjectSpec::none().require::<LlmRuntime>()
     }
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> io::Result<()> {
-        let event_scope = ctx
-            .get::<EventScopesService>()
-            .map_err(io::Error::other)?
-            .call(|scopes, _| scopes.0.process())
-            .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(CatalogContributorService(vec![
+        let mut sources: Vec<Arc<dyn CatalogContributor>> = vec![
             Arc::new(HiddenSource),
             Arc::new(FakeSource {
                 catalog: ctx.get().map_err(io::Error::other)?,
                 registration: Mutex::new(None),
-                event_scope,
             }),
-        ])))
-        .map_err(io::Error::other)?;
+        ];
+        if let Some(source) = &self.0 {
+            assert!(source.context.set(ctx.context().clone()).is_ok());
+            sources.push(source.clone());
+        }
+        ctx.provide(Arc::new(CatalogContributorService(sources)))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }
@@ -71,7 +69,6 @@ impl CatalogContributor for HiddenSource {
 struct FakeSource {
     catalog: ServiceRef<LlmRuntime>,
     registration: Mutex<Option<AdapterHandle>>,
-    event_scope: EventScopeBinding,
 }
 
 impl CatalogContributor for FakeSource {
@@ -109,12 +106,6 @@ impl CatalogContributor for FakeSource {
                 .unwrap(),
         );
         drop(registration);
-        self.event_scope
-            .publish_catalog_updated(
-                "fixture-catalog-source:1".into(),
-                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            )
-            .unwrap();
     }
 
     fn contribute(&self, _: Option<&ModelRouteScope>) -> CatalogContribution {
@@ -141,6 +132,75 @@ impl CatalogContributor for FakeSource {
                 ("missing".into(), ContributionModel::default()),
             ]
             .into(),
+        }
+    }
+}
+
+/// Controlled publication, no timer or network in the contributor.
+#[derive(Default)]
+pub struct PendingSource {
+    context: std::sync::OnceLock<cordis_rs::Context>,
+    current: Mutex<Option<CatalogRefreshRequest>>,
+    revision: std::sync::atomic::AtomicU64,
+}
+impl PendingSource {
+    pub fn publish_catalog(&self) {
+        self.revision.store(1, std::sync::atomic::Ordering::SeqCst);
+        let event = core_contracts::ModelCatalogUpdated {
+            provider_id: "first".into(),
+            scope: None,
+            revision: 1,
+            content_sha256: "a".repeat(64),
+        };
+        self.context
+            .get()
+            .unwrap()
+            .emit::<model_selection_contracts::ModelCatalogUpdatedEvent>(event)
+            .unwrap();
+    }
+
+    pub fn finish(
+        &self,
+        phase: core_contracts::CatalogRefreshPhase,
+        outcome: core_contracts::CatalogRefreshOutcome,
+    ) {
+        let req = self.current.lock().unwrap().clone().unwrap();
+        let event = core_contracts::ModelCatalogRefreshFinished {
+            refresh_id: req.refresh_id,
+            scope: req.scope,
+            provider_id: "first".into(),
+            trigger: req.trigger,
+            revision: 1,
+            phase,
+            outcome,
+        };
+        self.context
+            .get()
+            .unwrap()
+            .emit::<model_selection_contracts::ModelCatalogRefreshFinishedEvent>(event)
+            .unwrap();
+    }
+}
+impl CatalogContributor for PendingSource {
+    fn refresh(&self, req: CatalogRefreshRequest) -> RefreshDisposition {
+        match req.trigger {
+            CatalogRefreshTrigger::ForceRefresh => {
+                *self.current.lock().unwrap() = Some(req);
+                RefreshDisposition::Pending { auxiliary: true }
+            }
+            CatalogRefreshTrigger::ListModels => RefreshDisposition::Completed,
+            _ => panic!("unrequested refresh"),
+        }
+    }
+    fn contribute(&self, _: Option<&ModelRouteScope>) -> CatalogContribution {
+        CatalogContribution {
+            provider_id: "first".into(),
+            top_level: [(
+                "load".into(),
+                json!(self.revision.load(std::sync::atomic::Ordering::SeqCst)),
+            )]
+            .into(),
+            ..Default::default()
         }
     }
 }

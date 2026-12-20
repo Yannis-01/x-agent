@@ -149,6 +149,12 @@ fn legacy_records_without_the_source_pass_through() {
 /// 载荷不是对象、必填字段缺失、取值类型不对或携带未知键的新记录判为非法。
 #[test]
 fn invalid_new_format_records_fail() {
+    let positional = envelope_record(
+        "session.hook_output",
+        json!([null, "PreToolUse", null, true, null, false]),
+    );
+    assert!(hook_output(&positional).is_err());
+
     let required_field_missing = json!({
         "session_id": "session",
         "hook_name": "PreToolUse",

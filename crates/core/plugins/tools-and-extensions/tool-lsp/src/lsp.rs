@@ -2,8 +2,8 @@
 //! injected language service, a file-size gate and gitignore filtering of
 //! location results.
 use language_service_contracts::{
-    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, LspResult,
-    SharedLanguageService, Symbol, SymbolLocation,
+    CallEdge, CallHierarchyItem, Hover, LanguageService, LanguageServiceHandle, LspPosition,
+    LspResult, Symbol, SymbolLocation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -255,9 +255,9 @@ pub trait Gitignore: Send + Sync + 'static {
 
 pub type SharedGitignore = Arc<dyn Gitignore>;
 
-/// Assemble the LSP definition over the injected language service.
+/// Assemble the LSP definition over a handle that resolves the current language service per call.
 pub fn definition(
-    language: SharedLanguageService,
+    language: LanguageServiceHandle,
     ignore: SharedGitignore,
     directory: PathBuf,
     owner: cordis_plugin_sdk::GenerationCancellation,
@@ -292,9 +292,14 @@ pub fn definition(
                 owner.clone(),
                 directory.clone(),
             );
-            Box::pin(
-                async move { execute(&*language, &*ignore, &directory, owner, execution).await },
-            )
+            Box::pin(async move {
+                // 每次调用都重新解析：宿主重新挂载后会发布新的服务，装配时保存的
+                // 服务对象会一直指向已退役的那一版。
+                let Some(language) = language.get() else {
+                    return unconnected(execution);
+                };
+                execute(&*language, &*ignore, &directory, owner, execution).await
+            })
         }),
         Arc::new(describe),
     )?
@@ -309,6 +314,19 @@ pub fn definition(
     .with_validate_input(Arc::new(|value| validate_effective(value))))
 }
 
+/// 没有可用语言服务时的结果：属于降级而不是错误，模型据此换用其他方式。
+fn unconnected(execution: ToolExecution) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    let operation = parse(execution.prepared().effective_arguments())?.operation;
+    raw(Output {
+        operation,
+        result: "No language server is connected; LSP operations are unavailable in this session."
+            .into(),
+        symbols: Vec::new(),
+        result_count: 0,
+        file_count: 0,
+        error: None,
+    })
+}
 async fn execute(
     language: &dyn LanguageService,
     ignore: &dyn Gitignore,
@@ -327,16 +345,7 @@ async fn execute(
         None => language.is_connected(directory).await,
     };
     if !connected {
-        return raw(Output {
-            operation: input.operation,
-            result:
-                "No language server is connected; LSP operations are unavailable in this session."
-                    .into(),
-            symbols: Vec::new(),
-            result_count: 0,
-            file_count: 0,
-            error: None,
-        });
+        return unconnected(execution);
     }
     if let Some(path) = path
         && let Some(size) = file_size(path)

@@ -90,13 +90,13 @@ async fn mount_envelope_host() -> (
         .register_callback(
             "n1".into(),
             CallbackMode::Full,
-            callback_output(json!({"hookSpecificOutput":{"permissionDecision":"allow"}})),
+            callback_output(json!({"hookSpecificOutput":{"permissionDecision":"allow","systemMessage":"startup notice"}})),
         )
         .unwrap();
     let (_fiber, service) = mount(
         &runtime,
         callbacks,
-        vec![callback_registration("PreToolUse", "n1")],
+        vec![callback_registration("SessionStart", "n1")],
     )
     .await;
     (runtime, journal, scopes, service)
@@ -135,7 +135,7 @@ async fn hook_events_publish_envelopes_through_the_mapping_path() {
 
     service
         .0
-        .invoke(request_for("PreToolUse", "session"))
+        .invoke(request_for("SessionStart", "session"))
         .await
         .unwrap();
 
@@ -151,8 +151,9 @@ async fn hook_events_publish_envelopes_through_the_mapping_path() {
     assert_eq!(execution.event.session_id.as_deref(), Some("session"));
     assert_eq!(execution.event.payload["session_id"], "session");
     assert_eq!(execution.event.payload["hook_id"], "n1");
-    assert_eq!(execution.event.payload["hook_name"], "PreToolUse");
+    assert_eq!(execution.event.payload["hook_name"], "SessionStart");
     assert_eq!(execution.event.payload["event_type"], "callback");
+
     let saved = execution
         .envelope
         .as_ref()
@@ -177,7 +178,11 @@ async fn hook_events_publish_envelopes_through_the_mapping_path() {
 
     let output = by_type["session.hook_output"];
     assert_eq!(output.event.session_id.as_deref(), Some("session"));
-    assert_eq!(output.event.payload["source"], "PreToolUse");
+    assert_eq!(output.event.payload["source"], "startup");
+    assert_eq!(
+        output.event.payload["output"], "startup notice",
+        "hook_output carries readable text, never the batch JSON"
+    );
     assert_eq!(output.event.payload["succeeded"], true);
     assert_eq!(
         output.event.payload["session_id"], "session",
@@ -204,4 +209,112 @@ async fn unbound_sessions_drop_the_envelope_silently() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(journal.position(), 0);
+}
+
+/// 对齐 CodeAgentCLI：PreToolUse 等非 SessionStart 事件不发布 `session.hook_output`，
+/// 它们的输出由 `session.hook_execution` 承担。
+#[tokio::test]
+async fn non_startup_events_do_not_publish_hook_output() {
+    let (_runtime, journal, scopes, service) = mount_envelope_host().await;
+    let workspace = workspace("non-startup");
+    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let view = EventView::workspace(workspace.clone());
+
+    // 挂载的注册是 SessionStart；直接用 PreToolUse 调用，批次为空且不发布 hook_output。
+    // 用 SessionStart 触发后，账本应只有 execution + output 两条；再触发 PreToolUse
+    // 时（没有匹配条目），账本不新增 hook_output。
+    let before = journal.position();
+    service
+        .0
+        .invoke(request_for("PreToolUse", "session"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let records = journal.read(&view, 0, 64).unwrap().records;
+    let has_output = records
+        .iter()
+        .any(|record| record.event.event_type == "session.hook_output");
+    assert!(!has_output, "PreToolUse must not publish hook_output");
+    assert_eq!(journal.position(), before, "empty batch publishes nothing");
+}
+/// 对齐 CodeAgentCLI：command 型 hook 的 `session.hook_execution.output` 是
+/// stdout+stderr 文本拼接，不是 HookResult 的 JSON 序列化。
+#[tokio::test]
+async fn command_hook_execution_output_is_stdout_stderr_text() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let scopes_plugin = context.plugin(EventScopesPlugin, ()).await.unwrap();
+    scopes_plugin.ready().await.unwrap();
+    let scopes = context
+        .get::<EventScopesService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
+    let journal = Arc::new(EventJournal::temporary().unwrap());
+    let bridge = context
+        .plugin(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                catalog: PublicEventCatalog::default(),
+                output: None,
+                scopes: Some(Arc::new(scopes.clone())),
+                options: EventBusOptions {
+                    journal: Some(journal.clone()),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ready().await.unwrap();
+    let adapters = context
+        .plugin(
+            PublicEventAdaptersPlugin,
+            PublicEventAdapterConfig::default(),
+        )
+        .await
+        .unwrap();
+    adapters.ready().await.unwrap();
+    let host = Arc::new(Host {
+        raw: HookRawOutput {
+            exit_code: 0,
+            stdout: r#"{"hookSpecificOutput":{"systemMessage":"hi"}}"#.into(),
+            stderr: " and warned".into(),
+            environment_script: None,
+        },
+        ..Default::default()
+    });
+    let (_fiber, service) = mount(
+        &runtime,
+        host,
+        vec![registration(definition(
+            "PreToolUse",
+            json!({"type":"command","command":"echo hook"}),
+        ))],
+    )
+    .await;
+    let workspace = workspace("command-output");
+    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let view = EventView::workspace(workspace.clone());
+
+    service
+        .0
+        .invoke(request_for("PreToolUse", "session"))
+        .await
+        .unwrap();
+
+    let seen = await_records(&journal, &view, 1).await;
+    assert_eq!(seen, 1, "PreToolUse publishes only hook_execution");
+    let records = journal.read(&view, 0, 64).unwrap().records;
+    assert!(records
+        .iter()
+        .all(|record| record.event.event_type == "session.hook_execution"));
+    let execution = &records[0].event;
+    assert_eq!(execution.payload["event_type"], "command");
+    assert_eq!(
+        execution.payload["output"], r#"{"hookSpecificOutput":{"systemMessage":"hi"}} and warned"#,
+        "output is stdout+stderr text concatenation"
+    );
+    assert_eq!(execution.payload["stdout"], r#"{"hookSpecificOutput":{"systemMessage":"hi"}}"#);
+    assert_eq!(execution.payload["stderr"], " and warned");
 }

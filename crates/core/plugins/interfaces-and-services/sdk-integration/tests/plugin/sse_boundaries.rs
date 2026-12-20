@@ -2,13 +2,17 @@
 
 use std::{fs, path::PathBuf};
 
-const FORBIDDEN: [&str; 5] = [
+const FORBIDDEN: [&str; 8] = [
     "SseEventBusService",
     "EventAppendInput",
     "SessionFactEvent",
     // 已退役的旁路符号：防止第六代入口回流。
     "SsePublicationBus",
     "RuntimePublicEvents",
+    // 已删除的旧投影路径符号：Notification 投影与直写口不允许回流。
+    "NotificationScope",
+    "publish_catalog_updated",
+    "EventJournal::append",
 ];
 
 #[test]
@@ -56,7 +60,7 @@ fn business_plugins_never_reference_sse_contracts() {
 #[test]
 fn sse_transport_never_reads_business_sql_or_creates_business_scopes() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../..");
-    let mut paths = vec![workspace.join("crates/core/bootstrap/src/events/sse_bus.rs")];
+    let mut paths = vec![workspace.join("crates/core/bootstrap-runtime/src/events/sse_bus.rs")];
     let transport = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugin/sse_event_bus");
     paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugin/sse_event_bus.rs"));
     paths.extend(

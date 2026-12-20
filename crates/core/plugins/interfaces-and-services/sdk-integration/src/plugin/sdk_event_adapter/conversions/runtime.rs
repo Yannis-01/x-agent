@@ -13,11 +13,12 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::message::{
-    EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, LiveTokenProperties,
-    LiveToolPhaseProperties, Part, ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart,
-    TextPartTime, TextPartType, ToolPart, ToolPartType, ToolState, ToolStateCompleted,
-    ToolStateCompletedStatus, ToolStateCompletedTime, ToolStateError, ToolStateErrorStatus,
-    ToolStateErrorTime, ToolStateRunning, ToolStateRunningStatus, ToolStateRunningTime,
+    EventMessageCreatedProperties, EventMessagePartDeltaProperties,
+    EventMessagePartUpdatedProperties, LiveTokenProperties, LiveToolPhaseProperties, Part,
+    ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType,
+    ToolPart, ToolPartType, ToolState, ToolStateCompleted, ToolStateCompletedStatus,
+    ToolStateCompletedTime, ToolStateError, ToolStateErrorStatus, ToolStateErrorTime,
+    ToolStateRunning, ToolStateRunningStatus, ToolStateRunningTime,
 };
 use core_wire::events::session::{
     EventQueuedCommandConsumedProperties, EventQueuedCommandSnapshotProperties,
@@ -35,7 +36,41 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-use super::AdaptedEvent;
+use super::{AdaptedEvent, EventAdapter};
+
+// 旧记录的 message.created 和 message.updated 也由本域处理。
+pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[
+    ("agent-runtime/loop.llm_chunk_received", llm_chunk_received),
+    ("agent-runtime/loop.llm_block_received", llm_block_received),
+    (
+        "agent-runtime/loop.tool_call_completed",
+        tool_call_completed,
+    ),
+    ("agent-runtime/loop.tool_call_progress", tool_call_progress),
+    ("agent-runtime/loop.tool_file_edited", tool_file_edited),
+    (
+        "agent-runtime/loop.tool_file_watcher_updated",
+        tool_file_watcher_updated,
+    ),
+    ("agent-runtime/loop.live_token", live_token),
+    ("agent-runtime/loop.live_tool_phase", live_tool_phase),
+    ("agent-runtime/agent.status_changed", status_changed),
+    ("session.state_changed", status_changed),
+    ("agent-runtime/agent.idle", agent_idle),
+    ("session.idle", agent_idle),
+    ("agent-runtime/agent.completed", session_completed),
+    ("session.completed", session_completed),
+    ("agent-runtime/agent.failed", session_error),
+    ("session.error", session_error),
+    ("agent-runtime/loop.llm_reply_started", reply_started),
+    ("message.created", reply_started),
+    ("agent-runtime/loop.llm_reply_completed", reply_completed),
+    ("message.updated", reply_completed),
+    ("agent-runtime/queue.snapshot", queue_snapshot),
+    ("session.queued_command_snapshot", queue_snapshot),
+    ("agent-runtime/queue.consumed", queue_consumed),
+    ("session.queued_command_consumed", queue_consumed),
+];
 
 /// 反序列化业务载荷；失败说明记录损坏，跳过且不重试。
 fn payload<P>(event: &PublicEventEnvelope) -> Result<P, SseOutputError>
@@ -56,17 +91,13 @@ fn time_ms(event: &PublicEventEnvelope) -> f64 {
 }
 
 /// `agent-runtime/loop.llm_chunk_received` → `message.part.delta`。
-pub(super) fn llm_chunk_received(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn llm_chunk_received(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::LlmChunkReceived = payload(event)?;
     AdaptedEvent::new(part_delta(&payload)).map(Some)
 }
 
 /// `agent-runtime/loop.llm_block_received` → `message.part.updated`。
-pub(super) fn llm_block_received(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn llm_block_received(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::LlmBlockReceived = payload(event)?;
     match part_updated(&payload, time_ms(event)) {
         Some(wire) => AdaptedEvent::new(wire).map(Some),
@@ -76,7 +107,7 @@ pub(super) fn llm_block_received(
 
 /// `agent-runtime/loop.tool_call_completed` → `message.part.updated`；被跳过和
 /// 结果未知没有对应的 wire 形态，跳过这条记录。
-pub(super) fn tool_call_completed(
+fn tool_call_completed(
     event: &PublicEventEnvelope,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::ToolCallCompleted = payload(event)?;
@@ -87,23 +118,19 @@ pub(super) fn tool_call_completed(
 }
 
 /// `agent-runtime/loop.tool_call_progress` → `session.next.tool.progress`。
-pub(super) fn tool_call_progress(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn tool_call_progress(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::ToolCallProgress = payload(event)?;
     AdaptedEvent::new(tool_progress_properties(&payload, time_ms(event))).map(Some)
 }
 
 /// `agent-runtime/loop.tool_file_edited` → `file.edited`。
-pub(super) fn tool_file_edited(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn tool_file_edited(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::ToolCallFileEdit = payload(event)?;
     AdaptedEvent::new(file_edited_properties(&payload)).map(Some)
 }
 
 /// `agent-runtime/loop.tool_file_watcher_updated` → `file.watcher.updated`。
-pub(super) fn tool_file_watcher_updated(
+fn tool_file_watcher_updated(
     event: &PublicEventEnvelope,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::ToolCallFileEdit = payload(event)?;
@@ -111,9 +138,7 @@ pub(super) fn tool_file_watcher_updated(
 }
 
 /// `agent-runtime/loop.live_token` → `message.part.delta` 的实时形态。
-pub(super) fn live_token(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn live_token(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::LiveToken = payload(event)?;
     AdaptedEvent::new(LiveTokenProperties {
         text: payload.text,
@@ -129,9 +154,7 @@ pub(super) fn live_token(
 }
 
 /// `agent-runtime/loop.live_tool_phase` → `message.part.updated` 的实时形态。
-pub(super) fn live_tool_phase(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn live_tool_phase(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::LiveToolPhase = payload(event)?;
     AdaptedEvent::new(LiveToolPhaseProperties {
         operation: payload.operation,
@@ -156,6 +179,8 @@ const AGENT_RUNTIME_SOURCE: &str = "agent-runtime";
 
 /// 回复事件外层 meta 里携带父消息标识的标签；发布方在构造信封前取好放进标签。
 const REPLY_PARENT_TAG: &str = "reply_parent";
+/// 回复事件外层 meta 里标记这次尝试因运行中止而结束的标签。
+const REPLY_ABORTED_TAG: &str = "reply_aborted";
 
 /// 这条记录是否来自 agent-runtime 的信封路径；旧闭包时代的记录没有来源。
 fn from_agent_runtime(event: &PublicEventEnvelope) -> bool {
@@ -172,10 +197,18 @@ fn reply_parent(event: &PublicEventEnvelope) -> Option<String> {
         .cloned()
 }
 
+/// 这次回复是否因运行中止而结束；老记录没有标签时按普通失败读取。
+fn reply_aborted(event: &PublicEventEnvelope) -> bool {
+    event
+        .meta
+        .tags
+        .as_ref()
+        .and_then(|tags| tags.get(REPLY_ABORTED_TAG))
+        .is_some_and(|value| value == "true")
+}
+
 /// `agent-runtime/agent.status_changed` → `session.state_changed`；忙碌对应 wire 里的 `running`。
-pub(super) fn status_changed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn status_changed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
@@ -193,9 +226,7 @@ pub(super) fn status_changed(
 }
 
 /// `agent-runtime/agent.idle` → `session.idle`；运行时只在状态变为空闲时发布这条事件。
-pub(super) fn agent_idle(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn agent_idle(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
@@ -210,9 +241,7 @@ pub(super) fn agent_idle(
 /// `agent-runtime/agent.completed` → `session.completed`。
 ///
 /// 请求过中止或被中断按中止报告；否则失败按失败，其余按完成。
-pub(super) fn session_completed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_completed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
@@ -244,9 +273,7 @@ pub(super) fn session_completed(
 /// 成功结束的运行不发；错误取最后一条 Loop 错误，没有错误记录时取实例级故障，都没有时
 /// 这条记录没有 wire 形态，读侧跳过（重试也不可能得到不同的结果）。途中出过、但已被
 /// 响应式压缩恢复的错误不属于这里：运行结束没有成功才补这条事件。
-pub(super) fn session_error(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn session_error(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
@@ -325,9 +352,7 @@ fn unknown_session_error(payload: &ev::AgentCompleted) -> Option<UnknownError> {
 ///
 /// 父消息是开始这一轮的用户输入或工具结果：发布方在构造信封前查好放进外层 meta 标签，
 /// 没有父消息时 `parentID` 为 `null`。时间取信封时间戳，同一记录每次回放输出一致。
-pub(super) fn reply_started(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn reply_started(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
@@ -343,6 +368,14 @@ pub(super) fn reply_started(
         "modelID": payload.model_id,
         "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
     });
+    // 没有父消息时旧帧保留 parentID: null，SDK 的可选字段会被省略。
+    if info["parentID"].is_string() {
+        return AdaptedEvent::new(EventMessageCreatedProperties {
+            session_id,
+            info: serde_json::from_value(info).map_err(|_| SseOutputError::ConversionFailed)?,
+        })
+        .map(Some);
+    }
     let properties = serde_json::json!({ "sessionID": session_id, "info": info });
     Ok(Some(AdaptedEvent::from_parts(
         "message.created",
@@ -354,17 +387,23 @@ pub(super) fn reply_started(
 ///
 /// 这条尝试对外认定过，按它认定时的消息标识收尾，`finish` 为失败并带原因，客户端据此
 /// 结束这条助手消息。成功结束时没有这条通知：读侧跳过记录。
-pub(super) fn reply_completed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn reply_completed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
     let payload: ev::LlmReplyCompleted = payload(event)?;
-    let error = match &payload.outcome {
-        ev::LlmReplyOutcome::Completed => return Err(SseOutputError::InvalidEnvelope),
-        ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
-        ev::LlmReplyOutcome::Failed { error } => error.clone(),
+    let error = if reply_aborted(event) && payload.outcome != ev::LlmReplyOutcome::Completed {
+        serde_json::json!({
+            "message": "Request was aborted.",
+            "code": "MessageAbortedError_001",
+        })
+    } else {
+        let message = match &payload.outcome {
+            ev::LlmReplyOutcome::Completed => return Err(SseOutputError::InvalidEnvelope),
+            ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
+            ev::LlmReplyOutcome::Failed { error } => error.clone(),
+        };
+        serde_json::json!({ "message": message })
     };
     let session_id = payload.session_id.to_string();
     let info = serde_json::json!({
@@ -377,7 +416,7 @@ pub(super) fn reply_completed(
         "modelID": payload.model_id,
         "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
         "finish": "failed",
-        "error": { "message": error },
+        "error": error,
     });
     let properties = serde_json::json!({ "sessionID": session_id, "info": info });
     Ok(Some(AdaptedEvent::from_parts(
@@ -389,9 +428,7 @@ pub(super) fn reply_completed(
 /// `agent-runtime/queue.snapshot` → `session.queued_command_snapshot`：排队区全量快照，按受理顺序。
 ///
 /// 运行时只有一种输入类型，`inputType` 固定为 `prompt`；时间单位是 Unix 毫秒。
-pub(super) fn queue_snapshot(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn queue_snapshot(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }
@@ -426,9 +463,7 @@ pub(super) fn queue_snapshot(
 }
 
 /// `agent-runtime/queue.consumed` → `session.queued_command_consumed`：一次出队取走的条目。
-pub(super) fn queue_consumed(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn queue_consumed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     if !from_agent_runtime(event) {
         return Ok(None);
     }

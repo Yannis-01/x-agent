@@ -40,9 +40,9 @@ impl MemoryEventSink {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, EventLog>, KernelError> {
-        self.log
-            .lock()
-            .map_err(|_| KernelError::new(KernelErrorCode::Internal, "event sink lock is poisoned"))
+        self.log.lock().map_err(|_| {
+            KernelError::new(KernelErrorCode::Internal, "event sink lock is poisoned")
+        })
     }
 
     /// 已发布持久事件的快照。

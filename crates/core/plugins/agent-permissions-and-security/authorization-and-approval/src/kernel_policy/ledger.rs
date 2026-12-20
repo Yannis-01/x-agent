@@ -107,6 +107,8 @@ pub struct ApprovalRecord {
     pub idempotency_key: Option<String>,
     /// Digest of the committed decision, if any.
     pub decision_digest: Option<String>,
+    /// Feedback supplied with a user denial; surfaced to the model with the rejection.
+    pub denial_message: Option<String>,
 }
 
 /// Kernel approval record port; the adapter owns the truth, the host picks the
@@ -123,6 +125,7 @@ pub trait ApprovalLedger: Send + Sync {
         target: ApprovalState,
         idempotency_key: &str,
         decision_digest: &str,
+        denial_message: Option<&str>,
     ) -> Result<(), KernelError>;
 }
 
@@ -173,6 +176,7 @@ impl ApprovalLedger for MemoryApprovalLedger {
         target: ApprovalState,
         idempotency_key: &str,
         decision_digest: &str,
+        denial_message: Option<&str>,
     ) -> Result<(), KernelError> {
         let mut records = self.records.lock().map_err(|_| poisoned())?;
         let record = records.get_mut(approval_id).ok_or_else(|| {
@@ -185,6 +189,7 @@ impl ApprovalLedger for MemoryApprovalLedger {
         record.state = target;
         record.idempotency_key = Some(idempotency_key.to_string());
         record.decision_digest = Some(decision_digest.to_string());
+        record.denial_message = denial_message.map(str::to_owned);
         Ok(())
     }
 }
@@ -256,7 +261,8 @@ fn initialize(connection: &Connection) -> Result<(), KernelError> {
                  state TEXT NOT NULL,
                  idempotency_key TEXT,
                  decision_digest TEXT,
-                 requested_at TEXT NOT NULL
+                 requested_at TEXT NOT NULL,
+                 denial_message TEXT
              );
              CREATE TABLE IF NOT EXISTS kernel_approval_presentations (
                  approval_id TEXT PRIMARY KEY,
@@ -264,7 +270,24 @@ fn initialize(connection: &Connection) -> Result<(), KernelError> {
                  tool_name TEXT
              );",
         )
-        .map_err(map_sqlite)
+        .map_err(map_sqlite)?;
+    // Ledgers created before denial feedback have no denial_message column.
+    let columns: u64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('kernel_approval_records') WHERE name = 'denial_message'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite)?;
+    if columns == 0 {
+        connection
+            .execute(
+                "ALTER TABLE kernel_approval_records ADD COLUMN denial_message TEXT",
+                [],
+            )
+            .map_err(map_sqlite)?;
+    }
+    Ok(())
 }
 
 fn map_sqlite(_cause: rusqlite::Error) -> KernelError {
@@ -300,6 +323,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
     let idempotency_key: Option<String> = row.get(7)?;
     let decision_digest: Option<String> = row.get(8)?;
     let requested_at: String = row.get(9)?;
+    let denial_message: Option<String> = row.get(10)?;
     let request = decode_request(&request_json).map_err(|_| {
         rusqlite::Error::InvalidParameterName("approval request is not readable".to_string())
     })?;
@@ -307,8 +331,8 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         rusqlite::Error::InvalidParameterName("approval state is not readable".to_string())
     })?;
     Ok(ApprovalRecord {
-        session_id: row.get(10)?,
-        tool_name: row.get(11)?,
+        session_id: row.get(11)?,
+        tool_name: row.get(12)?,
         approval_id: ApprovalId::new(approval_id),
         request,
         expires_at: u64::try_from(expires_at).unwrap_or(0),
@@ -316,6 +340,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         state,
         idempotency_key,
         decision_digest,
+        denial_message,
     })
 }
 
@@ -347,8 +372,8 @@ impl ApprovalLedger for SqliteApprovalLedger {
                 .execute(
                     "INSERT INTO kernel_approval_records
                         (approval_id, turn_id, run_id, call_id, request_json, expires_at, state,
-                         idempotency_key, decision_digest, requested_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                         idempotency_key, decision_digest, requested_at, denial_message)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         record.approval_id.as_str(),
                         record.request.turn_id.as_str(),
@@ -360,6 +385,7 @@ impl ApprovalLedger for SqliteApprovalLedger {
                         record.idempotency_key,
                         record.decision_digest,
                         record.requested_at.0,
+                        record.denial_message,
                     ],
                 )
                 .map_err(map_sqlite)?;
@@ -376,7 +402,7 @@ impl ApprovalLedger for SqliteApprovalLedger {
         let record = guard
             .query_row(
                 "SELECT approval_id, turn_id, run_id, call_id, request_json, expires_at, state,
-                        idempotency_key, decision_digest, requested_at,
+                        idempotency_key, decision_digest, requested_at, denial_message,
                         (SELECT session_id FROM kernel_approval_presentations p WHERE p.approval_id = kernel_approval_records.approval_id),
                         (SELECT tool_name FROM kernel_approval_presentations p WHERE p.approval_id = kernel_approval_records.approval_id)
                  FROM kernel_approval_records WHERE approval_id = ?1",
@@ -394,6 +420,7 @@ impl ApprovalLedger for SqliteApprovalLedger {
         target: ApprovalState,
         idempotency_key: &str,
         decision_digest: &str,
+        denial_message: Option<&str>,
     ) -> Result<(), KernelError> {
         self.write(|transaction| {
             let current: Option<String> = transaction
@@ -415,13 +442,14 @@ impl ApprovalLedger for SqliteApprovalLedger {
             transaction
                 .execute(
                     "UPDATE kernel_approval_records
-                     SET state = ?2, idempotency_key = ?3, decision_digest = ?4
+                     SET state = ?2, idempotency_key = ?3, decision_digest = ?4, denial_message = ?5
                      WHERE approval_id = ?1",
                     params![
                         approval_id.as_str(),
                         target.as_str(),
                         idempotency_key,
-                        decision_digest
+                        decision_digest,
+                        denial_message
                     ],
                 )
                 .map_err(map_sqlite)?;

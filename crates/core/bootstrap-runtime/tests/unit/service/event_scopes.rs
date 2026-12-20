@@ -5,7 +5,7 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, EventVisibility, SseEventBusConfig, SseEventBusPlugin, SseEventBusService,
 };
 use cordis_rs::{Event, InjectSpec, Listener, ListenerOptions, Runtime};
-use core_contracts::sse_event::EventAppendError;
+use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use core_runtime_services::event_scopes::{
     EventScopeRegistry, EventScopesService, normalize_workspace,
 };
@@ -154,31 +154,40 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     // （进程绑定写工作区事件）由下方 `session.status` 用例覆盖。
     assert!(matches!(
         child
-            .publish(
+            .publish_input(
                 "not.registered".into(),
                 issued,
-                "not.registered".into(),
-                serde_json::json!({})
+                EventAppendInput::new(
+                    "not.registered",
+                    child.origin().session.clone(),
+                    serde_json::json!({})
+                )
             )
             .await,
         Err(EventAppendError::InvalidContext)
     ));
     assert_eq!(journal.position(), 0);
     let receipt = child
-        .publish(
+        .publish_input(
             "attempt1:delta:1".into(),
             issued,
-            "message.part.delta".into(),
-            serde_json::json!({"text": "hello"}),
+            EventAppendInput::new(
+                "message.part.delta",
+                child.origin().session.clone(),
+                serde_json::json!({"text": "hello"}),
+            ),
         )
         .await
         .unwrap();
     let retry = child
-        .publish(
+        .publish_input(
             "attempt1:delta:1".into(),
             issued,
-            "message.part.delta".into(),
-            serde_json::json!({"text": "hello"}),
+            EventAppendInput::new(
+                "message.part.delta",
+                child.origin().session.clone(),
+                serde_json::json!({"text": "hello"}),
+            ),
         )
         .await
         .unwrap();
@@ -219,21 +228,27 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     child.close();
     assert!(matches!(
         child
-            .publish(
+            .publish_input(
                 "closed-tool".into(),
                 issued,
-                "message.part.delta".into(),
-                serde_json::json!({})
+                EventAppendInput::new(
+                    "message.part.delta",
+                    child.origin().session.clone(),
+                    serde_json::json!({})
+                )
             )
             .await,
         Err(EventAppendError::Retired)
     ));
     binding
-        .publish(
+        .publish_input(
             "session-survives-tool".into(),
             issued,
-            "session.status".into(),
-            serde_json::json!({}),
+            EventAppendInput::new(
+                "session.status",
+                binding.origin().session.clone(),
+                serde_json::json!({}),
+            ),
         )
         .await
         .unwrap();
@@ -241,11 +256,14 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     scopes.0.release_session("native-session-no-sql-row", 1);
     assert!(matches!(
         binding
-            .publish(
+            .publish_input(
                 "late".into(),
                 issued,
-                "session.status".into(),
-                serde_json::json!({})
+                EventAppendInput::new(
+                    "session.status",
+                    binding.origin().session.clone(),
+                    serde_json::json!({})
+                )
             )
             .await,
         Err(EventAppendError::Retired | EventAppendError::Busy)
@@ -253,21 +271,27 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     let process = scopes.0.process();
     assert!(matches!(
         process
-            .publish(
+            .publish_input(
                 "wrong-origin".into(),
                 issued,
-                "session.status".into(),
-                serde_json::json!({})
+                EventAppendInput::new(
+                    "session.status",
+                    process.origin().session.clone(),
+                    serde_json::json!({})
+                )
             )
             .await,
         Err(EventAppendError::InvalidContext)
     ));
     process
-        .publish(
+        .publish_input(
             "global-config".into(),
             issued,
-            "global.config.updated".into(),
-            serde_json::json!({}),
+            EventAppendInput::new(
+                "global.config.updated",
+                process.origin().session.clone(),
+                serde_json::json!({}),
+            ),
         )
         .await
         .unwrap();
@@ -275,34 +299,20 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     assert_eq!(global.records.len(), 1);
     assert!(global.records[0].workspace.is_none());
 
-    let workspace = scopes.0.workspace(&test_workspace("one")).unwrap();
-    let before = journal.position();
-    workspace
-        .publish_catalog_updated("fixture-catalog:1".into(), issued)
-        .unwrap();
-    assert!(matches!(
-        workspace
-            .session("session".into(), 1)
-            .publish_catalog_updated("fixture-catalog:2".into(), issued),
-        Err(EventAppendError::InvalidContext)
-    ));
-    let view = EventView::workspace(workspace.origin().workspace.clone().unwrap());
-    let relevant = journal.read(&view, before, 64).unwrap();
-    assert_eq!(relevant.records.len(), 1);
-    let event = relevant.records[0].public_event().unwrap();
-    assert_eq!(event.r#type, "CatalogUpdated");
-    assert_eq!(event.properties, serde_json::json!({}));
-    let other = EventView::workspace(normalize_workspace(&test_workspace("two")).unwrap());
-    assert!(journal.read(&other, before, 64).unwrap().records.is_empty());
+    // CatalogUpdated 的直写口（publish_catalog_updated）已随 SSE 死代码封门删除：
+    // 该事件没有生产写入方，休眠目录条目一并移除，这里不再覆盖它的发布语义。
 
     bridge.dispose().await.unwrap();
     assert!(
         process
-            .publish(
+            .publish_input(
                 "unmounted".into(),
                 issued,
-                "process.updated".into(),
-                serde_json::json!({})
+                EventAppendInput::new(
+                    "process.updated",
+                    process.origin().session.clone(),
+                    serde_json::json!({})
+                )
             )
             .await
             .is_err()
@@ -352,11 +362,14 @@ async fn previous_generation_cannot_release_or_publish_into_a_reopened_session()
             .is_err()
     );
     assert!(matches!(
-        old.publish(
+        old.publish_input(
             "late".into(),
             1,
-            "session.status".into(),
-            serde_json::json!({})
+            EventAppendInput::new(
+                "session.status",
+                old.origin().session.clone(),
+                serde_json::json!({})
+            )
         )
         .await,
         Err(EventAppendError::Retired)
@@ -399,7 +412,8 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
                     .records
                     .iter()
                     .any(|record| {
-                        record.event.event_type == "session.created"
+                        // 信封路径按领域名落账，读侧才翻成 wire 名 `session.created`。
+                        record.event.event_type == "session-management/session/created"
                             && record.event.session_id.as_deref() == Some(&session)
                     })
             })

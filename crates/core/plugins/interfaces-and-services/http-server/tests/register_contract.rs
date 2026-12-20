@@ -31,6 +31,7 @@ const fn probe(builder: codeagent_plugin_http_server::OperationBuilder) -> SdkCo
 }
 
 const PROBE: SdkContract = probe(SdkContract::v2("probe.contract").get("/probe/contract"));
+const FAILURE: SdkContract = probe(SdkContract::v2("probe.failure").get("/probe/failure"));
 const HEALTH_ALIAS: SdkContract = probe(SdkContract::v2("probe.health").get("/global/health"));
 const SESSION_ALIAS: SdkContract =
     probe(SdkContract::v2("probe.session").get("/session/{other_id}"));
@@ -77,6 +78,19 @@ impl Plugin for Probe {
                 Json("wrong")
             });
         assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        registrar.register_contract(&ctx, sdk_route!(FAILURE), || async {
+            StatusCode::BAD_GATEWAY
+        })?;
+        assert!(
+            registrar
+                .register(
+                    &ctx,
+                    codeagent_plugin_http_server::Method::GET,
+                    "/api/v2/probe/failure",
+                    || async { StatusCode::OK },
+                )
+                .is_err()
+        );
         registrar.register(
             &ctx,
             codeagent_plugin_http_server::Method::GET,
@@ -86,8 +100,12 @@ impl Plugin for Probe {
     }
 }
 
+#[path = "support/logs.rs"]
+mod logs;
+
 #[tokio::test]
 async fn contract_handler_serves_under_version_prefix_only() {
+    let (_guard, logs) = logs::capture();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let http = ctx
@@ -109,6 +127,18 @@ async fn contract_handler_serves_under_version_prefix_only() {
         axum::routing::post(|| async { StatusCode::NO_CONTENT }),
     );
     let app = service.0.clone().with_host_routes(host).unwrap();
+    let port = service.0.local_addr().unwrap().port();
+    service
+        .0
+        .serve(app.clone(), Box::pin(async {}))
+        .await
+        .unwrap();
+    let app = codeagent_plugin_http_server::middleware::apply(
+        app,
+        None,
+        |request, next| next.run(request),
+        |_, _| {},
+    );
     let (registrar, mount) = service.0.registrar().unwrap();
     let plugin = Arc::new(
         ctx.plugin(Probe { replacement: false }, registrar)
@@ -150,6 +180,10 @@ async fn contract_handler_serves_under_version_prefix_only() {
         app.clone()
             .oneshot(Request::get(path).body(Body::empty()).unwrap())
     };
+    assert_eq!(
+        get("/api/v2/probe/failure").await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
     let res = get("/api/v2/probe/contract").await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
@@ -248,4 +282,37 @@ async fn contract_handler_serves_under_version_prefix_only() {
     }
     replacement.dispose().await.unwrap();
     http.dispose().await.unwrap();
+    let output = logs();
+    assert_eq!(output.matches("HTTP listener started").count(), 1);
+    assert_eq!(output.matches("HTTP listener stopped").count(), 1);
+    assert!(output.contains(&format!("port={port}")));
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains("http_request_failed")
+                && line.contains("register-contract")
+                && line.contains("probe.failure")
+                && line.contains("502")),
+        "{output}"
+    );
+    for message in [
+        "HTTP route registered",
+        "HTTP route unregistered",
+        "duplicate_operation",
+        "duplicate_route",
+        "builtin_conflict",
+        "host_route",
+        "operation_not_found",
+    ] {
+        assert!(output.contains(message), "{message} missing from {output}");
+    }
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains("duplicate_operation")
+                && line.contains("existing_plugin")
+                && line.contains("probe.contract"))
+    );
+    assert!(!output.contains("/api/"));
+    assert!(!output.contains("previous.owner"));
 }

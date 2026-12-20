@@ -8,8 +8,12 @@ use codeagent_plugin_http_server::middleware;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
+#[path = "support/logs.rs"]
+mod logs;
+
 #[tokio::test]
 async fn panic_response_is_json_and_observed_once_with_its_final_status() {
+    let (_guard, logs) = logs::capture();
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let recorded = statuses.clone();
     let app = middleware::apply(
@@ -32,6 +36,10 @@ async fn panic_response_is_json_and_observed_once_with_its_final_status() {
         *statuses.lock().unwrap(),
         [StatusCode::INTERNAL_SERVER_ERROR]
     );
+    let output = logs();
+    assert_eq!(output.matches("HTTP request panicked").count(), 1);
+    assert!(!output.contains("http_request_failed"));
+    assert!(!output.contains("private panic detail"));
 }
 
 async fn panicking_handler() -> StatusCode {

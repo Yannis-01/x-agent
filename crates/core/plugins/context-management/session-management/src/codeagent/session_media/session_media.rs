@@ -143,7 +143,7 @@ impl SessionMedia {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || operation(&store))
                 .await
-                .map_err(|error| MediaError::Io(format!("media worker failed: {error}")))?
+                .map_err(|error| MediaError::io(format!("media worker failed: {error}")))?
         })
     }
 }
@@ -254,6 +254,19 @@ impl SessionMediaApi for SessionMedia {
         })
     }
 
+    fn lookup_media_by_digest<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<MediaMeta>, MediaError>> {
+        let session_id = session_id.clone();
+        let content_hash = parse_sha256_hex(digest);
+        self.on_disk(move |store| match content_hash {
+            Some(content_hash) => store.lookup_by_digest(&session_id, &content_hash),
+            None => Ok(None),
+        })
+    }
+
     fn register_media_space_control<'a>(
         &'a self,
         control: MediaSpaceControl,
@@ -270,6 +283,43 @@ impl SessionMediaApi for SessionMedia {
 }
 
 impl MediaStore {
+    /// 按内容摘要找一条仍然存在的会话媒体；只读，不接管去重逻辑的写入路径。
+    ///
+    /// 索引里可能有同一摘要的多条登记（不同子类型、不同时间），逐条核对文件是否还在；文件已
+    /// 不在时 [`MediaStore::get_media`] 会顺手清掉索引项，这里跳过继续找下一条。
+    fn lookup_by_digest(
+        &self,
+        session_id: &SessionId,
+        content_hash: &[u8; 32_usize],
+    ) -> Result<Option<MediaMeta>, MediaError> {
+        let paths = {
+            let db = self.db.lock().unwrap_or_else(poisoned);
+            let mut statement = db
+                .prepare(
+                    "SELECT path FROM media_entries
+                     WHERE session_id = ?1 AND sha256 = ?2
+                     ORDER BY created_at_ms ASC, path ASC",
+                )
+                .map_err(db_error)?;
+            let rows = statement
+                .query_map(
+                    params![session_id.as_str(), content_hash.as_slice()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(db_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
+        };
+        for path in paths {
+            let Ok(parsed) = parse_media_uri(session_id, &path) else {
+                continue;
+            };
+            if let Ok(meta) = self.get_media(&parsed) {
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
+    }
+
     fn absolute_path(&self, path: &ParsedMediaPath) -> Result<PathBuf, MediaError> {
         let session_dir = self.layout.resolve_session_dir(&path.session_id)?;
         let file = self
@@ -970,12 +1020,27 @@ fn filter_matches(filter: &MediaFilter, meta: &MediaMeta) -> bool {
     true
 }
 
+/// 把 64 位十六进制摘要解码成 32 字节；长度或字符不合法时返回 `None`。
+fn parse_sha256_hex(digest: &str) -> Option<[u8; 32_usize]> {
+    let bytes = digest.as_bytes();
+    if bytes.len() != 64_usize {
+        return None;
+    }
+    let mut decoded = [0_u8; 32_usize];
+    for (index, slot) in decoded.iter_mut().enumerate() {
+        let pair = &bytes[index * 2_usize..index * 2_usize + 2_usize];
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16_u32).ok()?;
+    }
+    Some(decoded)
+}
+
 /// 把 IO 错误转成契约错误；只保留错误类别，不带本机路径。
 fn io_failure(error: std::io::Error) -> MediaError {
     if error.kind() == std::io::ErrorKind::NotFound {
         MediaError::NotFound
     } else {
-        MediaError::Io(error.to_string())
+        // 原始 errno 一并带出去：落盘回执按码归因，不再从文本里猜类别。
+        MediaError::io_from(&error)
     }
 }
 
@@ -988,7 +1053,8 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// 把 SQLite 错误转成契约错误。
 fn db_error(error: rusqlite::Error) -> MediaError {
-    MediaError::Io(format!("media database: {error}"))
+    // 数据库错误没有 OS errno，保留文本供归因回退。
+    MediaError::io(format!("media database: {error}"))
 }
 
 /// 锁中毒时取回内部值：媒体存储没有跨调用不变量，继续工作比 panic 更合适。

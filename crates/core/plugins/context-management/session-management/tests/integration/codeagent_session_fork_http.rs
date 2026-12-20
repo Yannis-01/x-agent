@@ -326,8 +326,12 @@ async fn fork_route_reports_unknown_session_as_not_found() {
 async fn fork_route_rejects_bad_ids_and_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let (_stack, routes) = mount(dir.path()).await;
-    let (status, body) = post_fork(&routes, "api/v1", "not-a-uuid", "{}").await;
+    // 不能当文件名的会话 ID：400。
+    let (status, body) = post_fork(&routes, "api/v1", "trailing.", "{}").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // 不是 UUID 形状但能当文件名的会话 ID：只是会话不存在，404。
+    let (status, body) = post_fork(&routes, "api/v1", "custom-session", "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     let source = "44444444-4444-4444-8444-444444444444";
     let (status, body) = post_fork(&routes, "api/v1", source, r#"{"mode":"branch"}"#).await;

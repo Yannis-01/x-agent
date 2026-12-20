@@ -278,9 +278,9 @@ async fn a_cyclic_dependency_is_refused() {
     assert!(refused.is_error);
 }
 
-/// The enabling switch decides which track the model sees.
+/// A controlling plugin decides which track the model sees.
 #[tokio::test]
-async fn the_track_switch_hides_the_other_track() {
+async fn a_selector_decides_which_track_the_model_sees() {
     let dir = tempfile::tempdir().unwrap();
     let mounted = support::mount_with_track(dir.path(), false).await.unwrap();
     let names = registered_names(&mounted);
@@ -288,8 +288,8 @@ async fn the_track_switch_hides_the_other_track() {
     assert!(!names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
 }
 
-/// The Task suite is the default: without a flag service, and when the
-/// service is present but the key is not configured.
+/// The Task suite is the default: without a selector, and when the selector
+/// abstains.
 #[tokio::test]
 async fn the_task_suite_is_the_default_track() {
     let dir = tempfile::tempdir().unwrap();
@@ -298,12 +298,49 @@ async fn the_task_suite_is_the_default_track() {
     assert!(names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
     assert!(!names.iter().any(|name| name == TODO_WRITE_TOOL_NAME));
 
-    let unconfigured = support::mount_with(dir.path(), None, None).await.unwrap();
-    let names = registered_names(&unconfigured);
+    let abstaining = support::mount_with(dir.path(), Some(None), None)
+        .await
+        .unwrap();
+    let names = registered_names(&abstaining);
     assert!(
         names.iter().any(|name| name == TASK_CREATE_TOOL_NAME),
-        "an unconfigured key keeps the default track"
+        "an abstaining selector keeps the default track"
     );
+}
+
+/// A selector that names a track wins over `CODEAGENT3_ENABLE_TASKS`.
+#[tokio::test]
+async fn a_selector_wins_over_the_environment_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount_with(
+        dir.path(),
+        Some(Some(task_list_contracts::TaskTrack::TodoWrite)),
+        None,
+    )
+    .await
+    .unwrap();
+    let names = registered_names(&mounted);
+    assert!(names.iter().any(|name| name == TODO_WRITE_TOOL_NAME));
+    assert!(!names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
+}
+
+/// `CODEAGENT3_ENABLE_TASKS=0` selects `TodoWrite` when no selector decides.
+#[tokio::test]
+async fn the_environment_variable_selects_the_track_when_no_selector_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount_with_env(dir.path(), Some("0"))
+        .await
+        .unwrap();
+    let names = registered_names(&mounted);
+    assert!(names.iter().any(|name| name == TODO_WRITE_TOOL_NAME));
+    assert!(!names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
+
+    let enabled = support::mount_with_env(dir.path(), Some("1"))
+        .await
+        .unwrap();
+    let names = registered_names(&enabled);
+    assert!(names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
+    assert!(!names.iter().any(|name| name == TODO_WRITE_TOOL_NAME));
 }
 
 /// A blocking `TaskCompleted` hook refuses the completion and leaves the task
@@ -311,7 +348,7 @@ async fn the_task_suite_is_the_default_track() {
 #[tokio::test]
 async fn a_blocking_completion_hook_refuses_to_complete_the_task() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCompleted"))
+    let mounted = support::mount_with_blocking_hook(dir.path(), "TaskCompleted")
         .await
         .unwrap();
     mounted
@@ -353,7 +390,7 @@ async fn a_blocking_completion_hook_refuses_to_complete_the_task() {
 #[tokio::test]
 async fn a_blocking_creation_hook_rolls_the_creation_back() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCreated"))
+    let mounted = support::mount_with_blocking_hook(dir.path(), "TaskCreated")
         .await
         .unwrap();
     let error = mounted
@@ -546,7 +583,7 @@ async fn a_todo_write_item_omits_the_fields_it_does_not_have() {
 #[tokio::test]
 async fn unchanged_lists_publish_no_event() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCompleted"))
+    let mounted = support::mount_with_blocking_hook(dir.path(), "TaskCompleted")
         .await
         .unwrap();
     let (sink, _listener) = mounted.record_todo_updates().await;
@@ -599,7 +636,7 @@ async fn unchanged_lists_publish_no_event() {
 #[tokio::test]
 async fn a_refused_creation_publishes_no_event() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCreated"))
+    let mounted = support::mount_with_blocking_hook(dir.path(), "TaskCreated")
         .await
         .unwrap();
     let (sink, _listener) = mounted.record_todo_updates().await;

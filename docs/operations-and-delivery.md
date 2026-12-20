@@ -415,6 +415,8 @@ SQLite 基准使用真实临时文件库和业务写入入口。分别记录单 
 
 发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。默认服务包使用 v2 清单，包含 `bin/codeagent`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。构建脚本把同一 UTC 构建时间写到服务端和归档元数据，ZIP 使用注释，`tar.zst` 使用 `release.json` 成员的 USTAR 时间戳。两个格式都固定成员顺序和权限，发行签名覆盖完整归档。重现构建时可用 `SOURCE_DATE_EPOCH` 固定构建时间。
 
+服务包还包含目标平台对应的 ripgrep，位于 `bin/rg`，Windows 为 `bin/rg.exe`，供内建的 Glob 和 Grep 工具通过子进程调用。可执行文件取自仓库的 `vendor/ripgrep/`，版本、来源和校验值记录在该目录的 `README.md` 中，升级 ripgrep 时替换全部平台的文件并同步更新校验值。打包时校验该条目与仓库中的文件一致，运行时优先使用主程序旁的 ripgrep，开发检出不带该文件时退回 `PATH`。ripgrep 早于随包分发之前的归档不包含该条目，仍然可以通过验签和安装。
+
 `build --product-version` 指定发行版本，支持 SemVer 和 `1.2605.04.01` 这类历史格式。省略选项时使用构建环境的 `CODEAGENT3_VERSION`，再回退到 Core 的 Cargo 包版本。构建器将同一个版本串嵌入 Core 并写入 `release.json`。Core 使用编译期版本进行查新、版本准入与强制更新查询，并将其写入服务状态和诊断包。`verify --smoke` 和相邻版本门禁会核对实际运行的 Core 是否与签名清单一致。
 
 ### 发布校验

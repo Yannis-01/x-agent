@@ -19,7 +19,13 @@ impl CompactEngine for FailingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         let error = self.error.clone();
         let calls = Arc::clone(&self.calls);
         Box::pin(async move {
@@ -42,7 +48,13 @@ impl CompactEngine for SlowEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         let calls = Arc::clone(&self.calls);
         Box::pin(async move {
             calls.fetch_add(1_usize, Ordering::SeqCst);

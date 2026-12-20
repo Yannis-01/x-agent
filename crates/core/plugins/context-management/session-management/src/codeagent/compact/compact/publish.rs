@@ -42,7 +42,7 @@ impl Compact {
             tracing::warn!(target: LOG_TARGET, error = ?error, "compact_boundary_publish_failed");
         }
         if let Err(error) = context
-            .parallel::<SessionCompactedEvent>(envelope_for::<SessionCompactedEvent, _>(
+            .parallel::<SessionCompactedEvent>(public_envelope_for::<SessionCompactedEvent, _>(
                 session_id,
                 SessionCompacted {
                     operation_id: operation_id.to_owned(),

@@ -40,12 +40,15 @@
 //!
 //! # 配置
 //!
-//! `ConfigSchemaRegistry` 在场时声明 `autoRecapEnabled`（`FieldSpec::boolean`，缺省 `true`，
-//! owner 为 [`PLUGIN_NAME`]）；`SettingsProvider` 在场时把开关换成
-//! [`WorkspaceAutoRecap`]（按会话 cwd 绑定工作区、逐层读值）。实现细节见 `codeagent::context_recap::config`。
+//! `ConfigSchemaRegistry` 在场时登记两个配置总表条目的字段（owner 为 [`PLUGIN_NAME`]）：
+//! `autoRecapEnabled`（`.cac.json` 界面组，L298，布尔，缺省 `true`）与 `language`（settings.json
+//! 「UI 与展示」组，L169，**全局偏好语言**，字符串，缺省空串 = 未设置）。`language` 不是本插件
+//! 私有键：它影响回复与语音听写并注入 system prompt 语言段，本插件只是它的消费者之一。
+//! `SettingsProvider` 在场时把开关与偏好语言分别换成 [`WorkspaceAutoRecap`] /
+//! [`WorkspaceGlobalLanguage`]（按会话 cwd 绑定工作区、逐层读值）。实现细节见
+//! `codeagent::context_recap::config`。
 //!
-//! `TODO(config-language)`：全局 language 在仓内没有配置契约字段，语言只能由调用方经
-//! `generate_recap` 的 `language_override` 给出（缺省中文）；不臆造键名。
+//! 回顾提示词的语言优先级：调用方 `language_override` > 偏好语言 `language` > 缺省中文。
 //!
 //! # 端点
 //!
@@ -71,7 +74,9 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::services::LlmRuntime;
 use model_selection_contracts::services::ModelSelector;
 
-use crate::codeagent::context_recap::config::{self, FixedAutoRecap, WorkspaceAutoRecap};
+use crate::codeagent::context_recap::config::{
+    self, FixedAutoRecap, FixedGlobalLanguage, WorkspaceAutoRecap, WorkspaceGlobalLanguage,
+};
 use crate::codeagent::context_recap::{ContextRecap, PLUGIN_NAME};
 use crate::codeagent::event_envelope::unpack;
 use context_management_contracts::EventEnvelope;
@@ -145,19 +150,28 @@ impl Plugin for ContextRecapPlugin {
             recap = recap.with_model_selector(selector);
         }
         match ctx.service_snapshot::<SettingsProvider>() {
-            // 配置服务在场：开关按会话 cwd 绑定工作区读取。
+            // 配置服务在场：开关与偏好语言都按会话 cwd 绑定工作区读取。
             Ok(provider) => {
-                let gate = WorkspaceAutoRecap::new((*provider).clone(), sessions);
-                recap = recap.with_auto_recap_gate(Arc::new(gate));
+                recap = recap
+                    .with_auto_recap_gate(Arc::new(WorkspaceAutoRecap::new(
+                        (*provider).clone(),
+                        Arc::clone(&sessions),
+                    )))
+                    .with_global_language_gate(Arc::new(WorkspaceGlobalLanguage::new(
+                        (*provider).clone(),
+                        sessions,
+                    )));
             }
             Err(error) => {
-                // 配置服务缺席：开关按默认（启用）判定。
+                // 配置服务缺席：开关按默认（启用）判定，语言回退中文。
                 tracing::debug!(
                     target: LOG_TARGET,
                     error = %error,
                     "recap_settings_unavailable"
                 );
-                recap = recap.with_auto_recap_gate(Arc::new(FixedAutoRecap::new(true)));
+                recap = recap
+                    .with_auto_recap_gate(Arc::new(FixedAutoRecap::new(true)))
+                    .with_global_language_gate(Arc::new(FixedGlobalLanguage::default()));
             }
         }
         mount_session_closed(&ctx, recap.clone())?;

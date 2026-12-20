@@ -500,6 +500,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "session_state",
+      "domain": "session-state",
+      "directory": "crates/core/plugins/session-state",
+      "package": "codeagent-plugin-session-state",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "session_controller",
       "domain": "session-controller",
       "directory": "crates/core/plugins/session-controller",

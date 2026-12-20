@@ -3,7 +3,8 @@
 //!
 //! 响应开始时先发布回复开始事件，之后同一次回复的内容块事件都归到这条消息上。每次尝试
 //! 结束时都发布回复结束事件，载荷说明是成功完成、被放弃还是失败：被自动重试取代的尝试
-//! 以被放弃结束，模型流出错和运行被中止以失败结束。
+//! 以被放弃结束，模型流出错以失败结束；运行被中止时仍以失败载荷收尾，但信封带
+//! `reply_aborted` 标签，读侧据此输出稳定的中止语义。
 //!
 //! 流分片与事件的对应关系：`Chunk::Start` 发布回复开始；`Chunk::BlockStart` 登记内容块
 //! 开始时间并按类型发布空状态；增量分片各发布一条小块事件；`Chunk::BlockCompleted` 发布
@@ -13,7 +14,7 @@
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
 use super::LoopEngine;
-use crate::v2::envelope::envelope;
+use crate::v2::envelope::{envelope, public_envelope};
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -50,6 +51,8 @@ pub(super) struct ReplyEventEmitter<'a> {
     finished: bool,
     /// 当前这次尝试没有完成的原因；没有记录时由收尾处给出默认说明。
     failure: Option<String>,
+    /// 当前这次尝试是否因运行中止而结束；读侧据此使用中止错误载荷。
+    aborted: bool,
     /// 认定这条回复时使用的模型和时刻，结束事件原样带出。
     announced_model_id: String,
     announced_at_ms: u64,
@@ -80,6 +83,7 @@ impl<'a> ReplyEventEmitter<'a> {
             announced: false,
             finished: false,
             failure: None,
+            aborted: false,
             announced_model_id: String::new(),
             announced_at_ms: 0,
             model,
@@ -94,6 +98,11 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 记录当前这次尝试没有完成的原因，结束事件里带给订阅方。
     pub(super) fn fail(&mut self, error: &str) {
         self.failure = Some(error.to_owned());
+    }
+
+    /// 记录当前这次尝试因运行中止而结束；对外输出中止语义，不泄露内部取消文案。
+    pub(super) fn abort(&mut self) {
+        self.aborted = true;
     }
 
     /// 取走本轮记录的工具调用位置，供工具执行阶段发布调用事件。
@@ -175,6 +184,7 @@ impl<'a> ReplyEventEmitter<'a> {
         self.message_id = header.message_id.clone().unwrap_or_default();
         self.finished = false;
         self.failure = None;
+        self.aborted = false;
         self.started_blocks.clear();
         self.announce_started(header.resolved_model_id.as_str());
     }
@@ -196,7 +206,9 @@ impl<'a> ReplyEventEmitter<'a> {
         } else {
             configured.to_owned()
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmReplyStartedEvent>(envelope(
+        // 对外公开事件：父消息（本轮的用户输入或工具结果）随信封标签带出，读侧整形
+        // `message.created` 的 `info.parentID`。
+        let mut started = public_envelope(
             ev::LlmReplyStartedEvent::NAME,
             self.session_id.to_string(),
             ev::LlmReplyStarted {
@@ -208,7 +220,16 @@ impl<'a> ReplyEventEmitter<'a> {
                 model_id: self.announced_model_id.clone(),
                 mode: self.model.mode.clone(),
             },
-        ));
+        );
+        if let Some(parent) = crate::plugin::parent_for_assistant(
+            self.session_id.as_str(),
+        ) {
+            started = started.with_tags(std::collections::BTreeMap::from([(
+                crate::plugin::REPLY_PARENT_TAG.to_owned(),
+                parent,
+            )]));
+        }
+        let emitted = self.plugin_ctx.emit::<ev::LlmReplyStartedEvent>(started);
         LoopEngine::report_emit_failure("loop.llm_reply_started", emitted);
     }
 
@@ -227,7 +248,8 @@ impl<'a> ReplyEventEmitter<'a> {
             }
             (outcome, _) => outcome,
         };
-        let emitted = self.plugin_ctx.emit::<ev::LlmReplyCompletedEvent>(envelope(
+        // 对外公开事件：父消息随信封标签带出，读侧整形失败收尾的 `message.updated`。
+        let mut completed = public_envelope(
             ev::LlmReplyCompletedEvent::NAME,
             self.session_id.to_string(),
             ev::LlmReplyCompleted {
@@ -241,7 +263,23 @@ impl<'a> ReplyEventEmitter<'a> {
                 created_at_ms: self.announced_at_ms,
                 outcome,
             },
-        ));
+        );
+        let mut tags = std::collections::BTreeMap::new();
+        if let Some(parent) = crate::plugin::parent_for_assistant(
+            self.session_id.as_str(),
+        ) {
+            tags.insert(crate::plugin::REPLY_PARENT_TAG.to_owned(), parent);
+        }
+        if self.aborted {
+            tags.insert(
+                crate::plugin::REPLY_ABORTED_TAG.to_owned(),
+                "true".to_owned(),
+            );
+        }
+        if !tags.is_empty() {
+            completed = completed.with_tags(tags);
+        }
+        let emitted = self.plugin_ctx.emit::<ev::LlmReplyCompletedEvent>(completed);
         LoopEngine::report_emit_failure("loop.llm_reply_completed", emitted);
     }
 
@@ -384,7 +422,11 @@ impl<'a> ReplyEventEmitter<'a> {
 impl Drop for ReplyEventEmitter<'_> {
     fn drop(&mut self) {
         self.finish(ev::LlmReplyOutcome::Failed {
-            error: "model attempt ended before the reply completed".to_owned(),
+            error: if self.aborted {
+                "request was aborted".to_owned()
+            } else {
+                "model attempt ended before the reply completed".to_owned()
+            },
         });
     }
 }

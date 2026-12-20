@@ -426,6 +426,7 @@ impl MemoryApprovalStore {
             completed_at: None,
             allowed_replies: choices,
             requested_reply: None,
+            reply_message: None,
             effective_reply: None,
             was_downgraded: false,
             effect_state: AlwaysEffectState::NotRequested,
@@ -575,6 +576,7 @@ impl MemoryApprovalStore {
                 entry.record.view.effective_reply = Some(reply.choice);
             }
             entry.record.view.requested_reply = Some(reply.choice);
+            entry.record.view.reply_message = reply.message.clone();
         }
         terminal(entry, data, events, state, &self.limits, now, wall)?;
         let accepted = Accepted {

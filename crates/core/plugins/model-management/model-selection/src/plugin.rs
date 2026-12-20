@@ -66,6 +66,8 @@ pub struct SelectionConfig {
     catalog_reader: Option<CatalogReader>,
     scope_resolver: Option<CatalogScopeResolver>,
     refresh_publisher: Option<RefreshPublisher>,
+    catalog_refresh: Option<crate::CatalogRefresh>,
+    catalog_changed: Option<RefreshPublisher>,
     providers_read: Option<ProvidersReadCheck>,
     default_model_updater: Option<DefaultModelUpdater>,
 }
@@ -101,6 +103,8 @@ impl SelectionConfig {
             catalog_reader: None,
             scope_resolver: None,
             refresh_publisher: None,
+            catalog_refresh: None,
+            catalog_changed: None,
             providers_read: None,
             default_model_updater: None,
         }
@@ -170,6 +174,17 @@ impl SelectionConfig {
     /// 注入会话作用域解析：先核验会话归属，再加载项目模型设置。
     pub fn with_transcript_scope(mut self, resolver: crate::TranscriptScopeResolver) -> Self {
         self.transcript_scope = Some(resolver);
+        self
+    }
+
+    /// The host may serve external catalogs without the custom-model plugin.
+    pub fn with_catalog_changed(mut self, changed: RefreshPublisher) -> Self {
+        self.catalog_changed = Some(changed);
+        self
+    }
+
+    pub fn with_catalog_refresh(mut self, refresh: crate::CatalogRefresh) -> Self {
+        self.catalog_refresh = Some(refresh);
         self
     }
 
@@ -265,6 +280,31 @@ impl Plugin for ModelSelectionPlugin {
         }
         if let Ok(server) = context.service_snapshot::<HttpServerService>() {
             let registrar = server.registrar_for(&context).map_err(io::Error::other)?;
+            let (mut refresh, rx) = crate::refresh::Coordinator::new(
+                config.catalog_refresh.clone(),
+                config.refresh_publisher.clone(),
+                config.catalog_changed.clone(),
+            );
+            refresh.context = Some(context.context().clone().root());
+            refresh.listen(&context)?;
+            if let Some(reader) = config.catalog_reader.clone() {
+                let stop = context.cancellation();
+                let worker = refresh.clone();
+                let task = tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => {},
+                        _ = worker.run(rx, reader) => {},
+                    }
+                });
+                context
+                    .defer("stop model catalog refresh", move || async move {
+                        task.abort();
+                        let _ = task.await;
+                        Ok::<_, Infallible>(())
+                    })
+                    .map_err(io::Error::other)?;
+            }
             crate::http::register(
                 &context,
                 &registrar,
@@ -274,7 +314,7 @@ impl Plugin for ModelSelectionPlugin {
                     context: context.context().clone().root(),
                     catalog_reader: config.catalog_reader.clone(),
                     scope_resolver: config.scope_resolver.clone(),
-                    refresh: config.refresh_publisher.clone(),
+                    refresh,
                     providers_read: config.providers_read.clone(),
                     default_model_updater: config.default_model_updater.clone(),
                 }),
@@ -459,9 +499,7 @@ impl Selection {
                 .as_ref()
                 .is_none_or(|scope| scope.owner_id == "local-user")
             && !session.memory_only().map_err(transcript_error)?;
-        let routes = self
-            .resolve_session_routes(session_id, caller.clone())
-            .await?;
+        let routes = self.resolve_session_routes(session_id, caller).await?;
         let model = match request {
             SessionModelRequest::Read => {
                 let model = self.resolve_initial_model(routes, true).await?;
@@ -488,10 +526,7 @@ impl Selection {
         let _permit = self.admit_write()?;
         session.set(&model, name).await.map_err(transcript_error)?;
         let sync = if promote {
-            Some(
-                self.remember_selection(session_id, caller, routes, &model)
-                    .await,
-            )
+            Some(self.remember_selection(session_id, routes, &model).await)
         } else {
             None
         };

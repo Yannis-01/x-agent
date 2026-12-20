@@ -19,6 +19,8 @@ use std::{
 
 #[path = "review.rs"]
 mod review;
+#[path = "session_queue.rs"]
+mod session_queue;
 use review::blocked;
 pub use review::{dismiss, manual_resume, quarantine};
 
@@ -144,6 +146,7 @@ impl Journal {
              CREATE TABLE IF NOT EXISTS execution_owner(slot INTEGER PRIMARY KEY CHECK(slot=1),boot TEXT NOT NULL);").map_err(io::Error::other)?;
         external_effects::External::init(&db).map_err(io::Error::other)?;
         review::install(&db)?;
+        session_queue::install(&db).map_err(io::Error::other)?;
         let boot: String = db
             .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
             .map_err(io::Error::other)?;
@@ -361,7 +364,17 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .map_err(io::Error::other)?;
+        let commands: u64 = db.query_row(
+            "SELECT count(*) FROM queue_commands WHERE boot<>?", [&self.boot], |row| row.get(0),
+        ).map_err(io::Error::other)?;
+        let unverified: u64 = db.query_row(
+            "SELECT count(DISTINCT q.session) FROM queue_inputs q
+             JOIN inputs i USING(session,submission,attempt) WHERE i.boot<>?",
+            [&self.boot], |row| row.get(0),
+        ).map_err(io::Error::other)?;
         Ok(serde_json::json!({
+            "unverified_queue_sessions":unverified,
+            "unresolved_session_commands":commands,
             "unavailable_workspaces":self.requirements.unavailable(),
             "previous_shutdown_unconfirmed":self.previous_shutdown_unconfirmed,
             "needs_review":review,"pending_manual":manual,"unresolved_tools":tools,
@@ -419,6 +432,7 @@ impl Journal {
                     "SELECT session,submission,attempt FROM inputs
              WHERE phase='queued'
              AND boot<>?
+             AND NOT EXISTS (SELECT 1 FROM queue_blockers b WHERE b.session=inputs.session)
              ORDER BY seq",
                 )
                 .map_err(unavailable)?;
@@ -573,6 +587,9 @@ impl Journal {
                     SELECT 1 FROM inputs AS active WHERE active.session=pending.session AND active.workspace=pending.workspace
                      AND active.boot=pending.boot AND active.phase='running' AND active.seq<pending.seq)))
                 AND boot<>? AND payload IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM queue_commands c WHERE c.session=pending.session)
+                AND NOT EXISTS (SELECT 1 FROM queue_inputs q WHERE q.session=pending.session
+                    AND q.submission=pending.submission AND q.attempt=pending.attempt)
                 AND created BETWEEN unixepoch()-? AND unixepoch() AND seq>? ORDER BY seq LIMIT 16",
                         )
                         .map_err(unavailable)?;
@@ -625,7 +642,8 @@ impl Journal {
                 let Ok(view) = sessions.api.get_session_messages(sid, None) else {
                     continue;
                 };
-                let mute = core_runtime_services::recovery::is_notification(&sub);
+                let mute = core_runtime_services::recovery::is_notification(&sub)
+                    || input.is_mute.unwrap_or(false);
                 let existing = view.messages.iter().find_map(|msg| match msg {
                     Message::Attachment(a) if a.head.id.0 == sub => Some(a),
                     _ => None,
@@ -1056,6 +1074,7 @@ impl AgentRecoveryApi for Journal {
                     )
                     .map_err(unavailable)?;
                 return if updated == 1 {
+                    session_queue::record_input(db, &session, submission.as_str(), key.attempt)?;
                     Ok(key.clone())
                 } else {
                     Err(Error::StaleAttempt)
@@ -1078,6 +1097,7 @@ impl AgentRecoveryApi for Journal {
             if inserted != 1 {
                 return Err(Error::StaleAttempt);
             }
+            session_queue::record_input(db, &session, submission.as_str(), 1)?;
             Ok(Key {
                 session_id: request.session_id.clone(),
                 submission_id: submission.clone(),
@@ -1147,6 +1167,7 @@ impl AgentRecoveryApi for Journal {
                     return Err(Error::StaleAttempt);
                 }
                 if old != "queued"
+                    || session_queue::blocked(db, &session)?
                     || !self.requirements.ready_for(&workspace, key.session_id.as_str())
                     || blocked(db, &workspace)?
                 {

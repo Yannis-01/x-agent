@@ -778,6 +778,14 @@ fn decode_frames<'a>(
                         })
                         .transpose()
                 });
+                if matches!(
+                    event,
+                    Ok(Some(
+                        Event::Completed { .. } | Event::Failed { .. } | Event::Incomplete { .. }
+                    ))
+                ) {
+                    agent_model_inference_support::observation::record_terminal();
+                }
                 let terminal = match event {
                     Ok(Some(Event::Completed { response }))
                         if response.status == ResponseStatus::Completed =>
@@ -807,7 +815,10 @@ fn decode_frames<'a>(
                         }
                         Err(error) => Err(protocol_failure(error)),
                     },
-                    Ok(None) => Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
+                    Ok(None) => Err(
+                        agent_model_inference_support::observation::Truncation::MissingTerminal
+                            .failure(),
+                    ),
                     Err(error) => Err(error),
                 };
                 let (mut events, finish) = match terminal {

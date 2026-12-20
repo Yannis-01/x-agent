@@ -1,11 +1,12 @@
 mod service_snapshot;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
+use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{TranscriptApi, TranscriptStoreBackend};
 use context_management_contracts::transcript::{
-    AppendReceipt, DeleteReport, EntryInput, EntryRecord, OperationId, ReadParams, Revision,
-    StoreError, SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
-    TranscriptSummary, TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, OperationId, ReadChunk,
+    ReadParams, ReadStreamParams, Revision, StoreError, SubSessionSummary, TranscriptError,
+    TranscriptForkReport, TranscriptForkRequest, TranscriptSummary, TranscriptTarget,
 };
 use cordis_plugin_sdk::{FiberHandle, Runtime};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
@@ -214,6 +215,15 @@ impl TranscriptApi for FixedPathTranscriptApi {
     ) -> context_management_contracts::BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>>
     {
         unreachable!("this fixture only calls get_transcript_path")
+    }
+
+    fn read_events_stream<'a>(
+        &'a self,
+        _: &'a TranscriptTarget,
+        _: ReadStreamParams,
+        _: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        empty_entry_stream()
     }
 
     fn flush<'a>(

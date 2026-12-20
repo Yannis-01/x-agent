@@ -140,13 +140,13 @@ use subagent_contracts::{SubagentWorkspacePort, WorkspaceLease};
 
 use crate::subagent::execution::SubagentExecution;
 use crate::subagent::execution::activation::{Activations, SilentRun, TrackedRun};
-use crate::subagent::execution::forms::background::{run_background, settle};
+use crate::subagent::execution::forms::background::run_background;
 use crate::subagent::execution::isolation;
 use crate::subagent::execution::options::agent_options;
 use crate::subagent::execution::submission::record_submission;
 use crate::subagent::execution::task::cancel::cancel_hook;
 use crate::subagent::execution::task::progress::{InFlightRun, SubagentProgress};
-use crate::subagent::execution::task::registration::registration;
+use crate::subagent::execution::task::round;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::result::metadata::record_metadata;
 use crate::subagent::types::DispatchPlan;
@@ -393,9 +393,10 @@ impl ForkExecution {
         .await;
 
         // 登记任务：与后台同形——归属是父会话，不是分叉出来的子会话（设计 §7.3）。
-        // 取消钩子让通用任务取消接口可用：停止时先中断 Run 并结算派发台账。
+        // 取消钩子让通用任务取消接口可用：停止时先中断 Run 并结算派发台账。登记走与后台形态、
+        // 唤醒轮次同一份实现（[`round::register`]）。
         let cancel = cancel_hook(Arc::clone(&self.runtime), Arc::clone(&self.results), &plan);
-        let receipt = match task_runtime.register(registration(&plan, false), Some(cancel)) {
+        let receipt = match round::register(task_runtime.as_ref(), &plan, false, cancel).await {
             Ok(receipt) => receipt,
             // 分叉能力在场、登记却反悔：不回退同步（分叉已经发生），按真实失败报出（裁决 39）。
             Err(TaskError::Unavailable) => {
@@ -420,19 +421,23 @@ impl ForkExecution {
         // 句柄一给出就登记在途运行：必须在 `submit` **之前**（与后台形态同一理由，见
         // `forms::background` 模块文档第 4 步）；起步失败的分支在返回之前删除表项。权限改写也按
         // 这次登记判断运行能不能等到审批答复。
-        progress.track(InFlightRun {
-            session_id: child_session_id.clone(),
-            handle: Some(handle.clone()),
-            form: SubagentForm::InheritFork,
-            caller: plan.caller.session_id.clone(),
-            bubbles_asks: plan.bubbles_asks,
-        });
+        round::track(
+            progress,
+            &plan,
+            &child_session_id,
+            Some(handle.clone()),
+            SubagentForm::InheritFork,
+        );
 
         let submission = match self.submit(&plan, &child_session_id).await {
             Ok(submission) => submission,
             Err(error) => {
-                progress.forget(&child_session_id);
-                settle(task_runtime.as_ref(), &handle);
+                round::abandon(
+                    task_runtime.as_ref(),
+                    progress,
+                    &child_session_id,
+                    Some(&handle),
+                );
                 // 运行没有开始：工作副本由本层收尾。
                 isolation::release(&self.workspace, lease).await;
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;

@@ -34,7 +34,9 @@ use crate::goal::evaluation::{
 use crate::goal::evidence;
 use crate::goal::model_text::{ModelTextError, ModelTextStage};
 use crate::goal::prompt::continuation_prompt;
-use crate::goal::service::{GoalError, GoalService, Outcome, StatusAction};
+use crate::goal::service::{
+    CompletionDeclaration, GoalError, GoalService, Outcome, StatusAction,
+};
 use crate::goal::state::{Goal, GoalStatus, GoalTransition, Rejection, transition};
 
 /// 续推决定里 `meta` 上标明生成这条输入的插件的键（设计 2.4 节、E3）。
@@ -108,18 +110,19 @@ pub(crate) enum Verdict {
 /// | 1 | 本会话是子代理会话 | 不续推，目标不变 |
 /// | 2 | 本会话没有目标 | 不续推，目标不变 |
 /// | 3 | 这次 Run 的输入是插件生成的，而本进程没有激活过这个目标 | 不续推，目标不变 |
-/// | 4 | 询问期间用户按了中断 | 不续推，目标转为 `paused` |
-/// | 5 | 这次 Run 结束前收到过中止请求 | 不续推，目标转为 `paused` |
-/// | 6 | 这次 Run 没有正常结束 | 不续推，目标转为 `paused` |
-/// | 7 | 模型声明了完成（状态是 `complete`） | [`Decision::NeedsEvaluation`]：先评估 |
-/// | 8 | 目标不是进行中 | 不续推，目标不变 |
-/// | 9 | 加上这次 Run 的用量后预算已用完 | 不续推，目标转为 `budget_limited` |
-/// | 10 | 连续空转达到上限 | 不续推，目标转为 `paused` |
-/// | 11 | 其余 | 续推 |
+/// | 4 | 目标已是 `complete`，但这次 Run 没有匹配的完成声明 | 不续推，目标不变 |
+/// | 5 | 询问期间用户按了中断 | 不续推，目标转为 `paused` |
+/// | 6 | 这次 Run 结束前收到过中止请求 | 不续推，目标转为 `paused` |
+/// | 7 | 这次 Run 没有正常结束 | 不续推，目标转为 `paused` |
+/// | 8 | 模型在这次 Run 里声明了完成（目标状态是 `complete`） | [`Decision::NeedsEvaluation`]：先评估 |
+/// | 9 | 目标不是进行中 | 不续推，目标不变 |
+/// | 10 | 加上这次 Run 的用量后预算已用完 | 不续推，目标转为 `budget_limited` |
+/// | 11 | 连续空转达到上限 | 不续推，目标转为 `paused` |
+/// | 12 | 其余 | 续推 |
 ///
 /// # 评估之后的判断
 ///
-/// 第 7 步把决定交给评估器，由续推监听器完成（见 [`GoalContinuationListener`]）。评估未通过时
+/// 第 8 步把决定交给评估器，由续推监听器完成（见 [`GoalContinuationListener`]）。评估未通过时
 /// 目标回到进行中，之后的判断不在本函数里，按这个顺序进行：
 ///
 /// 1. 预算和连续空转（[`judge_active`]，即上面第 9、10 步）；
@@ -136,14 +139,33 @@ pub(crate) enum Verdict {
 ///
 /// # 三个约定
 ///
-/// - 第 9 步把这次 Run 的用量加到目标的已用 token 上再判断。调用方传入的目标应当**还没有**包含
+/// - 第 10 步把这次 Run 的用量加到目标的已用 token 上再判断。调用方传入的目标应当**还没有**包含
 ///   这次 Run 的用量，否则会被加两次。
-/// - 第 10 步读的是目标上的连续空转轮数。它只在进程内保留（不持久化），由监听器在每次续推时
+/// - 第 11 步读的是目标上的连续空转轮数。它只在进程内保留（不持久化），由监听器在每次续推时
 ///   更新，进程重启或插件重新挂载后从 0 重新计数。
 /// - 第 3 步读的是“本进程是否激活过这个目标”的标记。续推监听器在回答用户来源的询问之前先把它
 ///   置位（设计 5.6.2 节）；本函数仍然只按传入的值判断。
 pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool) -> Decision {
-    decide_on_usage(input, goal, activated, tokens_of(&input.report.usage))
+    decide_with_completion(input, goal, activated, false)
+}
+
+/// [`decide`] 的完整形态：额外声明这次 Run 里模型是否成功声明了完成。
+///
+/// `completion_declared` 只有在目标也处于 `complete` 且与声明对应时才会让判断进入评估。它为
+/// `false` 时，历史上已经完成的目标按“不续推、目标不变”处理，不会被中断或失败改成暂停。
+pub fn decide_with_completion(
+    input: &RunContinuationInput,
+    goal: Option<Goal>,
+    activated: bool,
+    completion_declared: bool,
+) -> Decision {
+    decide_on_usage(
+        input,
+        goal,
+        activated,
+        tokens_of(&input.report.usage),
+        completion_declared,
+    )
 }
 
 /// [`decide`] 的另一种形态：由调用方给出这次 Run 的用量里属于当前目标的 token 数。
@@ -156,8 +178,9 @@ pub(crate) fn decide_on_usage(
     goal: Option<Goal>,
     activated: bool,
     run_tokens: u64,
+    completion_declared: bool,
 ) -> Decision {
-    let verdict = judge(input, goal.as_ref(), activated, run_tokens);
+    let verdict = judge(input, goal.as_ref(), activated, run_tokens, completion_declared);
     match verdict {
         Verdict::Stop => Decision::Stop { goal: None },
         Verdict::NeedsEvaluation => Decision::NeedsEvaluation,
@@ -228,6 +251,7 @@ pub(crate) fn judge(
     goal: Option<&Goal>,
     activated: bool,
     run_tokens: u64,
+    completion_declared: bool,
 ) -> Verdict {
     // 1. 子代理会话不续推，也不改动目标。
     if input.agent_context.parent_agent_id.is_some() {
@@ -241,20 +265,25 @@ pub(crate) fn judge(
     if !activated && matches!(input.input_origin, InputOrigin::System { .. }) {
         return Verdict::Stop;
     }
-    // 4、5. 用户中断：询问期间按了中断，或这次 Run 结束前收到过中止请求。
+    // 4. 历史上已经完成的目标是惰性的：这次 Run 里没有新的完成声明时，不评估、不续推、不改
+    //    状态。它必须排在中断和失败之前，否则一次普通 Run 的失败会把历史完成误改成暂停。
+    if goal.status == GoalStatus::Complete && !completion_declared {
+        return Verdict::Stop;
+    }
+    // 5、6. 用户中断：询问期间按了中断，或这次 Run 结束前收到过中止请求。
     if input.cancellation.is_cancelled() || input.abort_requested {
         return Verdict::StopWith(StatusAction::Interrupted);
     }
-    // 6. 这次 Run 没有正常结束（设计 4.2.4 节、D-47）。
+    // 7. 这次 Run 没有正常结束（设计 4.2.4 节、D-47）。
     if input.report.outcome != LoopOutcome::Completed {
         return Verdict::StopWith(StatusAction::RunFailedOrStopped);
     }
-    // 7. 模型声明了完成，目标在等待评估（设计 4.2.2 节、7.2.1 节）：把决定交给评估器。被用户
-    //    中断的 Run 在第 4 到 6 步已经停下，不会走到这里。
+    // 8. 模型在这次 Run 里声明了完成，目标在等待评估（设计 4.2.2 节、7.2.1 节）：把决定交给
+    //    评估器。被用户中断的 Run 在第 5 到 7 步已经停下，不会走到这里。
     if goal.status == GoalStatus::Complete {
         return Verdict::NeedsEvaluation;
     }
-    // 8. 目标不是进行中。
+    // 9. 目标不是进行中。
     if goal.status != GoalStatus::Active {
         return Verdict::Stop;
     }
@@ -285,6 +314,16 @@ pub(crate) fn judge_active(input: &RunContinuationInput, goal: &Goal, run_tokens
     }
     // 11. 其余情况续推。
     Verdict::Continue
+}
+
+/// 这次 Run 的完成声明是否对应当前目标。
+///
+/// 目标标识必须相同；版本号允许当前值不小于声明时的值，因为 Run 结算前的用量校正可能再次
+/// 写入目标并增加版本号。目标已经不处于 `complete` 时，声明对当前状态不再成立。
+fn completion_matches(goal: &Goal, declaration: &CompletionDeclaration) -> bool {
+    goal.goal_id == declaration.goal_id
+        && goal.revision >= declaration.revision
+        && goal.status == GoalStatus::Complete
 }
 
 /// 累计用量是否已经达到预算。没有预算时恒为否。
@@ -604,6 +643,11 @@ impl GoalContinuationListener {
             Some(goal) => goal,
             None => return RunContinuation::Stop,
         };
+        // 读取即清除：这次完成声明只属于这次 Run。没有声明时，历史 `complete` 目标保持惰性。
+        let completion_declared = self
+            .service
+            .completion_declared_in_run(session)
+            .is_some_and(|declaration| completion_matches(&goal, &declaration));
         let reported = tokens_of(&input.report.usage);
         // 判断所依据的目标不包含这次 Run 属于当前目标的用量：判断表自己会把它加上。
         let counted = self.service.run_tokens(session, &input.run_id);
@@ -615,6 +659,7 @@ impl GoalContinuationListener {
             Some(&before),
             self.service.is_activated(session),
             run_tokens,
+            completion_declared,
         );
 
         // Run 结算时的用量校正（设计 6.2 节）：按 Turn 累加的结果应当等于这次 Run 的总用量。
@@ -974,7 +1019,7 @@ impl GoalContinuationListener {
             );
             return RunContinuation::Stop;
         }
-        match decide_on_usage(input, Some(current.clone()), true, run_tokens) {
+        match decide_on_usage(input, Some(current.clone()), true, run_tokens, false) {
             Decision::Continue {
                 prompt,
                 meta,

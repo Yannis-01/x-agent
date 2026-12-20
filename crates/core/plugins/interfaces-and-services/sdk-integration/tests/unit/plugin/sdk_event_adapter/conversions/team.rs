@@ -133,7 +133,7 @@ fn envelope_path_inbox_message_translates_to_the_legacy_payload_shape() {
         "message_text": "look at the parser",
         "timestamp": "2026-12-15T09:00:00Z",
     });
-    let event = envelope_record("team.inbox.message", properties.clone(), None);
+    let mut event = envelope_record("team.inbox.message", properties.clone(), None);
     let (sdk_type, converted) = inbox_message(&event)
         .unwrap()
         .expect("envelope-path properties are converted")
@@ -142,6 +142,11 @@ fn envelope_path_inbox_message_translates_to_the_legacy_payload_shape() {
     assert_eq!(converted, properties);
     // 进程级事实不带会话：`sessionID` 保持缺键，不注入。
     assert!(converted.get("sessionID").is_none(), "{converted}");
+
+    event.session_id = Some("routed".into());
+    let (_, routed) = inbox_message(&event).unwrap().unwrap().into_parts();
+    assert_eq!(routed, properties);
+    serde_json::from_value::<EventTeamInboxMessageProperties>(routed).unwrap();
 }
 
 #[test]
@@ -205,6 +210,8 @@ fn invalid_new_format_records_fail() {
         Some("parent-session"),
     );
     assert!(status_changed(&event).is_err());
+    let positional = envelope_record("team.deleted", json!([null, "team"]), None);
+    assert!(deleted(&positional).is_err());
     let event = envelope_record("team.deleted", json!(42), None);
     assert!(deleted(&event).is_err());
 }

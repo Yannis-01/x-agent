@@ -7,10 +7,16 @@
 //! 信封来源（载荷已是剥好的形状），返回 `None` 交回直通，由直通口径注入 `sessionID`
 //! 与 `parentSessionID`（值取记录层），wire 输出不变。
 
-use super::AdaptedEvent;
+use super::{AdaptedEvent, EventAdapter};
 use core_contracts::sse_event::PublicEventEnvelope;
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde_json::{Map, Value};
+
+pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[
+    ("task.started", started),
+    ("task.progress", progress),
+    ("task.notification", notification),
+];
 
 /// 发布 `task.*` 信封的插件来源；契约的事件构造器固定写入，旧记录的合成信封没有。
 const SOURCE: &str = "task-jobs";
@@ -25,23 +31,17 @@ const INTERNAL_ATTRIBUTES: [&str; 1] = ["settled_at_ms"];
 const STARTED_ONLY_ATTRIBUTES: [&str; 1] = ["parent_agent_id"];
 
 /// SDK 的 `task.started`：公开载荷去掉路由与内部属性，父会话身份注入外层字段。
-pub(super) fn started(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn started(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     translate(event, false)
 }
 
 /// SDK 的 `task.progress`：与 `task.started` 同一口径的裁剪。
-pub(super) fn progress(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn progress(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     translate(event, false)
 }
 
 /// SDK 的 `task.notification`：终态事件额外剥掉 started-only 属性。
-pub(super) fn notification(
-    event: &PublicEventEnvelope,
-) -> Result<Option<AdaptedEvent>, SseOutputError> {
+fn notification(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
     translate(event, true)
 }
 

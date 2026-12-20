@@ -1,5 +1,5 @@
 //! `context-recap` 的 Cordis 装配测试：真实运行时里验证 `session-management/session/next/closed` 订阅、`autoRecapEnabled`
-//! 门控与 `autoRecapEnabled` 字段声明。
+//! 门控，以及本插件自注册的两个字段（`autoRecapEnabled` 与全局 `language`）的声明。
 //!
 //! 模型目录用假 `ModelAdapter`（`support::fake_model`），会话视图用内存版 `SessionService`
 //! （`support::FakeSession`），配置服务用内存假件：装配测试只关心「事件进来后是否生成」与
@@ -39,6 +39,9 @@ const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 /// 配置键：与 `core_wire` 的 `ConfigPatch` 同名。
 const AUTO_RECAP_ENABLED_KEY: &str = "autoRecapEnabled";
+
+/// 全局语言的配置键（本插件自注册）。
+const LANGUAGE_KEY: &str = "language";
 
 /// 内存配置假件：读回预先构造的工作区视图，并记录字段声明。
 #[derive(Clone, Default)]
@@ -360,6 +363,27 @@ async fn auto_recap_field_is_declared() {
         .expect("autoRecapEnabled 字段必须声明");
     assert_eq!(field.kind, FieldType::Boolean);
     assert_eq!(field.default, Some(SettingsValue::from(true)));
+    mounted.dispose().await;
+}
+
+/// 全局语言由本插件自注册：`language` 字符串键，缺省空串（= 未设置）。
+#[tokio::test]
+async fn global_language_field_is_declared() {
+    let settings = Arc::new(FakeSettings::default());
+    let mounted = Mounted::start(Some(Arc::clone(&settings))).await;
+
+    let registrations = settings.registrations();
+    let [registration] = registrations.as_slice() else {
+        panic!("应恰好声明一次，实际：{registrations:?}")
+    };
+    assert_eq!(registration.owner, PLUGIN_NAME);
+    let field = registration
+        .fields
+        .iter()
+        .find(|field| field.path == LANGUAGE_KEY)
+        .expect("language 字段必须声明");
+    assert_eq!(field.kind, FieldType::String);
+    assert_eq!(field.default, Some(SettingsValue::from("")));
     mounted.dispose().await;
 }
 

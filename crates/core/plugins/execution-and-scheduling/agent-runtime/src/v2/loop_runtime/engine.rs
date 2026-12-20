@@ -45,6 +45,12 @@ impl LoopEngine {
             tool_authority: None,
         }
     }
+    /// 安装接管确认，保证优先于其他扩展。
+    pub(crate) fn with_input_confirmation(mut self, extension: Arc<dyn LoopExtension>) -> Self {
+        self.extensions.insert(0, extension);
+        self
+    }
+
     /// 按优先级注册扩展，同一优先级保持原注册顺序。
     pub fn with_extension(mut self, extension: Arc<dyn LoopExtension>) -> Self {
         self.extensions.push(extension);
@@ -214,10 +220,25 @@ impl LoopEngine {
             self.take_stop_signal(ctx);
         }
         self.emit_stage(ctx, LoopStage::LoopStart);
-        self.append_user_input(ctx).await;
+        use super::session_append_invoke::InputWrite;
+        let write = self.append_user_input(ctx).await;
         if pending != ctx.internal.resumed_call.is_some() {
+            ctx.internal.input_uncertain = true;
             self.invalidate_approval(ctx);
             return;
+        }
+        if matches!(write, InputWrite::Failed) {
+            return;
+        }
+        for ext in &self.extensions {
+            if let Err(error) = ext
+                .input_accepted(ctx, matches!(write, InputWrite::Restored))
+                .await
+            {
+                ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::AfterHook, error);
+                ctx.fail();
+                return;
+            }
         }
         loop {
             if !handle.try_open_turn(ctx) {
@@ -415,9 +436,23 @@ impl LoopEngine {
     }
 
     async fn turn_start(&self, ctx: &mut LoopContext) {
+        for ext in &self.extensions {
+            if let Err(error) = ext.before_turn_collect(ctx).await {
+                ctx.record_error(ErrorPhase::TurnStart, LoopErrorReason::BeforeHook, error);
+                ctx.fail();
+                return;
+            }
+        }
         self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeTurnStart)
             .await;
         self.take_stop_signal(ctx);
+        for ext in &self.extensions {
+            if let Err(error) = ext.after_turn_collect(ctx).await {
+                ctx.record_error(ErrorPhase::TurnStart, LoopErrorReason::BeforeHook, error);
+                ctx.fail();
+                return;
+            }
+        }
         for ext in &self.extensions {
             if ctx.blocked() {
                 break;

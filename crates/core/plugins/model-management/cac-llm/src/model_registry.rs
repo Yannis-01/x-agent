@@ -1,9 +1,10 @@
 //! 同一模型注册表供候选查询、选择验证和绑定后的调用使用。
 
+use agent_model_inference_support::observation::Truncation;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
-    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail,
-    ModelProviderInfo, ModelRef, ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
+    ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::CallPurpose;
@@ -986,6 +987,18 @@ struct PinnedRoute {
     dispatched: bool,
 }
 
+impl PinnedRoute {
+    fn bind_retry_check(&self, context: &mut CallContext) {
+        let bound = self.route.clone();
+        let agent =
+            crate::reasoning_policy::AgentPreference::matching(context, &bound.model_ref.model_id);
+        // 自定义接入在重试前检查路由。兼容回退也会消耗一次相同的 HTTP 尝试预算。
+        context.set_model_route_check(move || {
+            bound.is_active() && agent.as_ref().is_none_or(|a| a.can_retry())
+        });
+    }
+}
+
 impl BoundRouteBackend for PinnedRoute {
     fn model_ref(&self) -> &ModelRef {
         &self.route.model_ref
@@ -1022,8 +1035,7 @@ impl BoundRouteBackend for PinnedRoute {
         }
         self.route.check_start(&context)?;
         let can_fall_back = call.tools.is_empty();
-        let bound = self.route.clone();
-        context.set_model_route_check(move || bound.is_active());
+        self.bind_retry_check(&mut context);
         let result = self
             .route
             .adapter
@@ -1044,8 +1056,7 @@ impl BoundRouteBackend for PinnedRoute {
             return Err(ErrorCategory::Conflict);
         }
         self.route.check_start(&context)?;
-        let bound = self.route.clone();
-        context.set_model_route_check(move || bound.is_active());
+        self.bind_retry_check(&mut context);
         let route = &self.route;
         let start = stream::once(async move {
             // 流是惰性的。直到首次轮询才允许打开出站调用。
@@ -1068,24 +1079,36 @@ impl PinnedRoute {
     ) -> Result<ModelReply, ModelFailure> {
         let model = self.route.model_ref.clone();
         let mut stream = self.dispatch_chunks(request, context.clone())?;
-        let mut log = CallLog::start(&model, &context, CallPurpose::Auxiliary);
+        let mut log = CallLog::start(
+            &model,
+            &context,
+            CallPurpose::Auxiliary,
+            uuid::Uuid::new_v4(),
+        );
         let result = loop {
-            match log.wire.scope(stream.next()).await {
-                Some(ModelChunk::TextDelta { text, .. }) => {
+            match log
+                .wire
+                .scope(async {
+                    stream.next().await.unwrap_or_else(|| {
+                        ModelChunk::Finish(Err(Truncation::InternalStream.failure()))
+                    })
+                })
+                .await
+            {
+                ModelChunk::TextDelta { text, .. } => {
                     if !text.is_empty() {
                         log.first_token();
                     }
                     context.emit_token(&text);
                 }
-                Some(ModelChunk::Start(header)) => log.response_model(header.model_id.as_deref()),
-                Some(ModelChunk::BlockCompleted { .. }) => {}
-                Some(ModelChunk::Finish(result)) => break result,
-                None => break Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
+                ModelChunk::Start(header) => log.response_model(header.model_id.as_deref()),
+                ModelChunk::BlockCompleted { .. } => {}
+                ModelChunk::Finish(result) => break result,
             }
         };
         match &result {
             Ok(reply) => log.success(&reply.usage, None),
-            Err(error) => log.failure(error.category, error.usage.as_ref()),
+            Err(error) => log.model_failure(error),
         }
         result
     }

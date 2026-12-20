@@ -586,10 +586,41 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 1);
     assert_eq!(model_ids(), [DEFAULT, MANUAL]);
 
-    active.current.lock().await.retry_at = Some(tokio::time::Instant::now());
-    active.refresh_if_expired(publish).await;
+    active
+        .refresh(RefreshMode::Periodic, publish)
+        .await
+        .unwrap();
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 1);
+    let queued = tokio::time::Instant::now();
+    active
+        .refresh(RefreshMode::Force(queued), publish)
+        .await
+        .unwrap();
+    // Another workspace requesting this deployment before the first
+    // publication joins that fetch, even when it was queued behind it.
+    active
+        .refresh(RefreshMode::Force(queued), publish)
+        .await
+        .unwrap();
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
     assert_eq!(model_ids(), [CACHED, DEFAULT, MANUAL]);
+    active.refresh_if_expired(publish).await;
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
+    for periodic in [true, false] {
+        tokio::time::sleep(Wait::from_millis(2)).await;
+        let mode = if periodic {
+            RefreshMode::Periodic
+        } else {
+            RefreshMode::Force(tokio::time::Instant::now())
+        };
+        active
+            .refresh(mode, |_| {
+                panic!("unchanged catalogs must not replace adapters")
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 4);
     custom.dispose().await.unwrap();
     catalog.dispose().await.unwrap();
 }
@@ -669,4 +700,21 @@ async fn project_catalogs_isolate_defaults_for_the_same_provider_and_credential(
             .unwrap()
     );
     database.close().await.unwrap();
+}
+
+#[test]
+fn refresh_outcome_combines_provider_and_workspace_successes() {
+    let failure = || Err(io::Error::other("unavailable"));
+    let mut user = RefreshReport::default();
+    user.add([failure(), Ok(())]);
+    assert!(user.finish(Default::default()).is_ok());
+    let mut user = RefreshReport::default();
+    user.add([failure()]);
+    let mut project = RefreshReport::default();
+    project.add([Ok(())]);
+    assert!(user.finish(project).is_ok());
+    let mut failed = RefreshReport::default();
+    failed.add([failure(), failure()]);
+    assert!(failed.finish(Default::default()).is_err());
+    assert!(RefreshReport::default().finish(Default::default()).is_ok());
 }

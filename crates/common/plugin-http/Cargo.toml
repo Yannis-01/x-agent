@@ -9,6 +9,7 @@ axum = "0.8"
 cordis-rs.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 
 tower = "0.5"
 

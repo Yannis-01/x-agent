@@ -581,6 +581,17 @@ impl LocalService {
                 use core_runtime_services::recovery::WorkspaceReviewService;
                 let service = Arc::new(AgentRecoveryService { api: Box::new(journal.clone()) });
                 let review = Arc::new(WorkspaceReviewService(Arc::new(journal.clone())));
+                use session_state_contracts::QueueRecoveryService;
+                runtime.mount_service::<_, QueueRecoveryService>(
+                    cordis_rs::sdk::FunctionPlugin::new(
+                        QueueRecoveryService::NAME,
+                        |ctx: cordis_rs::PluginRunContext, service: Arc<QueueRecoveryService>| async move {
+                            ctx.provide(service).map_err(io::Error::other)?;
+                            Ok::<_, io::Error>(())
+                        },
+                    ),
+                    QueueRecoveryService(Arc::new(journal.clone())),
+                ).await?;
                 runtime
                     .mount_service::<_, AgentRecoveryService>(
                         codeagent_plugin_agent_runtime::RecoveryPlugin,
@@ -1317,6 +1328,8 @@ async fn mount_sse_event_bus_with_journal(
     let scopes = runtime
         .service::<EventScopesService>()
         .map_err(io::Error::other)?;
+    // 内核发布接缝与总线桥接共用同一份作用域目录（会话/工作区/进程绑定的登记处）。
+    let registry = scopes.0.clone();
     // 来源映射、模型保存端口与兼容发送头归同一插件代次，宿主只负责装配。
     let preview = live_progress.clone();
     let mappings = Vec::new();
@@ -1356,7 +1369,8 @@ async fn mount_sse_event_bus_with_journal(
         )
         .await?;
     preview.bind(&service)?;
-    // PR-5：以同一总线的 journal 与发布键去重发布内核生产 EventSink 服务槽。
+    // PR-5：内核生产 EventSink 服务槽走作用域绑定的 cordis 事件路径（与统一信封
+    // 同一条总线写线程），不再直连总线服务。
     runtime
         .mount_service::<_, codeagent_plugin_agent_kernel::AgentKernelEventSinkService>(
             codeagent_plugin_agent_kernel::AgentKernelEventSinkPlugin,
@@ -1364,6 +1378,7 @@ async fn mount_sse_event_bus_with_journal(
                 bus: std::sync::Arc::new(
                     core_bootstrap_agent_kernel::events::agent_kernel_sink::SsePublicationBus::new(
                         (*service).clone(),
+                        registry,
                     ),
                 ),
                 workspace: None,

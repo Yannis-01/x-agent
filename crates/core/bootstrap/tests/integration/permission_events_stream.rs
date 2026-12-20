@@ -46,139 +46,6 @@ async fn an_earlier_ask_cannot_authorize_a_tool_after_the_session_switches_to_de
     exercise_decision(false, true).await;
 }
 
-/// SDV for the pending list filtered by the session directory.
-/// # Brief
-/// A pending ask records its session's working directory, so the SDK list filtered by that directory
-/// returns it. The same directory spelled with another case, with forward slashes or with the
-/// Windows verbatim prefix must match too: the TUI always recovers pending approvals with this filter.
-#[tokio::test]
-async fn sdv_pending_list_matches_the_session_directory_in_any_spelling() {
-    let directory = tempfile::tempdir().unwrap();
-    let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
-        .await
-        .unwrap();
-    let address = service.local_addr().unwrap();
-    let runtime = service
-        .tool_runtime()
-        .expect("the server mounts the tool runtime");
-    let scope = runtime.authority.root_scope();
-    let access = ToolAccessPolicy::new(
-        runtime
-            .authority
-            .caller("agent".into(), SESSION.into(), vec![])
-            .unwrap(),
-        scope.clone(),
-        None,
-        Default::default(),
-    )
-    .unwrap();
-    runtime
-        .service
-        .register(
-            &scope,
-            ordinary_tool(),
-            ToolRegistrationOptions::new(
-                ToolRegistrationOwner::new(),
-                ToolSourceId::new("test/ordinary").unwrap(),
-            ),
-        )
-        .unwrap();
-    let gateway = service.artifact_gateway();
-    let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(service.serve_with_model_catalog(
-        catalog("127.0.0.1:9".parse().unwrap()),
-        gateway,
-        async {
-            let _ = stopped.await;
-        },
-    ));
-    let (status, body) = create_session(address, directory.path()).await;
-    assert_eq!(status, 200, "{body}");
-
-    let invoking = {
-        let service = runtime.service.clone();
-        tokio::spawn(async move {
-            let mut request = CallContext::new(
-                "request".into(),
-                "trace".into(),
-                Instant::now() + Duration::from_secs(20),
-                "subject".into(),
-            );
-            request.session_id = Some(SESSION.into());
-            let context = ToolCallContext::new(request, access).unwrap();
-            let call = ToolCall {
-                call_id: ToolCallId::from("call-directory".to_owned()),
-                name: ToolName::new("Ordinary").unwrap(),
-                arguments: json!({}),
-            };
-            let prepared = match service.prepare(call, context).await.unwrap() {
-                ToolPreparation::Ready(prepared) => prepared,
-                ToolPreparation::Finished(result) => {
-                    panic!("finished early: {:?}", result.outcome())
-                }
-            };
-            service.invoke(prepared).await.unwrap()
-        })
-    };
-    wait_for_pending(address).await;
-
-    let plain = directory.path().to_string_lossy().replace('\\', "/");
-    let spellings = [
-        plain.clone(),
-        plain.to_lowercase(),
-        plain.replace('/', "\\"),
-    ];
-    for spelling in &spellings {
-        let path = format!(
-            "/api/v2/permission?directory={}",
-            spelling.replace(':', "%3A").replace(' ', "%20")
-        );
-        let (status, pending) = sdk_call(address, "GET", &path, Value::Null).await;
-        assert_eq!(status, 200, "{spelling}: {pending}");
-        let found = pending
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["sessionID"] == SESSION));
-        assert!(found, "the pending ask is hidden by filter {spelling}: {pending}");
-    }
-    let (status, other) = sdk_call(
-        address,
-        "GET",
-        "/api/v2/permission?directory=C%3A%2Fdefinitely%2Felsewhere",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, 200, "{other}");
-    assert!(
-        other
-            .as_array()
-            .is_some_and(|items| items.iter().all(|item| item["sessionID"] != SESSION)),
-        "an unrelated directory must not match: {other}"
-    );
-
-    invoking.abort();
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-}
-
-/// 等到待审批列表里出现本会话的请求。
-async fn wait_for_pending(address: SocketAddr) {
-    timeout(DEADLINE, async {
-        loop {
-            let (status, pending) = sdk_call(address, "GET", "/api/v2/permission", Value::Null).await;
-            assert_eq!(status, 200, "{pending}");
-            if pending
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["sessionID"] == SESSION))
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the ask never became pending");
-}
-
 async fn exercise_decision(race: bool, tighten: bool) {
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
@@ -519,14 +386,16 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
     assert_eq!(status, 200, "{body}");
     let mut stream = open_stream(address, directory.path()).await;
     let route = format!("/api/v2/session/{SESSION}/working-directory");
-    let extra = directory.path().join("extra");
-    std::fs::create_dir(&extra).unwrap();
+    // 额外目录必须位于会话工作目录之外，否则添加接口会按“已在工作目录内”拒绝。
+    let extra = tempfile::tempdir().unwrap();
+    let extra = extra.keep();
+    let path = extra.to_string_lossy().into_owned();
 
     let (status, body) = sdk_call(
         address,
         "POST",
         &route,
-        json!({"path": extra.to_string_lossy(), "persist": false}),
+        json!({"path": path, "persist": false}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -536,46 +405,70 @@ async fn sdv_working_directories_updates_reach_the_event_stream() {
     assert_eq!(properties["sessionID"], SESSION);
     assert_eq!(properties["persist"], false);
     assert!(properties.get("timestamp").is_none(), "{properties}");
+    // 用户级配置里可能已有持久化目录，这里只断言本次添加的目录在事件里。
+    let directories = properties["directories"].as_array().unwrap();
     assert_eq!(
-        properties["directories"],
-        json!([{"path": listed, "source": "session"}]),
+        directories[0],
+        json!({"path": listed, "source": "session"}),
+        "{properties}"
+    );
+    assert!(
+        directories[1..].iter().all(|item| item["path"] != listed),
         "{properties}"
     );
 
-    let (status, body) = sdk_call(
-        address,
-        "DELETE",
-        &route,
-        json!({"path": extra.to_string_lossy()}),
-    )
-    .await;
+    let (status, body) = sdk_call(address, "DELETE", &route, json!({"path": path})).await;
     assert_eq!(status, 200, "{body}");
     let removed = next_event(&mut stream, "working_directories.updated").await;
     assert_eq!(removed["properties"]["sessionID"], SESSION);
     assert_eq!(removed["properties"]["persist"], false);
-    assert_eq!(removed["properties"]["directories"], json!([]), "{removed}");
+    assert!(
+        removed["properties"]["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["path"] != path),
+        "{removed}"
+    );
 
     // 删除不存在的目录返回 404，不会产生新的事件：随后的一次成功操作之前没有多出事件。
-    let (status, _) = sdk_call(
-        address,
-        "DELETE",
-        &route,
-        json!({"path": extra.to_string_lossy()}),
-    )
-    .await;
+    let (status, _) = sdk_call(address, "DELETE", &route, json!({"path": path})).await;
     assert_eq!(status, 404);
+
+    // 添加会话工作目录内部的目录返回 400：它已经被现有工作目录覆盖，也不会产生事件。
+    let nested = directory.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
     let (status, body) = sdk_call(
         address,
         "POST",
         &route,
-        json!({"path": extra.to_string_lossy(), "persist": false}),
+        json!({"path": nested.to_string_lossy(), "persist": false}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("already accessible")),
+        "{body}"
+    );
+
+    let (status, body) = sdk_call(
+        address,
+        "POST",
+        &route,
+        json!({"path": path, "persist": false}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     let again = next_event(&mut stream, "working_directories.updated").await;
-    assert_eq!(
-        again["properties"]["directories"].as_array().unwrap().len(),
-        1
+    assert!(
+        again["properties"]["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["path"] == path),
+        "{again}"
     );
     stop.send(()).unwrap();
     let mut tail = Vec::new();

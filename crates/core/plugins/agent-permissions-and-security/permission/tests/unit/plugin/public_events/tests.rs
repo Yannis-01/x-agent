@@ -11,9 +11,7 @@ use crate::contracts::services::permission::events::{
 use crate::event_envelope::envelope;
 use cordis_plugin_sdk::{Event as _, PluginRunContext, PreparedPlugin, Runtime, sdk::FunctionPlugin};
 use core_contracts::sse_event::EventAppendError;
-use core_runtime_services::public_events::{
-    EventDelivery, EventVisibility, Notification, PublicEventPublisher,
-};
+use core_runtime_services::public_events::{EventDelivery, EventVisibility, PublicEventPublisher};
 use permission_contracts::events::EventEnvelope;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -21,26 +19,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-/// 把两种发布口的调用分开记账：信封路径与旧通知路径互不掩盖。
+/// 记录信封发布口的调用。
 #[derive(Default)]
 struct Recording {
     envelopes: Mutex<Vec<(EventEnvelope<serde_json::Value>, EventDelivery)>>,
-    notifications: Mutex<Vec<Notification>>,
 }
 
 impl PublicEventPublisher for Recording {
-    fn publish<'a>(
-        &'a self,
-        notification: Notification,
-        _visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        self.notifications
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(notification);
-        Box::pin(std::future::ready(Ok(())))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: EventEnvelope<serde_json::Value>,
@@ -120,10 +105,6 @@ async fn mode_changed_envelope_reaches_the_publisher_without_shaping() {
     assert_eq!(published.r#type, PermissionSessionModeChanged::NAME);
     assert_eq!(published.session_id.as_deref(), Some("s"));
     assert_eq!(published.properties, json!({"mode": "plan", "revision": 1}));
-    assert!(
-        take(&recording.notifications).is_empty(),
-        "the mapping no longer projects notifications"
-    );
 }
 
 /// 规则变更的信封原样到达信封发布口：会话级带会话，工作区级带目录，载荷都保持业务字段。
@@ -158,10 +139,6 @@ async fn rules_updated_envelopes_reach_the_publisher_without_shaping() {
     assert_eq!(envelopes[1].0.session_id, None);
     assert_eq!(envelopes[1].0.workspace.as_deref(), Some("/w"));
     assert_eq!(envelopes[1].0.properties, envelopes[0].0.properties);
-    assert!(
-        take(&recording.notifications).is_empty(),
-        "the mapping no longer projects notifications"
-    );
 }
 
 /// 目录事件的信封原样到达信封发布口：载荷保持业务字段，不再由映射注入会话标识。
@@ -188,10 +165,6 @@ async fn working_directories_envelope_reaches_the_publisher_without_shaping() {
     assert_eq!(
         published.properties,
         json!({"directories": [], "persist": false})
-    );
-    assert!(
-        take(&recording.notifications).is_empty(),
-        "the mapping no longer projects notifications"
     );
 }
 

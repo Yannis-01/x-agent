@@ -8,7 +8,6 @@ use std::{
 };
 
 /// Named event telling clients to reload the provider catalog.
-pub const CATALOG_UPDATED: &str = "CatalogUpdated";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventOrigin {
@@ -139,42 +138,6 @@ impl EventScopeBinding {
         self.child(origin)
     }
 
-    /// Publishes after a source commits a changed model catalog snapshot.
-    ///
-    /// Use the host's workspace binding for a workspace catalog or its process
-    /// binding for changes visible across the process. No model or owner data
-    /// is sent. Use a distinct publication key for each changed snapshot.
-    pub fn publish_catalog_updated(
-        &self,
-        publication_key: String,
-        issued_at: i64,
-    ) -> Result<EventAppendReceipt, EventAppendError> {
-        if self.origin.session.is_some() {
-            return Err(EventAppendError::InvalidContext);
-        }
-        self.publish_sync(
-            publication_key,
-            issued_at,
-            CATALOG_UPDATED.into(),
-            serde_json::json!({}),
-        )
-    }
-
-    pub async fn publish(
-        &self,
-        publication_key: String,
-        issued_at: i64,
-        event_type: String,
-        payload: serde_json::Value,
-    ) -> Result<EventAppendReceipt, EventAppendError> {
-        self.publish_input(
-            publication_key,
-            issued_at,
-            EventAppendInput::new(event_type, self.origin.session.clone(), payload),
-        )
-        .await
-    }
-
     pub async fn publish_input(
         &self,
         publication_key: String,
@@ -195,24 +158,6 @@ impl EventScopeBinding {
         })?;
         // 写入线程只负责按顺序发出请求；等待回执期间当前异步任务会让出线程。
         receipt.await.map_err(|_| EventAppendError::Unavailable)?
-    }
-
-    pub fn publish_sync(
-        &self,
-        publication_key: String,
-        issued_at: i64,
-        event_type: String,
-        payload: serde_json::Value,
-    ) -> Result<EventAppendReceipt, EventAppendError> {
-        let _permit = self
-            .queue
-            .try_acquire()
-            .map_err(|_| EventAppendError::Busy)?;
-        self.publish_input_sync(
-            publication_key,
-            issued_at,
-            EventAppendInput::new(event_type, self.origin.session.clone(), payload),
-        )
     }
 
     fn publish_input_sync(
@@ -318,8 +263,11 @@ impl Service for EventScopesService {
 pub fn normalize_workspace(value: &str) -> Result<String, String> {
     let value = value.trim().replace('\\', "/");
     // 规范化路径（`\\?\` 与 `\\?\UNC\`）与普通绝对路径指向同一目录，键必须一致。
-    let value = if value.len() >= 8 && value[..8].eq_ignore_ascii_case("//?/unc/") {
-        format!("\\\\{}", value[8..].replace('/', "\\"))
+    let unc_rest = value
+        .split_at_checked(8)
+        .and_then(|(prefix, rest)| prefix.eq_ignore_ascii_case("//?/unc/").then_some(rest));
+    let value = if let Some(rest) = unc_rest {
+        format!("\\\\{}", rest.replace('/', "\\"))
     } else if let Some(rest) = value.strip_prefix("//?/") {
         rest.to_owned()
     } else {

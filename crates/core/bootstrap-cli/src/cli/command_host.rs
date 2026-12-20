@@ -420,6 +420,7 @@ async fn register_explicit_commands(
             PluginId::from(ModelService::NAME),
             ModelHostPlugin,
             Arc::new(ModelLoader {
+                root: runtime.context(),
                 loader: model_loader,
             }) as Arc<dyn ModelMount>,
         )
@@ -815,11 +816,13 @@ impl CommandBackend for CommandLoader {
 
 /// Mounts the user settings on demand for the `models` command.
 struct ModelLoader {
+    root: cordis_rs::Context,
     loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
 }
 
 impl ModelMount for ModelLoader {
     fn open(&self) -> ModelOpen {
+        let root = self.root.clone();
         let loader = self.loader.clone();
         Box::pin(async move {
             let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
@@ -839,7 +842,7 @@ impl ModelMount for ModelLoader {
                     "the settings plugin did not become active in the CLI process",
                 ));
             }
-            let backend: Arc<dyn ModelBackend> = Arc::new(ConfiguredModels);
+            let backend: Arc<dyn ModelBackend> = Arc::new(ConfiguredModels(root));
             let retire = Box::pin(async move {
                 loader
                     .retire(
@@ -853,46 +856,39 @@ impl ModelMount for ModelLoader {
     }
 }
 
-struct ConfiguredModels;
+struct ConfiguredModels(cordis_rs::Context);
 
 impl ModelBackend for ConfiguredModels {
     fn list(&self) -> ModelList {
+        let root = self.0.clone();
         Box::pin(async move {
-            let providers = tokio::task::spawn_blocking(|| {
-                let user = configured_user_settings()?;
-                let management = codeagent_plugin_model_custom::ProviderManagement::new(
-                    user.unwrap_or_default(),
-                    provider_policy(),
+            let providers = tokio::task::spawn_blocking(move || {
+                let settings = root
+                    .get::<codeagent_plugin_configuration_and_feature_flags::ModelProviderSettings>(
+                    )
+                    .map_err(io::Error::other)?;
+                let user = codeagent_plugin_model_custom::model_settings_document(
+                    settings
+                        .call(|s, _| s.user_snapshot())
+                        .map_err(io::Error::other)?,
                 )?;
-                let summaries = management
-                    .list(|| Ok(None))
-                    .map_err(|error| io::Error::other(format!("{error:?}")))?;
-                Ok::<_, io::Error>(summaries)
+                codeagent_plugin_model_custom::provider_store::configured_models(
+                    &user.unwrap_or_default(),
+                    provider_policy(),
+                )
             })
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
-            providers
-                .iter()
-                .map(|summary| {
-                    serde_json::to_value(summary)
-                        .map(|value| ModelProvider {
-                            id: value["providerId"].as_str().unwrap_or_default().to_owned(),
-                            models: value["models"]
-                                .as_array()
-                                .map(|items| {
-                                    items
-                                        .iter()
-                                        .filter_map(|item| item.as_str().map(str::to_owned))
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                            default_model: value["mainModel"].as_str().map(str::to_owned),
-                            unavailable_reason: value["readonlyReason"].as_str().map(str::to_owned),
-                        })
-                        .map_err(|error| error.to_string())
+            Ok(providers
+                .into_iter()
+                .map(|row| ModelProvider {
+                    id: row.id,
+                    models: row.models,
+                    default_model: row.default_model,
+                    unavailable_reason: row.unavailable_reason.map(str::to_owned),
                 })
-                .collect()
+                .collect())
         })
     }
 }
@@ -909,25 +905,7 @@ fn provider_policy() -> codeagent_plugin_model_custom::ProviderManagementPolicy 
         profile_available: |profile| {
             codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins().contains(profile)
         },
-        protect_credential:
-            codeagent_plugin_identity_and_credentials::protect_settings_model_credential,
     }
-}
-
-fn configured_user_settings()
--> io::Result<Option<configuration_and_feature_flags_contracts::settings::Document>> {
-    let paths =
-        codeagent_plugin_configuration_and_feature_flags::settings::SettingsPaths::from_env()
-            .map_err(|_| io::Error::other("could not resolve the user settings directory"))?;
-    let file = paths.user_dir.join("settings.json");
-    if !file.exists() {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&file)?;
-    let document =
-        codeagent_plugin_configuration_and_feature_flags::settings::document::parse_file(&bytes)
-            .map_err(|_| io::Error::other("could not parse the user settings file"))?;
-    Ok(Some(document))
 }
 
 /// Mounts the release query facade on demand for the `update` command.

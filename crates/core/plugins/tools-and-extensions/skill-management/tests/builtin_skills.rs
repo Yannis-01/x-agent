@@ -234,10 +234,9 @@ fn the_catalogue_source_follows_the_registry() {
             "{}",
             skill.name
         );
-        let expected_hidden = matches!(
-            skill.name.as_str(),
-            "batch" | "debug" | "loop" | "schedule" | "skillify"
-        );
+        // `loop` and `schedule` follow the pre-refactor code: the model may invoke
+        // them on its own, so they are listed for it.
+        let expected_hidden = matches!(skill.name.as_str(), "batch" | "debug" | "skillify");
         assert_eq!(skill.listed_for_model(), !expected_hidden, "{}", skill.name);
     }
     for name in BUNDLED_SKILL_NAMES {

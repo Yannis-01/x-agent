@@ -93,7 +93,7 @@ where
                 .first_content
                 .is_some_and(|deadline| TokioInstant::now() >= deadline)
             {
-                return Err(ErrorCategory::Timeout.into());
+                return Err(stream_timeout(true));
             }
             let decoded = self
                 .decoder
@@ -116,18 +116,11 @@ where
                 tokio::select! {
                     biased;
                     frame = self.body.frame() =>
-                        frame.transpose().map_err(|error| crate::sse::body_error(error.into())),
-                    () = tokio::time::sleep_until(deadline) => Err(ErrorCategory::Timeout),
+                        frame.transpose().map_err(|error| response_read_failure(error.into())),
+                    () = tokio::time::sleep_until(deadline) => Err(stream_timeout(self.first_content==Some(deadline))),
                 }
             })
-            .await
-            .map_err(|category| {
-                if category == ErrorCategory::Unavailable {
-                    ModelFailure::from_detail(ModelFailureDetail::Truncated)
-                } else {
-                    protocol_failure(category)
-                }
-            })?;
+            .await?;
             let Some(frame) = frame else {
                 return Ok(None);
             };
@@ -204,10 +197,49 @@ pub fn checked_body(response: Response<Incoming>, accept: &str) -> Result<Incomi
     Ok(response.into_body())
 }
 
+fn stream_timeout(first: bool) -> ModelFailure {
+    use core_contracts::{ModelFailureCause, ModelFailureStage};
+    ModelFailure::from(ErrorCategory::Timeout).with_diagnostics(
+        core_contracts::ModelFailureDiagnostics {
+            stage: Some(ModelFailureStage::ResponseBody),
+            cause: Some(if first {
+                ModelFailureCause::FirstTokenTimeout
+            } else {
+                ModelFailureCause::StreamIdleTimeout
+            }),
+            ..Default::default()
+        },
+    )
+}
+
+pub fn response_read_failure(error: Box<dyn Error + Send + Sync>) -> ModelFailure {
+    if error.is::<LengthLimitError>() {
+        return ErrorCategory::ResourceExhausted.into();
+    }
+    let diagnostics = crate::observation::io_diagnostics(
+        core_contracts::ModelFailureStage::ResponseBody,
+        error.as_ref(),
+    );
+    crate::observation::record_io_error("response_body", error.as_ref());
+    ModelFailure::from_detail(ModelFailureDetail::Truncated).with_diagnostics(diagnostics)
+}
+
+pub async fn read_response_bytes<B>(body: B) -> Result<Bytes, ModelFailure>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    body.collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(|error| response_read_failure(error.into()))
+}
+
 pub fn body_error(error: Box<dyn Error + Send + Sync>) -> ErrorCategory {
     if error.is::<LengthLimitError>() {
         ErrorCategory::ResourceExhausted
     } else {
+        crate::observation::record_io_error("response_body", error.as_ref());
         ErrorCategory::Unavailable
     }
 }
@@ -242,9 +274,9 @@ where
                 .await
             {
                 Ok(Some(frame)) => {
-                    if waiting_for_content && body.first_content.is_none() {
-                        crate::observation::record_first_model_token();
-                    }
+                    crate::observation::record_sse_frame(
+                        waiting_for_content && body.first_content.is_none(),
+                    );
                     Some((Ok(frame), Some((body, context))))
                 }
                 Ok(None) => None,

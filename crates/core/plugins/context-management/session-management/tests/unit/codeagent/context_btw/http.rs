@@ -280,7 +280,7 @@ async fn post_rejects_a_malformed_session_id() {
 
     let (status, body) = send(
         &mounted.router(),
-        request("not-a-session", r#"{"question":"问题"}"#),
+        request("trailing.", r#"{"question":"问题"}"#),
     )
     .await;
 
@@ -307,6 +307,27 @@ async fn post_rejects_a_blank_question() {
     assert!(
         mounted.recorder.calls().is_empty(),
         "空问题不得消耗模型调用"
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn repeated_post_is_not_served_from_the_cache() {
+    let mounted = Mounted::start(BtwScript::text("42"), Setup::Open).await;
+
+    for _ in 0..2_usize {
+        let (status, body) = send(
+            &mounted.router(),
+            request(SESSION_ID, r#"{"question":"这个数是多少"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        2_usize,
+        "AR-BTW-06：每次 /btw 预处理清空 sideQuestionCache，只在同一次调用内生效"
     );
     mounted.dispose().await;
 }

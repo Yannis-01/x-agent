@@ -19,8 +19,8 @@ use context_management_contracts::session::{MessageExt, MessageId, MessageView};
 use context_management_contracts::session_management::compact::compact::CompactManualRequestedArgs;
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactManualRequestedDecision, CompactRequest,
-    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
-    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
+    CompactResultOrigin, CompactSummary, CompactTrigger, CompactionCommitted, CompactionDelta,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -339,8 +339,8 @@ impl CompactReactive {
             )
             .await;
         match summary {
-            Ok(raw_summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
-                Box::new(self.manual_result(operation_id, raw_summary, anchor)),
+            Ok(summary) => Ok(CompactManualRequestedDecision::UseCompactionResult(
+                Box::new(self.manual_result(operation_id, summary, anchor)),
             )),
             Err(error) => {
                 let aborted = matches!(error, CompactError::Aborted);
@@ -517,11 +517,13 @@ impl CompactReactive {
                 .await
                 .unwrap_or_else(|_| {
                     Err(CompactionFailure::Failed {
+                        kind: "engine",
                         error: SERVICE_UNAVAILABLE.to_owned(),
                         operation_id: operation_id.clone(),
                     })
                 }),
             Err(_) => Err(CompactionFailure::Failed {
+                kind: "engine",
                 error: SERVICE_UNAVAILABLE.to_owned(),
                 operation_id: operation_id.clone(),
             }),
@@ -628,7 +630,7 @@ impl CompactReactive {
         model: &ModelRef,
         custom_instructions: Option<String>,
         operation_id: String,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         let compact = self.run.get::<CompactService>().map_err(|_| {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -662,9 +664,10 @@ impl CompactReactive {
     fn manual_result(
         &self,
         operation_id: String,
-        raw_summary: String,
+        summary: CompactSummary,
         anchor: MessageId,
     ) -> CompactionResult {
+        let raw_summary = summary.text;
         CompactionResult {
             boundary_marker: boundary_message(&operation_id),
             summary_messages: vec![summary_message(&operation_id, &raw_summary)],
@@ -674,6 +677,7 @@ impl CompactReactive {
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
+            summary_output_tokens: summary.output_tokens,
             trigger: CompactTrigger::Manual,
             messages_summarized: 0,
             direction: None,
@@ -721,16 +725,16 @@ impl CompactReactive {
     }
 
     fn publish_started(&self, session_id: &SessionId, operation_id: &str) {
-        if let Err(error) = self
-            .run
-            .context()
-            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
-                session_id,
-                CompactionStarted {
-                    operation_id: operation_id.to_owned(),
-                    trigger: CompactTrigger::Reactive,
-                },
-            ))
+        if let Err(error) =
+            self.run
+                .context()
+                .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
+                    session_id,
+                    CompactionStarted {
+                        operation_id: operation_id.to_owned(),
+                        trigger: CompactTrigger::Reactive,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -744,16 +748,16 @@ impl CompactReactive {
 
     /// 发布摘要增量：成功时把整段摘要作为一条 delta 发送。
     fn publish_delta(&self, session_id: &SessionId, operation_id: &str, text: &str) {
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                session_id,
-                CompactionDelta {
-                    operation_id: operation_id.to_owned(),
-                    text: text.to_owned(),
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                    session_id,
+                    CompactionDelta {
+                        operation_id: operation_id.to_owned(),
+                        text: text.to_owned(),
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -779,23 +783,23 @@ impl CompactReactive {
         if let Some(text) = &summary_text {
             self.publish_delta(session_id, operation_id, text);
         }
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: operation_id.to_owned(),
-                    message_id: None,
-                    reason,
-                    trigger: CompactTrigger::Reactive,
-                    recent: None,
-                    error,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text,
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: operation_id.to_owned(),
+                        message_id: None,
+                        reason,
+                        trigger: CompactTrigger::Reactive,
+                        recent: None,
+                        error,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,

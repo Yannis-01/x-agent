@@ -1,4 +1,5 @@
 use super::*;
+use core_contracts::sse_event::EventAppendInput;
 use cordis_rs::{InjectSpec, Listener, ListenerOptions};
 use std::future::Future;
 
@@ -51,11 +52,14 @@ async fn arrivals(
 fn publish(binding: EventScopeBinding, index: u64) -> impl Future<Output = ()> {
     async move {
         let _ = binding
-            .publish(
+            .publish_input(
                 format!("ordered:{index}"),
                 index as i64,
-                "message.part.delta".into(),
-                serde_json::json!({ "index": index }),
+                EventAppendInput::new(
+                    "message.part.delta",
+                    binding.origin().session.clone(),
+                    serde_json::json!({ "index": index }),
+                ),
             )
             .await;
     }
@@ -112,4 +116,39 @@ fn normalize_workspace_treats_verbatim_and_plain_paths_as_the_same_key() {
         "//server/share/workspace"
     );
     assert!(normalize_workspace("relative/workspace").is_err());
+}
+
+#[test]
+fn normalize_workspace_handles_multibyte_utf8_paths() {
+    #[cfg(windows)]
+    {
+        // "D:/飞书" 共 9 字节，索引 8 落在 '书'（6..9）内部；"\\?\D:\飞" 替换斜杠后索引 8 落在 '飞'（7..10）内部。
+        let plain = normalize_workspace("D:\\飞书").unwrap();
+        assert_eq!(plain, "d:/飞书");
+        assert_eq!(normalize_workspace(r"\\?\D:\飞书").unwrap(), plain);
+
+        let single_plain = normalize_workspace("D:\\飞").unwrap();
+        assert_eq!(single_plain, "d:/飞");
+        assert_eq!(normalize_workspace(r"\\?\D:\飞").unwrap(), single_plain);
+
+        let unc_plain = normalize_workspace(r"\\server\飞书\工作区").unwrap();
+        assert_eq!(unc_plain, "//server/飞书/工作区");
+        assert_eq!(
+            normalize_workspace(r"\\?\UNC\server\飞书\工作区").unwrap(),
+            unc_plain
+        );
+        assert_eq!(
+            normalize_workspace(r"\\?\unc\server\飞书\工作区").unwrap(),
+            unc_plain
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        // "/Users/" 共 7 字节，索引 8 落在 '中'（7..10）内部。
+        assert_eq!(
+            normalize_workspace("/Users/中/飞书").unwrap(),
+            "/Users/中/飞书"
+        );
+    }
+    assert!(normalize_workspace("飞书/工作区").is_err());
 }

@@ -31,6 +31,7 @@ use std::{
 };
 
 mod dispatch;
+mod reasoning;
 mod registry;
 mod thinking;
 use registry::RegisteredCodec;
@@ -90,6 +91,8 @@ enum ResponseFormat {
 
 #[derive(Clone)]
 pub struct HttpsModelProvider {
+    error_mapper: Option<Arc<dyn model_access_contracts::inference::ProviderErrorMapper>>,
+    reasoning: Arc<reasoning::Capabilities>,
     client: GatewayClient,
     endpoint: Uri,
     base: Option<Uri>,
@@ -108,6 +111,14 @@ pub struct HttpsModelProvider {
 }
 
 impl HttpsModelProvider {
+    /// Bind provider-specific rules to this adapter and its in-flight clones.
+    pub fn with_error_mapper(
+        mut self,
+        mapper: Arc<dyn model_access_contracts::inference::ProviderErrorMapper>,
+    ) -> Self {
+        self.error_mapper = Some(mapper);
+        self
+    }
     /// 本次调用使用的 hook 入口：显式绑定优先，否则使用当前插件代次。
     pub(super) fn hook_bus(&self) -> Option<Arc<ModelHookBus>> {
         self.hooks.clone().or_else(hooks::current)
@@ -313,6 +324,15 @@ impl ModelAdapter for HttpsModelProvider {
         Some(&self.profile)
     }
 
+    fn retry_max_attempts(&self) -> std::num::NonZeroU32 {
+        // 未声明思考格式的 Chat 路由允许一次参数兼容回退，不自行重发网络错误。
+        if self.may_probe_chat_effort() {
+            std::num::NonZeroU32::new(2).unwrap()
+        } else {
+            std::num::NonZeroU32::MIN
+        }
+    }
+
     fn supports_stop_sequences(&self) -> bool {
         self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat)
     }
@@ -396,12 +416,13 @@ impl KernelModelProvider for HttpsModelProvider {
                 _ => {}
             }
         }
-        Err(ModelFailure::from_detail(ModelFailureDetail::Truncated))
+        Err(agent_model_inference_support::observation::Truncation::InternalStream.failure())
     }
 }
 
 /// 同一个受信任的 HTTPS 网关提供目录和模型调用，绑定同一客户端和凭据。
 pub struct HttpsModelGateway {
+    reasoning_levels: Arc<reasoning::DiscoveredLevels>,
     client: GatewayClient,
     models_endpoint: Uri,
     model_endpoint: Uri,
@@ -416,6 +437,19 @@ pub struct HttpsModelGateway {
 impl HttpsModelGateway {
     pub fn is_supported_base_url(value: &str) -> bool {
         parse_gateway_uri(value, allow_insecure_model_http()).is_some()
+    }
+
+    /// Discovery and inference must use the same codec, headers and sampling defaults.
+    pub fn from_settings(
+        base_url: &str,
+        bearer: &str,
+        profile: &str,
+        headers: Option<&BTreeMap<String, String>>,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
+    ) -> io::Result<Self> {
+        Self::with_profile(base_url, bearer, profile, HttpsCodecRegistry::builtins())?
+            .with_request_options(headers.unwrap_or(&BTreeMap::new()), temperature, top_p)
     }
 
     pub fn new(base_url: &str, bearer: &str) -> io::Result<Self> {
@@ -470,6 +504,7 @@ impl HttpsModelGateway {
         let model_endpoint = gateway_endpoint(&base, &suffix)?;
         Ok(Self {
             models_endpoint: gateway_endpoint(&base, "/models")?,
+            reasoning_levels: Arc::default(),
             model_endpoint,
             bearer: parse_bearer(bearer)?,
             request_options: Arc::default(),
@@ -529,12 +564,17 @@ impl HttpsModelGateway {
         .await
         .map_err(|_| catalog_error(ErrorCategory::Timeout))?
         .map_err(catalog_error)?;
-        decode_model_list(&body, self.codec.builtin, configured)
+        let protocol = self.codec.builtin;
+        let listed = parse_model_list(&body, protocol, configured)?;
+        self.reasoning_levels.refresh(&listed.data);
+        Ok(listed.models(protocol))
     }
 
     pub fn model(&self, model_id: String) -> io::Result<HttpsModelProvider> {
         validate_model_id(&model_id)?;
         Ok(HttpsModelProvider {
+            error_mapper: None,
+            reasoning: Arc::new(self.reasoning_levels.for_model(&model_id)),
             client: self.client.clone(),
             endpoint: self.model_endpoint.clone(),
             base: Some(self.base.clone()),
@@ -650,6 +690,8 @@ struct ModelEntry {
     #[serde(default)]
     supported_parameters: serde_json::Value,
     #[serde(default)]
+    supported_reasoning_efforts: serde_json::Value,
+    #[serde(default)]
     supported_protocols: serde_json::Value,
 }
 
@@ -674,41 +716,67 @@ impl ModelEntry {
     }
 }
 
+#[cfg(test)]
 fn decode_model_list(
     body: &[u8],
     protocol: Option<HttpsModelProtocol>,
     configured: &[String],
 ) -> io::Result<Vec<DiscoveredModel>> {
-    let listed: ModelList =
+    Ok(parse_model_list(body, protocol, configured)?.models(protocol))
+}
+
+fn parse_model_list(
+    body: &[u8],
+    protocol: Option<HttpsModelProtocol>,
+    configured: &[String],
+) -> io::Result<ModelList> {
+    let mut listed: ModelList =
         serde_json::from_slice(body).map_err(|_| catalog_error(ErrorCategory::Validation))?;
-    let mut seen = HashSet::new();
-    let mut models = Vec::new();
-    for entry in listed.data {
+    // An empty upstream response must not erase a working discovery snapshot.
+    // A non-empty list can still legitimately filter down to no matching models.
+    if listed.data.is_empty() {
+        return Err(catalog_error(ErrorCategory::Validation));
+    }
+    for entry in &listed.data {
         validate_model_id(&entry.id).map_err(|_| catalog_error(ErrorCategory::Validation))?;
-        if seen.insert(entry.id.clone()) {
-            if let Some(protocol) = protocol.filter(|protocol| entry.excludes(*protocol)) {
-                if configured.contains(&entry.id) {
-                    tracing::warn!(
-                        target: transport::HTTPS_MODEL_REQUEST_TARGET,
-                        model_id = %entry.id,
-                        protocol = protocol.profile(),
-                        reason = "configured_model_protocol_mismatch",
-                        "keeping a configured model that does not advertise the selected protocol"
-                    );
-                }
-                continue;
+    }
+    // 推理级别和展示的模型目录使用同一份去重、协议过滤后的快照。
+    let mut seen = HashSet::new();
+    listed.data.retain(|entry| {
+        if !seen.insert(entry.id.clone()) {
+            return false;
+        }
+        if let Some(protocol) = protocol.filter(|protocol| entry.excludes(*protocol)) {
+            if configured.contains(&entry.id) {
+                tracing::warn!(
+                    target: transport::HTTPS_MODEL_REQUEST_TARGET,
+                    model_id = %entry.id,
+                    protocol = protocol.profile(),
+                    reason = "configured_model_protocol_mismatch",
+                    "keeping a configured model that does not advertise the selected protocol"
+                );
             }
-            models.push(DiscoveredModel {
+            return false;
+        }
+        true
+    });
+    Ok(listed)
+}
+
+impl ModelList {
+    fn models(self, protocol: Option<HttpsModelProtocol>) -> Vec<DiscoveredModel> {
+        self.data
+            .into_iter()
+            .map(|entry| DiscoveredModel {
                 id: entry.id,
                 thinking_format: if protocol == Some(HttpsModelProtocol::OpenAiChat) {
                     thinking::advertised_format(&entry.supported_parameters)
                 } else {
                     None
                 },
-            });
-        }
+            })
+            .collect()
     }
-    Ok(models)
 }
 
 fn catalog_error(category: ErrorCategory) -> io::Error {
@@ -764,3 +832,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/https/hooks.rs"]
 mod hooks_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/https/reasoning.rs"]
+mod reasoning_tests;

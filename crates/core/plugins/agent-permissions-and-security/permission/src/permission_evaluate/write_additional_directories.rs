@@ -153,7 +153,10 @@ pub(super) fn same_directory(left: &Path, right: &Path) -> bool {
 pub(super) fn absolute_directory(path: &Path) -> Result<PathBuf, PermissionError> {
     let text = path.to_string_lossy();
     let trimmed = text.trim();
-    if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+    if trimmed.is_empty() {
+        return Err(PermissionError::EmptyDirectoryPath);
+    }
+    if !Path::new(trimmed).is_absolute() {
         return Err(PermissionError::InvalidRequest(
             "additional working directory must be an absolute path".into(),
         ));

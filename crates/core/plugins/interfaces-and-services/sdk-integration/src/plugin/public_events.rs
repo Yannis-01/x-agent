@@ -5,106 +5,37 @@
 
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::sse_event::{EventAppendError, EventAppendInput, PublicEventEnvelope};
-use core_runtime_services::event_scopes::{
-    EventScopeBinding, EventScopeRegistry, EventScopesService,
-};
+use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
 use std::{
     convert::Infallible,
     future::Future,
     pin::Pin,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
 use super::sse_event_bus::SseEventBusService;
 
 pub use core_runtime_services::public_events::{
-    ErasedMapping, EventDelivery, EventMapping, EventVisibility, Notification, NotificationScope,
-    PublicEventMappingRegistrar, PublicEventMappingService, PublicEventPublisher,
+    ErasedMapping, EventDelivery, EventMapping, EventVisibility, PublicEventMappingRegistrar,
+    PublicEventMappingService, PublicEventPublisher,
 };
 
 struct Publisher {
     scopes: Arc<dyn EventScopeRegistry>,
-    identity: String,
-    sequence: AtomicU64,
 }
 
 const LOG_TARGET: &str = "sdk_integration::public_events";
 
 impl Publisher {
     fn new(scopes: Arc<dyn EventScopeRegistry>) -> Result<Self, std::io::Error> {
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
-        Ok(Self {
-            scopes,
-            identity: format!("{:032x}", u128::from_le_bytes(nonce)),
-            sequence: AtomicU64::new(0),
-        })
+        Ok(Self { scopes })
     }
 
-    async fn publish(
-        &self,
-        notification: Notification,
-        visibility: EventVisibility,
-    ) -> Result<(), EventAppendError> {
-        let process = matches!(notification.scope, NotificationScope::Process);
-        if !visibility.allows(!process) {
-            return Err(EventAppendError::InvalidContext);
-        }
-        // 这里只取业务方已经建立的绑定，缺失时拒绝，避免 SSE 反查会话存储或猜测目录。
-        let bindings: Vec<EventScopeBinding> = match &notification.scope {
-            NotificationScope::Process => vec![self.scopes.process()],
-            NotificationScope::Binding(binding) => vec![binding.clone()],
-            NotificationScope::Session { session_id } => vec![
-                self.scopes
-                    .session(session_id)
-                    .ok_or(EventAppendError::InvalidContext)?,
-            ],
-            // 工作区级的事实逐个会话发送；工作区下还没有会话时没有接收方，不发送也不算失败。
-            NotificationScope::Workspace { workspace } => self
-                .scopes
-                .sessions_in_workspace(workspace)
-                .iter()
-                .filter_map(|session_id| self.scopes.session(session_id))
-                .collect(),
-        };
-        if bindings.is_empty() {
-            return Ok(());
-        }
-        let sequence = self
-            .sequence
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| EventAppendError::SequenceExhausted)?;
-        // 适配器负责公开投影和选定发送口；SSE 接收端只处理绑定携带的来源。
-        // 同一个事实发给多个会话时共用一个序号，每个会话各得一条。
-        let issued_at = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
-        for binding in bindings {
-            binding
-                .publish_input(
-                    format!("{}:{sequence}", self.identity),
-                    issued_at,
-                    EventAppendInput {
-                        event_type: notification.event_type.into(),
-                        session_id: binding.origin().session.clone(),
-                        parent_session_id: notification.parent_session_id.clone(),
-                        payload: notification.payload.clone(),
-                        envelope: None,
-                    },
-                )
-                .await
-                .map(|_| ())?;
-        }
-        Ok(())
-    }
     /// 注册器形态的落账路径：路由完全由信封外层推导，发布键以信封编号按接收者去重。
     ///
     /// 发送范围（实例级/全局）在登记时已折算为目录可见性；会话级信封按宿主目录解析
     /// 归属，工作区级信封写一条工作区记录，进程级信封进全局流——实例流对进程级
-    /// 信封的可见性由读侧视图决定。不消耗旧路径的序号。
+    /// 信封的可见性由读侧视图决定。
     async fn publish_envelope(
         &self,
         mut envelope: PublicEventEnvelope,
@@ -151,14 +82,6 @@ impl Publisher {
 }
 
 impl PublicEventPublisher for Publisher {
-    fn publish<'a>(
-        &'a self,
-        notification: Notification,
-        visibility: EventVisibility,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EventAppendError>> + Send + 'a>> {
-        Box::pin(Publisher::publish(self, notification, visibility))
-    }
-
     fn publish_envelope<'a>(
         &'a self,
         envelope: PublicEventEnvelope,

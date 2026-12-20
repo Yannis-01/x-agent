@@ -23,6 +23,14 @@ pub const BROADCAST_CAPACITY: usize = 4096;
 /// 监听器在写入线程上执行，不得发布新事件（会等待自己造成死锁）。
 pub type EventListener = Box<dyn Fn(&ServerEvent) + Send + Sync>;
 
+/// 写侧过滤器：返回 `true` 放行落盘，`false` 拦下（回执 `EventAppendError::Filtered`）。
+///
+/// 谓词跑在写入线程上：必须快、只读、不阻塞；panic 由提交侧兜底为放行，
+/// 事件不因过滤器缺陷丢失。拦下的事件没有事实 id，不进入账本与任何读侧。
+/// 注册不限于业务线程：提交侧在过滤判定后即释放读守卫，监听器与提交观察者
+/// 回调里调用 `add_write_filter` 不会死锁。
+pub type WriteFilter = Arc<dyn Fn(&BatchAppend) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct EventBusOptions {
     pub journal: Option<Arc<EventJournal>>,
@@ -55,7 +63,7 @@ pub struct EventBus {
     journal: Arc<EventJournal>,
     broadcast: Arc<RwLock<Option<broadcast::Sender<ServerEvent>>>>,
     listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
-    publication_sequence: AtomicU64,
+    write_filters: Arc<RwLock<Vec<WriteFilter>>>,
     publication_identity: EpochManager,
     retired: AtomicBool,
     retirement: tokio::sync::watch::Sender<bool>,
@@ -81,6 +89,7 @@ impl EventBus {
             .map_err(std::io::Error::other)?;
         let broadcast = Arc::new(RwLock::new(Some(broadcast::channel(BROADCAST_CAPACITY).0)));
         let listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>> = Arc::default();
+        let write_filters: Arc<RwLock<Vec<WriteFilter>>> = Arc::default();
         let stats = Arc::new(WriterStats::default());
         let queue = BoundedQueue::new(options.write_queue_capacity, stats.clone());
         // 门禁与宿主共用同一实例：retire 关闸后写入线程整批拒绝新请求。
@@ -93,6 +102,7 @@ impl EventBus {
                 let journal = journal.clone();
                 let broadcast = broadcast.clone();
                 let listeners = listeners.clone();
+                let write_filters = write_filters.clone();
                 let activity = activity.clone();
                 let stats = stats.clone();
                 let queue = queue.clone();
@@ -109,6 +119,7 @@ impl EventBus {
                         journal,
                         broadcast,
                         listeners,
+                        write_filters,
                         activity,
                         stats,
                         max_records,
@@ -122,7 +133,7 @@ impl EventBus {
             journal,
             broadcast,
             listeners,
-            publication_sequence: AtomicU64::new(0),
+            write_filters,
             publication_identity: EpochManager::new()?,
             retired: AtomicBool::new(false),
             retirement: tokio::sync::watch::channel(false).0,
@@ -147,6 +158,17 @@ impl EventBus {
             .unwrap_or_else(|error| error.into_inner());
         if !self.is_retired() {
             listeners.push(Arc::from(listener));
+        }
+    }
+
+    /// 注册一个写侧过滤器：落盘前逐条询问，返回 `false` 拦下。退役后注册无效。
+    pub fn add_write_filter(&self, filter: WriteFilter) {
+        let mut filters = self
+            .write_filters
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.is_retired() {
+            filters.push(filter);
         }
     }
 
@@ -251,6 +273,7 @@ fn writer_loop(
     journal: Arc<EventJournal>,
     broadcast: Arc<RwLock<Option<broadcast::Sender<ServerEvent>>>>,
     listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
+    write_filters: Arc<RwLock<Vec<WriteFilter>>>,
     activity: agent_runtime_activity::DetachedWrites,
     stats: Arc<WriterStats>,
     max_records: usize,
@@ -260,7 +283,15 @@ fn writer_loop(
     while let Some(entries) = queue.pop_batch(max_records, max_bytes) {
         stats.queued.fetch_sub(entries.len(), Ordering::Release);
         let started = Instant::now();
-        let committed = commit_batch(entries, &journal, &broadcast, &listeners, &activity, &stats);
+        let committed = commit_batch(
+            entries,
+            &journal,
+            &broadcast,
+            &listeners,
+            &write_filters,
+            &activity,
+            &stats,
+        );
         // 先放行等待的发布方，再调节额度：等待者能立刻用上释放的容量。
         queue.release_space();
         let capacity = credit.observe_batch(committed, started.elapsed());
@@ -278,6 +309,7 @@ fn commit_batch(
     journal: &Arc<EventJournal>,
     broadcast: &Arc<RwLock<Option<broadcast::Sender<ServerEvent>>>>,
     listeners: &Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
+    write_filters: &Arc<RwLock<Vec<WriteFilter>>>,
     activity: &agent_runtime_activity::DetachedWrites,
     stats: &Arc<WriterStats>,
 ) -> usize {
@@ -291,10 +323,32 @@ fn commit_batch(
     let mut previous = journal.position();
     let mut requests = Vec::with_capacity(entries.len());
     let mut replies = Vec::with_capacity(entries.len());
+    // 每批读一次过滤器列表；注册晚于写线程启动同样生效。
+    let filters = write_filters
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
     for entry in entries {
+        // 过滤器 panic 视为放行：过滤器缺陷不能连累事件丢失。
+        let keep = filters.iter().all(|filter| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter(&entry.request)))
+                .unwrap_or(true)
+        });
+        if !keep {
+            // 只记事件类型，不记载荷（日志红线）。
+            tracing::warn!(
+                target: "codeagent_sse_event_bus",
+                event_type = %entry.request.input.event_type,
+                "publication_filtered_by_write_filter"
+            );
+            reply(entry.reply, Err(EventAppendError::Filtered));
+            continue;
+        }
         requests.push(entry.request);
         replies.push((entry.reply, entry.on_commit));
     }
+    // 过滤判定完成后立即释放读守卫:注册(含监听器/观察者回调里发起的)不被
+    // 整批刷盘与回执阻塞,同线程读→写的死锁窗口也随之消失。
+    drop(filters);
     let results = journal.append_batch(requests);
     let mut committed = 0;
     for ((entry_reply, on_commit), result) in replies.into_iter().zip(results) {
@@ -330,9 +384,9 @@ fn reply(sink: Option<ReplySink>, result: Result<EventAppendReceipt, EventAppend
 
 fn map_journal_error(error: JournalError) -> EventAppendError {
     match error {
-        JournalError::InvalidPublication
-        | JournalError::PublicationConflict
-        | JournalError::PublicationExpired => EventAppendError::InvalidContext,
+        JournalError::PublicationConflict => EventAppendError::PublicationConflict,
+        JournalError::PublicationExpired => EventAppendError::PublicationExpired,
+        JournalError::InvalidPublication => EventAppendError::InvalidContext,
         _ => EventAppendError::Unavailable,
     }
 }
@@ -364,23 +418,6 @@ fn notify(
 impl SseEventBusBackend for EventBus {
     fn journal(&self) -> Arc<EventJournal> {
         self.journal.clone()
-    }
-    fn append(&self, input: EventAppendInput) -> Result<EventAppendReceipt, EventAppendError> {
-        let sequence = self
-            .publication_sequence
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| EventAppendError::SequenceExhausted)?;
-        self.enqueue_and_wait(
-            BatchAppend {
-                workspace: None,
-                publication_key: format!("{}:{sequence}", self.publication_identity.current()),
-                issued_at: time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                input,
-            },
-            None,
-        )
     }
     fn append_with_observer(
         &self,
@@ -422,18 +459,6 @@ impl SseEventBusBackend for EventBus {
         };
         Box::pin(async move { queue.push_async(entry).await })
     }
-    fn next_publication_key(&self) -> Result<(String, i64), EventAppendError> {
-        let sequence = self
-            .publication_sequence
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| EventAppendError::SequenceExhausted)?;
-        Ok((
-            format!("{}:{sequence}", self.publication_identity.current()),
-            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-        ))
-    }
     fn write_queue_stats(&self) -> WriteQueueStats {
         self.queue_stats()
     }
@@ -464,6 +489,10 @@ impl SseEventBusBackend for EventBus {
     }
     fn current_event_id(&self) -> String {
         self.current_event_id()
+    }
+    fn add_write_filter(&self, filter: WriteFilter) {
+        // 固有方法优先于同名 trait 方法,此处转入总线自身的注册面。
+        self.add_write_filter(filter)
     }
 }
 

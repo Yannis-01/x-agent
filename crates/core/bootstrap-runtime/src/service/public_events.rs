@@ -55,15 +55,12 @@ pub(super) fn catalog_for(
     for event_type in [
         "global.config.updated",
         "providers.refreshed",
+        "catalog.model.updated",
         "server.instance.disposed",
         "server.reloaded",
     ] {
         catalog.register(event_type, EventVisibility::WorkspaceOrProcess)?;
     }
-    catalog.register(
-        codeagent_plugin_sdk_integration::sse_event_bus::CATALOG_UPDATED,
-        EventVisibility::WorkspaceOrProcess,
-    )?;
     Ok(catalog)
 }
 

@@ -12,10 +12,12 @@
 //! `tool_task_list` plugin) and its direct consumers are both inside Core, so
 //! the contract stays next to the plugin instead of in CodeAgentContracts.
 
+mod hooks;
 mod services;
 mod tasks;
-mod hooks;
+mod track;
 
+pub use hooks::*;
 pub use services::*;
 pub use tasks::*;
-pub use hooks::*;
+pub use track::*;

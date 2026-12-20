@@ -65,7 +65,9 @@ pub(super) fn admit(
             _ => false,
         };
     let result = with_api(ctx, |api| {
-        api.admit(&request, sub, workspace.as_deref(), resumable, claim)
+        session_state_contracts::with_queue_admission(muted, || {
+            api.admit(&request, sub, workspace.as_deref(), resumable, claim)
+        })
     })?;
     if claim.is_some() && result.is_none() {
         return Err(AgentError::SessionUnavailable);

@@ -156,7 +156,7 @@ async fn explicit_opt_in_exports_three_signals_to_loopback_collector() {
             );
             let request = tracing::info_span!(target: TARGET, "http.request", status_code = 500);
             request.in_scope(|| {
-                tracing::warn!(target: TARGET, status_code = 500, "http_request_failed");
+                tracing::warn!(target: codeagent_plugin_http_server::LOG_TARGET, status_code = 500, "http_request_failed");
                 let turn = turn_span(false);
                 let expected = trace_id(&turn).unwrap();
                 turn.in_scope(|| {

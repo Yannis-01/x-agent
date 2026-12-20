@@ -4,3 +4,11 @@
 /dev text eol=lf
 *.toml text eol=lf
 /.githooks/commit-msg text eol=lf
+
+# 随包分发的 ripgrep 可执行文件必须逐字节保持官方发布内容，不做换行符转换。
+/vendor/ripgrep/**/rg -text
+/vendor/ripgrep/**/rg.exe -text
+/vendor/ripgrep/COPYING text eol=lf
+/vendor/ripgrep/LICENSE-MIT text eol=lf
+/vendor/ripgrep/UNLICENSE text eol=lf
+/vendor/ripgrep/README.md text eol=lf

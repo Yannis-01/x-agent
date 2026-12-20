@@ -424,3 +424,100 @@ fn branch_pointer_line_is_a_first_class_record() {
         "分支指针行必须能解析成记录"
     );
 }
+
+// ---- 行内顶层判别（不解析 JSON） ----
+
+#[test]
+fn scan_line_tags_reads_top_level_type_subtype_and_revision() {
+    let user = br#"{"type":"user","uuid":"u-1","_codeagentRevision":3,"message":{"role":"user","content":"x"}}"#;
+    assert_eq!(
+        scan_line_tags(user),
+        Some(LineTags {
+            entry_type: Some(EntryType::TranscriptMessage),
+            has_inline_revision: true,
+        })
+    );
+
+    let init = br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#;
+    assert_eq!(
+        scan_line_tags(init),
+        Some(LineTags {
+            entry_type: Some(EntryType::SessionInit),
+            has_inline_revision: true,
+        })
+    );
+
+    // 旧格式没有行内修订号。
+    let legacy = br#"{"type":"user","message":{"role":"user","content":"x"}}"#;
+    assert_eq!(
+        scan_line_tags(legacy),
+        Some(LineTags {
+            entry_type: Some(EntryType::TranscriptMessage),
+            has_inline_revision: false,
+        })
+    );
+
+    // 顶层与嵌套同名键：只看顶层 `type` / `message.type` 不参与判别。
+    let nested = br#"{"message":{"type":"summary"},"_codeagentRevision":1,"type":"user"}"#;
+    assert_eq!(
+        scan_line_tags(nested),
+        Some(LineTags {
+            entry_type: Some(EntryType::TranscriptMessage),
+            has_inline_revision: true,
+        })
+    );
+}
+
+#[test]
+fn scan_line_tags_agrees_with_entry_type_for_plain_lines() {
+    let cases = [
+        r#"{"type":"user","_codeagentRevision":0}"#,
+        r#"{"type":"assistant","_codeagentRevision":0}"#,
+        r#"{"type":"system","subtype":"compact_boundary","_codeagentRevision":0}"#,
+        r#"{"type":"system","subtype":"revert_boundary","_codeagentRevision":0}"#,
+        r#"{"type":"operation","subtype":"replace","_codeagentRevision":0}"#,
+        r#"{"type":"summary","_codeagentRevision":0}"#,
+        r#"{"type":"file-history-snapshot","_codeagentRevision":0}"#,
+        r#"{"type":"custom-title","_codeagentRevision":0}"#,
+    ];
+    for line in cases {
+        let value: EntryValue = serde_json::from_str(line).unwrap();
+        let expected = entry_type(&value);
+        let tags = scan_line_tags(line.as_bytes()).expect("plain line must be scannable");
+        assert_eq!(tags.entry_type, expected, "{line}");
+    }
+}
+
+#[test]
+fn scan_line_tags_bails_out_to_full_parse_when_unsure() {
+    // 键或值含转义、重复键、尾随内容、非对象：交给完整解析。
+    assert!(scan_line_tags(br#"{"type":"u\u0073er","_codeagentRevision":0}"#).is_none());
+    assert!(
+        scan_line_tags(br#"{"type":"user","type":"summary","_codeagentRevision":0}"#).is_none()
+    );
+    assert!(scan_line_tags(br#"{"type":"user","_codeagentRevision":0} extra"#).is_none());
+    assert!(scan_line_tags(br#"{"type":"user","_codeagentRevision":0"#).is_none());
+    assert!(scan_line_tags(b"not json").is_none());
+
+    // 行内修订号不是无符号整数时按「没有行内修订号」处理（解析会回退到按条数编号）。
+    for line in [
+        br#"{"type":"user","_codeagentRevision":"3"}"#.as_slice(),
+        br#"{"type":"user","_codeagentRevision":1.5}"#.as_slice(),
+        br#"{"type":"user","_codeagentRevision":-1}"#.as_slice(),
+        br#"{"type":"user","_codeagentRevision":null}"#.as_slice(),
+    ] {
+        let tags = scan_line_tags(line).expect("line is scannable");
+        assert!(
+            !tags.has_inline_revision,
+            "{}",
+            String::from_utf8_lossy(line)
+        );
+    }
+
+    // 空白与换页不敏感。
+    let spaced =
+        br#" { "type" : "user" , "_codeagentRevision" : 7 , "message" : { "type" : "summary" } } "#;
+    let tags = scan_line_tags(spaced).unwrap();
+    assert_eq!(tags.entry_type, Some(EntryType::TranscriptMessage));
+    assert!(tags.has_inline_revision);
+}

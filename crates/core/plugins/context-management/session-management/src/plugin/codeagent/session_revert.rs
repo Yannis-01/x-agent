@@ -344,7 +344,8 @@ impl RevertEventPort for CordisRevertEvents {
         payload: MessageRemovedPayload,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<MessageRemovedEvent>(envelope_for::<MessageRemovedEvent, _>(
+            // 消息移除是对外事实：`message.removed` 由读侧翻译，信封可见性设为对外。
+            self.emit::<MessageRemovedEvent>(public_envelope_for::<MessageRemovedEvent, _>(
                 session_id, payload,
             ));
         })

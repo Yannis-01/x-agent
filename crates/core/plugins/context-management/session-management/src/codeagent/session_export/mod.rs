@@ -11,14 +11,17 @@
 //! 能力，也还没有生产方写入代理转录；当前按主转录记录顶层的 `agentId` 标记逐个读取，缺失或
 //! 不可读时在章节里写明状态（AR-SE-47 的附录在生产环境因此恒为 `[unavailable]`）。
 //!
-//! TODO(design): 引用清单的可用性恒为「未验证」——`tool-persist` / 附件服务的引用解析端口
-//! 尚未接线，导出只列出引用的标识与名称。
-//!
 //! TODO(design): 转录读取接口一次返回全部记录，没有流式读取与背压；超长会话的导出受进程
 //! 内存限制（正文本身是逐条写盘的）。
 //!
-//! TODO(design): 覆写的输出目录目前只校验「已存在的目录」，宿主文件端口
-//! （`fs_contracts::FileSystemService`）的写权限与工作区授权尚未接线。
+//! 引用可用性的三态判定（[`ReferenceAvailability`]）是**设计外能力**（用户点名新增，见
+//! [`reference`]）：设计只定义「逐条渲染消息 → 可选追加子代理转录 → `wx` 防覆盖」
+//! （AR-SE-45/46/47），没有引用清单与可用性概念。导出主流程仍以 AR-SE-45/46/47 为准，本能力
+//! 只在引用清单的一行上体现，不改正文结构与渲染格式。
+//!
+//! NOTE(设计未定义)：设计只要求 `wx` 防覆盖（AR-SE-46），无目录授权语义。`directory` 按设计是
+//! 「工作目录覆写（可选；兼作导出文件输出目录）」，导出只做目录存在性预检，不做工作区范围或
+//! 写权限校验。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +30,9 @@ use context_management_contracts::session::service::{SessionMetaService, Session
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{Revision, TranscriptError};
 use core_contracts::{SessionId, WorkspaceId};
+
+/// 日志 target。
+pub(crate) const LOG_TARGET: &str = "codeagent_session_export";
 
 /// 导出版本选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,11 +76,29 @@ pub struct ExportReceipt {
     pub source_revision: Revision,
 }
 
-/// 引用在导出时刻的可用性。
+/// 引用在导出时刻的可用性（**设计外能力**，用户点名新增）。
+///
+/// 设计只定义逐条渲染消息、可选子代理转录与 `wx` 防覆盖（AR-SE-45/46/47），没有引用可用性
+/// 概念；本枚举的判定数据源只有 `session_media`，判定规则见 [`reference`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceAvailability {
-    /// 引用是否存在、能否打开尚未验证：导出只列出引用的标识与名称。
+    /// 引用指向的媒体仍在：`session-media://` 的媒体文件可读，或该会话仍登记着这份内容摘要。
+    Present,
+    /// 引用已经不可用：媒体 URI 的文件已被移除，或该会话没有这份内容摘要的可用媒体。
+    Missing,
+    /// 无法判定：远程地址、本机路径、块序号，或查询渠道缺席/失败。导出不联网，也不猜成缺失。
     Unverified,
+}
+
+impl ReferenceAvailability {
+    /// 写进导出正文的标注文本。
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+            Self::Unverified => "unverified",
+        }
+    }
 }
 
 /// 导出文本里列出的获准引用。
@@ -116,7 +140,10 @@ pub enum ExportError {
 mod export;
 pub(crate) mod filename;
 pub(crate) mod publish;
+pub(crate) mod reference;
 pub(crate) mod render;
+
+pub use reference::{ManagedReferences, ReferenceProbe};
 
 /// 环境变量：真值时导出追加子代理转录（AR-SE-47）。
 pub const ENV_EXPORT_SUBAGENTS: &str = "CODEAGENT3_EXPORT_SUBAGENTS";
@@ -133,6 +160,7 @@ pub struct SessionExport {
     transcript: Arc<TranscriptService>,
     sessions: Option<Arc<SessionService>>,
     metas: Option<Arc<SessionMetaService>>,
+    references: Option<Arc<dyn ReferenceProbe>>,
 }
 
 impl SessionExport {
@@ -143,6 +171,7 @@ impl SessionExport {
             transcript,
             sessions: None,
             metas: None,
+            references: None,
         }
     }
 
@@ -155,6 +184,12 @@ impl SessionExport {
     /// 接入元数据服务：缺省文件名取标题回退链的结果。
     pub fn with_metas(mut self, metas: Arc<SessionMetaService>) -> Self {
         self.metas = Some(metas);
+        self
+    }
+
+    /// 接入引用可用性判定端口；缺席时引用一律标为未验证。
+    pub fn with_references(mut self, references: Arc<dyn ReferenceProbe>) -> Self {
+        self.references = Some(references);
         self
     }
 }

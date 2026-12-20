@@ -510,7 +510,6 @@ fn host_context(run_id: RunId) -> LoopHostContext {
     LoopHostContext {
         session_id: SessionId::from("session-real"),
         run_id,
-        input_message_id: None,
         workspace: None,
         agent_context: Arc::new(AgentContext {
             agent_id: "agent-real".into(),
@@ -522,7 +521,6 @@ fn host_context(run_id: RunId) -> LoopHostContext {
 
 fn start_request(input: &str) -> StartRunRequest {
     StartRunRequest {
-        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new("op-hooks"),
         turn_id: TurnId::new("turn-hooks"),

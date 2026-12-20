@@ -4,6 +4,7 @@
 //! 取好，读侧翻译 `info` 时带出；会话关闭时清除。
 
 use super::*;
+use std::path::Path;
 
 #[test]
 fn registered_facts_are_returned_until_the_session_closes() {
@@ -46,5 +47,34 @@ fn re_registration_keeps_the_latest_facts() {
             ..Default::default()
         },
     );
-    assert_eq!(index.get(&session).expect("facts present").directory, "/new");
+    assert_eq!(
+        index.get(&session).expect("facts present").directory,
+        "/new"
+    );
+}
+
+/// 目录切换更新目录事实并保留父子关系；未登记会话不新增条目。
+#[test]
+fn directory_update_keeps_parent_facts_and_ignores_unknown_sessions() {
+    let index = SessionPublicFactsIndex::default();
+    let session = SessionId::from("child");
+    index.register(
+        &session,
+        SessionPublicFacts {
+            directory: "/proj".into(),
+            parent_session_id: Some("parent".into()),
+            parent_type: Some("parent".into()),
+        },
+    );
+
+    index.update_directory(&session, Path::new("/moved"));
+
+    let facts = index.get(&session).expect("facts present");
+    assert_eq!(facts.directory, "/moved");
+    assert_eq!(facts.parent_session_id.as_deref(), Some("parent"));
+    assert_eq!(facts.parent_type.as_deref(), Some("parent"));
+
+    let unknown = SessionId::from("unknown");
+    index.update_directory(&unknown, Path::new("/moved"));
+    assert!(index.get(&unknown).is_none());
 }

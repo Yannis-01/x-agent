@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
+use codeagent_plugin_session_state::SessionStatePlugin;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
@@ -54,13 +55,20 @@ impl CompactEngine for FakeEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
-        Box::pin(async { Ok("<summary>condensed history</summary>".to_owned()) })
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
+        Box::pin(async { Ok("<summary>condensed history</summary>".to_owned().into()) })
     }
 }
 
 /// 在进程里挂上区间压缩（工具运行时缺席，只注入 id 标签与 guidance）。
 async fn mount_range(process: &mut Process) {
+    mount(process, SessionStatePlugin, ()).await;
     mount(process, CompactRangePlugin, CompactRangeConfig::enabled()).await;
 }
 
@@ -97,6 +105,7 @@ async fn mount_range_with_tool(process: &mut Process) -> Arc<ToolAuthority> {
         )
         .unwrap(),
     );
+    mount(process, SessionStatePlugin, ()).await;
     mount(process, ToolRuntimeProviderPlugin, host).await;
     mount(
         process,

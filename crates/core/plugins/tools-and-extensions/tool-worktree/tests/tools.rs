@@ -88,6 +88,7 @@ impl SessionApi for TestSession {
                         cwd: Some(cwd.clone()),
                     },
                     original_cwd: cwd.clone(),
+                    session_cwd: cwd.clone(),
                     session_project_dir: cwd,
                     parent_session_id: None,
                 },

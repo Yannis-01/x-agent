@@ -1,6 +1,7 @@
 use super::*;
 use crate::tests::sse_bus_support as support;
 use axum::{body::Body, http::Request};
+use core_contracts::sse_event::EventAppendInput;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -67,14 +68,15 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
     assert_eq!(connected["type"], "server.connected");
     assert!(connected["properties"]["epoch"].is_string());
     support::next_event(&mut global, "server.connected").await;
+    // 模拟旧式无信封记录的写入：进程绑定的 origin.session 为 None，会话外层由
+    // journal 读侧合成，进程事件不进工作区视图。
     scopes
         .0
         .process()
-        .publish(
+        .publish_input(
             "legacy-process".into(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            "server.reloaded".into(),
-            serde_json::json!({}),
+            EventAppendInput::new("server.reloaded", None, serde_json::json!({})),
         )
         .await
         .unwrap();
@@ -83,11 +85,14 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
     assert!(process["directory"].is_null());
     assert!(process.get("workspace").is_none());
     binding
-        .publish(
+        .publish_input(
             "legacy-data".into(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            "message.part.updated".into(),
-            serde_json::json!({"text": "hello"}),
+            EventAppendInput::new(
+                "message.part.updated",
+                binding.origin().session.clone(),
+                serde_json::json!({"text": "hello"}),
+            ),
         )
         .await
         .unwrap();
@@ -533,11 +538,14 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let mut first_position = 0;
     for (index, binding) in [(1, &binding), (2, &other), (3, &binding)] {
         binding
-            .publish(
+            .publish_input(
                 format!("delta-{index}"),
                 time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "message.part.updated".into(),
-                serde_json::json!({"text": index.to_string()}),
+                EventAppendInput::new(
+                    "message.part.updated",
+                    binding.origin().session.clone(),
+                    serde_json::json!({"text": index.to_string()}),
+                ),
             )
             .await
             .unwrap();

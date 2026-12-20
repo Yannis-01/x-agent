@@ -10,5 +10,6 @@ pub use crate::plugin::codeagent::compact::CompactPlugin;
 pub use compact::Compact;
 pub use compact::compaction_policy_fingerprint;
 pub(crate) use compact::{
-    COMPACT_SUMMARY_PREFIX, boundary_message, compact_error_kind, summary_message,
+    COMPACT_SUMMARY_PREFIX, SESSION_NOT_FOUND_KIND, boundary_message, compact_error_kind,
+    summary_message,
 };

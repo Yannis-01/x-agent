@@ -1,4 +1,6 @@
 //! 通过真实回环 HTTP 核对目录、会话选择和每次出站模型请求。
+//!
+//! 覆盖目录变更和分阶段强刷完成通知。
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
@@ -440,13 +442,11 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     assert_eq!(status, 200, "{retained}");
     assert_eq!(retained["title"], "kept");
     assert_session_model(address, ID, "second", "model-b").await;
-    // The explicit switch also became the personal default. A reset resolves it.
-    assert_eq!(
-        request(address, "GET", DEFAULT_MODEL, None).await.1["model"],
-        target
-    );
-    set_selection(address, ID, Value::Null, "second", "model-b").await;
-    assert_session_model(address, ID, "second", "model-b").await;
+    // This session has no registered project. Switching must leave the
+    // personal default untouched, so a reset resolves the deployment default.
+    assert!(request(address, "GET", DEFAULT_MODEL, None).await.1["model"].is_null());
+    set_selection(address, ID, Value::Null, "first", "model-a").await;
+    assert_session_model(address, ID, "first", "model-a").await;
 
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
@@ -1206,6 +1206,76 @@ async fn empty_catalog_leaves_the_session_unselected_and_rejects_restore() {
 }
 
 #[tokio::test]
+async fn catalog_reloads_accepted_user_and_project_settings_without_restart() {
+    let Some(data) = isolated_settings_root() else {
+        return;
+    };
+    let project = data.join("reload");
+    std::fs::create_dir_all(project.join(".cac")).unwrap();
+    let user = data.join("settings.json");
+    let local = project.join(".cac/settings.local.json");
+    let write = |path: &std::path::Path, id: &str| {
+        std::fs::write(path,json!({"enterprise":{"providers":{(id):{
+            "protocol":"openai","mainModel":"chat","apiKey":"fixture","apiBaseUrl":"https://127.0.0.1:1/v1"
+        }}}}).to_string()).unwrap();
+    };
+    write(&user, "original");
+    let service = LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_settings_models(gateway, async {
+        let _ = stopped.await;
+    }));
+    let (status, _) = request(
+        address,
+        "POST",
+        "/api/v2/workspaces",
+        Some(json!({"cwd":project})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let query: String =
+        form_urlencoded::byte_serialize(project.to_str().unwrap().as_bytes()).collect();
+    let url = format!("/api/v2/config/providers?directory={query}&refresh=false");
+    let expect = async |ids: &[&str]| {
+        timeout(DEADLINE, async {
+            loop {
+                let (status, body) = request(address, "GET", &url, None).await;
+                assert_eq!(status, 200);
+                let rows = body["providers"].as_array().unwrap();
+                if rows.len() == ids.len()
+                    && ids.iter().all(|id| {
+                        rows.iter()
+                            .any(|p| p["id"] == *id && p["models"]["chat"].is_object())
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("catalog did not follow Settings publication");
+    };
+    expect(&["original"]).await;
+    write(&local, "project");
+    expect(&["original", "project"]).await;
+    std::fs::write(&local, "{").unwrap();
+    expect(&["original", "project"]).await;
+    write(&local, "project");
+    std::fs::write(&user, "{}").unwrap();
+    expect(&["project"]).await;
+    write(&user, "replacement");
+    std::fs::remove_file(&local).unwrap();
+    expect(&["replacement"]).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn registered_project_selects_its_model_without_a_catalog_warmup() {
     let Some(root) = isolated_settings_root() else {
         return;
@@ -1842,9 +1912,8 @@ async fn global_config_sdk_receives_changes_from_both_model_endpoints() {
         item = timeout(Duration::from_secs(30), stream.next()) =>
             item.expect("timed out waiting for server.connected").unwrap().unwrap(),
     };
-    assert!(
-        matches!(connected, EventData::Json(value) if value["properties"]["epoch"].is_string())
-    );
+    assert!(matches!(connected, EventData::Json(value)
+        if value["type"] == "server.connected" && value["properties"]["epoch"].is_string()));
 
     // A project change stays local. The first global notification below must be
     // the new model, even when the project and the service share an SDK client.
@@ -1998,7 +2067,7 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
         .unwrap();
     let address = service.local_addr().unwrap();
     service
-        .mount_plugin("fixture-catalog-source".into(), FakeCatalogPlugin, ())
+        .mount_plugin("fixture-catalog-source".into(), FakeCatalogPlugin(None), ())
         .await
         .unwrap();
     let gateway = service.artifact_gateway();
@@ -2045,13 +2114,11 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     assert_eq!(item["models"][MODEL]["max_context_tokens"], 4096.0);
     assert_eq!(item["models"][MODEL]["max_input_tokens"], 3072.0);
     assert!(item["models"].get("missing").is_none());
+    // 旧同步来源仍通过统一的 providers.refreshed 事件通知。
     timeout(DEADLINE, async {
         loop {
             let frames = String::from_utf8_lossy(&event_bytes);
-            if frames.contains("\"type\":\"providers.refreshed\"")
-                && frames.contains("event: CatalogUpdated")
-                && frames.contains("\"type\":\"CatalogUpdated\"")
-            {
+            if frames.contains("\"type\":\"providers.refreshed\"") {
                 break;
             }
             assert!(stream.read_buf(&mut event_bytes).await.unwrap() > 0);
@@ -2059,19 +2126,13 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     })
     .await
     .unwrap();
-    let frames = String::from_utf8_lossy(&event_bytes);
-    let updated = frames
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        .find(|data| data["payload"]["type"] == "CatalogUpdated")
-        .unwrap();
-    assert_eq!(updated["directory"], Value::Null);
-    assert_eq!(updated["payload"]["properties"], json!({}));
 
     let (status, reloaded) = request(address, "GET", CATALOG, None).await;
     assert_eq!(status, 200, "{reloaded}");
     assert_eq!(reloaded, result);
+    let (status, legacy) = request(address, "GET", "/api/v1/config/providers", None).await;
+    assert_eq!(status, 200, "{legacy}");
+    assert_eq!(legacy, reloaded);
 
     let (status, _) = request(address, "GET", &format!("{CATALOG}?refresh=true"), None).await;
     assert_eq!(status, 200);
@@ -2086,12 +2147,6 @@ async fn v2_catalog_merges_visible_contributions_after_refresh() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&event_bytes)
-            .matches("event: CatalogUpdated")
-            .count(),
-        1
-    );
 
     drop(stream);
     stop.send(()).unwrap();
@@ -2194,7 +2249,7 @@ async fn background_default_model_and_parent_inference() {
 }
 
 #[tokio::test]
-async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
+async fn explicit_model_choice_is_scoped_to_project_and_preserves_restored_sessions() {
     let Some(root) = isolated_settings_root() else {
         return;
     };
@@ -2262,57 +2317,30 @@ async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
     assert_eq!(reply["model"], second);
     assert_eq!(
         reply["metadata"]["model_sync"],
-        json!({"preference":true,"user":true,"project":true}),
+        json!({"preference":false,"user":false,"project":true}),
         "{reply}"
     );
-    assert_eq!(load(&user)["enterprise"], initial["enterprise"]);
-    for file in [&user, &local] {
-        let doc = load(file);
-        assert_eq!(doc["model"], "b");
-        assert_eq!(doc["provider"], "second");
-    }
-    assert_eq!(
-        request(address, "GET", DEFAULT_MODEL, None).await.1["model"]["model_id"],
-        "b"
-    );
+    assert_eq!(load(&user), initial);
+    assert_eq!(load(&local)["model"], "b");
+    assert_eq!(load(&local)["provider"], "second");
+    let (status, catalog) = request(
+        address,
+        "GET",
+        &format!("/api/v2/config/providers?directory={dir}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(catalog["default"]["default"], "second");
+    assert_eq!(catalog["default"]["second"], "b");
+    assert!(request(address, "GET", DEFAULT_MODEL, None).await.1["model"].is_null());
     let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
     assert_eq!(new["model"], second);
-    // Without the personal preference or a selected project, initialization
-    // must read the refreshed user selectors before a process restart.
-    let (status, _) = request(address, "PUT", DEFAULT_MODEL, Some(json!({"model":null}))).await;
-    assert_eq!(status, 200);
+
     let (status, from_user) = request(address, "POST", "/api/v2/session", Some(json!({}))).await;
     assert_eq!(status, 200, "{from_user}");
-    assert_eq!(from_user["model"], second);
-    let (status, _) = request(address, "PATCH", &patch, Some(json!({"model":second}))).await;
-    assert_eq!(status, 200);
-    // Welcome screen flow: create initializes the session only. An explicit
-    // PATCH of the same value must promote it even without another model change.
-    let (status, other) = request(address, "POST", &create, Some(json!({"model":first}))).await;
-    assert_eq!(status, 200, "{other}");
-    assert_eq!(other["model"], first);
-    assert!(other["metadata"].get("model_sync").is_none());
-    assert_eq!(load(&user)["model"], "b");
-    assert_eq!(load(&local)["model"], "b");
-    assert_eq!(
-        request(address, "GET", DEFAULT_MODEL, None).await.1["model"]["model_id"],
-        "b"
-    );
-    let other_id = other["id"].as_str().unwrap();
-    let other_path = format!("/api/v2/session/{other_id}");
-    let (status, promoted) =
-        request(address, "PATCH", &other_path, Some(json!({"model":first}))).await;
-    assert_eq!(status, 200, "{promoted}");
-    assert_eq!(
-        promoted["metadata"]["model_sync"],
-        json!({"preference":true,"user":true,"project":true})
-    );
-    for file in [&user, &local] {
-        let doc = load(file);
-        assert_eq!(doc["model"], "a");
-        assert_eq!(doc["provider"], "first");
-    }
-    // The caller cannot redirect a PATCH to another project via the query.
+    assert_eq!(from_user["model"], first);
+    // A fresh project starts from the original default while the first uses b.
     let other_root = root.join("second-project");
     std::fs::create_dir_all(other_root.join(".cac")).unwrap();
     let other_local = other_root.join(".cac/settings.local.json");
@@ -2331,11 +2359,36 @@ async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
         address,
         "POST",
         &format!("/api/v2/session?directory={other_dir}"),
-        Some(json!({"model":first})),
+        Some(json!({})),
     )
     .await;
     assert_eq!(status, 200, "{another}");
+    assert_eq!(another["model"], first);
     let another_id = another["id"].as_str().unwrap();
+
+    // Welcome screen flow: create initializes the session only. An explicit
+    // PATCH of the same value must promote it even without another model change.
+    let (status, other) = request(address, "POST", &create, Some(json!({"model":first}))).await;
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["model"], first);
+    assert!(other["metadata"].get("model_sync").is_none());
+    assert_eq!(load(&user), initial);
+    assert_eq!(load(&local)["model"], "b");
+    let other_id = other["id"].as_str().unwrap();
+    let other_path = format!("/api/v2/session/{other_id}");
+    let (status, promoted) =
+        request(address, "PATCH", &other_path, Some(json!({"model":first}))).await;
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(
+        promoted["metadata"]["model_sync"],
+        json!({"preference":false,"user":false,"project":true})
+    );
+    for file in [&user, &local] {
+        let doc = load(file);
+        assert_eq!(doc["model"], "a");
+        assert_eq!(doc["provider"], "first");
+    }
+    // The caller cannot redirect a PATCH to another project via the query.
     let other_patch = format!("/api/v2/session/{another_id}?directory={dir}");
     // An external edit awaiting review must not be overwritten or roll back the session.
     let previous = std::fs::read(&user).unwrap();
@@ -2350,7 +2403,7 @@ async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
     assert_eq!(status, 200, "{partial}");
     assert_eq!(
         partial["metadata"]["model_sync"],
-        json!({"preference":true,"user":false,"project":true}),
+        json!({"preference":false,"user":false,"project":true}),
         "{partial}"
     );
     assert_eq!(std::fs::read_to_string(&user).unwrap(), "{invalid");
@@ -2370,10 +2423,10 @@ async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
     .await;
     assert_eq!(status, 200, "{repaired}");
     assert_eq!(
-        repaired["metadata"]["model_sync"]["user"], true,
+        repaired["metadata"]["model_sync"]["user"], false,
         "{repaired}"
     );
-    assert_eq!(load(&user)["model"], "b");
+    assert_eq!(load(&user), initial);
     let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
     assert_eq!(new["model"], first, "project overrides personal");
     let (status, saved) = request(address, "GET", &format!("/api/v2/session/{id}"), None).await;
@@ -2387,6 +2440,127 @@ async fn explicit_model_choice_remembers_both_layers_and_isolates_sessions() {
     assert_session_model(address, id, "second", "b").await;
     let (_, new) = request(address, "POST", &create, Some(json!({}))).await;
     assert_eq!(new["model"], first);
+    let (_, other_new) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={other_dir}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(other_new["model"], second);
+    let (status, catalog) = request(
+        address,
+        "GET",
+        &format!("/api/v2/config/providers?directory={other_dir}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(catalog["default"]["default"], "second");
+    assert_eq!(catalog["default"]["second"], "b");
+    assert_eq!(load(&user), initial);
+    assert!(request(address, "GET", DEFAULT_MODEL, None).await.1["model"].is_null());
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pending_contributor_signals_each_successful_phase_only_after_publication() {
+    use catalog_contributor::{FakeCatalogPlugin, PendingSource};
+    use core_contracts::{
+        CatalogRefreshOutcome::{Failed, Success},
+        CatalogRefreshPhase::{AuxiliaryReady, CatalogReady},
+    };
+    const LIST: &str = "/api/v2/config/providers";
+    const FORCE: &str = "/api/v2/config/providers?refresh=true";
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = LocalService::open(home.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let source = Arc::new(PendingSource::default());
+    service
+        .mount_plugin(
+            "pending-source".into(),
+            FakeCatalogPlugin(Some(source.clone())),
+            (),
+        )
+        .await
+        .unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog_config(upstream.local_addr().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    assert_eq!(request(address, "GET", LIST, None).await.1["load"], 0);
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(format!("GET /api/v2/global/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\n\r\n").as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    async fn read_until(stream: &mut TcpStream, bytes: &mut Vec<u8>, pattern: &str, count: usize) {
+        while String::from_utf8_lossy(bytes).matches(pattern).count() < count {
+            assert!(stream.read_buf(bytes).await.unwrap() > 0);
+        }
+    }
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, "\r\n\r\n", 1))
+        .await
+        .unwrap();
+    const FINISHED: &str = "\"type\":\"providers.refreshed\"";
+    const CHANGED: &str = "\"type\":\"catalog.model.updated\"";
+    let quiet = std::time::Duration::from_millis(180);
+    let (status, initial) = request(address, "GET", FORCE, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(initial["load"], 0);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 1))
+            .await
+            .is_err()
+    );
+    source.publish_catalog();
+    source.publish_catalog();
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, CHANGED, 1))
+        .await
+        .unwrap();
+    assert_eq!(request(address, "GET", LIST, None).await.1["load"], 1);
+    assert!(!String::from_utf8_lossy(&bytes).contains(FINISHED));
+    source.finish(CatalogReady, Success);
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, FINISHED, 1))
+        .await
+        .unwrap();
+    source.finish(CatalogReady, Success);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 2))
+            .await
+            .is_err()
+    );
+    source.finish(AuxiliaryReady, Success);
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, FINISHED, 2))
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&bytes).matches(CHANGED).count(), 1);
+    assert_eq!(request(address, "GET", FORCE, None).await.0, 200);
+    source.finish(CatalogReady, Failed);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 3))
+            .await
+            .is_err()
+    );
+    assert_eq!(request(address, "GET", FORCE, None).await.0, 200);
+    source.finish(CatalogReady, Success);
+    timeout(DEADLINE, read_until(&mut stream, &mut bytes, FINISHED, 3))
+        .await
+        .unwrap();
+    source.finish(AuxiliaryReady, Failed);
+    assert!(
+        timeout(quiet, read_until(&mut stream, &mut bytes, FINISHED, 4))
+            .await
+            .is_err()
+    );
+    drop(stream);
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }

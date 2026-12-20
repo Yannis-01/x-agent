@@ -19,14 +19,15 @@ use context_management_contracts::session_management::compact::compact_prepare::
 use context_management_contracts::session_management::compact::{
     CleanupReason, CompactApi, CompactCompletedArgs, CompactDirection, CompactEngine, CompactError,
     CompactManualRequestedArgs, CompactManualRequestedDecision, CompactRequest,
-    CompactResultOrigin, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
-    CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted, PostCompactDecision,
-    PreCompactDecision, PreCompactPayload,
+    CompactResultOrigin, CompactSummary, CompactTrigger, CompactionCommitted, CompactionDelta,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionResult, CompactionStarted,
+    PostCompactDecision, PreCompactDecision, PreCompactPayload,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactCompletedEvent, CompactManualRequestedEvent, CompactPostCompactEvent,
     CompactPreCompactEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
 };
+use context_management_contracts::session_management::transcript::OperationId;
 use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::{CancellationToken, ModelRef, SessionId};
 use sha2::{Digest, Sha256};
@@ -39,6 +40,7 @@ use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
 
 mod post_compact;
 mod publish;
+mod usage;
 
 const LOG_TARGET: &str = "codeagent_compact";
 const COMMIT_RETRIES: usize = 40;
@@ -59,35 +61,33 @@ impl Compact {
         }
     }
 
-    /// 服务重启后，旧会话只存在于转录里；压缩前先按需恢复并登记会话。
+    /// 压缩前确认会话存在，并在需要时恢复登记。
+    ///
+    /// 存在性走会话端口：不存在的会话直接 `SessionNotFound`，不再靠「读消息失败再 open」的
+    /// 补丁推断。服务重启后旧会话只存在于转录里，判定为存在但未登记时再 `open` 一次（幂等），
+    /// 后续按消息视图压缩才有登记条目可用。
     async fn ensure_session_open(&self, session_id: &SessionId) -> Result<(), CompactError> {
         let session = self.run.get::<SessionService>().map_err(|error| {
             CompactError::Engine(format!("session service unavailable: {error}"))
         })?;
         let sid = session_id.clone();
-        let read = session
-            .call_async(
-                move |service, _| async move { service.api.get_session_messages(&sid, None) },
-            )
+        let exists = session
+            .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
             .await
-            .map_err(|error| CompactError::Engine(format!("session read failed: {error}")))?;
-        match read {
-            Ok(_) => Ok(()),
-            Err(SessionError::NotFound) => {
-                let sid = session_id.clone();
-                session
-                    .call_async(move |service, _| async move {
-                        service.api.open_session(&sid, None, None).await
-                    })
-                    .await
-                    .map_err(|error| {
-                        CompactError::Engine(format!("session restore failed: {error}"))
-                    })?
-                    .map_err(map_session_error)?;
-                Ok(())
-            }
-            Err(error) => Err(map_session_error(error)),
+            .map_err(|error| CompactError::Engine(format!("session read failed: {error}")))?
+            .map_err(map_session_error)?;
+        if !exists {
+            return Err(CompactError::SessionNotFound);
         }
+        let sid = session_id.clone();
+        session
+            .call_async(move |service, _| async move {
+                service.api.open_session(&sid, None, None).await
+            })
+            .await
+            .map_err(|error| CompactError::Engine(format!("session restore failed: {error}")))?
+            .map_err(map_session_error)?;
+        Ok(())
     }
 
     async fn session_messages(&self, session_id: &SessionId) -> Result<MessageView, CompactError> {
@@ -135,7 +135,7 @@ impl Compact {
             return Err(CompactError::NotEnoughMessages);
         }
         let (start, end) = compaction_range(&view.messages, direction, message_id.as_ref())?;
-        let candidate = self
+        let mut candidate = self
             .select_candidate(
                 session_id,
                 &view,
@@ -153,6 +153,19 @@ impl Compact {
                 (start, end),
             )
             .await?;
+        // 候选结果先按替换区间补齐 token 计数并写入摘要 usage 锚点，post/compact 的载荷
+        // 因此能看到非零的三项计数字段；post/compact 替换结果后按替换后的结果重算。
+        if let Ok(candidate_end) = replace_end(&view.messages, start, end, &candidate) {
+            self.account_result(
+                session_id,
+                &view.messages,
+                start,
+                candidate_end,
+                &mut candidate,
+                &model,
+            )
+            .await;
+        }
         // 候选结果已出、尚未落库：`post/compact` 可以丢弃，也可以直接替换这份结果。
         let post_decision = self
             .run
@@ -181,21 +194,29 @@ impl Compact {
             return Err(CompactError::Aborted);
         }
         let autocontinue = post_decision.autocontinue_enabled;
-        let result = post_decision.result_override.unwrap_or(candidate);
+        let overridden = post_decision.result_override.is_some();
+        let mut result = post_decision.result_override.unwrap_or(candidate);
         // 提交区间是请求区间，或收窄到结果记录的替换终点：摘要只覆盖到生成时的最后一条消息，
         // 生成期间追加的消息落在区间之外、原样保留。锚点已不在区间时按区间错误结束，不静默
         // 扩大到最新终点。被压缩条数与是否保留尾段都按提交区间计算。
         let end = replace_end(&view.messages, start, end, &result)?;
+        if overridden {
+            self.account_result(session_id, &view.messages, start, end, &mut result, &model)
+                .await;
+        }
         let range = MessageRange {
             start: view.messages[start].head().id.clone(),
             end: view.messages[end].head().id.clone(),
         };
         // 边界事件的载荷信息：触发来源、压缩前 token 数、被压缩条数与是否保留尾段。
         let trigger_for_boundary = result.trigger;
-        let pre_tokens = self
-            .pre_compact_tokens(session_id)
-            .await
-            .unwrap_or(result.pre_compact_token_count);
+        let pre_tokens = if result.pre_compact_token_count > 0 {
+            result.pre_compact_token_count
+        } else {
+            self.pre_compact_tokens(session_id)
+                .await
+                .unwrap_or(result.pre_compact_token_count)
+        };
         let preserved_segment = view.messages.len() > end + 1;
         let messages_summarized = range_size(start, end);
         // 本次压缩实际使用的操作标识：以结果里的边界消息为准。预备摘要与手动接管的结果由
@@ -343,36 +364,36 @@ impl Compact {
     /// 操作标识取接管结果的标识，与响应式插件在生成摘要前发布的 `started` 相同。
     fn publish_taken_over_success(&self, session_id: &SessionId, committed: &CompactionCommitted) {
         let summary_text = committed.summary_text.clone();
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                session_id,
-                CompactionDelta {
-                    operation_id: committed.operation_id.clone(),
-                    text: summary_text.clone(),
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                    session_id,
+                    CompactionDelta {
+                        operation_id: committed.operation_id.clone(),
+                        text: summary_text.clone(),
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
         }
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: committed.operation_id.clone(),
-                    message_id: None,
-                    reason: CompactionEndReason::Auto,
-                    trigger: CompactTrigger::Reactive,
-                    recent: recent_interaction_trace(&summary_text),
-                    error: None,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text: Some(summary_text),
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: committed.operation_id.clone(),
+                        message_id: None,
+                        reason: CompactionEndReason::Auto,
+                        trigger: CompactTrigger::Reactive,
+                        recent: recent_interaction_trace(&summary_text),
+                        error: None,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text: Some(summary_text),
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -401,23 +422,23 @@ impl Compact {
                 Some(compact_error_kind(failure).to_owned()),
             ),
         };
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: takeover_operation_id.to_owned(),
-                    message_id: None,
-                    reason,
-                    trigger: CompactTrigger::Reactive,
-                    recent: None,
-                    error,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text: None,
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: takeover_operation_id.to_owned(),
+                        message_id: None,
+                        reason,
+                        trigger: CompactTrigger::Reactive,
+                        recent: None,
+                        error,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text: None,
+                    },
+                ))
         {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -473,16 +494,16 @@ impl Compact {
 
     /// 手动压缩开始时发布 `compaction/started`（auto 路径由 compact-auto 自己发布）。
     fn publish_started(&self, session_id: &SessionId, operation_id: &str, trigger: CompactTrigger) {
-        if let Err(error) = self
-            .run
-            .context()
-            .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
-                session_id,
-                CompactionStarted {
-                    operation_id: operation_id.to_owned(),
-                    trigger,
-                },
-            ))
+        if let Err(error) =
+            self.run
+                .context()
+                .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
+                    session_id,
+                    CompactionStarted {
+                        operation_id: operation_id.to_owned(),
+                        trigger,
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?error, "compaction_started_publish_failed");
         }
@@ -513,37 +534,37 @@ impl Compact {
         // 成功时先发一条全文 delta（与 compact-auto 一致：不做真实增量，
         // 提交完成后把整段摘要作为单条 delta 推送），再发 ended。
         if let Some(text) = &summary_text
-            && let Err(publish) = self
-                .run
-                .context()
-                .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
-                    session_id,
-                    CompactionDelta {
-                        operation_id: operation_id.to_owned(),
-                        text: text.clone(),
-                    },
-                ))
+            && let Err(publish) =
+                self.run
+                    .context()
+                    .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
+                        session_id,
+                        CompactionDelta {
+                            operation_id: operation_id.to_owned(),
+                            text: text.clone(),
+                        },
+                    ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
         }
         let recent = summary_text.as_deref().and_then(recent_interaction_trace);
-        if let Err(publish) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id,
-                CompactionEnded {
-                    operation_id: operation_id.to_owned(),
-                    message_id: None,
-                    reason,
-                    trigger,
-                    recent,
-                    error,
-                    pre_tokens: None,
-                    post_tokens: None,
-                    summary_text,
-                },
-            ))
+        if let Err(publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id,
+                    CompactionEnded {
+                        operation_id: operation_id.to_owned(),
+                        message_id: None,
+                        reason,
+                        trigger,
+                        recent,
+                        error,
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary_text,
+                    },
+                ))
         {
             tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_ended_publish_failed");
         }
@@ -720,11 +741,11 @@ impl Compact {
             deadline: scope.deadline,
             cancellation: scope.cancellation.clone(),
         };
-        let raw_summary = self.run_engine(session_id, engine_request).await?;
+        let summary = self.run_engine(session_id, engine_request).await?;
         check_request(scope.deadline, &scope.cancellation)?;
         Ok(CompactionResult {
             boundary_marker: boundary_message(scope.operation_id),
-            summary_messages: vec![summary_message(scope.operation_id, &raw_summary)],
+            summary_messages: vec![summary_message(scope.operation_id, &summary.text)],
             attachments: Vec::new(),
             hook_results: Vec::new(),
             // 摘要只覆盖生成时的区间终点，之后追加的消息保留。
@@ -732,10 +753,11 @@ impl Compact {
             pre_compact_token_count: 0,
             post_compact_token_count: 0,
             true_post_compact_token_count: 0,
+            summary_output_tokens: summary.output_tokens,
             trigger: scope.trigger,
             messages_summarized: range_size(start, end),
             direction: scope.direction,
-            raw_summary,
+            raw_summary: summary.text,
             // 引擎路径没有生成时的会话快照，票据留空即不核对修订号。
             commit_ticket: None,
             origin: CompactResultOrigin::Engine,
@@ -824,6 +846,11 @@ impl CompactApi for Compact {
         Box::pin(
             async move {
                 tracing::info!(target: LOG_TARGET, "compaction_requested");
+                // 会话不存在时先失败：`compact/manual-requested` 与 `compaction/started|ended`
+                // 都不该为一个不存在的会话发布，隐藏的 `open` 副作用也不该发生。
+                if let Err(error) = self.ensure_session_open(session_id).await {
+                    return Err(compaction_failure(error, operation_id));
+                }
                 let manual = trigger == CompactTrigger::Manual;
                 // 手动入口（/compact、HTTP summarize）自己不发布 compaction/started|ended，
                 // 由主流程在这里补上；auto 路径在 compact-auto 里成套发布，避免重复。
@@ -898,13 +925,7 @@ impl CompactApi for Compact {
                     Err(_) => operation_id.clone(),
                 };
                 self.publish_completed(session_id, &completed_operation_id, trigger, &outcome);
-                outcome.map_err(|error| match error {
-                    CompactError::Aborted => CompactionFailure::Aborted { operation_id },
-                    error => CompactionFailure::Failed {
-                        error: format!("{error:?}"),
-                        operation_id,
-                    },
-                })
+                outcome.map_err(|error| compaction_failure(error, operation_id))
             }
             .instrument(span),
         )
@@ -914,7 +935,7 @@ impl CompactApi for Compact {
         &'a self,
         session_id: &'a SessionId,
         request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<'a, Result<CompactSummary, CompactError>> {
         let span = tracing::info_span!(
             target: LOG_TARGET,
             "generate_summary",
@@ -942,7 +963,7 @@ impl Compact {
         &self,
         session_id: &SessionId,
         request: CompactRequest,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         check_request(request.deadline, &request.cancellation)?;
         tracing::info!(target: LOG_TARGET, "compaction_summary_started");
         let started = Instant::now();
@@ -960,7 +981,7 @@ impl Compact {
         &self,
         session_id: &SessionId,
         options: CompactRequest,
-    ) -> Result<String, CompactError> {
+    ) -> Result<CompactSummary, CompactError> {
         self.ensure_session_open(session_id).await?;
         let engine = self.engine.get().ok_or_else(|| {
             tracing::warn!(target: LOG_TARGET, "compaction_engine_unavailable");
@@ -1044,7 +1065,7 @@ impl Compact {
         check_request(options.deadline, &options.cancellation)?;
         let summary = summary?;
 
-        if summary.trim().is_empty() {
+        if summary.text.trim().is_empty() {
             tracing::warn!(target: LOG_TARGET, "compaction_summary_empty");
             return Err(CompactError::ValidationFailed("empty summary".to_string()));
         }
@@ -1257,8 +1278,23 @@ fn format_compact_summary(raw: &str) -> String {
 
 fn map_session_error(error: SessionError) -> CompactError {
     match error {
-        SessionError::NotFound => CompactError::Engine("SessionNotFound".to_owned()),
+        SessionError::NotFound => CompactError::SessionNotFound,
         error => CompactError::Engine(format!("session unavailable: {error:?}")),
+    }
+}
+
+/// 压缩错误 → 对外失败：中止与失败分开，其余统一带上本次操作标识。
+///
+/// 分类标识与可诊断正文分开携带：传输层与自动压缩按 `kind` 判断类别，`error` 保留 `Debug`
+/// 全文供排障，不再让两边各自对正文做子串匹配。
+fn compaction_failure(error: CompactError, operation_id: OperationId) -> CompactionFailure {
+    match error {
+        CompactError::Aborted => CompactionFailure::Aborted { operation_id },
+        error => CompactionFailure::Failed {
+            kind: compact_error_kind(&error),
+            error: format!("{error:?}"),
+            operation_id,
+        },
     }
 }
 
@@ -1303,6 +1339,11 @@ pub fn compaction_policy_fingerprint() -> PrefixFingerprint {
 }
 
 /// 压缩错误在日志里的种类：只取变体名，`Engine(String)` 的正文不进日志。
+/// 压缩失败正文里「会话不存在」的稳定标识。
+///
+/// 自动压缩与传输层按它分类（不计入熔断、映射 404），不依赖 `Debug` 文案。
+pub(crate) const SESSION_NOT_FOUND_KIND: &str = "session_not_found";
+
 pub(crate) fn compact_error_kind(error: &CompactError) -> &'static str {
     match error {
         CompactError::Aborted => "aborted",
@@ -1314,5 +1355,6 @@ pub(crate) fn compact_error_kind(error: &CompactError) -> &'static str {
         CompactError::RevisionConflict => "revision_conflict",
         CompactError::CommitTicketMismatch => "commit_ticket_mismatch",
         CompactError::ValidationFailed(_) => "validation_failed",
+        CompactError::SessionNotFound => SESSION_NOT_FOUND_KIND,
     }
 }

@@ -31,6 +31,7 @@
 //! 没有单独的 §8.1 条目时，归入最接近的逻辑插件批次。
 
 use cordis_rs::Service;
+use session_state_contracts::SessionStateService;
 use core_assembly::{AssemblyPlan, Batch, PlanEntry};
 
 use agent_runtime_contracts::services::{
@@ -342,7 +343,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         service::<SessionWorktreeService>(Batch::Domain)
             .requires(SessionService::NAME)
-            .requires(SessionDirectoryLookup::NAME)
             .requires(SessionMetaService::NAME)
             .requires(GitService::NAME)
             .requires(WorkspaceService::NAME)
@@ -363,7 +363,8 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(SessionService::NAME)
             .requires(ContextPromptService::NAME),
     );
-    plan.push(service::<CompactService>(Batch::Domain));
+    plan.push(service::<SessionStateService>(Batch::Domain));
+    plan.push(service::<CompactService>(Batch::Domain).requires(SessionStateService::NAME));
     // 区间压缩依赖上下文（登记消息 id 适配器）与会话（写入替换消息）。
     plan.push(
         service::<CompactRangeService>(Batch::Domain)
@@ -427,6 +428,7 @@ fn default_serve_phase(plan: &mut AssemblyPlan) {
     // serve_until 先挂对话运行时与权限栈，再进入 serve_inner 的 HTTP 与接入装配。
     plan.push(
         service::<AgentRuntimeService>(Batch::Orchestration)
+            .requires(SessionStateService::NAME)
             .requires(ContextService::NAME)
             .requires(SessionService::NAME)
             .requires(ContextAttachmentsService::NAME)
@@ -526,6 +528,7 @@ fn default_serve_phase(plan: &mut AssemblyPlan) {
         .requires(HttpServerService::NAME)
         .requires(AgentRuntimeService::NAME)
         .requires(SessionService::NAME)
+        .requires(SessionStateService::NAME)
         .requires(SessionMetaCwdService::NAME)
         .requires(SubagentCatalogService::NAME)
         .requires(SessionPermissionModeSwitchService::NAME)

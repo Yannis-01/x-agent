@@ -3,6 +3,9 @@ use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsa
 use model_access_contracts::inference::{AdapterMessage, CallMetadata, ContentBlockType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "inference/agent_loop.rs"]
+mod agent_loop;
+
 const CODECS: CodecRegistry = CodecRegistry {
     contains: |profile| profile == "openai-chat",
     register: |_, _| panic!("this fixture does not register codecs"),

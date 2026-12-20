@@ -10,7 +10,9 @@ mod service;
 mod sse_stream;
 mod write_queue;
 
-pub use bus::{BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, WriteQueueStats};
+pub use bus::{
+    BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, WriteFilter, WriteQueueStats,
+};
 pub use catalog::{EventVisibility, PublicEventCatalog};
 pub use ingress::AcceptedProgress;
 pub use routing::EventRouting;
@@ -20,7 +22,6 @@ pub use sse_stream::{
 };
 
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service};
-pub use core_runtime_services::event_scopes::CATALOG_UPDATED;
 use core_runtime_services::event_scopes::{EventScopesService, PublicEventRequested};
 pub use service::{SseEventBusService, StreamLimits};
 use std::{convert::Infallible, sync::Arc};

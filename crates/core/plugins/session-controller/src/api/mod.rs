@@ -3,8 +3,10 @@
 
 pub mod abort;
 pub mod cd;
+pub mod compact;
 pub mod history;
 pub mod prompt_async;
+pub(crate) mod queue;
 pub mod session;
 pub mod session_children;
 pub mod session_update;
@@ -21,10 +23,11 @@ use axum::{
 };
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session_meta_cwd::CwdError;
-use cordis_plugin_sdk::{Context, GenerationCancellation};
+use cordis_plugin_sdk::{Context, GenerationCancellation, ServiceRef};
 use core_wire::ErrorResponse;
 use model_selection_contracts::services::ModelSelector;
 use serde::de::DeserializeOwned;
+use session_state_contracts::SessionStateService;
 use std::path::Path;
 use std::sync::Arc;
 use subagent_management_contracts::SubagentCatalogService;
@@ -36,8 +39,8 @@ pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 /// `POST /api/v2/session/{session_id}/abort` 的 HTTP 路径。
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
-/// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
-pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
+/// `session.status` 契约在 v1 与 v2 的 HTTP 路径；两个版本共用同一处理器。
+pub const SESSION_STATUS_PATHS: [&str; 2] = ["/api/v1/session/status", "/api/v2/session/status"];
 /// 一次插件代次持有的依赖：受理输入的 Runtime、`agent` 的类型定义、会话、宿主根上下文与
 /// 代次的存活信号。
 ///
@@ -48,6 +51,9 @@ pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
 /// 发布，挂载顺序可能晚于本插件（`session.children` 依赖的元数据服务就晚于本插件挂载）。
 /// 每次请求从 [`Generation::root`] 解析，拿到的是当下仍然存活的那一份。
 pub struct Generation {
+    /// State 服务，会话状态的唯一事实来源。
+    pub(crate) state: ServiceRef<SessionStateService>,
+    /// 原有运行服务，负责提交输入和按编号中断。
     runtime: Arc<AgentRuntimeService>,
     /// 按 `agent` 取定义的定义目录；宿主没有发布时为 `None`，带 `agent` 的输入按不可用拒绝。
     catalog: Option<Arc<SubagentCatalogService>>,
@@ -57,6 +63,7 @@ pub struct Generation {
     sessions: Arc<SessionService>,
     /// 宿主根上下文：按请求解析后挂载的元数据服务。
     root: Context,
+    /// 插件停止时拒绝尚未执行的请求。
     cancellation: GenerationCancellation,
 }
 
@@ -71,6 +78,9 @@ impl Generation {
         cancellation: GenerationCancellation,
     ) -> Self {
         Self {
+            state: root
+                .get()
+                .expect("session state service must be available for session controller"),
             runtime,
             catalog,
             selector,

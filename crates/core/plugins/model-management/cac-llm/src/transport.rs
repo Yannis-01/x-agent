@@ -154,7 +154,13 @@ pub(crate) fn connection_failure(error: &(dyn std::error::Error + 'static)) -> M
             None => error.source(),
         };
     }
-    ModelFailure::from_detail(ModelFailureDetail::Network)
+    agent_model_inference_support::observation::record_send_error(error);
+    ModelFailure::from_detail(ModelFailureDetail::Network).with_diagnostics(
+        agent_model_inference_support::observation::io_diagnostics(
+            core_contracts::ModelFailureStage::Send,
+            error,
+        ),
+    )
 }
 
 pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
@@ -269,11 +275,11 @@ impl Transport for HttpTransport {
                 })
             })?;
             let status = response.status().as_u16();
+            agent_model_inference_support::observation::record_response(status, streaming);
             tracing::info!(
                 target: HTTPS_MODEL_REQUEST_TARGET,
                 turn_id = context.turn_id.as_ref().map(core_contracts::TurnId::as_str),
                 model = %self.model,
-                endpoint_host = self.endpoint.host(),
                 status,
                 streaming,
                 "HTTPS model request returned headers"
@@ -334,21 +340,16 @@ impl Transport for HttpTransport {
                 let body = checked_body(response, JSON)
                     .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(stream::once(async move {
-                    within_call(&context, read_bytes(body))
-                        .await
-                        .map(|data| Frame {
-                            event: None,
-                            data: data.to_vec(),
-                        })
-                        .map_err(|category| {
-                            let failure = match category {
-                                ErrorCategory::Unavailable => {
-                                    ModelFailure::from_detail(ModelFailureDetail::Truncated)
-                                }
-                                category => category.into(),
-                            };
-                            raw_stream_failure(failure, status)
-                        })
+                    within_call(
+                        &context,
+                        agent_model_inference_support::sse::read_response_bytes(body),
+                    )
+                    .await
+                    .map(|data| Frame {
+                        event: None,
+                        data: data.to_vec(),
+                    })
+                    .map_err(|failure| raw_stream_failure(failure, status))
                 })) as _
             };
             Ok(FrameStream {
@@ -362,7 +363,13 @@ impl Transport for HttpTransport {
 pub(crate) fn raw_stream_failure(failure: ModelFailure, status: u16) -> RawUpstreamError {
     RawUpstreamError {
         status_code: Some(status),
-        transport_error: Some(failure.public_code().to_owned()),
+        diagnostics: failure.diagnostics().copied(),
+        // The wire adapter dispatches on the broad class. Carry the cause separately.
+        transport_error: Some(if failure.detail() == Some(ModelFailureDetail::Truncated) {
+            "truncated".to_owned()
+        } else {
+            failure.public_code().to_owned()
+        }),
         ..RawUpstreamError::default()
     }
 }

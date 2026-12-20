@@ -242,13 +242,19 @@ impl RecordingEventSink {
 }
 
 /// 会话元数据假件：会话 ID →（`(plugin_name, name)` → 值）。所有操作直接读写同一份内存映射，
-/// 永不失败；回执里的修订号仅供断言调用链，不代表真实 transcript 修订。
+/// 默认永不失败；回执里的修订号仅供断言调用链，不代表真实 transcript 修订。
 #[derive(Clone, Default)]
 pub struct FakeMetaApi {
     metas: Arc<Mutex<HashMap<SessionId, MetaSnapshot>>>,
+    fail_writes: Arc<AtomicBool>,
 }
 
 impl FakeMetaApi {
+    /// 让之后的写入返回 `Persist` 错误，用于验证调用方的失败回滚路径。
+    pub fn fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
     /// 直接写入一项元数据（写入方记为 `test`），用于布置测试前提。
     pub fn insert(&self, session_id: &SessionId, name: &str, value: MetaValue) {
         self.insert_with_plugin(session_id, "test", name, value);
@@ -281,6 +287,12 @@ impl SessionMetaApi for FakeMetaApi {
         &'a self,
         params: SetSessionMetaParams,
     ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Box::pin(ready(Err(MetaError::Persist {
+                name: params.name,
+                reason: "injected metadata write failure".into(),
+            })));
+        }
         self.insert_with_plugin(
             &params.session_id,
             &params.plugin_name,

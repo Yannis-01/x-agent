@@ -10,8 +10,9 @@ use agent_event_journal::{EventJournal, EventView, JournalOptions};
 use agent_runtime_contracts::agent_kernel::{DurableEvent, PublicFactProjection};
 use codeagent_plugin_agent_kernel::digest::domain_digest;
 use codeagent_plugin_agent_kernel::{
-    FactProjector, JournalPublicationBus, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, SseEventSink,
+    FactProjector, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, SseEventSink,
 };
+use super::journal_publication_bus::JournalPublicationBus;
 use core_contracts::TurnId;
 use core_contracts::agent_kernel::{CommitSeq, Digest, FactId, RunId};
 
@@ -130,16 +131,25 @@ impl codeagent_plugin_agent_kernel::PublicationBus for FailingBus {
     fn journal(&self) -> Arc<EventJournal> {
         Arc::clone(&self.journal)
     }
-    fn publish(
-        &self,
+    fn publish<'a>(
+        &'a self,
         _workspace: Option<String>,
         _key: String,
         _issued_at: i64,
         _input: core_contracts::sse_event::EventAppendInput,
-    ) -> Result<
-        core_contracts::sse_event::EventAppendReceipt,
-        codeagent_plugin_agent_kernel::PublicationFailure,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        core_contracts::sse_event::EventAppendReceipt,
+                        codeagent_plugin_agent_kernel::PublicationFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
     > {
-        Err(codeagent_plugin_agent_kernel::PublicationFailure::Unavailable)
+        Box::pin(std::future::ready(Err(
+            codeagent_plugin_agent_kernel::PublicationFailure::Unavailable,
+        )))
     }
 }

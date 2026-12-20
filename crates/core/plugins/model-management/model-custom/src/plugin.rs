@@ -1,7 +1,7 @@
 use crate::{
     CatalogDatabase, ProviderManagement, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
-    discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
+    discovery::{ActiveModelDiscovery, RefreshReport, RemoteModelsFetcher},
     http::HttpConfig,
     provider_store::DeclaredCandidate,
     replace_provider_snapshots, retire_replaced_discoveries,
@@ -82,6 +82,29 @@ impl CustomModels {
     }
 
     pub fn ensure_project_settings(&self, scope: &ModelRouteScope, root: &str) -> io::Result<()> {
+        use configuration_and_feature_flags_contracts::settings::SettingsError;
+        // A partially written file must not hide a previously accepted catalog.
+        // Never mask a missing authorization, unsafe target or storage failure.
+        match self.reload_project_settings(scope, root) {
+            Err(error)
+                if matches!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<SettingsError>()),
+                    Some(SettingsError::SourceSyntax(_))
+                ) && self
+                    .project_snapshots
+                    .get()
+                    .is_some_and(|snapshots| snapshots.has_snapshot(scope)) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// A forced refresh must report failure even when readers have a fallback.
+    pub fn reload_project_settings(&self, scope: &ModelRouteScope, root: &str) -> io::Result<()> {
         match self.project_settings_loader.get() {
             Some(load) => load(self, scope, root),
             None => Ok(()),
@@ -147,14 +170,22 @@ impl CustomModels {
         }
     }
 
-    pub async fn refresh_if_expired(&self) {
-        if let Some((epoch, discoveries)) = self.active_discoveries() {
-            futures_util::future::join_all(discoveries.iter().map(|discovery| {
-                discovery
-                    .refresh_if_expired(|registration| self.update_catalog(registration, epoch))
-            }))
-            .await;
+    async fn refresh_deployment(&self, mode: crate::RefreshMode) -> io::Result<RefreshReport> {
+        let Some((epoch, discoveries)) = self.active_discoveries() else {
+            return Err(io::Error::other("custom model registration retired"));
+        };
+        let mut results = RefreshReport::default();
+        for chunk in discoveries.chunks(4) {
+            results.add(
+                futures_util::future::join_all(chunk.iter().map(|discovery| {
+                    discovery.refresh(mode, |registration| {
+                        self.update_catalog(registration, epoch)
+                    })
+                }))
+                .await,
+            );
         }
+        Ok(results)
     }
 
     /// Loads the Settings projection for a trusted project root.
@@ -195,10 +226,34 @@ impl CustomModels {
     }
 
     pub async fn refresh_catalog_for(&self, scope: Option<&ModelRouteScope>) {
-        self.refresh_if_expired().await;
-        if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope) {
-            projects.refresh(scope.clone()).await;
-        }
+        let _ = self
+            .refresh_catalog_with_mode(scope, crate::RefreshMode::Cold)
+            .await;
+    }
+
+    pub async fn refresh_catalog_with_mode(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        mode: crate::RefreshMode,
+    ) -> io::Result<()> {
+        // Periodic work schedules the shared deployment once, independently of
+        // the number of project scopes.
+        let deployment = async {
+            if mode == crate::RefreshMode::Periodic && scope.is_some() {
+                Ok(RefreshReport::default())
+            } else {
+                self.refresh_deployment(mode).await
+            }
+        };
+        let project = async {
+            if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope) {
+                projects.refresh(scope.clone(), mode).await
+            } else {
+                Ok(RefreshReport::default())
+            }
+        };
+        let (user, local) = futures_util::join!(deployment, project);
+        user?.finish(local?)
     }
 
     fn active_discoveries(&self) -> Option<(u64, Vec<Arc<ActiveModelDiscovery>>)> {
@@ -279,7 +334,53 @@ impl CustomModels {
     }
 }
 
-/// Refreshes discovery before reading a consistent view of the published catalog.
+/// Read declarations and active routes from a single custom-model generation.
+/// Keep the scope and all projection work inside the publication locks.
+pub async fn read_selection_catalog(
+    custom: Option<cordis_plugin_sdk::ServiceRef<CustomModels>>,
+    scope: Option<ModelRouteScope>,
+    assemble: impl FnOnce(
+        Option<&ModelRouteScope>,
+        BTreeSet<String>,
+        BTreeMap<String, (Vec<String>, &'static str)>,
+        BTreeMap<String, model_selection_contracts::DeclaredProviderRead>,
+    ) -> model_selection_contracts::CatalogRead
+    + Send
+    + 'static,
+) -> io::Result<model_selection_contracts::CatalogRead> {
+    tokio::task::spawn_blocking(move || {
+        let scope = scope.as_ref();
+        let read = |models: Option<&CustomModels>| {
+            let management = models.and_then(CustomModels::provider_settings);
+            with_catalog_publication(models, management.as_deref(), scope, |ids, declared| {
+                let candidates = declared
+                    .iter()
+                    .map(|(id, entry)| {
+                        (
+                            id.clone(),
+                            (entry.model_ids.clone(), entry.unavailable_reason.code()),
+                        )
+                    })
+                    .collect();
+                let declared = declared
+                    .into_iter()
+                    .map(|(id, entry)| (id, entry.into()))
+                    .collect();
+                assemble(scope, ids, candidates, declared)
+            })
+        };
+        match custom {
+            Some(service) => service
+                .call(|models, _| read(Some(models)))
+                .map_err(io::Error::other)?,
+            None => read(None),
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// Read one published snapshot, independently of any pending network request.
 pub async fn read_catalog<T: Send + 'static>(
     custom: Option<Arc<CustomModels>>,
     management: Option<Arc<ProviderManagement>>,
@@ -292,9 +393,6 @@ pub async fn read_catalog<T: Send + 'static>(
     + Send
     + 'static,
 ) -> io::Result<T> {
-    if let Some(custom) = &custom {
-        custom.refresh_catalog_for(scope.as_ref()).await;
-    }
     tokio::task::spawn_blocking(move || {
         let scope = scope.as_ref();
         with_catalog_publication(

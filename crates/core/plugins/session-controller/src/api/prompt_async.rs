@@ -27,8 +27,8 @@ use core_contracts::{ModelRef as SessionModelRef, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
-    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestModel, PromptAsyncRequestPartsItem,
-    SessionPromptAsyncQuery,
+    PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestInputType, PromptAsyncRequestModel,
+    PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use model_selection_contracts::TranscriptModelWriter;
@@ -273,7 +273,7 @@ async fn ensure_session_ready(generation: &Generation, request: &RunAgentRequest
 }
 
 /// 工作区只取宿主已经绑定的会话作用域，不能由请求中的 directory 或 workspace 指定。
-fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
+pub(super) fn check_workspace(generation: &Generation, session: &str) -> ApiResult<()> {
     use cordis_plugin_sdk::ServiceLookupError;
     use core_runtime_services::{
         event_scopes::EventScopesService, recovery::WorkspaceReviewService,
@@ -354,7 +354,13 @@ async fn submit_prompt(
     apply_definition(generation, session_id, &mut options)?;
     write_system_prompt_request(&mut options, system, append_system_prompt);
     let mut request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    request.steer = prompt_request.queued.map(|queued| !queued);
+    // 普通 Prompt 统一入队，由 SessionState 决定能否插入当前 Run。仅显式命令沿用旧映射。
+    if matches!(
+        prompt_request.input_type,
+        Some(PromptAsyncRequestInputType::Command)
+    ) {
+        request.steer = prompt_request.queued.map(|queued| !queued);
+    }
     // 钩子使用会话绑定后的模型。拒绝启动时保留原有权限模式和系统提示词。
     use cordis_plugin_sdk::ServiceLookupError;
     use core_runtime_services::llm::profiles::SessionProfiles;
@@ -530,13 +536,14 @@ pub async fn prompt_async(
         Err(error) => return error_response(error),
     };
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
-    if principal.is_none() {
+    let Some(Extension(principal)) = principal else {
         return error_response(Box::new(unauthenticated()));
-    }
+    };
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
-    match submit_prompt(&generation, &session_id, request_query, prompt_request).await {
+    let submit = submit_prompt(&generation, &session_id, request_query, prompt_request);
+    match core_runtime_services::llm::with_model_route_principal(Some(principal), submit).await {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => error_response(error),
     }

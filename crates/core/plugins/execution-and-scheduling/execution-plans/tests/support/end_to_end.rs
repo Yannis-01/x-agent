@@ -547,6 +547,10 @@ impl EndToEndHost {
         // Runtime 插件带上工具授权域启动，才能执行工具；execution-plans 把两个目标工具注册到
         // 同一个授权域的根作用域下。
         let authority = Arc::new(ToolAuthority::new());
+        host.context()
+            .plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+            .await
+            .unwrap();
         let runtime_activation = host
             .context()
             .plugin(AgentRuntimePlugin, Some(Arc::clone(&authority)))

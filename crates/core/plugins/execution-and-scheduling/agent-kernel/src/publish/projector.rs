@@ -5,45 +5,28 @@
 //! 条件不满足的行一律 Suppress，不写 journal。投影不发明事件名，不伪造必填占位值，
 //! 不公开 grant／permit／fence／subject 秘密／认证材料／原始堆栈。
 //!
-//! 待登记项（需设计裁决，见 PR-5 报告）：
-//! 工具卡片仅公开名称、标识、时间与状态，不复制工具参数和正文。
+//! 待登记项（需设计裁决，见 PR-5 报告）：session.completed 的会话／prompt 关联、
+//! message.part.updated 的 call_id→partID 稳定映射与 input/raw 隐私白名单、
+//! ModelResponseCommitted 的 message.created/updated 选择与消息 ID 映射、
 //! OutcomeUnknown 的逐字段登记、各公开对象的独立 business revision。
 
 use agent_runtime_contracts::agent_kernel::PublicFactProjection;
 use core_contracts::agent_kernel::{
-    ApprovalResolution, DurableFact, FactEnvelope, FactKind, KernelError, ModelBlock, RunTerminal,
-    ToolOutcome,
+    ApprovalResolution, DurableFact, FactEnvelope, FactKind, KernelError, RunTerminal, ToolOutcome,
 };
 
 /// 固定的公开投影版本；同一源事实重试使用同一版本与字段集合。
-pub const PROJECTION_VERSION: &str = "agent_kernel.public_projection.v2";
+pub const PROJECTION_VERSION: &str = "agent_kernel.public_projection.v1";
 /// 公开投影摘要域（contract_freeze.md 3.8 步骤 3）。
 pub const PUBLIC_EVENT_DOMAIN: &str = "agent_kernel.public_event.v1";
 
-/// Stable message identity shared by the live event stream and transcript export.
-pub fn transcript_message_id(fact: &FactEnvelope) -> Result<String, KernelError> {
-    message_id(&fact.turn_id, &fact.fact_id)
-}
-
-pub(super) fn message_id(
-    turn: &core_contracts::TurnId,
-    fact: &core_contracts::agent_kernel::FactId,
-) -> Result<String, KernelError> {
-    let identity = crate::digest::domain_digest(
-        "agent_kernel.host.transcript_source.v1",
-        crate::digest::CANDIDATE_SCHEMA_VERSION,
-        &serde_json::json!({ "turn_id": turn, "fact_id": fact }),
-    )?;
-    Ok(format!("kernel-fact-{}", identity.value))
-}
-
-/// 投影结果：默认拒绝，只有白名单行生成公开投影。
+/// 投影结果：默认拒绝，只有白名单行生成恰好一个公开投影。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectionOutcome {
     /// 只用于恢复／安全／审计，不生成公开业务事件。
     Suppress,
-    /// 按顺序发布同一事实的所有投影，全部保存后才推进检查点。
-    Publish(Vec<PublicFactProjection>),
+    /// 生成恰好一个公开投影，经 EventSink.publish_durable 发布。
+    Publish(Box<PublicFactProjection>),
 }
 
 /// 白名单投影器：固定 projection_version，逐行匹配 freeze 3.7 已登记公开类型。
@@ -68,11 +51,9 @@ impl FactProjector {
         matches!(
             event_type,
             "session.completed"
-                | "session.error"
                 | "permission.asked"
                 | "permission.replied"
                 | "permission.timeout"
-                | "message.updated"
                 | "message.part.updated"
         )
     }
@@ -87,85 +68,16 @@ impl FactProjector {
                     RunTerminal::Failed | RunTerminal::BudgetExceeded => "failed",
                     RunTerminal::Cancelled => "aborted",
                 };
-                let key = format!("turn:{}", envelope.turn_id.as_str());
-                let mut payload = serde_json::json!({
-                    "reason": reason, "turnID": envelope.turn_id.as_str(), "runID": envelope.run_id.as_str(),
-                });
-                let mut events = Vec::new();
-                if reason == "failed" {
-                    let (code, message) = if matches!(terminal, RunTerminal::BudgetExceeded) {
-                        (
-                            "RUN_BUDGET_EXCEEDED",
-                            "The agent reached its configured execution limit.",
-                        )
-                    } else {
-                        (
-                            "AGENT_RUN_FAILED",
-                            "The request failed before completion. Check the model connection and output limit, then retry.",
-                        )
-                    };
-                    let error = serde_json::json!({"name":"UnknownError","error_code":code,"data":{"message":message}});
-                    payload["error"] = error.clone();
-                    events.push(self.projection(envelope, "session.error", &key, serde_json::json!({"error":error,"result":"error","retry":false,"final":true})));
-                }
-                events.push(self.projection(envelope, "session.completed", &key, payload));
-                return Ok(ProjectionOutcome::Publish(events));
-            }
-            DurableFact::ModelResponseCommitted {
-                content,
-                tool_calls,
-                ..
-            } => {
-                let text = content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ModelBlock::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>();
-                if text.is_empty() && tool_calls.is_empty() {
-                    return Ok(ProjectionOutcome::Suppress);
-                }
-                let message_id = transcript_message_id(envelope)?;
-                let time = millis(envelope)?;
-                // Clients bind text to its user parent when the part arrives.
-                let message = self.projection(
+                Some(self.projection(
                     envelope,
-                    "message.updated",
-                    &format!("message:{message_id}"),
-                    serde_json::json!({"info": {
-                        "id": message_id, "role": "assistant",
-                        "time": {"created": time, "completed": time}, "finish": "completed",
-                    }}),
-                );
-                let mut parts = vec![message];
-                if !text.is_empty() {
-                    let part = self.projection(
-                        envelope,
-                        "message.part.updated",
-                        &format!("message:{message_id}:part:0"),
-                        serde_json::json!({
-                            "part": {"id": format!("{message_id}-0"), "messageID": message_id,
-                                "type": "text", "text": text},
-                            "time": time,
-                        }),
-                    );
-                    parts.push(part);
-                }
-                for call in tool_calls {
-                    let index = parts.len() - 1;
-                    parts.push(self.tool_part(
-                        envelope,
-                        &message_id,
-                        index,
-                        &call.tool_name,
-                        call.call_id.as_str(),
-                        time,
-                        time,
-                        "pending",
-                    ));
-                }
-                return Ok(ProjectionOutcome::Publish(parts));
+                    "session.completed",
+                    &format!("turn:{}", envelope.turn_id.as_str()),
+                    serde_json::json!({
+                        "reason": reason,
+                        "turnID": envelope.turn_id.as_str(),
+                        "runID": envelope.run_id.as_str(),
+                    }),
+                ))
             }
             DurableFact::ApprovalPending { approval } => Some(self.projection(
                 envelope,
@@ -212,108 +124,42 @@ impl FactProjector {
                 // Pending／Revoked／内部迁移默认 Suppress。
                 _ => None,
             },
+            DurableFact::ExecutionPermitted { permit } => Some(self.projection(
+                envelope,
+                "message.part.updated",
+                &format!("call:{}", permit.call_id.as_str()),
+                serde_json::json!({
+                    "callID": permit.call_id.as_str(),
+                    "state": "running",
+                }),
+            )),
+            DurableFact::ToolOutcomeCommitted {
+                call_id, outcome, ..
+            } => match outcome {
+                ToolOutcome::Succeeded(_) => Some(self.projection(
+                    envelope,
+                    "message.part.updated",
+                    &format!("call:{}", call_id.as_str()),
+                    serde_json::json!({ "callID": call_id.as_str(), "state": "completed" }),
+                )),
+                ToolOutcome::Failed(_) | ToolOutcome::Denied(_) | ToolOutcome::Cancelled(_) => {
+                    Some(self.projection(
+                        envelope,
+                        "message.part.updated",
+                        &format!("call:{}", call_id.as_str()),
+                        serde_json::json!({ "callID": call_id.as_str(), "state": "error" }),
+                    ))
+                }
+                // OutcomeUnknown 待逐字段登记，Suppress 并依赖业务查询。
+                ToolOutcome::OutcomeUnknown(_) => None,
+            },
             // 未登记／内部事实默认 Suppress。
             _ => None,
         };
         Ok(match projection {
-            Some(projection) => ProjectionOutcome::Publish(vec![projection]),
+            Some(projection) => ProjectionOutcome::Publish(Box::new(projection)),
             None => ProjectionOutcome::Suppress,
         })
-    }
-
-    // Resolve the owning assistant message from the same Run on both the live
-    // and replay paths. A process-local call index would be lost on restart.
-    pub(crate) async fn project_stored(
-        &self,
-        envelope: &FactEnvelope,
-        store: &dyn agent_runtime_contracts::agent_kernel::RunStore,
-    ) -> Result<ProjectionOutcome, KernelError> {
-        use agent_runtime_contracts::agent_kernel::HistoryQuery;
-        let (id, status) = match &envelope.fact {
-            DurableFact::ExecutionPermitted { permit } => (&permit.call_id, "running"),
-            DurableFact::ToolOutcomeCommitted {
-                call_id, outcome, ..
-            } => (
-                call_id,
-                match outcome {
-                    ToolOutcome::Succeeded(_) => "completed",
-                    ToolOutcome::OutcomeUnknown(_) => return Ok(ProjectionOutcome::Suppress),
-                    _ => "error",
-                },
-            ),
-            _ => return self.project(envelope),
-        };
-        let mut after = None;
-        loop {
-            let page = store
-                .history(HistoryQuery {
-                    turn_id: envelope.turn_id.clone(),
-                    run_id: Some(envelope.run_id.clone()),
-                    after_commit_seq: after,
-                    limit: 64,
-                })
-                .await?;
-            for source in &page.facts {
-                if source.commit_seq.0 >= envelope.commit_seq.0 {
-                    return Ok(ProjectionOutcome::Suppress);
-                }
-                let DurableFact::ModelResponseCommitted {
-                    content,
-                    tool_calls,
-                    ..
-                } = &source.fact
-                else {
-                    continue;
-                };
-                if let Some(index) = tool_calls.iter().position(|call| &call.call_id == id) {
-                    let has_text = content
-                        .iter()
-                        .any(|b| matches!(b,ModelBlock::Text(t) if !t.is_empty()));
-                    let part = self.tool_part(
-                        envelope,
-                        &transcript_message_id(source)?,
-                        index + usize::from(has_text),
-                        &tool_calls[index].tool_name,
-                        id.as_str(),
-                        millis(source)?,
-                        millis(envelope)?,
-                        status,
-                    );
-                    return Ok(ProjectionOutcome::Publish(vec![part]));
-                }
-            }
-            let Some(next) = page.next else {
-                return Ok(ProjectionOutcome::Suppress);
-            };
-            after = Some(next);
-        }
-    }
-
-    fn tool_part(
-        &self,
-        envelope: &FactEnvelope,
-        message_id: &str,
-        index: usize,
-        name: &str,
-        id: &str,
-        start: i64,
-        time: i64,
-        status: &str,
-    ) -> PublicFactProjection {
-        use serde_json::json;
-        let state = match status {
-            "pending" => json!({"status":status,"input":{},"raw":""}),
-            "running" => json!({"status":status,"input":{},"time":{"start":start}}),
-            "completed" => {
-                json!({"status":status,"input":{},"title":name,"output":"","metadata":{},"time":{"start":start,"end":time}})
-            }
-            _ => {
-                json!({"status":"error","input":{},"error":"Tool call did not complete","time":{"start":start,"end":time}})
-            }
-        };
-        self.projection(envelope,"message.part.updated",&format!("message:{message_id}:part:{index}"), json!({
-            "time":time,"part":{"id":format!("{message_id}-{index}"),"messageID":message_id,"type":"tool","callID":id,"tool":name,"state":state}
-        }))
     }
 
     fn projection(
@@ -345,6 +191,7 @@ pub fn kind_default_suppress(kind: FactKind) -> bool {
         kind,
         FactKind::RunAdmitted
             | FactKind::RunResumed
+            | FactKind::ModelResponseCommitted
             | FactKind::CallPrepared
             | FactKind::WaitingExternal
             | FactKind::PreparationDeferred
@@ -353,15 +200,4 @@ pub fn kind_default_suppress(kind: FactKind) -> bool {
             | FactKind::CancelRequested
             | FactKind::RunSuperseded
     )
-}
-
-fn millis(fact: &FactEnvelope) -> Result<i64, KernelError> {
-    chrono::DateTime::parse_from_rfc3339(&fact.occurred_at.0)
-        .map(|value| value.timestamp_millis())
-        .map_err(|_| {
-            KernelError::new(
-                core_contracts::agent_kernel::KernelErrorCode::InvalidInput,
-                "invalid fact time",
-            )
-        })
 }

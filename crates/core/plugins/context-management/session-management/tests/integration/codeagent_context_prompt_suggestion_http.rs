@@ -1,7 +1,8 @@
 //! `context-prompt-suggestion` 的 HTTP 端点：`POST /api/v2/session/{sessionID}/suggestion`。
 //!
 //! 经真实路由验证映射表：通过 → 三字段；门控未过 → 200 全 null；过滤命中 → 200 全 null；
-//! 会话读取失败 → 200 全 null（设计稿：除参数非法外一律 200）；会话 ID 非法 → 400。
+//! 会话读取失败 → 200 全 null（设计稿：除参数非法与会话不存在外一律 200）；
+//! 会话不存在 → 404；会话 ID 非法 → 400。
 //! 装配用真实 Cordis 运行时：内存版 `SessionService`
 //! （`support::FakeSession`）、假 `ModelAdapter` 目录（`support::fake_model`）与记录路由的假
 //! HTTP 服务（`support::http`）。
@@ -171,29 +172,24 @@ async fn an_invalid_session_id_is_rejected_as_a_bad_request() {
     register_session(&session, passing_conversation());
     let mounted = Mounted::start(Arc::clone(&session), Reply::Text("continue")).await;
 
-    let (status, body) = mounted.post("not-a-session").await;
+    let (status, body) = mounted.post("trailing.").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(!body.is_empty(), "参数错误带 ApiError 信封，实际：{body:?}");
 }
 
 #[tokio::test]
-async fn an_unreadable_session_returns_two_hundred_with_all_null() {
+async fn an_unregistered_session_is_not_found() {
     let session = Arc::new(FakeSession::new());
-    // 不注册：消息视图读取失败，重试一次仍失败。
+    // 不注册：会话不存在。此前被吞成 200 全 null，客户端无法区分「会话 ID 写错」与
+    // 「这轮没有建议」，还会白跑一次门控与模型调用。
     let mounted = Mounted::start(Arc::clone(&session), Reply::Text("continue")).await;
 
     let (status, body) = mounted.post(SESSION).await;
-    // 设计稿：会话状态异常按禁用分支处理，返回全 null 的建议响应（200 非 5xx）。
-    assert_eq!(status, StatusCode::OK);
-    let response: SuggestionResponse =
-        serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}: {body:?}"));
-    assert_eq!(response.suggestion, None);
-    assert_eq!(response.prompt_id, None);
-    assert_eq!(response.generation_request_id, None);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let text = String::from_utf8(body).unwrap_or_default();
     assert!(
-        !text.contains("session_state_error"),
-        "响应正文不携带内部原因码，实际：{text}"
+        text.contains("session.not_found"),
+        "响应正文给出会话不存在，实际：{text}"
     );
 }
 

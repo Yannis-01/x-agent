@@ -10,11 +10,17 @@ fn confirmed_events_are_ordered_and_stored_without_subscribers() {
     let journal_id = bus.journal().identity();
     for index in 1..=3 {
         let receipt = bus
-            .append(EventAppendInput::new(
-                "process.updated",
+            .append_with_observer(
                 None,
-                serde_json::json!({"n": index}),
-            ))
+                format!("ordered:{index}"),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                EventAppendInput::new(
+                    "process.updated",
+                    None,
+                    serde_json::json!({"n": index}),
+                ),
+                None,
+            )
             .unwrap();
         assert_eq!(receipt.event.id, format!("{journal_id}:{index}"));
     }
@@ -87,11 +93,17 @@ fn restarting_the_bus_changes_legacy_epoch_without_changing_durable_identity() {
 fn missing_session_binding_is_rejected_instead_of_becoming_global() {
     let bus = EventBus::new(Default::default()).unwrap();
     assert!(matches!(
-        bus.append(EventAppendInput::new(
-            "session.updated",
-            Some("unknown".into()),
-            serde_json::json!({"directory": "C:/project"})
-        )),
+        bus.append_with_observer(
+            None,
+            "binding:0".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new(
+                "session.updated",
+                Some("unknown".into()),
+                serde_json::json!({"directory": "C:/project"})
+            ),
+            None,
+        ),
         Err(EventAppendError::InvalidContext)
     ));
     assert_eq!(bus.journal().position(), 0);
@@ -100,19 +112,31 @@ fn missing_session_binding_is_rejected_instead_of_becoming_global() {
 #[tokio::test]
 async fn retired_bus_rejects_new_events_and_keeps_confirmed_records() {
     let bus = EventBus::new(Default::default()).unwrap();
-    bus.append(EventAppendInput::new(
-        "process.updated",
+    bus.append_with_observer(
         None,
-        serde_json::json!({}),
-    ))
+        "retire:0".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new(
+            "process.updated",
+            None,
+            serde_json::json!({}),
+        ),
+        None,
+    )
     .unwrap();
     bus.retire().await;
     assert!(matches!(
-        bus.append(EventAppendInput::new(
-            "process.updated",
+        bus.append_with_observer(
             None,
-            serde_json::json!({})
-        )),
+            "retire:1".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new(
+                "process.updated",
+                None,
+                serde_json::json!({})
+            ),
+            None,
+        ),
         Err(EventAppendError::Retired)
     ));
     assert_eq!(bus.journal().position(), 1);
@@ -201,7 +225,7 @@ fn fire_and_forget_bursts_wait_when_full_and_all_commit() {
 }
 
 #[tokio::test]
-async fn async_append_waits_for_durable_commit() {
+async fn accepted_appends_wait_for_durable_commit() {
     use crate::sse_event_bus::SseEventBusService;
     let bus = EventBus::new(Default::default()).unwrap();
     let service = SseEventBusService::new(bus.clone());
@@ -215,7 +239,7 @@ async fn async_append_waits_for_durable_commit() {
     };
     let journal = bus.journal();
     assert!(matches!(
-        service.append_async(global(0)).await,
+        service.accept_sync(None, "global:0".into(), 0, global(0)),
         Err(EventAppendError::InvalidContext)
     ));
     assert_eq!(journal.position(), 0);
@@ -223,7 +247,14 @@ async fn async_append_waits_for_durable_commit() {
         .register_catalog("server.reloaded", crate::sse_event_bus::EventVisibility::Process)
         .unwrap();
     for index in 0..8 {
-        let receipt = service.append_async(global(index)).await.unwrap();
+        let receipt = service
+            .accept_sync(
+                None,
+                format!("global:{}", index + 1),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                global(index),
+            )
+            .unwrap();
         assert_eq!(receipt.event.sequence, index as u64 + 1);
         assert_eq!(journal.position(), receipt.event.sequence);
     }
@@ -361,6 +392,7 @@ fn batched_retries_share_receipts_and_publish_progress_once_before_broadcast() {
         &bus.journal,
         &bus.broadcast,
         &bus.listeners,
+        &bus.write_filters,
         &bus.activity,
         &bus.stats,
     );
@@ -380,4 +412,193 @@ fn batched_retries_share_receipts_and_publish_progress_once_before_broadcast() {
     assert_eq!(subscriber.try_recv().unwrap().sequence, 1);
     assert_eq!(subscriber.try_recv().unwrap().sequence, 2);
     assert!(subscriber.try_recv().is_err());
+}
+
+#[test]
+fn write_filter_rejects_matching_publications_before_persist() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    let journal_id = bus.journal().identity();
+    bus.add_write_filter(std::sync::Arc::new(
+        |request: &agent_event_journal::BatchAppend| {
+            request.input.event_type != "noise.debug"
+        },
+    ));
+    let filtered = bus.append_with_observer(
+        None,
+        "noise-1".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new("noise.debug", None, serde_json::json!({})),
+        None,
+    );
+    assert!(matches!(filtered, Err(EventAppendError::Filtered)));
+    let kept = bus
+        .append_with_observer(
+            None,
+            "kept-1".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new("process.updated", None, serde_json::json!({"n": 1})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(kept.event.id, format!("{journal_id}:1"));
+    let records = bus
+        .journal()
+        .read(&EventView::global(None), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.event_type, "process.updated");
+}
+
+#[test]
+fn panicking_write_filter_fails_open() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    bus.add_write_filter(std::sync::Arc::new(|_| panic!("broken filter")));
+    let receipt = bus.append_with_observer(
+        None,
+        "panic-1".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new("process.updated", None, serde_json::json!({})),
+        None,
+    );
+    assert!(receipt.is_ok());
+    assert_eq!(
+        bus.journal()
+            .read(&EventView::global(None), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn fully_filtered_batch_commits_nothing() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    bus.add_write_filter(std::sync::Arc::new(
+        |request: &agent_event_journal::BatchAppend| {
+            request.input.event_type != "noise.debug"
+        },
+    ));
+    for index in 1..=2 {
+        let receipt = bus.append_with_observer(
+            None,
+            format!("noise-{index}").into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new("noise.debug", None, serde_json::json!({"i": index})),
+            None,
+        );
+        assert!(matches!(receipt, Err(EventAppendError::Filtered)));
+    }
+    assert_eq!(
+        bus.journal()
+            .read(&EventView::global(None), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn filter_registered_after_writes_still_applies() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    let first = bus.append_with_observer(
+        None,
+        "before-1".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new("noise.debug", None, serde_json::json!({})),
+        None,
+    );
+    assert!(first.is_ok());
+    bus.add_write_filter(std::sync::Arc::new(
+        |request: &agent_event_journal::BatchAppend| {
+            request.input.event_type != "noise.debug"
+        },
+    ));
+    let second = bus.append_with_observer(
+        None,
+        "after-1".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new("noise.debug", None, serde_json::json!({})),
+        None,
+    );
+    assert!(matches!(second, Err(EventAppendError::Filtered)));
+}
+
+#[test]
+fn republishing_filtered_event_is_filtered_again() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    bus.add_write_filter(std::sync::Arc::new(
+        |request: &agent_event_journal::BatchAppend| {
+            request.input.event_type != "noise.debug"
+        },
+    ));
+    for _ in 1..=2 {
+        let receipt = bus.append_with_observer(
+            None,
+            "retry-1".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new("noise.debug", None, serde_json::json!({})),
+            None,
+        );
+        assert!(matches!(receipt, Err(EventAppendError::Filtered)));
+    }
+    assert_eq!(
+        bus.journal()
+            .read(&EventView::global(None), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn service_and_backend_trait_expose_write_filter_registration() {
+    use super::super::{EventVisibility, SseEventBusService};
+    let backend: std::sync::Arc<dyn SseEventBusBackend> =
+        EventBus::new(Default::default()).unwrap();
+    backend.add_write_filter(std::sync::Arc::new(
+        |request: &agent_event_journal::BatchAppend| {
+            request.input.event_type != "noise.debug"
+        },
+    ));
+    let service = SseEventBusService::new(backend);
+    service
+        .register_catalog("noise.debug", EventVisibility::Process)
+        .unwrap();
+    let receipt = service.accept_sync(
+        None,
+        "svc-noise-1".into(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+        EventAppendInput::new("noise.debug", None, serde_json::json!({})),
+    );
+    assert!(matches!(receipt, Err(EventAppendError::Filtered)));
+}
+
+#[test]
+fn write_filters_can_be_registered_from_listener_callbacks() {
+    let bus = EventBus::new(Default::default()).unwrap();
+    let registrar = bus.clone();
+    bus.add_listener(Box::new(move |_| {
+        // 写线程回调里注册过滤器:读守卫若跨过刷盘与监听器回调,同线程读→写会死锁。
+        registrar.add_write_filter(std::sync::Arc::new(|_| true));
+    }));
+    let publisher = bus.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = publisher.append_with_observer(
+            None,
+            "listener-register-1".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            EventAppendInput::new("process.updated", None, serde_json::json!({})),
+            None,
+        );
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+        "在写线程回调里注册过滤器被阻塞:过滤器读守卫跨过了刷盘与监听器回调"
+    );
 }

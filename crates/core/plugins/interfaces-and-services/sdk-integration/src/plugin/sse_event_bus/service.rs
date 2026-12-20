@@ -53,7 +53,6 @@ struct Counters {
 
 pub trait SseEventBusBackend: Send + Sync + 'static {
     fn journal(&self) -> Arc<EventJournal>;
-    fn append(&self, input: EventAppendInput) -> Result<EventAppendReceipt, EventAppendError>;
     fn append_publication(
         &self,
         workspace: Option<String>,
@@ -83,14 +82,15 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
         request: BatchAppend,
         reply: Option<super::write_queue::ReplySink>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>>;
-    /// 生成一个带总线代次身份的发布键和当前时间。
-    fn next_publication_key(&self) -> Result<(String, i64), EventAppendError>;
     fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats;
     fn is_retired(&self) -> bool;
     fn retirement(&self) -> tokio::sync::watch::Receiver<bool>;
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent>;
     fn epoch(&self) -> String;
     fn current_event_id(&self) -> String;
+    /// 注册落盘前过滤器：返回 `true` 放行、`false` 拦下。默认忽略，
+    /// 真实实现在总线；测试替身无需关心。
+    fn add_write_filter(&self, _filter: super::WriteFilter) {}
 }
 
 type ProgressHandler = Arc<dyn Fn(AcceptedProgress<'_>) + Send + Sync>;
@@ -317,6 +317,11 @@ impl SseEventBusService {
     pub fn write_queue_stats(&self) -> super::write_queue::WriteQueueStats {
         self.backend.write_queue_stats()
     }
+
+    /// 注册落盘前过滤器（透传给后端总线）。
+    pub fn add_write_filter(&self, filter: super::WriteFilter) {
+        self.backend.add_write_filter(filter)
+    }
     pub fn stream_registration(&self) -> Result<EventRegistration, EventAppendError> {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
@@ -334,41 +339,6 @@ impl SseEventBusService {
     }
     pub fn note_lag(&self) {
         self.counters.lagged.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn append(&self, input: EventAppendInput) -> Result<EventAppendReceipt, EventAppendError> {
-        self.catalog.validate(None, &input)?;
-        let receipt = self.backend.append(self.prepare(input))?;
-        self.counters.notifications.fetch_add(1, Ordering::Relaxed);
-        Ok(receipt)
-    }
-    pub async fn append_async(
-        &self,
-        input: EventAppendInput,
-    ) -> Result<EventAppendReceipt, EventAppendError> {
-        self.catalog.validate(None, &input)?;
-        let input = self.prepare(input);
-        let (publication_key, issued_at) = self.backend.next_publication_key()?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let reply: super::write_queue::ReplySink = Box::new(move |result| {
-            let _ = sender.send(result);
-        });
-        // 队列满了转阻塞池等待容量（背压），不占异步工作线程。
-        self.backend
-            .enqueue_publication_async(
-                BatchAppend {
-                    workspace: None,
-                    publication_key,
-                    issued_at,
-                    input,
-                },
-                Some(reply),
-            )
-            .await?;
-        let receipt = receiver
-            .await
-            .map_err(|_| EventAppendError::Unavailable)??;
-        self.counters.notifications.fetch_add(1, Ordering::Relaxed);
-        Ok(receipt)
     }
     pub fn accept_sync(
         &self,

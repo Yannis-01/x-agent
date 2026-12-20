@@ -68,6 +68,7 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
     fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<ToolRuntimeService>()
+            .require::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>()
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
             // 注册表决定同名时加载技能还是命令，与上下文里的列表保持一致。
@@ -79,9 +80,12 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
         context: cordis_plugin_sdk::PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), io::Error> {
-        // `require` 保证 apply 运行时运行时已发布。
+        // `require` 保证 apply 运行时两个服务都已发布。
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
+            .map_err(io::Error::other)?;
+        let discovery = context
+            .service_snapshot::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>()
             .map_err(io::Error::other)?;
         let sources = Sources {
             skills: context
@@ -107,6 +111,7 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
         // 运行级规则服务在工具执行时按代次读取，发布它无需重挂工具。
         let registrations = register_with_inline(
             &runtime,
+            &discovery,
             config,
             sources,
             Some(inline),
@@ -128,15 +133,17 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
 /// 构造并注册工具定义。独立出来以便测试用同一条代码路径驱动。
 pub fn register(
     runtime: &ToolRuntimeService,
+    discovery: &codeagent_plugin_tool_runtime::ToolSessionDiscoveryService,
     config: &SkillToolConfig,
     sources: Sources,
 ) -> Result<Vec<tool_execution_contracts::ToolRegistration>, io::Error> {
-    register_with_inline(runtime, config, sources, None, None)
+    register_with_inline(runtime, discovery, config, sources, None, None)
 }
 
 /// [`register`] with a way to run the inline commands of a loaded asset.
 pub fn register_with_inline(
     runtime: &ToolRuntimeService,
+    discovery: &codeagent_plugin_tool_runtime::ToolSessionDiscoveryService,
     config: &SkillToolConfig,
     sources: Sources,
     inline: Option<skill_command_contracts::InlineShell>,
@@ -150,11 +157,13 @@ pub fn register_with_inline(
     let tool = Arc::new(tool);
     let (name, description, schema) = tool.schema();
     let definition = build_definition(name, description, schema, tool).map_err(io::Error::other)?;
-    registrations.push(register_definition(
-        runtime,
+    // `Skill` 可延迟：开启延迟加载后，模型先经 `ToolSearch` 发现它再调用。
+    registrations.push(register_deferred(
+        discovery,
         config,
         TOOL_SOURCE,
         definition,
+        "load a skill or command by name",
     )?);
     // 技能搜索启用时再注册 `skill_search`。上下文里只有常驻的扩展，模型通过
     // 这个工具找到其余的。它有自己的来源标签：工具运行时不允许同一个来源
@@ -168,6 +177,7 @@ pub fn register_with_inline(
         let (name, description, schema) = tool.schema();
         let definition =
             build_search_definition(name, description, schema, tool).map_err(io::Error::other)?;
+        // `skill_search` 是技能懒加载的发现入口，必须常驻，因此走普通注册。
         registrations.push(register_definition(
             runtime,
             config,
@@ -178,6 +188,7 @@ pub fn register_with_inline(
     Ok(registrations)
 }
 
+/// 常驻工具：走工具运行时的普通注册，不声明延迟。
 fn register_definition(
     runtime: &ToolRuntimeService,
     config: &SkillToolConfig,
@@ -188,6 +199,29 @@ fn register_definition(
     let options = ToolRegistrationOptions::new(config.owner.clone(), source);
     runtime
         .register(&config.scope, definition, options)
+        .map_err(io::Error::other)
+}
+
+/// 可延迟工具：声明为可延迟，经工具运行时的发现入口登记。
+fn register_deferred(
+    discovery: &codeagent_plugin_tool_runtime::ToolSessionDiscoveryService,
+    config: &SkillToolConfig,
+    source: &str,
+    definition: ToolDefinition,
+    search_hint: &str,
+) -> Result<tool_execution_contracts::ToolRegistration, io::Error> {
+    let source = ToolSourceId::new(source).map_err(io::Error::other)?;
+    let options = ToolRegistrationOptions::new(config.owner.clone(), source);
+    discovery
+        .register(
+            &config.scope,
+            definition,
+            options,
+            codeagent_plugin_tool_runtime::ToolPresentation {
+                search_hint: Some(search_hint.to_owned()),
+                defer_loading: true,
+            },
+        )
         .map_err(io::Error::other)
 }
 

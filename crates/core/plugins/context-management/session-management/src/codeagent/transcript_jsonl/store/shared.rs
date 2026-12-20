@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, DeleteReport, EntryRecord, EntryValue, OperationId, ReadParams, Revision,
-    SubSessionSummary, TranscriptError, TranscriptStoreBackend, TranscriptSummary,
-    TranscriptTarget,
+    AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryValue, OperationId, ReadChunk,
+    ReadParams, ReadStreamParams, Revision, SubSessionSummary, TranscriptError,
+    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use context_management_contracts::transcript::{TranscriptForkReport, TranscriptForkRequest};
 use core_contracts::SessionId;
@@ -76,6 +76,20 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         params: &'a ReadParams,
     ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
         <JsonlStore as TranscriptStoreBackend>::read_events(&self.store, target, params)
+    }
+
+    fn read_events_stream<'a>(
+        self: Arc<Self>,
+        target: &'a TranscriptTarget,
+        params: ReadStreamParams,
+        chunk: ReadChunk,
+    ) -> BoxEntryStream<'a> {
+        <JsonlStore as TranscriptStoreBackend>::read_events_stream(
+            Arc::clone(&self.store),
+            target,
+            params,
+            chunk,
+        )
     }
 
     fn flush<'a>(

@@ -219,7 +219,10 @@ pub fn evaluator(root: &Context) -> EvaluatePermission {
         Arc::new(CordisGetPermissionMode(root.clone())),
         Arc::new(CordisGetPermissionCheckRules(root.clone())),
         session_modes(root),
-        PermissionConfig::default(),
+        PermissionConfig {
+            plan_mode_exit_context: Some(root.clone()),
+            ..Default::default()
+        },
     )
 }
 
@@ -273,6 +276,29 @@ pub async fn mount_permission_with(root: &Context, config: PermissionConfig) -> 
         .unwrap()
 }
 
+/// 发布启动方式；权限插件挂载时据此决定分类器不可用的写操作是转人工确认还是拒绝。
+pub async fn mount_launch_mode(root: &Context, mode: core_runtime_services::LaunchMode) {
+    let service = core_runtime_services::LaunchContextService::for_mode(mode);
+    root.spawn(
+        PreparedPlugin::prepare(
+            FunctionPlugin::new(
+                "test-launch-context",
+                move |run: PluginRunContext, _: Arc<()>| {
+                    let service = service.clone();
+                    async move {
+                        run.provide(Arc::new(service))
+                            .map(|_| ())
+                            .map_err(std::io::Error::other)
+                    }
+                },
+            ),
+            (),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
 pub fn request(tool: &str, input: Value) -> FrozenToolCall {
     FrozenToolCall {
         tool_name: tool.into(),

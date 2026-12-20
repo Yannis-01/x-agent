@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageNotification,
+    LoopLifecycleHook, LoopLifecycleStage,
 };
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
@@ -117,6 +117,11 @@ pub async fn publish_launch(runtime: &Runtime, mode: core_runtime_services::Laun
 pub async fn publish_context(runtime: &Runtime, context: impl ContextApi + 'static) {
     runtime
         .context()
+        .plugin(codeagent_plugin_session_state::SessionStatePlugin, ())
+        .await
+        .unwrap();
+    runtime
+        .context()
         .plugin(
             FunctionPlugin::new(
                 "test.context-provider",
@@ -179,11 +184,7 @@ pub async fn loop_context(
     (receive.await.unwrap(), fiber)
 }
 
-/// 模拟上下文插件的轮次开始收集：订阅 `LoopStageEvent`，在 `TurnStart` 阶段 dispatch
-/// `context/attachments`，把收集到的插队附件写成用户消息。
-///
-/// 生产实现由上下文插件负责（它订阅 `LoopLifecycleWaterfall` 的 `BeforeTurnStart`），
-/// 这里只保留它与 Runtime 之间的契约。
+/// 对齐生产环境，轮次开始的 waterfall 返回前完成附件收集和写入。
 pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
     runtime
         .context()
@@ -192,16 +193,17 @@ pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
                 "test.turn-attachment-collector",
                 |ctx: PluginRunContext, _: Arc<()>| async move {
                     let listener_ctx = ctx.clone();
-                    let listener = Listener::<LoopStageEvent>::observer(move |_, payload| {
-                        let listener_ctx = listener_ctx.clone();
-                        async move {
-                            if payload.properties.stage != LoopStage::TurnStart {
-                                return Ok(());
-                            }
-                            collect_and_persist(&listener_ctx, payload.properties).await
-                        }
-                    })
-                    .options(ListenerOptions::global());
+                    let listener =
+                        Listener::<LoopLifecycleWaterfall>::around(move |_, hook, next| {
+                            let listener_ctx = listener_ctx.clone();
+                            Box::pin(async move {
+                                if hook.stage == LoopLifecycleStage::BeforeTurnStart {
+                                    collect_and_persist(&listener_ctx, &hook).await?;
+                                }
+                                next.run(hook).await
+                            })
+                        })
+                        .options(ListenerOptions::global());
                     ctx.on(listener).unwrap();
                     Ok::<_, Infallible>(())
                 },
@@ -216,10 +218,10 @@ pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
 /// 发布一轮附件收集，并把收集到的字符串附件写成会话里的附件消息。
 async fn collect_and_persist(
     ctx: &PluginRunContext,
-    payload: LoopStageNotification,
+    payload: &LoopLifecycleHook,
 ) -> Result<(), cordis_plugin_sdk::CallbackError> {
     let collected = AttachmentCollectPayload {
-        session_id: payload.session_id,
+        session_id: payload.session_id.clone(),
         query_source: context_management_contracts::QuerySource("main".into()),
         model: core_contracts::ModelRef {
             provider_id: Some("test".into()),
@@ -248,7 +250,7 @@ async fn collect_and_persist(
     for attachment in attachments {
         let message = attachment_message(&attachment);
         let session_id = session_id.clone();
-        let _ = sessions
+        let result = sessions
             .call_async(|sessions, _| async move {
                 sessions
                     .api
@@ -256,6 +258,9 @@ async fn collect_and_persist(
                     .await
             })
             .await;
+        if !matches!(result, Ok(Ok(_))) {
+            break;
+        }
     }
     Ok(())
 }

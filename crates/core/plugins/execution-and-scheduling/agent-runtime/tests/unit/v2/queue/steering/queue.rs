@@ -8,15 +8,19 @@ use agent_runtime_contracts::execution_and_scheduling::{
 
 fn queued(sequence: u64, text: &str) -> AcceptedInput {
     AcceptedInput {
-        principal: None,
-        submission_id: SubmissionId::new(format!("instance-s{sequence}")),
-        kind: QueueKind::Steer,
-        sequence,
-        is_mute: false,
-        prompt: Prompt::text(text),
-        origin: InputOrigin::User,
-        limits: LoopLimits::default(),
-        queued_at_ms: 1_700_000_000_000 + sequence,
+        work_token: None,
+        data: std::sync::Arc::new(crate::v2::queue::PromptData {
+            options: Default::default(),
+            source: session_state_contracts::WorkSource::Client,
+            principal: None,
+            submission_id: SubmissionId::new(format!("instance-s{sequence}")),
+            kind: QueueKind::Steer,
+            sequence,
+            is_mute: false,
+            prompt: Prompt::text(text),
+            origin: InputOrigin::User,
+            limits: LoopLimits::default(),
+        }),
     }
 }
 
@@ -46,12 +50,12 @@ fn take_first_moves_only_the_head() {
     queue.push(queued(2, "second"));
 
     assert_eq!(
-        queue.take_first().map(|input| input.prompt.text),
+        queue.take_first().map(|input| input.prompt.text.clone()),
         Some("first".to_owned())
     );
     assert_eq!(texts(&queue), ["second"]);
     assert_eq!(
-        queue.take_first().map(|input| input.prompt.text),
+        queue.take_first().map(|input| input.prompt.text.clone()),
         Some("second".to_owned())
     );
     assert!(queue.take_first().is_none());

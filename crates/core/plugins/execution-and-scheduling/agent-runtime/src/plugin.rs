@@ -20,6 +20,7 @@ use tool_execution_contracts::ToolRuntimeService;
 
 pub use factory::{Activation, AgentRuntimePlugin};
 pub use public_events::mappings as public_event_mappings;
+pub(crate) use public_events::{REPLY_ABORTED_TAG, REPLY_PARENT_TAG, parent_for_assistant};
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
 impl Plugin for AgentRuntimePlugin {
@@ -40,6 +41,7 @@ impl Plugin for AgentRuntimePlugin {
     /// 会话上下文与对话消息分别由上下文插件和会话插件提供，两者都是必需依赖；模型是可选服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
+            .require::<session_state_contracts::SessionStateService>()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
             .optional::<core_runtime_services::llm::profiles::SessionProfiles>()

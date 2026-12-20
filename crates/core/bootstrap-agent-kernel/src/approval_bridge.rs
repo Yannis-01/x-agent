@@ -71,6 +71,8 @@ impl KernelApprovalBridge for ApprovalBridge {
                     agent_color: None,
                     is_danger: None,
                     virtual_tool: None,
+                    // 内核审批账目不保存创建请求时补充的扩展数据，这里按空值返回。
+                    extras: Default::default(),
                 });
             }
             Ok(pending)

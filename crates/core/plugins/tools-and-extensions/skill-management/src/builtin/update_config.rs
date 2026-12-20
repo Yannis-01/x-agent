@@ -9,7 +9,7 @@ pub(super) static UPDATE_CONFIG: BuiltinSkill = BuiltinSkill {
     body: include_str!("../../bundled/update-config.md"),
     when_to_use: None,
     argument_hint: None,
-    allowed_tools: &["Read", "Edit"],
+    allowed_tools: &["Read"],
     user_invocable: true,
     fields: BuiltinField {
         aliases: &[],

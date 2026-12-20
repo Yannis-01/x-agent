@@ -11,13 +11,13 @@ pub(super) static SCHEDULE: BuiltinSkill = BuiltinSkill {
         "When the user wants to schedule a recurring remote agent, set up automated tasks, create a cron job for CodeAgent, or manage their scheduled agents/triggers.",
     ),
     argument_hint: None,
-    allowed_tools: &[],
+    // 重构前还允许管理远程触发的工具；本运行时没有对应的工具，没有列入。
+    allowed_tools: &["AskUserQuestion"],
     user_invocable: true,
     fields: BuiltinField {
-        // 只在用户点名时执行，不列入给模型的清单。
-        explicit_invocation_only: true,
         aliases: &[],
         required_mcp: &[],
+        explicit_invocation_only: false,
         visible: None,
         reference_files: &[],
     },

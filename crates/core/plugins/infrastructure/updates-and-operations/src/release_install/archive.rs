@@ -528,6 +528,9 @@ fn valid_layout(names: &BTreeSet<String>, format_version: u32) -> bool {
         _ => return false,
     };
     let suffix = std::env::consts::EXE_SUFFIX;
+    // The bundled ripgrep is optional: archives published before it was
+    // bundled must stay installable for rollback.
+    let ripgrep = format!("bin/rg{suffix}");
     let binaries: Vec<_> = stems
         .iter()
         .map(|name| format!("bin/{name}{suffix}"))
@@ -551,6 +554,7 @@ fn valid_layout(names: &BTreeSet<String>, format_version: u32) -> bool {
         && names.iter().all(|name| {
             binaries.contains(name)
                 || tools.contains(name)
+                || name == &ripgrep
                 || required.contains(&name.as_str())
                 || name
                     .strip_prefix("migrations/")

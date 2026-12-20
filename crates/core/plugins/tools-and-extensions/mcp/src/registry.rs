@@ -188,7 +188,8 @@ impl Connected {
 }
 
 enum Slot {
-    Connecting(u64),
+    /// 正在为这份配置建立连接，登记任务的代号用于识别过期的连接结果。
+    Connecting(u64, Arc<McpServerEntry>),
     Connected(Arc<Connected>),
     Failed(String),
 }
@@ -358,14 +359,23 @@ impl Registry {
     /// `directory` 受信任时，新目录里项目级的服务器按审批设置自动连接；不受信任时
     /// 不自动连接，要等用户显式连接。
     pub(crate) async fn switch_directory(&self, directory: PathBuf, trusted: bool) -> McpReloaded {
-        let requested = self
-            .request(|reply| Command::SwitchDirectory {
-                directory,
-                trusted,
-                reply,
-            })
-            .await;
+        let requested = self.request_switch(directory, trusted).await;
         settle_reload(requested, "switched").await
+    }
+
+    /// 请求登记任务更换配置目录；返回这次重载的安排，由调用方决定是否等待各台
+    /// 服务器的连接结果。
+    async fn request_switch(
+        &self,
+        directory: PathBuf,
+        trusted: bool,
+    ) -> Result<Reloaded, McpError> {
+        self.request(|reply| Command::SwitchDirectory {
+            directory,
+            trusted,
+            reply,
+        })
+        .await
     }
 }
 
@@ -764,7 +774,7 @@ impl Actor {
     /// 登记表里记着的连接是否正是事件所说的那一条。
     fn is_current(&self, server: &str, generation: u64) -> bool {
         match self.slots.get(server) {
-            Some(Slot::Connecting(current)) => *current == generation,
+            Some(Slot::Connecting(current, _)) => *current == generation,
             Some(Slot::Connected(connected)) => connected.generation() == generation,
             _ => false,
         }
@@ -942,8 +952,10 @@ impl Actor {
         self.tear_down(&name);
         self.generation += 1;
         let generation = self.generation;
-        self.slots
-            .insert(name.clone(), Slot::Connecting(generation));
+        self.slots.insert(
+            name.clone(),
+            Slot::Connecting(generation, Arc::new(entry.clone())),
+        );
         let link = Link {
             server: name.clone(),
             generation,
@@ -1025,7 +1037,17 @@ impl Actor {
         directory: PathBuf,
         trusted: bool,
     ) -> Result<Reloaded, McpError> {
+        let unchanged =
+            same_directory(&directory, &self.directory) && self.directory_trusted == trusted;
         self.directory_trusted = trusted;
+        if unchanged {
+            // 目录和信任状态都没有变化：不重新加载，否则会打断正在建立的连接。
+            return Ok(Reloaded {
+                kept: 0,
+                pending: Vec::new(),
+                failures: Vec::new(),
+            });
+        }
         if !same_directory(&directory, &self.directory) {
             self.store.set_directory(directory.clone());
             self.directory = Arc::from(directory);
@@ -1102,6 +1124,13 @@ impl Actor {
                     );
                     if unchanged {
                         reloaded.kept += 1;
+                        continue;
+                    }
+                    // 这份配置的连接已经在建立中：重新加载不打断它，等它的结果。
+                    if matches!(
+                        self.slots.get(&entry.name),
+                        Some(Slot::Connecting(_, connecting)) if connecting.as_ref() == entry
+                    ) {
                         continue;
                     }
                     let (reply, result) = oneshot::channel();
@@ -1338,6 +1367,10 @@ impl McpBackend for Registry {
 
     fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>> {
         Box::pin(self.request(Command::Servers))
+    }
+    fn switch_directory(&self, directory: PathBuf) -> McpFuture<'_, ()> {
+        // 接口的调用方不等待连接结果：连接在后台完成，状态随事件更新。
+        Box::pin(async move { self.request_switch(directory, true).await.map(|_| ()) })
     }
 
     fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome> {

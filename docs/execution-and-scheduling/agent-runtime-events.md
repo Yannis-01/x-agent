@@ -167,8 +167,8 @@
 
 | 事件名                            | 类型                   | 业务含义                       | 发布时机                                  |
 | ------------------------------ | -------------------- | -------------------------- | ------------------------------------- |
-| `agent-runtime/queue.snapshot` | `QueueSnapshotEvent` | 排队区（插队与排队）的全量快照，按受理顺序排列    | 可见输入入队时；故障或关闭清空排队区时发布空快照              |
-| `agent-runtime/queue.consumed` | `QueueConsumedEvent` | 一次从排队区取走的输入，按受理顺序排列        | 插队输入在轮次开始时被注入；排队输入成为下一轮 Run 时          |
+| `agent-runtime/queue.snapshot` | `QueueSnapshotEvent` | 客户等待区的全量快照，按受理顺序排列 | State 在可见列表变化后发布 |
+| `agent-runtime/queue.consumed` | `QueueConsumedEvent` | 已确认写入的排队输入或首次就绪的命令 | State 在对应快照之前登记；仅领取不发送 |
 
 两条队列共用一份快照，`is_mute` 的任务通知不进入任何排队事件，客户端看到的只是用户可见的排队区。
 
@@ -449,6 +449,8 @@ pub struct BlockLocation {
 
 ### 5.9 排队区
 
+事件名称保留，类型在 `session-state-contracts`，发布与公开映射均由 Session State 负责。内部通知不出现在两种事件中。命令的 consumed 表示可调用 summarize，并非已经压缩；断线后通过 V2 queue 查询 readyCommand。空闲且没有阻挡时立即启动的 Prompt 不占排位，不发布快照或消费事件。已排队的 Prompt 在确认接管后发布 consumed。详见[会话排队与互斥](../session-state.md)。
+
 ```rust,ignore
 pub struct QueuedInput {
     pub submission_id: String,
@@ -470,7 +472,7 @@ pub struct QueueConsumed {
 | 字段              | 说明                              |
 | --------------- | ------------------------------- |
 | `submission_id` | 提交标识；与受理回执里的 `commandUuid` 相同   |
-| `queued_at_ms`  | 受理时刻的 Unix 毫秒；输入在两条队列间转移时保持不变   |
+| `queued_at_ms`  | State 受理时刻的 Unix 毫秒；领取与原位退回不改变时间   |
 
 ### 5.10 Loop 开始
 
@@ -580,7 +582,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 | `agent-runtime/agent.completed`          | `session.completed`     | `outcome` 转换为原因：完成、失败、中止                     |
 | `agent-runtime/agent.completed`          | `session.error`         | 显式中止或有错误信息时发布                             |
 | `agent-runtime/loop.llm_reply_started`   | `message.created`       | 助手消息头，正文为空                                   |
-| `agent-runtime/loop.llm_reply_completed` | `message.updated`       | 仅当 `outcome` 是被放弃或失败时发布，`finish` 为失败并带原因     |
+| `agent-runtime/loop.llm_reply_completed` | `message.updated`       | 仅当 `outcome` 是被放弃或失败时发布，`finish` 为失败并带原因；`reply_aborted` 标签映射为 `MessageAbortedError_001` |
 | `agent-runtime/loop.llm_block_received`  | `message.part.updated`  | `LlmBlock` 转换为 wire 的内容块结构                   |
 | `agent-runtime/loop.llm_chunk_received`  | `message.part.delta`    | `LlmChunkField` 转换为 wire 的字段名                |
 | `agent-runtime/loop.tool_call_completed` | `message.part.updated`  | 结果为完成、失败、被拒绝或被取消时，把工具内容块更新为对应状态；被跳过和结果未知时不发布 |
@@ -592,6 +594,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 - **一个内部事件对应多条 SSE 事件时，注册多条映射。** `agent.status_changed` 和 `agent.completed` 各注册两条，每条映射只产生一种 SSE 事件。
 - **节流设置不变。** `session.state_changed` 保留现有的最小发射间隔；`session.idle` 和 `session.error` 不节流。
 - **显式中止由 `abort_requested` 标识。** `session.error` 的 `result` 为 `aborted`，`error.name` 为 `MessageAbortedError`，`error.error_code` 为 `MessageAbortedError_001`，`error.data.message` 为 `Request was aborted.`。
+- **回复中止通过信封标签区分。** 运行中止时 `loop.llm_reply_completed` 的信封 `meta.tags.reply_aborted` 为 `"true"`；映射为 `message.updated` 时 `info.error` 使用 `{ "message": "Request was aborted.", "code": "MessageAbortedError_001" }`，不把内部取消文案暴露给客户端。
 - **运行错误取最后一条 Loop 错误。** 错误列表为空时取实例级故障，`session.error` 的 `result` 为 `error`，`final` 为 `true`。
 - **工具内容块的状态来自工具调用事件。** 模型输出完一次工具调用时，`llm_block_received` 把这个内容块发布为运行中；调用结束后，映射层按 `tool_call_completed` 里的 `block` 定位同一个内容块，用 `result` 生成完成或出错状态。
 - **转换逻辑是纯函数。** 领域载荷到 wire 结构的转换写成不依赖总线状态的函数，放在独立模块里；`startup.rs` 只负责注册映射。
@@ -657,7 +660,7 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 
 事件类型和载荷定义在契约仓 CodeAgentContracts 的 `agent-runtime-contracts` crate，模块路径是 `services::execution_and_scheduling::events`。`loop_events` 里的旧事件类型保留并标记为 deprecated；本仓原来的 `agent-runtime-events` crate 已删除。
 
-排队区事件（`agent-runtime/queue.snapshot` 与 `agent-runtime/queue.consumed`）是例外：类型定义在插件 crate 的 `v2::queue::events`，只被宿主的 SSE 映射消费，不进入契约仓。它和 session-controller 自有的 `session.status` 同类：事件生产者与唯一消费方都在本仓，没有跨仓契约面。
+排队区事件（`agent-runtime/queue.snapshot` 与 `agent-runtime/queue.consumed`）是例外：类型定义在本仓的 `session-state-contracts`，由 Session State 发布后映射为 SSE 通知。它和 session-controller 自有的 `session.status` 同类：事件生产者与唯一消费方都在本仓，没有跨仓契约面。
 
 ### 11.2 标识字段的形式
 

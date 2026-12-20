@@ -174,7 +174,7 @@ pub enum CompactionEndReason {
 
 /// `session-management/session/compacted` 的业务属性，提交完成后使用 `emit`；会话归属在外层。
 /// 字段与 SSE `session.compacted` 的载荷一一对应，投影时补上 `sessionID`。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCompacted {
     pub operation_id: OperationId,
     pub revision: MessageRevision,

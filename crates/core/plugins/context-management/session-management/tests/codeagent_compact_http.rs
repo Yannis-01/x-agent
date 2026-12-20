@@ -138,8 +138,14 @@ impl CompactEngine for FakeEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
-        Box::pin(async { Ok("summary text".to_owned()) })
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
+        Box::pin(async { Ok("summary text".to_owned().into()) })
     }
 }
 
@@ -258,7 +264,7 @@ impl CompactEngine for HangingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<'a, Result<context_management_contracts::session_management::compact::CompactSummary, CompactError>> {
         Box::pin(std::future::pending())
     }
 }
@@ -277,10 +283,16 @@ impl CompactEngine for MarkedEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let marker = self.marker;
-        Box::pin(async move { Ok(marker.to_owned()) })
+        Box::pin(async move { Ok(marker.to_owned().into()) })
     }
 }
 

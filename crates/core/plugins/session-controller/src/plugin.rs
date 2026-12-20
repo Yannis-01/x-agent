@@ -5,7 +5,7 @@
 //! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 //! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 
-use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
+use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATHS};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionMetaTagService;
@@ -24,10 +24,10 @@ use std::{convert::Infallible, io, sync::Arc};
 use subagent_contracts::SubagentMetadataService;
 use subagent_management_contracts::SubagentCatalogService;
 
+pub(crate) mod event_envelope;
 mod factory;
 mod prompt_history;
 mod public_events;
-pub(crate) mod event_envelope;
 pub use factory::{Activation, Factory};
 pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
 
@@ -89,6 +89,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
+            .require::<session_state_contracts::SessionStateService>()
             .require::<SessionService>()
             // 带 `agent` 的输入按名称从子代理目录取定义；目录缺席时这类输入按不可用拒绝，
             // 其余输入照常受理。
@@ -151,6 +152,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .service_snapshot::<SessionMetaCwdService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
+        api::queue::register(&ctx, &registrar, Arc::clone(&generation))?;
         api::session::register(
             &ctx,
             &registrar,
@@ -189,14 +191,19 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             }
         })?;
         // 只读查询没有请求体与路径参数：鉴权后的调用者直接拿到全部实例的忙闲投影。
-        registrar.register(&ctx, agent_plugin_http::Method::GET, SESSION_STATUS_PATH, {
-            let generation = Arc::clone(&generation);
-            move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  headers: axum::http::HeaderMap| {
+        // v1 与 v2 各注册一次，避免 `status` 被同前缀的 `{session_id}` 路由吞掉。
+        for path in SESSION_STATUS_PATHS {
+            registrar.register(&ctx, agent_plugin_http::Method::GET, path, {
                 let generation = Arc::clone(&generation);
-                async move { api::status::status(generation.active(), principal, headers).await }
-            }
-        })?;
+                move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
+                      headers: axum::http::HeaderMap| {
+                    let generation = Arc::clone(&generation);
+                    async move {
+                        api::status::status(generation.active(), principal, headers).await
+                    }
+                }
+            })?;
+        }
         // 子代理子会话列表：v1 与 v2 各注册一次，处理相同。只读查询没有请求体，
         // 路径参数是父会话标识；查询串（directory/workspace）沿用契约但不参与筛选。
         for prefix in ["/api/v1", "/api/v2"] {

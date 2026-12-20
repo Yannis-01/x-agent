@@ -28,7 +28,7 @@ use core_contracts::{
     IdempotencyKey, KernelModelProvider, ModelRef, ModelRouteScope, RequestId, SessionId,
     SubmitTurn,
 };
-use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use model_access_contracts::ModelSelectionError;
 
 mod backend;
 pub(crate) use backend::{TurnAdmissionPlugin, TurnAdmissionService};
@@ -168,18 +168,12 @@ fn resolve_model(
     let session_id = submission.session_id.as_str();
     let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
-    let choice = if let Some(requested) = submission.model.as_ref() {
-        codeagent_plugin_model_selection::choose_for_turn(None, session_id, scope, Some(requested))
-    } else {
-        state
-            .model_selector()
-            .ok_or(ModelSelectionError::Unavailable)
-            .and_then(|selector| {
-                selector
-                    .call(|selector, _| selector.current(session_id, scope))
-                    .map_err(|_| ModelSelectionError::Unavailable)?
-            })
-    }
+    let choice = codeagent_plugin_model_selection::choose_for_admission(
+        || state.model_selector(),
+        session_id,
+        scope,
+        submission.model.as_ref(),
+    )
     .map_err(admission_model_error)?;
     let selected = choice.model;
     let identity =

@@ -298,7 +298,8 @@ async fn sdv_persisted_additional_directory_is_written_to_user_settings() {
     assert_eq!(count("another").await, 1);
 
     // 不持久化添加：只对该会话生效，配置文件不变。
-    let temporary = extra.join("session-only");
+    let temporary = tempfile::tempdir().unwrap();
+    let temporary = temporary.keep();
     assert_eq!(
         add_directory(&service, "s", temporary.clone(), false)
             .await

@@ -21,6 +21,8 @@ pub struct EvaluatePermission {
     config: PermissionConfig,
     /// 派发结论改写事件的上下文；没有时跳过改写。
     rewrite_context: Option<cordis_plugin_sdk::Context>,
+    /// 派发退出 plan 模式拦截事件的上下文；没有时直接放行。
+    plan_mode_exit_context: Option<cordis_plugin_sdk::Context>,
 }
 
 /// 一次判断最终由哪一层给出结论。只用于诊断日志，不参与判断。
@@ -66,13 +68,20 @@ impl EvaluatePermission {
         config: PermissionConfig,
     ) -> Self {
         let rewrite_context = config.decision_rewrite_context.clone();
+        let plan_mode_exit_context = config.plan_mode_exit_context.clone();
         Self {
             modes,
             policies,
             sessions,
             config,
             rewrite_context,
+            plan_mode_exit_context,
         }
+    }
+
+    /// 退出 plan 模式拦截事件的派发上下文。
+    pub(crate) fn plan_exit_context(&self) -> Option<&cordis_plugin_sdk::Context> {
+        self.plan_mode_exit_context.as_ref()
     }
 
     /// 根据本次调用资料和插件自己管理的会话权限状态，返回允许、拒绝或需要确认。
@@ -332,8 +341,9 @@ impl EvaluatePermission {
 }
 
 /// 按拒绝来源映射稳定分类码。auto 模式分类器的两种拒绝在来源上仍属于模式层，
-/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中的投票原因保持一致。
+/// 通过模式给出的原因文本区分；文本与 `auto_mode.rs` 中导出的常量保持一致。
 fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
+    use crate::permission_modes::CLASSIFIER_UNAVAILABLE_DENY;
     use permission_contracts::denial_code;
     match source {
         DecisionSource::SystemWhitelist | DecisionSource::Rules => denial_code::RULE,
@@ -343,8 +353,10 @@ fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
                 .iter()
                 .find_map(|reason| reason.strip_prefix("mode: "));
             match mode_text {
-                Some("auto mode classifier denied the operation") => denial_code::AUTO_CLASSIFIER,
-                Some("auto mode classifier unavailable: write operation denied") => {
+                Some(text) if text == "auto mode classifier denied the operation" => {
+                    denial_code::AUTO_CLASSIFIER
+                }
+                Some(text) if text == CLASSIFIER_UNAVAILABLE_DENY => {
                     denial_code::AUTO_CLASSIFIER_UNAVAILABLE
                 }
                 _ => denial_code::MODE,

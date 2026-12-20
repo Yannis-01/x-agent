@@ -8,28 +8,25 @@
 //! `payload_digest`（journal 窗口去重）、`journal_identity`／`journal_fact_id`／
 //! `cursor`（journal 保存后分配）。只有取得 journal 保存回执才算 Published。
 
-mod bus;
 mod checkpoint;
 mod coordinator;
 mod projector;
 mod sink;
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use agent_event_journal::EventJournal;
 use agent_runtime_contracts::agent_kernel::EventSink;
 use core_contracts::sse_event::{EventAppendInput, EventAppendReceipt};
 
-pub use bus::JournalPublicationBus;
 pub use checkpoint::{
     GapResetRecorded, PublishCheckpoint, PublishState, PublishStateStore, SqlitePublishStateStore,
     SuppressedEvidence,
 };
-pub(crate) use coordinator::durable_event;
 pub use coordinator::{PublishCoordinator, PublishOutcome, TurnPublicationView};
 pub use projector::{
     FactProjector, PROJECTION_VERSION, PUBLIC_EVENT_DOMAIN, ProjectionOutcome,
-    kind_default_suppress, transcript_message_id,
+    kind_default_suppress,
 };
 pub use sink::SseEventSink;
 
@@ -46,25 +43,25 @@ pub enum PublicationFailure {
     Unavailable,
     /// 所属总线代次已退役。
     Retired,
+    /// 被写侧过滤器拦下，未落盘（宿主策略，不是故障）。
+    Filtered,
 }
 
-/// 生产 EventSink 的发布接缝：接现有 SseEventBusService 的 journal 与发布键去重。
-///
-/// 宿主适配（bootstrap events）以 SseEventBusService 实现本接缝，使目录校验、
-/// 窗口去重与在线广播沿用同一条公开路径；内核测试以独立 EventJournal 实现。
+/// 生产 EventSink 的发布接缝：走宿主签发的作用域绑定（`binding.publish_input`
+/// → `PublicEventRequested` cordis 事件 → 总线桥接 → `accept_sync`），目录校验、
+/// 窗口去重与在线广播沿用同一条公开路径；发布是异步的，回执在 journal 落盘后返回。
+/// 内核测试以 tests/support 的 journal 接缝实现（不进入生产面）。
 pub trait PublicationBus: Send + Sync {
     /// 发布所用的 journal（身份与 cursor 来源）。
     fn journal(&self) -> Arc<EventJournal>;
-    /// Live-only text. A transport without live consumers drops it.
-    fn preview(&self, _event: core_contracts::sse_event::PublicEventEnvelope) {}
     /// 以 publish_key＋payload_digest 在窗口内幂等发布，取得保存回执。
-    fn publish(
-        &self,
+    fn publish<'a>(
+        &'a self,
         workspace: Option<String>,
         key: String,
         issued_at: i64,
         input: EventAppendInput,
-    ) -> Result<EventAppendReceipt, PublicationFailure>;
+    ) -> Pin<Box<dyn Future<Output = Result<EventAppendReceipt, PublicationFailure>> + Send + 'a>>;
 }
 
 /// `agent_kernel.event_sink.v1` Service 槽：持有对象安全的 EventSink 实现。

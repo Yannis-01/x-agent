@@ -1083,14 +1083,14 @@ async fn dispose_publishes_instance_disposed_event() {
     assert!(event["properties"].get("workspace").is_none(), "{event}");
 }
 
-/// SDV for the global delivery of the disposed event.
+/// SDV for the global-only routing of the disposed event.
 ///
 /// # Brief
 /// Subscribe to an instance stream and the global stream, dispose a directory;
-/// assert both streams carry the event——进程级事实带信封后按「全局发」既定语义
-/// 实例流也各收一份。
+/// assert the global stream carries the event while the instance stream does
+/// not receive it.
 #[tokio::test]
-async fn dispose_event_is_delivered_to_instance_streams_too() {
+async fn dispose_event_is_not_delivered_to_instance_streams() {
     let running = start().await;
     let (mut instance_stream, mut instance_buffer) = connect_sse(
         running.address,
@@ -1128,17 +1128,16 @@ async fn dispose_event_is_delivered_to_instance_streams_too() {
         "{event}"
     );
 
-    let instance_event = read_sse_message(
-        &mut instance_stream,
-        &mut instance_buffer,
-        "server.instance.disposed",
-    )
-    .await;
-    assert_eq!(
-        instance_event["properties"]["directory"],
-        json!("D:/workspace/demo"),
-        "{instance_event}"
-    );
+    let mut chunk = [0u8; 1024];
+    if let Ok(read) = timeout(Duration::from_millis(400), instance_stream.read(&mut chunk)).await {
+        let read = read.unwrap();
+        instance_buffer.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&instance_buffer);
+        assert!(
+            !text.contains("server.instance.disposed"),
+            "instance stream must not receive the process-level disposed event: {text}"
+        );
+    }
     stop(running).await;
 }
 

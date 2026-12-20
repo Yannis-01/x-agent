@@ -19,6 +19,10 @@ use agent_runtime_contracts::agent_kernel::{
     AgentKernelModelPortService, HistoryQuery, IdempotencyCapability, ReceiptCapability, RunState,
     RunTerminal, StartRunRequest, ToolDefinitionView, ToolExecutionMode,
 };
+#[path = "../../../../../plugins/execution-and-scheduling/agent-kernel/tests/support/journal_publication_bus.rs"]
+mod journal_publication_bus;
+use journal_publication_bus::JournalPublicationBus;
+
 use codeagent_plugin_agent_kernel::{MemoryEventSink, SqliteRunStore};
 use codeagent_plugin_authorization_and_approval::{
     gateway::{CapabilityGateway, RiskLevel},
@@ -436,7 +440,6 @@ pub fn binding(catalog_digest: Digest) -> RunBinding {
 
 pub fn start_request(turn: &str, op: &str, input: &str, catalog_digest: Digest) -> StartRunRequest {
     StartRunRequest {
-        confirmed_input: None,
         schema_version: 1,
         operation_id: OperationId::new(op),
         turn_id: TurnId::new(turn),
@@ -483,7 +486,7 @@ pub fn key_sequence(facts: &[FactEnvelope]) -> Vec<FactKind> {
 /// 内存 journal 发布接缝：供 bare 装配挂载 EventSink 服务槽。
 pub fn memory_event_bus() -> Arc<dyn codeagent_plugin_agent_kernel::PublicationBus> {
     let journal = agent_event_journal::EventJournal::temporary().unwrap();
-    Arc::new(codeagent_plugin_agent_kernel::JournalPublicationBus::new(
+    Arc::new(JournalPublicationBus::new(
         Arc::new(journal),
     ))
 }

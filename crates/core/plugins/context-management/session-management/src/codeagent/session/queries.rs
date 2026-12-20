@@ -13,14 +13,13 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
-use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
     CrossProjectResumeResult, ExportResponse, ListSessionsParams, ParentType, SessionError,
     SessionInfo, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::{
-    ReadOptions, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
+    EntryType, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use futures_executor::block_on;
@@ -28,6 +27,7 @@ use serde_json::Value;
 
 use super::codec::{CWD_META_FIELD, InitInfo, Projected, is_placeholder_title, project};
 use super::ids::APP_VERSION;
+use super::list_filter::{ListFilter, Listed, canonical_or_self, same_directory};
 use super::session::{Session, map_session_error};
 use crate::codeagent::session_export::{
     ExportError, ExportRequest, ExportRevision, SessionExport, subagents_enabled,
@@ -93,84 +93,6 @@ struct Registered {
     disable_persistence: bool,
 }
 
-/// 转录摘要富化之后、过滤与组装响应之前的一个会话。
-struct Listed {
-    /// 转录摘要。
-    summary: TranscriptSummary,
-    /// init 条目记录的身份；读不到或链头不是 init 条目时为 `None`。
-    init: Option<InitInfo>,
-    /// 会话的全部元数据；读取失败时为空。
-    metas: HashMap<String, MetaValue>,
-    /// 子代理扫描给出的父会话：只有 `with_sub_session` 打开、且会话来自子代理扫描时才有值。
-    sub_session_parent: Option<SessionId>,
-}
-
-impl Listed {
-    /// 会话目录：元数据里的当前目录（`cd` 的投影），没有时取 init 条目记录的目录。
-    fn directory(&self) -> PathBuf {
-        current_directory(self.init.as_ref(), &self.metas)
-    }
-
-    /// 元数据里的 tag。
-    fn tag(&self) -> Option<&str> {
-        meta_text(&self.metas, META_TAG)
-    }
-
-    /// 标题回退链的结果。
-    fn title(&self) -> String {
-        resolve_title(&self.metas, self.summary.first_prompt.as_deref())
-    }
-
-    /// 是否通过全部过滤条件。`directory` 是目录过滤条件（`None` 表示不过滤），`query` 是已转
-    /// 小写的关键词（`None` 表示不搜索）。
-    fn passes(
-        &self,
-        params: &ListSessionsParams,
-        directory: Option<&Path>,
-        query: Option<&str>,
-    ) -> bool {
-        let archived = self.tag() == Some(ARCHIVED_TAG);
-        let updated_at = self.summary.updated_at;
-        !self.is_untitled()
-            && directory.is_none_or(|filter| same_directory(&self.directory(), filter))
-            && (params.include_archived == Some(true) || !archived)
-            && query.is_none_or(|query| self.matches(query))
-            && params.start.is_none_or(|start| updated_at >= start)
-            && params.end.is_none_or(|end| updated_at <= end)
-            && params.workspace_id.as_ref().is_none_or(|workspace_id| {
-                self.init
-                    .as_ref()
-                    .and_then(|init| init.workspace_id.as_ref())
-                    == Some(workspace_id)
-            })
-    }
-
-    /// 是否没有标题：标题回退链落到 [`DEFAULT_TITLE`]，即既没有用户自定义标题、也没有 AI 标题、
-    /// 也没有首条 prompt（任何用户消息）。这类会话等同于空会话，不进入列表，也不占分页名额。
-    ///
-    /// 会话文件在第一次真实写入时才创建（见 `PendingInits`），列表这条规则挡住的是更早版本或
-    /// 显式元数据写入留下的、只有 init / 元数据的空会话。
-    fn is_untitled(&self) -> bool {
-        self.title() == DEFAULT_TITLE
-    }
-
-    /// 关键词（已转小写）是否出现在标题、首条 prompt 或任一字符串元数据值里。tag 也是元数据，
-    /// 经最后一项匹配。
-    fn matches(&self, query: &str) -> bool {
-        self.title().to_lowercase().contains(query)
-            || self
-                .summary
-                .first_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.to_lowercase().contains(query))
-            || self.metas.values().any(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|value| value.to_lowercase().contains(query))
-            })
-    }
-}
-
 /// 组装会话响应所需的事实：身份信息来自注册表或 init 条目，大小、消息数、首条 prompt 与修改
 /// 时间另行取自转录摘要。
 struct Facts {
@@ -231,8 +153,10 @@ impl Session {
             .await
     }
 
-    /// 按给定读取目标取链头的 init 条目；语义同 [`Self::load_init`]。
+    /// 按给定读取目标取本会话的 init 条目；语义同 [`Self::load_init`]。
     ///
+    /// 直接按 `SessionInit` 过滤：原始读取不重放，branch 形态的基线拼接又已剔除父会话 init，
+    /// 命中项就是本会话自己的 init，不必为一条 init 重放整份转录。
     /// `SubSession` 目标只按父会话精确定位，因此「读不到」既表示文件不存在，也表示这条会话不在该
     /// 父会话目录下——调用方按 `NotFound` 处理。
     async fn load_init_at(
@@ -240,11 +164,8 @@ impl Session {
         target: TranscriptTarget,
     ) -> Result<Option<InitInfo>, SessionError> {
         let params = ReadParams {
+            select: Some(vec![EntryType::SessionInit]),
             limit: Some(1),
-            opts: ReadOptions {
-                keep_pre_compact: true,
-                ..ReadOptions::default()
-            },
             ..ReadParams::default()
         };
         match self
@@ -275,9 +196,13 @@ impl Session {
     ///    `include_archived = true` 时剔除 `tag = archived` 的会话；`search` 大小写不敏感地匹配
     ///    标题、tag、首条 prompt 或任一字符串元数据值；`start`/`end` 是 `updated_at` 的闭区间；
     ///    `workspace_id` 等于 init 条目记录的工作区。
+    ///    `path` 是目录前缀、`roots` 只保留没有父会话的会话、`include_worktrees` 把目录所在仓库的
+    ///    检出并入目录匹配、`exclude_team` 剔除带团队归属的会话，全部条件都在
+    ///    [`ListFilter`] 里判定。
     /// 4. 按 `updated_at` 降序（相同时按会话 ID 升序）排列，先跳过 `offset` 个再取 `limit` 个。
     ///
-    /// `path`/`roots`/`include_worktrees`/`exclude_current_session`/`exclude_team` 接受但无效（D11）。
+    /// `exclude_current_session` 不在这里判定：会话服务不持有活跃会话，传输层取到当前会话后剔除
+    /// （见 `session_http` 的列表处理）。
     pub(super) async fn list_sessions(
         &self,
         params: ListSessionsParams,
@@ -306,7 +231,7 @@ impl Session {
                 summaries.push(listed.summary);
             }
         }
-        let directory = filter_directory(&params)?;
+        let filter = ListFilter::resolve(&params)?;
         let mut sessions = Vec::with_capacity(summaries.len());
         for summary in summaries {
             let init = self
@@ -326,12 +251,12 @@ impl Session {
             sessions.push(Listed {
                 summary,
                 init,
-                metas,
+                metas: metas.by_name,
+                team: metas.team,
                 sub_session_parent,
             });
         }
-        let query = params.search.as_ref().map(|search| search.to_lowercase());
-        sessions.retain(|session| session.passes(&params, directory.as_deref(), query.as_deref()));
+        sessions.retain(|session| filter.matches(session));
         sessions.sort_by(|a, b| {
             b.summary
                 .updated_at
@@ -350,6 +275,7 @@ impl Session {
                     summary,
                     init,
                     metas,
+                    team: _,
                     sub_session_parent,
                 } = listed;
                 assemble(
@@ -393,9 +319,9 @@ impl Session {
                 parent_type: sub_session_parent.map(|_| ParentType::Parent),
                 version: None,
                 created: Some(registered.created_at_ms),
-                metas,
+                metas: metas.by_name,
             },
-            None => Facts::from_init(init, metas, None, sub_session_parent),
+            None => Facts::from_init(init, metas.by_name, None, sub_session_parent),
         };
         Ok(assemble(session_id, facts, summary.as_ref()))
     }
@@ -439,9 +365,9 @@ impl Session {
                 parent_type: Some(ParentType::Parent),
                 version: None,
                 created: Some(registered.created_at_ms),
-                metas,
+                metas: metas.by_name,
             },
-            None => Facts::from_init(init, metas, None, Some(parent_session_id.clone())),
+            None => Facts::from_init(init, metas.by_name, None, Some(parent_session_id.clone())),
         };
         Ok(assemble(session_id, facts, summary.as_ref()))
     }
@@ -539,8 +465,8 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            // 当前工作目录取工作区 `cwd`；工作区只有 `id` 时回退创建时的工作目录（此时为空路径），
-            // `TODO(workspace-table)` 见 `SessionEntry::workspace_cwd`。
+            // 当前工作目录取工作区 `cwd`；登记值缺席时回退创建时的工作目录
+            // （`NOTE(workspace-reserved)` 见 `SessionEntry::workspace_cwd`）。
             cwd: entry.workspace_cwd().to_path_buf(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
@@ -586,13 +512,22 @@ impl Session {
             .map(|listed| (listed.parent_session_id, listed.summary)))
     }
 
-    /// 会话的全部元数据；读取失败视为空并记 warn。
+    /// 会话的全部元数据与列表过滤要用的归属标记；读取失败视为空并记 warn。
     ///
     /// 元数据按 `(plugin_name, name)` 保存，这里按字段名展开供会话查询使用：写入方名按字典序
-    /// 展开，同名时后者覆盖前者（同一字段通常只有一个写入方）。
-    async fn session_metas(&self, session_id: &SessionId) -> HashMap<String, MetaValue> {
+    /// 展开，同名时后者覆盖前者（同一字段通常只有一个写入方）。团队标记在读同一份快照时顺手取，
+    /// 不为列表多读一次元数据。
+    async fn session_metas(&self, session_id: &SessionId) -> SessionMetas {
         match self.inner.meta.api.get_session_metas(session_id).await {
-            Ok(snapshot) => crate::codeagent::session_meta::flatten_by_name(snapshot),
+            Ok(snapshot) => {
+                let team = snapshot
+                    .keys()
+                    .any(|(plugin, _)| is_team_meta_plugin(plugin));
+                SessionMetas {
+                    by_name: crate::codeagent::session_meta::flatten_by_name(snapshot),
+                    team,
+                }
+            }
             Err(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,
@@ -600,13 +535,31 @@ impl Session {
                     error = ?error,
                     "session_meta_read_failed"
                 );
-                HashMap::new()
+                SessionMetas::default()
             }
         }
     }
 }
 
-/// 目录过滤条件：`scope = All` 时不过滤；`scope = Project` 而未给出目录时取当前目录。
+/// 会话元数据读取结果：按字段名展开的投影，外加列表过滤要用的归属标记。
+#[derive(Default)]
+struct SessionMetas {
+    /// 按字段名展开的投影。
+    by_name: HashMap<String, MetaValue>,
+    /// 会话是否带团队归属：登记过 [`TEAM_META_PLUGIN`] 命名空间下的字段。
+    team: bool,
+}
+
+/// 团队成员归属的写入方前缀：agent-team 把归属指针、信箱游标都写在 `codeagent.team` 下
+/// （见其 `team/identity` 的 `POINTER_PLUGIN`）。带这个写入方任何字段的会话都算团队会话。
+const TEAM_META_PLUGIN: &str = "codeagent.team";
+
+/// 写入方是否属于团队：`codeagent.team` 本身或其子命名空间。
+fn is_team_meta_plugin(plugin: &str) -> bool {
+    plugin
+        .strip_prefix(TEAM_META_PLUGIN)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
 /// 导出组件的错误 → 会话错误：入参与未找到原样对应，落盘失败分为「文件已存在」与其他 I/O 失败。
 fn export_error(error: ExportError) -> SessionError {
     match error {
@@ -621,23 +574,14 @@ fn export_error(error: ExportError) -> SessionError {
     }
 }
 
-fn filter_directory(params: &ListSessionsParams) -> Result<Option<PathBuf>, SessionError> {
-    match params.scope {
-        Some(SessionScope::All) => Ok(None),
-        Some(SessionScope::Project) if params.directory.is_none() => {
-            std::env::current_dir().map(Some).map_err(|error| {
-                SessionError::Internal(format!("current directory unavailable: {error}"))
-            })
-        }
-        _ => Ok(params.directory.clone()),
-    }
-}
-
 /// 未登记会话的当前目录：元数据里的非空 `cwd` 字符串（`cd` 的投影）优先，回退 init 条目记录的
 /// 目录；都没有时为空路径。
 ///
 /// 已登记会话不走这里——注册表保存当前目录。列表与详情共用这一份口径。
-fn current_directory(init: Option<&InitInfo>, metas: &HashMap<String, MetaValue>) -> PathBuf {
+pub(super) fn current_directory(
+    init: Option<&InitInfo>,
+    metas: &HashMap<String, MetaValue>,
+) -> PathBuf {
     meta_text(metas, CWD_META_FIELD)
         .filter(|cwd| !cwd.is_empty())
         .map(PathBuf::from)
@@ -705,11 +649,6 @@ fn non_blank(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-/// 路径的规范形式：规范化成功取规范路径，目录不存在或无权限时用原路径。
-fn canonical_or_self(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
 /// 把 Windows 规范路径的 verbatim 前缀去掉，得到 `cmd` 能用的普通路径（dunce 的规则）：盘符路径
 /// `\\?\C:\…` → `C:\…`，UNC 路径 `\\?\UNC\server\share` → `\\server\share`。其余路径原样返回：本来
 /// 就是普通路径、非 Windows 路径，或去掉前缀就不再指向同一位置的 verbatim 路径（如
@@ -738,12 +677,6 @@ pub(crate) fn simplify_verbatim(path: &Path) -> PathBuf {
         }
     }
     plain
-}
-
-/// 两个路径是否指向同一个目录：比较双方的规范形式，大小写、分隔符与相对写法的差异因此被抹平；
-/// 只有一方能规范化（另一方不存在）时视为不同。
-fn same_directory(left: &Path, right: &Path) -> bool {
-    canonical_or_self(left) == canonical_or_self(right)
 }
 
 #[cfg(test)]

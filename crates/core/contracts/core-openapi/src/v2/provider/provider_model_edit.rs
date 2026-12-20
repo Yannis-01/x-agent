@@ -9,5 +9,5 @@ pub const PROVIDER_MODEL_EDIT: SdkContract = SdkContract::v2("provider.model.edi
     .body(Body::required_json::<ProviderModelEditBody>("ModelEditRequest"))
     .tags(&["provider"])
     .summary("Edit a model under a provider")
-    .description("Edits fields of an existing model configuration. Validates that context >= output when both are provided.")
+    .description("Edits fields of an existing model configuration. Supplying newModelID atomically moves the model configuration to a new ID, retaining provider roles and custom metadata. Validates that context >= output when both are provided.")
     .returns(Response::json::<ProviderModelEditResponse200>(200, "ProviderCrudResponse", "Operation result"));

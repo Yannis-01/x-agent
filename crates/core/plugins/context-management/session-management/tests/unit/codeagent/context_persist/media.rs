@@ -1,5 +1,5 @@
 //! `context-persist` 媒体落盘与错误归因的单元测试：真实临时 `config_home` 落盘、媒体 URI 回执、
-//! 空间策略注册、errno 文本启发式与 retryable 映射。
+//! 空间策略注册、errno 按码归因与文本回退、retryable 映射。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +16,27 @@ const SID: &str = "11111111-1111-4111-8111-111111111111";
 fn sid() -> SessionId {
     SessionId::new(SID)
 }
+
+/// 本平台的「磁盘写满」原始 OS errno：POSIX `ENOSPC = 28`，Win32 `ERROR_DISK_FULL = 112`。
+#[cfg(unix)]
+const ENOSPC_CODE: i32 = 28_i32;
+#[cfg(windows)]
+const ENOSPC_CODE: i32 = 112_i32;
+
+/// 本平台的「只读文件系统」原始 OS errno：POSIX `EROFS = 30`，Win32 `ERROR_WRITE_PROTECT = 19`。
+#[cfg(unix)]
+const EROFS_CODE: i32 = 30_i32;
+#[cfg(windows)]
+const EROFS_CODE: i32 = 19_i32;
+
+/// 本平台的「权限不足」原始 OS errno：POSIX `EACCES = 13`，Win32 `ERROR_ACCESS_DENIED = 5`。
+#[cfg(unix)]
+const EACCES_CODE: i32 = 13_i32;
+#[cfg(windows)]
+const EACCES_CODE: i32 = 5_i32;
+
+/// 两个平台都没有映射的码：按「未知」归因，不回退文本。
+const UNKNOWN_CODE: i32 = 4096_i32;
 
 fn session_dir(home: &Path) -> PathBuf {
     let directory = home.join("projects").join("project").join(SID);
@@ -98,17 +119,7 @@ fn media_errors_map_to_stage_errno_and_retryability() {
     assert_eq!(missing.errno.as_deref(), Some("ENOENT"));
     assert!(missing.retryable);
 
-    let full = classify_media_error(&MediaError::Io("no space left on device".to_owned()));
-    assert_eq!(full.failure_stage, "write_file");
-    assert_eq!(full.errno.as_deref(), Some("ENOSPC"));
-    assert!(!full.retryable);
-
-    let denied = classify_media_error(&MediaError::Io("permission denied".to_owned()));
-    assert_eq!(denied.failure_stage, "write_file");
-    assert_eq!(denied.errno.as_deref(), Some("EACCES"));
-    assert!(denied.retryable);
-
-    let unknown = classify_media_error(&MediaError::Io("other".to_owned()));
+    let unknown = classify_media_error(&MediaError::io("other"));
     assert_eq!(unknown.failure_stage, "write_file");
     assert_eq!(unknown.errno, None);
     assert!(unknown.retryable);
@@ -117,6 +128,76 @@ fn media_errors_map_to_stage_errno_and_retryability() {
     assert_eq!(invalid_session.failure_stage, "serialize");
     assert_eq!(invalid_session.errno, None);
     assert!(invalid_session.retryable);
+}
+
+#[test]
+fn io_errors_are_attributed_by_their_raw_errno() {
+    let full = classify_media_error(&MediaError::Io {
+        message: "折叠后的错误文本".to_owned(),
+        errno: Some(ENOSPC_CODE),
+    });
+    assert_eq!(full.failure_stage, "write_file");
+    assert_eq!(full.errno.as_deref(), Some("ENOSPC"));
+    assert!(!full.retryable, "磁盘写满重试不可恢复");
+
+    let readonly = classify_media_error(&MediaError::Io {
+        message: "折叠后的错误文本".to_owned(),
+        errno: Some(EROFS_CODE),
+    });
+    assert_eq!(readonly.errno.as_deref(), Some("EROFS"));
+    assert!(!readonly.retryable, "只读文件系统重试不可恢复");
+
+    let denied = classify_media_error(&MediaError::Io {
+        message: "折叠后的错误文本".to_owned(),
+        errno: Some(EACCES_CODE),
+    });
+    assert_eq!(denied.errno.as_deref(), Some("EACCES"));
+    assert!(denied.retryable, "权限不足在策略改变后可能恢复");
+}
+
+#[test]
+fn unknown_errno_is_not_reinterpreted_from_the_message_text() {
+    // 有 errno 就按码：码不认识就是「未知」，即使文本里明明写着磁盘写满。
+    let unknown = classify_media_error(&MediaError::Io {
+        message: "no space left on device".to_owned(),
+        errno: Some(UNKNOWN_CODE),
+    });
+    assert_eq!(unknown.errno, None);
+    assert!(unknown.retryable);
+}
+
+#[test]
+fn missing_errno_falls_back_to_the_message_text() {
+    let full = classify_media_error(&MediaError::Io {
+        message: "no space left on device".to_owned(),
+        errno: None,
+    });
+    assert_eq!(full.errno.as_deref(), Some("ENOSPC"));
+    assert!(!full.retryable);
+
+    let denied = classify_media_error(&MediaError::Io {
+        message: "permission denied".to_owned(),
+        errno: None,
+    });
+    assert_eq!(denied.errno.as_deref(), Some("EACCES"));
+    assert!(denied.retryable);
+}
+
+#[test]
+fn io_failures_carry_the_raw_os_error_of_the_original_failure() {
+    // 落盘路径用 `raw_os_error()` 填 errno：`io_from` 是这条路径的唯一构造点。
+    let error = std::io::Error::from_raw_os_error(ENOSPC_CODE);
+    let classified = classify_media_error(&MediaError::io_from(&error));
+    assert_eq!(classified.failure_stage, "write_file");
+    assert_eq!(classified.errno.as_deref(), Some("ENOSPC"));
+    assert!(!classified.retryable);
+
+    // 没有 OS 错误码的失败（SQLite / 阻塞任务取消）不带 errno。
+    let synthesized = std::io::Error::other("media database: locked");
+    assert!(matches!(
+        MediaError::io_from(&synthesized),
+        MediaError::Io { errno: None, .. }
+    ));
 }
 
 #[test]

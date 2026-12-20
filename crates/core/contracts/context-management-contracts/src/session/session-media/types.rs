@@ -139,6 +139,49 @@ pub enum MediaError {
     #[error("media request rejected: {0}")]
     Rejected(String),
     /// 读写、创建目录或索引持久化失败。
-    #[error("media storage failure: {0}")]
-    Io(String),
+    ///
+    /// 本变体只**搬运事实**，不做归因：`stage` / `retryable` / 用户可读消息由落盘回执
+    /// （`context_persist::PersistToolResultError`）按设计
+    /// `详细设计-内核-上下文-上下文管理.md` AR-TP-P03 判定，契约不在这里复制那套规则。
+    ///
+    /// `message` 是折叠后的错误文本，只描述类别，**不含本机绝对路径**；`errno` 是原始 OS
+    /// 错误码（[`std::io::Error::raw_os_error`]），拿不到时为 `None`（例如 SQLite 错误、
+    /// 阻塞任务被取消这类没有 OS 错误码的失败）。媒体存储是 `std::io::Error` 的唯一观察方，
+    /// 因此只有它能给出这个码；上层不重新探测文件系统。
+    ///
+    /// # errno 的跨平台语义
+    ///
+    /// 同一失败类别在不同平台的取值不同（POSIX 磁盘写满是 `28`，Win32 是
+    /// `ERROR_DISK_FULL = 112`，而 `13` 在 POSIX 是 `EACCES`、在 Win32 是「数据无效」）。
+    /// 因此按码判定的调用方必须按平台解释取值，不要把某个平台的数值当成跨平台常量。
+    ///
+    /// # 兼容性
+    ///
+    /// 本变体从元组形态（`Io(String)`）改成结构体形态，构造方与匹配方需同步改造；错误文本
+    /// 仍是「前缀 + message」，展示行为不变。
+    #[error("media storage failure: {message}")]
+    Io {
+        /// 折叠后的错误文本。
+        message: String,
+        /// 原始 OS 错误码；没有 OS 错误码时为 `None`。
+        errno: Option<i32>,
+    },
+}
+
+impl MediaError {
+    /// 不含原始 errno 的存储失败（SQLite、阻塞任务取消等没有 OS 错误码的失败）。
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::Io {
+            message: message.into(),
+            errno: None,
+        }
+    }
+
+    /// 由 `std::io::Error` 构造存储失败，保留原始 OS errno。
+    pub fn io_from(error: &std::io::Error) -> Self {
+        Self::Io {
+            message: error.to_string(),
+            errno: error.raw_os_error(),
+        }
+    }
 }

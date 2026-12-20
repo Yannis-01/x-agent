@@ -14,10 +14,15 @@ impl ContextAttachments {
     /// 自留项（设计 §1597 的主流程成分）：按会话状态和收集时机产出。
     ///
     /// 已落地的两项——日期提醒（`date_change`）、当前上下文用量（`token_usage`）；
-    /// 其余项的提供方未实现，暂不产出：
-    /// - TODO(design): budget_usd——计价表与成本累计服务未落地；
-    /// - TODO(design): changed_files——文件变更追踪（session-worktree / file-backup）未接入本编排层；
-    /// - TODO(design): critical_system_reminder——关键系统提醒的规则源未落地。
+    /// 设计只列出了名称、没有定义产出形态的三项暂不产出（不猜实现）：
+    /// - `NOTE(未实现：无单价数据源)`：`budget_usd`。设计把它列为自留项（`详细设计-内核-上下文-
+    ///   上下文管理.md` §3.1.6.3 收集项归属修正表），但仓内没有计价表与成本账本，填任何默认
+    ///   价格都是伪造数据；单价由计价/账单侧提供后再接入。
+    /// - `BLOCKED(design)`：`changed_files`。设计只有名称（同上表），没有定义字段、注入时机与
+    ///   文案；`tracked-files/design.md` 是 TUI `/files` 弹窗的实现设计，不是本附件。
+    /// - `BLOCKED(design)`：`critical_system_reminder`。设计只在压缩恢复的「引用聚合」里出现
+    ///   （`详细设计-内核-上下文-上下文管理-压缩.md` AR-LLM-R06：降级引用聚合为一条
+    ///   critical_system_reminder），属 compact 恢复链路；没有独立规则源，本编排层不产出。
     ///
     /// 日期提醒对主线程与子代理都产出；用量类附件只在主线程产出（`main_thread`）。
     /// 用量类附件（`token_usage`）每轮只产出一次：只在轮次开始时产出，用户输入提交与轮次

@@ -61,7 +61,7 @@ impl PlanModeTools {
             )?,
             self.definition(
                 EXIT_PLAN_MODE,
-                "Leave plan mode and restore the permission mode used before entering it. No approval is required.",
+                "Leave plan mode and restore the permission mode used before entering it. Leaving may require approval when a plan mode exit gate is installed.",
                 false,
             )?,
         ])

@@ -5,8 +5,8 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LlmBlockReceivedEvent, LoopContinuationWaterfall, LoopPromptArgs, LoopPromptOutput,
-    LoopPromptWaterfall,
+    LlmBlockReceivedEvent, LlmReplyCompletedEvent, LlmReplyOutcome, LoopContinuationWaterfall,
+    LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopFactory, LoopHandle,
@@ -833,6 +833,24 @@ fn outline_blocks(messages: &[AdapterMessage]) -> Vec<ContentBlock> {
         .collect()
 }
 
+/// 回复已经开始但尚未完成时被取消：先发出开始标记，等取消后再给取消终态。
+fn started_waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'static {
+    TestModel(move |_| {
+        let started = started.clone();
+        Ok(prepared(move |call| {
+            futures_util::stream::once(async move {
+                started.notify_one();
+                start(MODEL_MESSAGE_ID, 1)
+            })
+            .chain(futures_util::stream::once(async move {
+                call.signal.cancelled().await;
+                Chunk::Finish(Err(core_contracts::ErrorCategory::Cancelled.into()))
+            }))
+            .boxed()
+        }))
+    })
+}
+
 /// 模型请求一直不返回：它开始后通知测试，然后等待运行被取消。
 fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'static {
     TestModel(move |_| {
@@ -846,6 +864,54 @@ fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'sta
             .boxed()
         }))
     })
+}
+
+/// 回复已经开始后中止：对外发布一次明确的中止终态，不能泄露内部流取消文案。
+#[tokio::test]
+async fn an_abort_after_model_reply_started_emits_an_aborted_reply_end() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (plugin_ctx, _sessions) =
+        loop_with_sessions(started_waiting_model(started.clone())).await;
+    let completed = Arc::new(Mutex::new(None));
+    let sink = completed.clone();
+    plugin_ctx
+        .on(Listener::<LlmReplyCompletedEvent>::sync(
+            move |_, event| {
+                *sink.lock().unwrap() = Some((
+                    event.properties.outcome.clone(),
+                    event
+                        .meta
+                        .tags
+                        .as_ref()
+                        .and_then(|tags| tags.get("reply_aborted"))
+                        .cloned(),
+                ));
+                Ok(())
+            },
+        ))
+        .unwrap();
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    started.notified().await;
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the aborted run did not end")
+        .unwrap();
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert!(matches!(
+        completed.lock().unwrap().clone(),
+        Some((
+            LlmReplyOutcome::Failed { .. },
+            Some(tag),
+        )) if tag == "true"
+    ));
 }
 
 /// 模型生成期间被中止：没有工具结果，会话里只多一条终止说明。

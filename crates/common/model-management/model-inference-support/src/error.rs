@@ -1,9 +1,61 @@
 use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
 use http::StatusCode;
+use model_access_contracts::inference::ProviderErrorMapper;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::Arc;
 use std::sync::LazyLock;
+
+tokio::task_local! {
+    static PROVIDER_MAPPER: Option<Arc<dyn ProviderErrorMapper>>;
+}
+
+/// Bind the immutable route for a single poll, including nested codec futures.
+/// An absent mapper explicitly masks any surrounding call.
+pub async fn with_provider_mapper<F: std::future::Future>(
+    mapper: Option<Arc<dyn ProviderErrorMapper>>,
+    future: F,
+) -> F::Output {
+    PROVIDER_MAPPER.scope(mapper, future).await
+}
+
+fn mapped_failure(status: Option<u16>, code: Option<&str>) -> Option<ModelFailure> {
+    let code = code.filter(|c| !c.is_empty() && c.len() <= 128 && !c.contains(char::is_control))?;
+    let detail = PROVIDER_MAPPER
+        .try_with(|mapper| {
+            let mapper = mapper.as_ref()?;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mapper.map_error(status, code)
+            }))
+            .ok()
+            .flatten()
+        })
+        .ok()??;
+    // A provider can describe business failures, never invent a local stream or network fault.
+    match detail {
+        ModelFailureDetail::ContextWindowExceeded
+        | ModelFailureDetail::RequestPayloadTooLarge
+        | ModelFailureDetail::OutputLimitExceedsWindow
+        | ModelFailureDetail::QuotaExhausted
+        | ModelFailureDetail::PolicyDenied
+        | ModelFailureDetail::AuthExpired
+        | ModelFailureDetail::Overloaded => {
+            Some(ModelFailure::from_detail(detail).with_diagnostics(
+                core_contracts::ModelFailureDiagnostics {
+                    provider_mapped: true,
+                    stage: Some(if status.is_some_and(|s| s >= 400) {
+                        core_contracts::ModelFailureStage::ResponseHeaders
+                    } else {
+                        core_contracts::ModelFailureStage::Decode
+                    }),
+                    ..Default::default()
+                },
+            ))
+        }
+        _ => None,
+    }
+}
 
 // Match the same quota phrases as DSH's isQuotaExceededError.
 static QUOTA_ERROR: LazyLock<Regex> = LazyLock::new(|| {
@@ -72,6 +124,9 @@ impl UpstreamError {
         if self.has_permission_type() || self.code.as_str() == Some("insufficient_permissions") {
             return ErrorCategory::PermissionDenied.into();
         }
+        if let Some(failure) = mapped_failure(Some(200), self.code.as_str()) {
+            return failure;
+        }
         if self.quota_exhausted() {
             return ModelFailure::from_detail(ModelFailureDetail::QuotaExhausted);
         }
@@ -95,6 +150,12 @@ impl UpstreamError {
             Some("rate_limit_exceeded") => ErrorCategory::RateLimited.into(),
             Some("model_not_found") => ErrorCategory::NotFound.into(),
             Some("invalid_prompt") => ErrorCategory::Validation.into(),
+            Some(code) if !code.is_empty() => ModelFailure::from(ErrorCategory::Unavailable)
+                .with_diagnostics(core_contracts::ModelFailureDiagnostics {
+                    stage: Some(core_contracts::ModelFailureStage::Decode),
+                    cause: Some(core_contracts::ModelFailureCause::UpstreamError),
+                    ..Default::default()
+                }),
             _ => ModelFailure::from_detail(ModelFailureDetail::Protocol),
         }
     }
@@ -125,6 +186,10 @@ pub fn normalize_http_failure(status: StatusCode, body: Option<&[u8]>) -> ModelF
         } else {
             ErrorCategory::PermissionDenied.into()
         }
+    } else if error.auth_expired() {
+        ModelFailure::from_detail(ModelFailureDetail::AuthExpired)
+    } else if let Some(mapped) = mapped_failure(Some(status.as_u16()), error.code.as_str()) {
+        mapped
     } else if status == StatusCode::PAYMENT_REQUIRED || error.quota_exhausted() {
         ModelFailure::from_detail(ModelFailureDetail::QuotaExhausted)
     } else {
