@@ -385,8 +385,27 @@ pub enum StructuredMessage {
 pub enum IdleReason {
     /// 这一轮工作正常结束。
     TurnFinished,
+    /// 被用户、负责人或轮次中止打断。
+    Interrupted,
+    /// 这一轮执行失败。
+    Failed,
     /// 被阻塞：缺少输入、依赖或审批，成员无法继续。
     Blocked,
+}
+
+/// 成员退出原因的稳定取值。
+///
+/// 只追加，不改名：`terminated` 表示被强制终止（含失联与崩溃），`disbanded` 表示团队解散，
+/// `normal_exit` 表示成员接受关闭并完成收尾后退出。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminateReason {
+    /// 成员接受关闭，收尾后正常退出。
+    NormalExit,
+    /// 被负责人强制终止，或失联/崩溃后被收场。
+    Terminated,
+    /// 团队解散导致的级联终止。
+    Disbanded,
 }
 
 /// 一轮工作的完成情况。
