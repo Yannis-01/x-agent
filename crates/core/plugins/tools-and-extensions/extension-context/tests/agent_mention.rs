@@ -12,7 +12,7 @@ use context_management_contracts::session::{
     ConversationMessage, Message, MessageBlock, MessageHead, MessageHeadExt, MessageId,
 };
 use core_contracts::{AgentId, SessionId};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use subagent_contracts::SubagentError;
 use subagent_contracts::TaskId;
@@ -145,6 +145,13 @@ fn review_request() -> Message {
     user("m-1", "请让 @\"code-reviewer (agent)\" 审查这次改动。")
 }
 
+/// 发起调用的会话的工作目录，测试里用它检查派发请求是否带上了目录。
+macro_rules! directory {
+    () => {
+        Some(Path::new(r"D:\user\project"))
+    };
+}
+
 /// 派发服务没有挂载时，这次请求里告诉模型的文字。
 async fn recorded_note(
     messages: &[Message],
@@ -158,6 +165,7 @@ async fn recorded_note(
         catalogue,
         None::<&FakeDispatcher>,
         invocations,
+        directory!(),
     )
     .await
 }
@@ -170,7 +178,15 @@ async fn dispatching_note(
     dispatcher: &FakeDispatcher,
     invocations: &Invocations,
 ) -> Option<String> {
-    attachment(messages, session, catalogue, Some(dispatcher), invocations).await
+    attachment(
+        messages,
+        session,
+        catalogue,
+        Some(dispatcher),
+        invocations,
+        directory!(),
+    )
+    .await
 }
 
 #[test]
@@ -295,7 +311,8 @@ async fn the_dispatch_asks_for_the_named_subagent_and_leaves_the_way_of_running_
             "session-1",
             &catalogue,
             &dispatcher,
-            &invocations
+            &invocations,
+            Some(Path::new(r"D:\user\project"))
         )
         .await
     );
@@ -308,6 +325,8 @@ async fn the_dispatch_asks_for_the_named_subagent_and_leaves_the_way_of_running_
     assert_eq!(input.description, "Reviews changes");
     // 运行方式不指定，由派发模块按定义决定。
     assert_eq!(input.run_mode, None);
+    // 工作目录是发起调用的会话的目录：不带上它，子会话会落在服务进程的目录里。
+    assert_eq!(input.cwd, Some(PathBuf::from(r"D:\user\project")));
     assert_eq!(input.tool_call, None);
     // 发起调用的是这个会话的主代理。
     assert_eq!(caller.session_id, SessionId::new("session-1"));
@@ -339,7 +358,8 @@ async fn a_user_message_is_dispatched_once_and_main_sessions_are_told_apart() {
             "session-1",
             &catalogue,
             &dispatcher,
-            &invocations
+            &invocations,
+            directory!()
         )
         .await
     );
@@ -350,7 +370,8 @@ async fn a_user_message_is_dispatched_once_and_main_sessions_are_told_apart() {
             "session-1",
             &catalogue,
             &dispatcher,
-            &invocations
+            &invocations,
+            directory!()
         )
         .await
     );
@@ -362,7 +383,17 @@ async fn a_user_message_is_dispatched_once_and_main_sessions_are_told_apart() {
         .cloned()
         .chain([user("m-2", "再让 @\"test-writer (agent)\" 写测试")])
         .collect();
-    assert!(invoke_for(&next, "session-1", &catalogue, &dispatcher, &invocations).await);
+    assert!(
+        invoke_for(
+            &next,
+            "session-1",
+            &catalogue,
+            &dispatcher,
+            &invocations,
+            directory!()
+        )
+        .await
+    );
     assert_eq!(dispatcher.calls().len(), 2);
     assert_eq!(
         dispatcher.calls()[1].0.agent_type.as_deref(),
@@ -371,8 +402,28 @@ async fn a_user_message_is_dispatched_once_and_main_sessions_are_told_apart() {
 
     // 输入里没有可以派发的引用时不派发。
     let plain = [user("m-3", "请让 @\"nobody (agent)\" 做这件事")];
-    assert!(!invoke_for(&plain, "session-1", &catalogue, &dispatcher, &invocations).await);
-    assert!(!invoke_for(&[], "session-1", &catalogue, &dispatcher, &invocations).await);
+    assert!(
+        !invoke_for(
+            &plain,
+            "session-1",
+            &catalogue,
+            &dispatcher,
+            &invocations,
+            directory!()
+        )
+        .await
+    );
+    assert!(
+        !invoke_for(
+            &[],
+            "session-1",
+            &catalogue,
+            &dispatcher,
+            &invocations,
+            directory!()
+        )
+        .await
+    );
     assert_eq!(dispatcher.calls().len(), 2);
 }
 
@@ -417,7 +468,8 @@ async fn the_outcome_follows_what_the_dispatch_module_returns() {
                 "session-1",
                 &catalogue,
                 &dispatcher,
-                &invocations
+                &invocations,
+                directory!()
             )
             .await
         );
@@ -439,6 +491,7 @@ async fn the_outcome_follows_what_the_dispatch_module_returns() {
         &catalogue,
         &dispatcher,
         &invocations,
+        directory!(),
     )
     .await;
     invocations.forget("session-1");
@@ -459,6 +512,7 @@ async fn the_subagent_is_dispatched_while_the_request_is_assembled() {
         &catalogue,
         Some(&dispatcher),
         &invocations,
+        directory!(),
     )
     .await
     .expect("the user named a subagent");
@@ -473,6 +527,7 @@ async fn the_subagent_is_dispatched_while_the_request_is_assembled() {
         &catalogue,
         Some(&dispatcher),
         &invocations,
+        directory!(),
     )
     .await
     .expect("the user named a subagent");
