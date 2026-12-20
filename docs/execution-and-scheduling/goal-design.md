@@ -2588,6 +2588,17 @@ goal 的测试用契约级的假服务，不依赖真实的 Runtime、会话和�
 | 无人值守，剩余轮数用完 | 不续推 |
 | 无人值守，有剩余轮数 | 续推决定带上下放的限额 |
 
+#### 11.3.1.1 完整产品链路 E2E
+
+除了使用契约级假服务的插件测试，`apps/server/tests/goal_end_to_end.rs` 还覆盖完整产品装配：
+
+- 通过 HTTP `POST /api/v2/session/{sessionID}/goal` 创建目标并启动真实 Agent Runtime；
+- 本地回环的 Chat Completions 模型先返回 `update_goal(complete)` 工具调用，真实工具运行时写入完成后，第二轮模型请求拿到工具结果；
+- Run 结算时由真实 `ModelGoalEvaluator` 发起无工具模型请求，评估器返回 `satisfied`；
+- 断言 Goal 最终为 `complete`、`turnsEvaluated = 1`、`latestEvaluation.result = satisfied`，并检查 SSE 的 `session.status`（busy → idle）与 `session.goal.updated` 事件以及会话历史里的 `update_goal` 完成记录。
+
+模型只指向测试内启动的 `127.0.0.1` fake Chat Completions server，不请求外部真实模型。回归测试 `first_usage_accounting_for_a_run_keeps_its_completion_declaration` 固定“同一 Run 先声明完成、后首次核算用量”的顺序，防止 `add_usage` 误清完成声明导致评估器被跳过。
+
 #### 11.3.2 其他
 
 | 场景 | 期望 |

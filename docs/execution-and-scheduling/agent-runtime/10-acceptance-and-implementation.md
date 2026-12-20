@@ -45,6 +45,17 @@
 | T37 | `LoopReport.run_id` 不匹配 | 报告被丢弃；实例置 `fault`；不覆盖已结算的终态 |
 | T38 | `create` 后未 `run()` 即放弃 | 句柄直接丢弃；不调用 `abort()`；该输入 `CancelledBeforeStart` |
 
+### 13.0 完整产品链路 E2E
+
+完整产品入口的 E2E 测试放在 `apps/server/tests/`，使用 `support/e2e.rs` 启动真实 `LocalService`（生产 settings 模型路径）：
+
+| 测试 | 覆盖链路 | 主要断言 |
+|---|---|---|
+| `apps/server/tests/agent_runtime_e2e.rs::runtime_v2_tool_loop_reaches_http_sse_and_session_history` | HTTP 创建会话 → `prompt_async` → 真实 Agent Runtime V2 Loop → 本地回环模型 → 真实 `Read` 工具 → 第二轮模型请求 → 历史与 SSE | 模型收到两次带 `Read` 声明的主请求；第二次请求包含真实工具结果；`session.status` 出现 busy→idle；会话历史包含完成态工具调用与最终助手文本 |
+| `apps/server/tests/goal_end_to_end.rs::goal_set_runs_real_model_evaluation_and_publishes_updates` | HTTP `POST /goal` → 真实 Runtime → 真实 `update_goal` 工具 → 真实 `ModelGoalEvaluator` 模型调用 → Goal 状态与 SSE | Goal 最终为 `complete`、`turnsEvaluated = 1`、`latestEvaluation.result = satisfied`；模型收到 2 次主运行请求与 1 次无工具评估请求；SSE 发布 `session.goal.updated` |
+
+两条测试都只访问 `127.0.0.1` 的 fake Chat Completions server，不请求外部真实模型；测试通过 `CODEAGENT3_CONFIG_DIR` 与 `CODEAGENT_ALLOW_INSECURE_MODEL_HTTP=1` 显式配置。
+
 ### 13.1 接口覆盖核对
 
 | 边界 | Rust 责任锚点 | 验收场景 |
