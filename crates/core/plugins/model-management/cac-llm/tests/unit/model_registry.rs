@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "model_registry/scoped.rs"]
+mod scoped;
+
 const USAGE: ModelUsage = ModelUsage {
     input_tokens: 2,
     output_tokens: 1,
