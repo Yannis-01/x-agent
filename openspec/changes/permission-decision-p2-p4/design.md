@@ -135,6 +135,8 @@ routed_skills: [rust-async]
 
 `isReadOnly` 缺失时按写操作处理，因为写操作的规则更严格；`resolvedFilePath` 缺失时视为没有文件路径。这两条是本文补充的约定，已列入 Review Focus。
 
+没有文件路径且工具声明为只读的调用不访问任何文件，不是文件操作：规则没有拒绝时在模式判断之前直接 Allow，与当前模式无关；显式的拒绝规则仍然优先。没有声明只读的调用不受影响。
+
 ### D3-2. 六种 permission mode 的决策
 
 | 模式 | 结果 A 为 Deny | 结果 A 为 Allow | 结果 A 为 Ask |

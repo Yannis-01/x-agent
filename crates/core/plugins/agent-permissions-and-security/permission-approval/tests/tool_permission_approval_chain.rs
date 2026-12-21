@@ -14,7 +14,50 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::ReplyC
 use serde_json::json;
 use std::sync::Arc;
 use support::tool_chain::{Chain, Verdict, assert_no_pending, verdict};
-use tool_execution_contracts::{ToolCall, ToolResult};
+use tool_execution_contracts::{
+    ToolBodyOutput, ToolCall, ToolCatalog, ToolDefinition, ToolEffect, ToolExecutor, ToolRawOutput,
+    ToolResult,
+};
+
+/// 注册一个只读、没有目标路径的工具，模拟 ToolSearch 这类不访问文件的工具。
+async fn register_pathless_read_only_tool(chain: &Chain, name: &str) {
+    let executor: ToolExecutor = Arc::new(|_| {
+        Box::pin(async move {
+            Ok(ToolBodyOutput::Produced(ToolRawOutput::new(json!({
+                "matches": ["Read"],
+            }))))
+        })
+    });
+    let definition = ToolDefinition::new(
+        tool_execution_contracts::ToolName::new(name).unwrap(),
+        "Search the deferred tool index",
+        json!({"type": "object", "properties": {}}),
+        Vec::new(),
+        None,
+        executor,
+        Arc::new(|raw: &ToolRawOutput| {
+            Ok(ToolResult {
+                content: raw.value().to_string(),
+                structured: Some(raw.value().clone()),
+                truncated: false,
+                is_error: false,
+            })
+        }),
+    )
+    .unwrap()
+    .with_effect(ToolEffect::ReadOnly);
+    chain
+        .service
+        .register(
+            &chain.authority.root_scope(),
+            definition,
+            tool_execution_contracts::ToolRegistrationOptions::new(
+                tool_execution_contracts::ToolRegistrationOwner::new(),
+                tool_execution_contracts::ToolSourceId::new("test/chain/pathless").unwrap(),
+            ),
+        )
+        .unwrap();
+}
 
 /// 固定结论的 auto 模式分类器，代替模型判断。
 struct FixedClassifier(AutoClassify);
@@ -651,6 +694,26 @@ async fn a_call_for_an_unknown_tool_never_reaches_the_permission_or_approval_plu
         result.outcome().is_err(),
         "an unknown tool should not resolve"
     );
+    assert_no_pending(&chain).await;
+}
+
+/// SDV for a read-only tool without a target path.
+/// # Brief
+/// A tool that declares ReadOnly and has no subject path, like ToolSearch, touches no file and is
+/// not a file operation: in the default mode it runs without an approval request. A call declared
+/// Mutating still asks; that case is covered at the permission entry by
+/// sdv_read_only_tool_without_a_path_is_allowed.
+#[tokio::test]
+async fn a_read_only_tool_without_a_path_runs_without_approval() {
+    let chain = Chain::mount_tools(PermissionConfig::default(), &[]).await;
+    register_pathless_read_only_tool(&chain, "ToolSearch").await;
+
+    let search = chain.call("ToolSearch", "call-search", json!({ "query": "read" }));
+    let result = completed(
+        run_without_approval(&chain, search, "ToolSearch").await,
+        "ToolSearch",
+    );
+    assert_eq!(result.structured.unwrap()["matches"], json!(["Read"]));
     assert_no_pending(&chain).await;
 }
 
