@@ -54,3 +54,58 @@ class DesktopBuildEnvironmentTests(unittest.TestCase):
                     f"{prefix}_TIME": "2026-12-12T00:00:00Z",
                 })
                 self.assertEqual(dict(os.environ), inherited)
+
+    def test_tui_cache_key_includes_rustc_fingerprint_and_strips_rustup_toolchain(self):
+        import tempfile
+        import desktop_common
+
+        calls = []
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            built = root / "built-tui"
+            built.write_bytes(b"ELF_TUI_SHARED_CACHE")
+            bin_cache = root / "bin-cache"
+            target_root = root / "target-root"
+
+            def fake_compile(workspace, toolchain, backend, target, packages, env, cache):
+                calls.append((toolchain, target, env.get("RUSTUP_TOOLCHAIN"), cache))
+                return {"codeagent-tui": built}
+
+            rustc_v1 = "rustc 1.100.1 (aaa)\nhost: x86_64-unknown-linux-gnu"
+            rustc_v2 = "rustc 1.100.1 (bbb)\nhost: x86_64-unknown-linux-gnu"
+            sha = "c" * 40
+            target = "x86_64-unknown-linux-gnu"
+
+            with (
+                patch.object(desktop, "compile_product", side_effect=fake_compile),
+                patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "nightly"}, clear=False),
+            ):
+                p1 = desktop.get_or_build_tui(
+                    root, sha, target, ("zigbuild",), "1.100.1", bin_cache, target_root, tui_rustc=rustc_v1
+                )
+                p2 = desktop.get_or_build_tui(
+                    root, sha, target, ("zigbuild",), "1.100.1", bin_cache, target_root, tui_rustc=rustc_v1
+                )
+                p3 = desktop.get_or_build_tui(
+                    root, sha, target, ("zigbuild",), "1.100.1", bin_cache, target_root, tui_rustc=rustc_v2
+                )
+
+            self.assertEqual(p1, p2)
+            self.assertNotEqual(p1, p3)
+            self.assertEqual(
+                p1,
+                desktop_common.tui_cache_binary_path(bin_cache, sha, target, "1.100.1", rustc_v1),
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(calls[0][2])
+
+    def test_resolve_build_instant_honors_source_date_epoch(self):
+        import desktop_common
+
+        def fail_cmd(*_args, **_kwargs):
+            raise AssertionError("git should not run when SOURCE_DATE_EPOCH is set")
+
+        instant = desktop_common.resolve_build_instant(
+            Path("."), env={"SOURCE_DATE_EPOCH": "1765000000"}, run_cmd=fail_cmd
+        )
+        self.assertEqual(instant, "2025-12-06T05:46:40Z")

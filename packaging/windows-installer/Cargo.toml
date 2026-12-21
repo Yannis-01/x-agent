@@ -28,7 +28,11 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
 strip = "symbols"
 opt-level = "s"
+
+# Optional slower size-minimized delivery build with ThinLTO (`cargo build --profile dist`).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

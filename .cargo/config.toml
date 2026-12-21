@@ -13,8 +13,10 @@ rustflags = [
 ]
 
 [build]
-## 8并发
-jobs = 8
+# 不要在此硬编码 build.jobs：Cargo 默认使用宿主机 CPU 核数（8 核机器上仍为 8）。
+# 硬编码 jobs 会覆盖从 .ci/parallel.py、.ci/ci.yml (cargo-jobserver: shared)
+# 和 .ci/wiki_desktop.py 继承的 GNU Make FIFO jobserver（CARGO_MAKEFLAGS / MAKEFLAGS），
+# 导致并行编译进程各自拉满 8 并发、引发 N×8 抖动。
 # 增量编译仅 dev 生效（Cargo 默认）；不要在此全局开启 incremental：
 # release/dist 需完整编译（与 CI 产物一致，且 LTO 与增量互斥）。
 
