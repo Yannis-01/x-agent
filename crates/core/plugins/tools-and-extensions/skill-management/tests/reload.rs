@@ -37,6 +37,7 @@ fn config(user: &Path, project: &Path) -> SkillConfig {
         additional_root: None,
         state_path: None,
         max_file_bytes: 64 * 1024,
+        tool: None,
     }
 }
 

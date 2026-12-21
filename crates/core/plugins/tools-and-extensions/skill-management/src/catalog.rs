@@ -46,11 +46,15 @@ pub struct SkillConfig {
     pub state_path: Option<PathBuf>,
     /// 单个技能文件允许的最大字节数；超过的文件被忽略。
     pub max_file_bytes: usize,
+    /// 模型所用工具的登记输入。给出时，插件在发布目录的同时把 `Skill` 工具，
+    /// 以及开启技能搜索时的 `skill_search` 工具，登记到工具运行时；`None` 时
+    /// 只提供目录。由组合根经 [`SkillConfig::with_tool`] 给出。
+    pub tool: Option<crate::SkillToolConfig>,
 }
 
 impl SkillConfig {
     /// 本地服务的默认根目录：用户级 `<data_dir>/skills`，
-    /// 以及进程工作目录下的项目级 `.cac/skills`。
+    /// 以及进程工作目录下的项目级 `.cac/skills`。不登记模型所用的工具。
     pub fn for_data_dir(data_dir: &Path) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
@@ -59,10 +63,12 @@ impl SkillConfig {
             additional_root: additional_root(data_dir),
             state_path: Some(data_dir.join("extensions").join("skills.json")),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            tool: None,
         }
     }
 
-    /// 用用户级和项目级的技能目录创建配置，其余各项取默认值。
+    /// 用用户级和项目级的技能目录创建配置，其余各项取默认值。不登记模型
+    /// 所用的工具。
     pub fn new(user_root: impl Into<PathBuf>, project_root: impl Into<PathBuf>) -> Self {
         Self {
             user_root: user_root.into(),
@@ -70,7 +76,18 @@ impl SkillConfig {
             additional_root: None,
             state_path: None,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            tool: None,
         }
+    }
+
+    /// 让插件在挂载时登记模型所用的 `Skill` 工具和 `skill_search` 工具。
+    ///
+    /// 登记需要工具运行时已发布：它没有挂载时目录照常工作，只是不登记
+    /// 工具。`tool` 的权限 scope 由持有工具运行时授权范围（authority）的
+    /// 组合根签发，见 [`crate::SkillToolConfig::from_authority`]。
+    pub fn with_tool(mut self, tool: crate::SkillToolConfig) -> Self {
+        self.tool = Some(tool);
+        self
     }
 }
 
@@ -685,6 +702,8 @@ impl SkillCatalog {
         Self::load_with_compat(config, Arc::new(CompatFlags::default()))
     }
 
+    /// 与 [`Self::load`] 相同，但使用给定的兼容标志，由它决定读入哪些兼容
+    /// 来源的资产。
     pub fn load_with_compat(
         config: &SkillConfig,
         compat_flags: Arc<CompatFlags>,

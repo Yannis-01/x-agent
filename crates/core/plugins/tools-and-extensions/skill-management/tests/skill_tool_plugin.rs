@@ -1,17 +1,28 @@
 //! `Skill` 工具注册的行为。
 //!
-//! 只驱动 [`register`]：它把工具登记到一个经提供方插件挂载的真实工具运行时。
-//! 断言读取运行时对外的查询结果，不触及执行；执行由 Tool Runtime 自己负责。
+//! 前一部分只驱动 [`codeagent_plugin_skill_management::register`]：它把工具登记到
+//! 一个经提供方插件挂载的真实工具运行时。断言读取运行时对外的查询结果，
+//! 不触及执行；执行由 Tool Runtime 自己负责。
+//!
+//! 后一部分通过技能插件本身挂载：配置带有工具的登记输入时两个工具被登记，
+//! 不带时不登记；工具运行时没有挂载时目录照常发布；命令目录和斜杠命令
+//! 注册表晚于技能插件挂载时，工具在调用时才查找它们。
 
-use codeagent_plugin_skill_tool::{SKILL_SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SkillTool, Sources};
+use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
+use codeagent_plugin_skill_management::{
+    SKILL_SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SkillConfig, SkillPlugin, SkillTool, SkillToolConfig,
+    Sources,
+};
 use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeProviderPlugin, ToolSessionDiscoveryService,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use core_contracts::CallContext;
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService, SkillSettings};
 use std::{num::NonZeroUsize, sync::OnceLock, time::Duration};
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCatalog, ToolEffect, ToolInfo, ToolName, ToolRawOutput,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog, ToolEffect,
+    ToolGateway, ToolInfo, ToolName, ToolOutcome, ToolPreparation, ToolRawOutput,
     ToolRuntimeService, ToolSchemaQuery,
 };
 
@@ -149,8 +160,9 @@ fn deferrable_names(mounted: &Mounted) -> Vec<String> {
 async fn registers_a_deferrable_read_only_skill_tool_named_skill() {
     isolate_usage_dir();
     let mounted = mount().await;
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&mounted.authority);
-    let _registrations = codeagent_plugin_skill_tool::register(
+    let config =
+        codeagent_plugin_skill_management::SkillToolConfig::from_authority(&mounted.authority);
+    let _registrations = codeagent_plugin_skill_management::register(
         &mounted.runtime,
         &mounted.discovery,
         &config,
@@ -204,20 +216,17 @@ async fn the_description_does_not_depend_on_the_catalogues() {
     assert_eq!(skills.list().unwrap().len(), 1, "the fixture has a skill");
     let commands =
         CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&mounted.authority);
-    let _registrations = codeagent_plugin_skill_tool::register(
+    let config =
+        codeagent_plugin_skill_management::SkillToolConfig::from_authority(&mounted.authority);
+    let _registrations = codeagent_plugin_skill_management::register(
         &mounted.runtime,
         &mounted.discovery,
         &config,
-        Sources {
-            skills: Some(skills),
-            commands: Some(commands),
-            registry: None,
-        },
+        Sources::new(Some(skills), Some(commands), None),
     )
     .unwrap();
     let description = lookup(&mounted, SKILL_TOOL_NAME).schema.description;
-    assert_eq!(description, codeagent_plugin_skill_tool::describe());
+    assert_eq!(description, codeagent_plugin_skill_management::describe());
     assert!(
         !description.contains("review") && !description.contains("Review a change"),
         "the description must not list assets: {description}"
@@ -231,13 +240,10 @@ async fn the_search_tool_is_registered_under_its_own_source_when_search_is_on() 
     // Skill search is on by default.
     let skills =
         SkillCatalogService::new(codeagent_plugin_skill_management::SkillCatalog::new(None));
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&mounted.authority);
-    let sources = Sources {
-        skills: Some(skills.clone()),
-        commands: None,
-        registry: None,
-    };
-    let _registrations = codeagent_plugin_skill_tool::register(
+    let config =
+        codeagent_plugin_skill_management::SkillToolConfig::from_authority(&mounted.authority);
+    let sources = Sources::new(Some(skills.clone()), None, None);
+    let _registrations = codeagent_plugin_skill_management::register(
         &mounted.runtime,
         &mounted.discovery,
         &config,
@@ -269,10 +275,15 @@ async fn the_search_tool_is_registered_under_its_own_source_when_search_is_on() 
         .unwrap();
     let second = mount().await;
     // Each runtime only accepts a scope it issued itself.
-    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&second.authority);
-    let _registrations =
-        codeagent_plugin_skill_tool::register(&second.runtime, &second.discovery, &config, sources)
-            .unwrap();
+    let config =
+        codeagent_plugin_skill_management::SkillToolConfig::from_authority(&second.authority);
+    let _registrations = codeagent_plugin_skill_management::register(
+        &second.runtime,
+        &second.discovery,
+        &config,
+        sources,
+    )
+    .unwrap();
     assert!(
         second
             .runtime
@@ -292,7 +303,7 @@ fn the_output_descriptor_turns_raw_output_into_a_text_result() {
     isolate_usage_dir();
     let tool = std::sync::Arc::new(SkillTool::new(Sources::default()));
     let (_, description, schema) = tool.schema();
-    let definition = codeagent_plugin_skill_tool::build_definition(
+    let definition = codeagent_plugin_skill_management::build_definition(
         SKILL_TOOL_NAME.to_owned(),
         description,
         schema,
@@ -303,9 +314,188 @@ fn the_output_descriptor_turns_raw_output_into_a_text_result() {
         definition.schema().name,
         ToolName::new(SKILL_TOOL_NAME).unwrap()
     );
-    let descriptor = codeagent_plugin_skill_tool::output_descriptor();
+    let descriptor = codeagent_plugin_skill_management::output_descriptor();
     let raw = ToolRawOutput::new(serde_json::json!({ "content": "hello" }));
     let result = descriptor(&raw).unwrap();
     assert_eq!(result.content, "hello");
     assert!(!result.is_error);
+}
+
+/// 在运行时上挂载技能插件。`tool` 给出时配置带上工具的登记输入，否则只提供
+/// 目录。返回的两个目录必须比测试活得久：丢弃它们会删除技能文件。
+async fn spawn_skill_plugin(
+    runtime: &Runtime,
+    tool: Option<SkillToolConfig>,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    cordis_plugin_sdk::FiberHandle,
+) {
+    let user = tempfile::TempDir::new().unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    let mut config = SkillConfig::new(user.path(), project.path());
+    if let Some(tool) = tool {
+        config = config.with_tool(tool);
+    }
+    let fiber = runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(SkillPlugin, config).unwrap())
+        .await
+        .unwrap();
+    (user, project, fiber)
+}
+
+/// 像对话运行时那样经工具运行时调用一个已登记的工具，返回模型看到的文本。
+async fn call_tool(mounted: &Mounted, name: &str, arguments: serde_json::Value) -> String {
+    let mut request = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        std::time::Instant::now() + Duration::from_secs(3),
+        "subject".into(),
+    );
+    request.session_id = Some("session".into());
+    let context = ToolCallContext::new(request, mounted.access.clone()).unwrap();
+    let call = ToolCall {
+        call_id: "call".into(),
+        name: ToolName::new(name).unwrap(),
+        arguments,
+    };
+    let result = match mounted.runtime.prepare(call, context).await.unwrap() {
+        ToolPreparation::Ready(prepared) => mounted.runtime.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    };
+    match result.outcome() {
+        Ok(ToolOutcome::Completed(result)) => result.content.clone(),
+        other => panic!("{name} did not complete: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_plugin_registers_both_tools_when_its_config_carries_a_tool_config() {
+    isolate_usage_dir();
+    let mounted = mount().await;
+    let (_user, _project, _fiber) = spawn_skill_plugin(
+        &mounted._runtime,
+        Some(SkillToolConfig::from_authority(&mounted.authority)),
+    )
+    .await;
+
+    // 与直接驱动 `register` 得到的登记一致：登记在宿主签发的根 scope 上，各有
+    // 自己的来源标签，`Skill` 可延迟而 `skill_search` 常驻。
+    let skill = lookup(&mounted, SKILL_TOOL_NAME);
+    let search = lookup(&mounted, SKILL_SEARCH_TOOL_NAME);
+    assert_eq!(skill.scope, mounted.authority.root_scope());
+    assert_eq!(search.scope, mounted.authority.root_scope());
+    assert_eq!(skill.source.as_str(), "skill-tool");
+    assert_eq!(search.source.as_str(), "skill-search");
+    assert_eq!(skill.effect, ToolEffect::ReadOnly);
+    assert_eq!(search.effect, ToolEffect::ReadOnly);
+    assert_eq!(
+        skill.schema.description,
+        codeagent_plugin_skill_management::describe()
+    );
+    assert_eq!(
+        search.schema.input_schema["required"],
+        serde_json::json!(["query"])
+    );
+    assert_eq!(listed_names(&mounted), [SKILL_SEARCH_TOOL_NAME.to_owned()]);
+    assert_eq!(deferrable_names(&mounted), [SKILL_TOOL_NAME.to_owned()]);
+}
+
+#[tokio::test]
+async fn without_a_tool_config_the_plugin_registers_no_tool() {
+    isolate_usage_dir();
+    let mounted = mount().await;
+    let (_user, _project, _fiber) = spawn_skill_plugin(&mounted._runtime, None).await;
+    for name in [SKILL_TOOL_NAME, SKILL_SEARCH_TOOL_NAME] {
+        assert!(
+            mounted
+                .runtime
+                .lookup(&ToolName::new(name).unwrap(), &mounted.access)
+                .unwrap()
+                .is_none(),
+            "{name} must not be registered"
+        );
+    }
+    assert!(listed_names(&mounted).is_empty());
+}
+
+#[tokio::test]
+async fn without_a_tool_runtime_the_plugin_still_publishes_its_catalog() {
+    isolate_usage_dir();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    // 配置要求登记工具，但这个进程没有挂载工具运行时。
+    let (_user, _project, fiber) = spawn_skill_plugin(
+        &runtime,
+        Some(SkillToolConfig::from_authority(&ToolAuthority::new())),
+    )
+    .await;
+    assert!(
+        runtime
+            .context()
+            .reflect()
+            .get::<SkillCatalogService>(ServiceVisibility::Published)
+            .unwrap()
+            .is_some(),
+        "the catalogue is published all the same"
+    );
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_registered_tools_serve_a_command_catalog_published_after_the_plugin() {
+    isolate_usage_dir();
+    let mounted = mount().await;
+    let (_user, project, _fiber) = spawn_skill_plugin(
+        &mounted._runtime,
+        Some(SkillToolConfig::from_authority(&mounted.authority)),
+    )
+    .await;
+    // 命令目录晚于技能插件挂载，在那之前搜不到任何命令。
+    let query = serde_json::json!({ "query": "select:late" });
+    assert_eq!(
+        call_tool(&mounted, SKILL_SEARCH_TOOL_NAME, query.clone()).await,
+        "No matching skills found."
+    );
+
+    let commands = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        commands.path().join("late.md"),
+        "---\ndescription: A late command\n---\nLATE COMMAND\n",
+    )
+    .unwrap();
+    mounted
+        ._runtime
+        .context()
+        .spawn(
+            PreparedPlugin::prepare(
+                CommandPlugin,
+                CommandConfig::new(commands.path(), project.path()),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 两个工具在调用时查找命令目录：它发布之后，不用重新登记就能搜到并加载它。
+    let found = call_tool(&mounted, SKILL_SEARCH_TOOL_NAME, query).await;
+    assert!(found.contains("- late: A late command"), "{found}");
+    // `Skill` 可延迟：会话先发现它才能调用，模型经 `ToolSearch` 做的也是这一步。
+    mounted
+        .discovery
+        .discover_for_session(
+            &core_contracts::SessionId::new("session"),
+            &std::collections::BTreeSet::from([ToolName::new(SKILL_TOOL_NAME).unwrap()]),
+            &mounted.access,
+        )
+        .unwrap();
+    assert_eq!(
+        call_tool(
+            &mounted,
+            SKILL_TOOL_NAME,
+            serde_json::json!({ "name": "late" })
+        )
+        .await,
+        "LATE COMMAND"
+    );
 }

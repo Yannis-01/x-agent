@@ -375,6 +375,7 @@ fn a_retired_catalogue_cannot_overwrite_the_state_a_newer_one_wrote() {
         additional_root: None,
         state_path: Some(state.clone()),
         max_file_bytes: 64 * 1024,
+        tool: None,
     };
     let old = SkillCatalogService::new(SkillCatalog::load(&config()).unwrap());
     let new = SkillCatalogService::new(SkillCatalog::load(&config()).unwrap());

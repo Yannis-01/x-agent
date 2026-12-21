@@ -103,6 +103,7 @@ async fn mount(user: &Path) -> (Runtime, TempDir, Arc<SlashCommandRegistryServic
                     additional_root: None,
                     state_path: None,
                     max_file_bytes: 64 * 1024,
+                    tool: None,
                 },
             )
             .unwrap(),

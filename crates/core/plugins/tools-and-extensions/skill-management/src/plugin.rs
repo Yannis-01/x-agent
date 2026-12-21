@@ -15,6 +15,7 @@ use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
 use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
+use tool_execution_contracts::ToolRuntimeService;
 
 /// 斜杠命令同步器重新读取目录的间隔。
 const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
@@ -67,6 +68,10 @@ impl Plugin for SkillPlugin {
             .optional::<configuration_and_feature_flags_contracts::services::SettingsWriter>()
             // `/context` 的 skill 明细由本域回填：事件订阅只读目录与计量服务，两者缺席时跳过。
             .optional::<context_management_contracts::context::service::ContextTokenMeterService>()
+            // 模型所用的 `Skill` 工具登记在工具运行时里。两者是可选依赖：配置
+            // 带有登记输入、并且它们都已发布时才登记；没有挂载时目录照常工作。
+            .optional::<ToolRuntimeService>()
+            .optional::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>()
     }
 
     async fn apply(
@@ -132,11 +137,16 @@ impl Plugin for SkillPlugin {
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
         }
 
-        // 配置应用之后再发布目录：Skill 工具的插件在目录发布后立即读取技能
-        // 搜索的开关，决定是否注册 `skill_search` 工具，此时开关必须已经就绪。
+        // 配置应用之后再发布目录：下面登记 `skill_search` 工具时读取技能搜索
+        // 的开关，此时开关必须已经就绪。
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 模型加载技能和命令所用的两个工具随本代次登记；登记失败即激活失败，
+        // 避免出现“目录已发布但模型所用的工具缺失”的半就绪状态。
+        if let Some(tool) = &config.tool {
+            mount_skill_tool(&context, tool, &catalog)?;
+        }
         // 技能的 HTTP 边界随本代次登记：目录与路由由同一个插件拥有，
         // 登记失败即激活失败，避免出现“目录已发布但接口缺失”的半就绪状态。
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
@@ -263,9 +273,10 @@ impl SkillPlugin {
         Some(provider)
     }
 
-    /// 配置模块可以写入时，提供使用记录的存储并让它在后台运行。使用记录由三个
-    /// 插件的同步代码触发（技能管理、命令管理和 Skill 工具），技能管理先于另外两个
-    /// 挂载，所以由它提供存储。
+    /// 配置模块可以写入时，提供使用记录的存储并让它在后台运行。使用记录由
+    /// 技能管理和命令管理两个插件的同步代码触发（模型经 `Skill` 工具加载
+    /// 资产时的记录也出自技能管理），技能管理先于命令管理挂载，所以由它
+    /// 提供存储。
     fn start_usage_store(
         &self,
         context: &PluginRunContext,
@@ -329,6 +340,46 @@ fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineSh
     skill_command_contracts::InlineShell::new(skill_command_contracts::lookup_shell_service(
         &context.context().clone(),
     ))
+}
+
+/// 把 `Skill` 工具，以及开启技能搜索时的 `skill_search` 工具，登记到工具运行时。
+///
+/// 工具运行时或它的发现入口没有发布时不登记，目录照常工作。技能目录就是
+/// 本插件发布的目录；命令目录和斜杠命令注册表晚于本插件挂载，两个工具在
+/// 每次调用时查找它们，有命令目录就服务命令，没有就只服务技能。
+fn mount_skill_tool(
+    context: &PluginRunContext,
+    config: &crate::SkillToolConfig,
+    catalog: &Arc<skill_command_contracts::SkillCatalogService>,
+) -> Result<(), ExtensionError> {
+    let (Ok(runtime), Ok(discovery)) = (
+        context.service_snapshot::<ToolRuntimeService>(),
+        context.service_snapshot::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>(),
+    ) else {
+        tracing::warn!("the tool runtime is not mounted; the Skill tool is not registered");
+        return Ok(());
+    };
+    let sources = crate::Sources::looking_up_later(context.context().clone())
+        .with_skills((**catalog).clone());
+    // 资产正文里的内联命令在正文交给模型之前执行，见 `inline_shell`。
+    let registrations = crate::register_with_inline(
+        &runtime,
+        &discovery,
+        config,
+        sources,
+        Some(inline_shell(context)),
+        Some(context.context().clone()),
+    )
+    .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+    // 登记句柄归与 fiber 同寿命的任务所有，fiber 释放时随任务一起释放。
+    let cancellation = context.cancellation();
+    context
+        .spawn_task(async move {
+            cancellation.cancelled().await;
+            drop(registrations);
+        })
+        .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+    Ok(())
 }
 
 mod factory;

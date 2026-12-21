@@ -90,8 +90,7 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
-use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
+use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin, SkillToolConfig};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
 use codeagent_plugin_task_jobs::plugin::jobs::{
@@ -151,45 +150,17 @@ pub(crate) use tools::ToolAssembly;
 
 /// 挂载技能与命令对外入口的插件，按挂载顺序记录，退役时倒序卸载。
 ///
-/// 这里是 `Skill` 工具和上下文注入（把可用资产清单放进每次请求）的接线点。
-/// 两者都依赖斜杠注册表、技能目录和命令目录，所以必须在它们之后挂载；
-/// `Skill` 工具另外依赖工具运行时。
+/// 这里是上下文注入（把可用资产清单放进每次请求）的接线点。它依赖斜杠
+/// 注册表、技能目录和命令目录，所以必须在它们之后挂载。模型所用的 `Skill`
+/// 工具和 `skill_search` 工具由技能插件自己登记，见挂载技能目录的地方。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkillCommandAssembly {
     mounted: Vec<PluginId>,
 }
 
-/// 挂载 `Skill` 工具和上下文注入。调用方保证斜杠注册表、两个目录和工具
-/// 运行时都已发布。
-async fn mount_skill_command(
-    runtime: &mut BuiltinRuntime,
-    tools: &ToolRuntimeHandle,
-    data_dir: &Path,
-    replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
-) -> io::Result<SkillCommandAssembly> {
+/// 挂载上下文注入。调用方保证斜杠注册表和两个目录都已发布。
+async fn mount_skill_command(runtime: &mut BuiltinRuntime) -> io::Result<SkillCommandAssembly> {
     let mut assembly = SkillCommandAssembly::default();
-    // `Skill` 工具注册在宿主签发的根 scope 上，与其他工具的做法一致。
-    if let Some(replacement) = replacement {
-        super::host_assembly::mount_selected_replacement(
-            codeagent_plugin_skill_tool::PLUGIN_ID,
-            replacement,
-            runtime,
-            data_dir,
-        )
-        .await?;
-    } else {
-        let config = SkillToolConfig::from_authority(&tools.authority);
-        runtime
-            .mount(
-                PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
-                SkillToolPlugin,
-                config,
-            )
-            .await?;
-    }
-    assembly
-        .mounted
-        .push(PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID));
     runtime
         .mount(
             PluginId::from(codeagent_plugin_extension_context::PLUGIN_ID),
@@ -341,12 +312,25 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
         .await?;
-    runtime
-        .mount_service::<_, SkillCatalogService>(
-            SkillPlugin,
-            SkillConfig::for_data_dir(asset_data_dir),
+    // 工具运行时在上方已经挂载：把宿主签发的根 scope 交给技能插件，它在发布
+    // 目录时登记 `Skill` 工具，以及开启技能搜索时的 `skill_search` 工具。
+    // 技能插件可以被产品宿主整体替换，替代实现须发布技能目录。
+    if let Some(replacement) = skill_replacement {
+        super::host_assembly::mount_selected_replacement(
+            SkillCatalogService::NAME,
+            replacement,
+            runtime,
+            data_dir,
         )
         .await?;
+    } else {
+        let tool_authority = &state.tool_runtime.as_ref().expect("tool runtime").authority;
+        let skill_config = SkillConfig::for_data_dir(asset_data_dir)
+            .with_tool(SkillToolConfig::from_authority(tool_authority));
+        runtime
+            .mount_service::<_, SkillCatalogService>(SkillPlugin, skill_config)
+            .await?;
+    }
     // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
     // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
     let command_config = match std::env::current_dir() {
@@ -387,15 +371,8 @@ pub(super) async fn mount(
             tracing::warn!(error = %error, "plugin management is not mounted");
         }
     }
-    // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
-    // `Skill` 工具和上下文注入。
-    let assembly = mount_skill_command(
-        runtime,
-        state.tool_runtime.as_ref().expect("tool runtime"),
-        data_dir,
-        skill_replacement,
-    )
-    .await?;
+    // 斜杠注册表和两个目录此时都已发布，可以挂载依赖它们的上下文注入。
+    let assembly = mount_skill_command(runtime).await?;
     mounts.skill_commands = Some(assembly);
     runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
@@ -1686,8 +1663,7 @@ pub(super) async fn retire(
         .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
-    // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
-    // 必须先于它们卸载。
+    // 上下文注入依赖斜杠注册表和两个目录，必须先于它们卸载。
     if let Some(assembly) = mounts.skill_commands.take() {
         retire_skill_command(runtime, assembly).await?;
     }
@@ -1717,6 +1693,8 @@ pub(super) async fn retire(
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
         // 目录手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
+        // 技能插件手里还有 `Skill`、`skill_search` 两个工具的登记收据；收据被
+        // 释放时不调用工具运行时，所以它可以留在工具运行时退役之后卸载。
         SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,

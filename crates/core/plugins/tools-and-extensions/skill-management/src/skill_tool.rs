@@ -10,7 +10,8 @@
 //! listing and for this tool: by the slash registry, which keeps the handler
 //! registered first. Without a registry the tool falls back to "command wins".
 //!
-//! This module is Cordis-free so the tool can be unit-tested directly.
+//! This module keeps to the tool itself so it can be unit-tested directly; the
+//! registration with the Tool Runtime lives in the `registration` submodule.
 
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use permission_contracts::ApplyRunPermissionRules;
@@ -42,8 +43,12 @@ pub fn input_schema() -> Value {
     })
 }
 
-/// What the tool can serve right now: the catalogues and the slash registry,
-/// each optional.
+/// What the tool can serve: the catalogues and the slash registry, each optional.
+///
+/// A source given here is used as it is. The command catalog and the slash
+/// registry are published after the skill plugin mounts, so the skill plugin
+/// hands the tool its context instead ([`Sources::looking_up_later`]) and the
+/// two are looked up among the published services on every call.
 #[derive(Clone, Default)]
 pub struct Sources {
     /// The skill catalog; `None` when the server has none.
@@ -53,13 +58,89 @@ pub struct Sources {
     /// Same-name arbitration shared with the context listing. When present it
     /// decides whether a shared name loads the skill or the command.
     pub registry: Option<SlashCommandRegistryService>,
+    /// Where the sources that are published later are looked up.
+    context: Option<cordis_plugin_sdk::Context>,
 }
 
 impl Sources {
+    /// Sources that are all known at construction: a missing one is `None`.
+    pub fn new(
+        skills: Option<SkillCatalogService>,
+        commands: Option<CommandCatalogService>,
+        registry: Option<SlashCommandRegistryService>,
+    ) -> Self {
+        Self {
+            skills,
+            commands,
+            registry,
+            context: None,
+        }
+    }
+
     /// Whether neither catalog is present.
     pub fn is_empty(&self) -> bool {
-        self.skills.is_none() && self.commands.is_none()
+        let current = self.at_call_time();
+        current.skills.is_none() && current.commands.is_none()
     }
+
+    /// Sources whose command catalog and slash registry are looked up on every
+    /// call, in the published services of `context`. The skill catalog is the
+    /// skill plugin's own and is added with [`Self::with_skills`].
+    pub fn looking_up_later(context: cordis_plugin_sdk::Context) -> Self {
+        Self {
+            skills: None,
+            commands: None,
+            registry: None,
+            context: Some(context),
+        }
+    }
+
+    /// Sets the skill catalog, the one the skill plugin publishes.
+    pub fn with_skills(mut self, skills: SkillCatalogService) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    /// Sets the command catalog.
+    pub fn with_commands(mut self, commands: CommandCatalogService) -> Self {
+        self.commands = Some(commands);
+        self
+    }
+
+    /// Sets the slash registry that settles a name shared by a skill and a command.
+    pub fn with_registry(mut self, registry: SlashCommandRegistryService) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// The sources as they are at call time: the ones given at construction,
+    /// plus the ones published since.
+    ///
+    /// One call settles a shared name, loads and searches against this one
+    /// snapshot, so the command catalog cannot appear or disappear in the
+    /// middle of it.
+    pub fn at_call_time(&self) -> Self {
+        Self {
+            skills: self.skills.clone(),
+            commands: self.commands.clone().or_else(|| published(&self.context)),
+            registry: self.registry.clone().or_else(|| published(&self.context)),
+            context: None,
+        }
+    }
+}
+
+/// A service of type `S` among the ones published in `context`, if there is one.
+fn published<S>(context: &Option<cordis_plugin_sdk::Context>) -> Option<S>
+where
+    S: cordis_plugin_sdk::Service + Clone,
+{
+    context
+        .as_ref()?
+        .reflect()
+        .get::<S>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .map(|service| (*service).clone())
 }
 
 /// Tool description: a fixed instruction. It deliberately does NOT list the
@@ -146,6 +227,9 @@ fn resolve(
     name: &str,
     session_id: Option<&str>,
 ) -> Result<Loaded, ExtensionError> {
+    // 命令目录和斜杠注册表可能晚于技能插件挂载，按调用时刻的来源解析。
+    let sources = sources.at_call_time();
+    let sources = &sources;
     let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
         // The name is a command's: only the command catalogue may answer, and
@@ -496,13 +580,16 @@ impl SkillSearchTool {
     /// part of the context listing: the listing only holds the frequently used
     /// ones, and the others are found through this search.
     fn documents(&self) -> Vec<Document> {
+        // 命令目录和斜杠注册表可能晚于技能插件挂载，按调用时刻的来源搜索。
+        let sources = self.sources.at_call_time();
+        let sources = &sources;
         let mut documents = Vec::new();
-        if let Some(commands) = &self.sources.commands {
+        if let Some(commands) = &sources.commands {
             for command in commands.list().unwrap_or_default() {
                 if !command.invocable_by_model() {
                     continue;
                 }
-                let skill_wins = self.sources.registry.as_ref().is_some_and(|registry| {
+                let skill_wins = sources.registry.as_ref().is_some_and(|registry| {
                     registry.origin_of(&command.name) == Some(SlashCommandOrigin::Skill)
                 });
                 if !skill_wins {
@@ -514,7 +601,7 @@ impl SkillSearchTool {
                 }
             }
         }
-        if let Some(skills) = &self.sources.skills {
+        if let Some(skills) = &sources.skills {
             // A conditional skill that is not activated yet is not searchable.
             for skill in skills.list_available().unwrap_or_default() {
                 if !skill.invocable_by_model() {
@@ -522,9 +609,9 @@ impl SkillSearchTool {
                 }
                 // Without a registry a command wins a shared name, so a skill that
                 // shares its name with a listed command is not searchable.
-                let command_wins = self.sources.registry.as_ref().is_some_and(|registry| {
+                let command_wins = sources.registry.as_ref().is_some_and(|registry| {
                     registry.origin_of(&skill.name) == Some(SlashCommandOrigin::Command)
-                }) || (self.sources.registry.as_ref().is_none()
+                }) || (sources.registry.as_ref().is_none()
                     && documents.iter().any(|document| document.name == skill.name));
                 if !command_wins {
                     documents.push(Document {
@@ -564,6 +651,12 @@ impl SkillSearchTool {
         Ok(crate::search::search(&self.documents(), query, top_k).render())
     }
 }
+
+mod registration;
+pub use registration::{
+    SkillToolConfig, build_definition, build_search_definition, output_descriptor, register,
+    register_with_inline,
+};
 
 #[cfg(test)]
 #[path = "../tests/unit/skill_tool.rs"]

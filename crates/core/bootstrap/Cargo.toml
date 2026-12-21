@@ -162,7 +162,6 @@ rusqlite = { version = "0.32" }
 "skill-command-contracts" = { workspace = true }
 "codeagent-extension-assets" = { path = "../../common/extension-assets" }
 "extension-management-contracts" = { workspace = true }
-"codeagent-plugin-skill-tool" = { path = "../plugins/tools-and-extensions/skill-tool" }
 "codeagent-plugin-extension-context" = { path = "../plugins/tools-and-extensions/extension-context" }
 "codeagent-plugin-mcp" = { path = "../plugins/tools-and-extensions/mcp" }
 "mcp-contracts" = { workspace = true }

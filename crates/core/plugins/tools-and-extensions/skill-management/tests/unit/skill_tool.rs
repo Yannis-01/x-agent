@@ -1,8 +1,8 @@
 //! Pure behaviour of the `Skill` tool over real catalogues.
 
 use super::*;
+use crate::{FileSystemSkillProvider, SkillCatalog};
 use codeagent_plugin_command_management::CommandCatalog;
-use codeagent_plugin_skill_management::{FileSystemSkillProvider, SkillCatalog};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
@@ -72,12 +72,8 @@ fn fix(skills: &[(&str, &str, &str)], commands: &[(&str, &str, &str)]) -> Fix {
     ));
     Fix {
         _dir: dir,
-        sources: Sources {
-            skills: Some(skill_catalog),
-            commands: Some(command_catalog),
-            // No registry: the tool falls back to its own "command wins" rule.
-            registry: None,
-        },
+        // No registry: the tool falls back to its own "command wins" rule.
+        sources: Sources::new(Some(skill_catalog), Some(command_catalog), None),
         _handles: (skill_handle, command_handle),
     }
 }
@@ -191,10 +187,7 @@ fn with_a_registry_a_shared_name_loads_the_side_the_listing_shows() {
             Arc::new(Noop),
         )
         .unwrap();
-    let tool = SkillTool::new(Sources {
-        registry: Some(registry.clone()),
-        ..f.sources.clone()
-    });
+    let tool = SkillTool::new(f.sources.clone().with_registry(registry.clone()));
     assert_eq!(text(&call(&tool, "shared").unwrap()), "from skill");
 
     // The decision comes from the recorded origin, not from the description
@@ -261,22 +254,14 @@ impl skill_command_contracts::SlashCommandHandler for Noop {
 fn works_with_only_one_catalogue_mounted() {
     isolate_usage_dir();
     let both = fix(&[("s", "d", "SKILL")], &[("c.md", "d", "CMD")]);
-    let only_skills = SkillTool::new(Sources {
-        skills: both.sources.skills.clone(),
-        commands: None,
-        registry: None,
-    });
+    let only_skills = SkillTool::new(Sources::new(both.sources.skills.clone(), None, None));
     assert_eq!(text(&call(&only_skills, "s").unwrap()), "SKILL");
     let err = call(&only_skills, "c").unwrap_err();
     assert!(
         matches!(err, ToolRuntimeError::InvalidInput { ref detail, .. } if detail.contains("c is not an available"))
     );
 
-    let only_commands = SkillTool::new(Sources {
-        skills: None,
-        commands: both.sources.commands.clone(),
-        registry: None,
-    });
+    let only_commands = SkillTool::new(Sources::new(None, both.sources.commands.clone(), None));
     assert_eq!(text(&call(&only_commands, "c").unwrap()), "CMD");
 }
 
@@ -346,11 +331,7 @@ fn the_listing_follows_file_changes_without_reregistering() {
     fs::create_dir_all(&skills_dir).unwrap();
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
     let _handle = catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
-    let tool = SkillTool::new(Sources {
-        skills: Some(catalog),
-        commands: None,
-        registry: None,
-    });
+    let tool = SkillTool::new(Sources::new(Some(catalog), None, None));
     assert!(call(&tool, "late").is_err(), "not there yet");
     write_skill(&skills_dir, "late", "LATE", "added later");
     let (name, _, schema) = tool.schema();
@@ -405,11 +386,11 @@ fn a_command_that_fails_to_load_is_never_replaced_by_a_same_named_skill() {
         skill_catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
     let command_catalog = CommandCatalogService::new(CommandCatalog::new());
     let _command_handle = command_catalog.register_provider(Arc::new(Locking { name: "deploy" }));
-    let tool = SkillTool::new(Sources {
-        skills: Some(skill_catalog),
-        commands: Some(command_catalog),
-        registry: None,
-    });
+    let tool = SkillTool::new(Sources::new(
+        Some(skill_catalog),
+        Some(command_catalog),
+        None,
+    ));
 
     // A locked command reports the lock; the skill body never leaks out.
     let error = call(&tool, "deploy").unwrap_err();
@@ -458,11 +439,7 @@ fn the_two_model_switches_hide_and_stop_independently() {
     write_skill_with(&skills_dir, "plain", "", "Plain body.", "d");
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
     let _handle = catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
-    let sources = Sources {
-        skills: Some(catalog.clone()),
-        commands: None,
-        registry: None,
-    };
+    let sources = Sources::new(Some(catalog.clone()), None, None);
     let summary = |name: &str| {
         catalog
             .list()

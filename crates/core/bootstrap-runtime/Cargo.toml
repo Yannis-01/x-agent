@@ -511,9 +511,6 @@ path = "../../common/extension-assets"
 [ "dependencies"."extension-management-contracts" ]
 workspace = true
 
-[ "dependencies"."codeagent-plugin-skill-tool" ]
-path = "../plugins/tools-and-extensions/skill-tool"
-
 [ "dependencies"."codeagent-plugin-extension-context" ]
 path = "../plugins/tools-and-extensions/extension-context"
 

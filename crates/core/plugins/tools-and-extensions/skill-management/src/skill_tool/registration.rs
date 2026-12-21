@@ -1,18 +1,14 @@
-//! `Skill` 工具的 Cordis 适配器：把它注册进 Tool Runtime。
+//! 把 `Skill` 工具和 `skill_search` 工具登记到工具运行时。
 //!
-//! `ToolRuntimeService` 是硬依赖：没有运行时就没有注册目标，fiber 停在
-//! `Pending` 直到运行时发布。两个目录是可选依赖：挂了哪个就服务哪个来源。
+//! 登记需要由宿主签发的权限 scope（`ScopeKey`），它通过 [`SkillToolConfig`]
+//! 由组合根传入；技能插件不自行构造权限域。技能插件在配置带有这份输入、
+//! 并且工具运行时已经发布时调用 [`register_with_inline`]。
 //!
-//! 注册需要由宿主签发的权限 scope（`ScopeKey`），它通过 [`SkillToolConfig`]
-//! 由组合根传入；本插件不自行构造权限域。
-//!
-//! 注册句柄归一个与 fiber 同寿命的任务所有；fiber 释放时任务被取消，
-//! 句柄随之 drop，工具即被注销——与 skill-management 持有斜杠命令注册的
-//! 方式相同。
+//! 登记句柄归一个与 fiber 同寿命的任务所有，fiber 释放时随任务一起释放。
+//! 登记本身留在工具运行时的代次里，随工具运行时退役而消失。
 
-use crate::{SkillSearchTool, SkillTool, Sources};
-use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
-use std::{convert::Infallible, io, sync::Arc};
+use crate::skill_tool::{SkillSearchTool, SkillTool, Sources};
+use std::{io, sync::Arc};
 use tool_execution_contracts::{
     ScopeKey, ToolBodyOutput, ToolCatalog, ToolDefinition, ToolEffect, ToolExecution,
     ToolExecutionMode, ToolName, ToolOutputDescriptor, ToolRawOutput, ToolRegistrationOptions,
@@ -47,86 +43,10 @@ impl SkillToolConfig {
     }
 }
 
-/// Skill 工具插件：把 Skill 工具，以及开启技能搜索时的 `skill_search`
-/// 工具，登记到工具运行时。
-pub struct SkillToolPlugin;
-
-impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
-    type Config = SkillToolConfig;
-    type Input = SkillToolConfig;
-    type PrepareError = Infallible;
-    type ApplyError = io::Error;
-
-    fn name(&self) -> &str {
-        "codeagent.skill.tool"
-    }
-
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(config)
-    }
-
-    fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
-        cordis_plugin_sdk::InjectSpec::none()
-            .require::<ToolRuntimeService>()
-            .require::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>()
-            .optional::<SkillCatalogService>()
-            .optional::<CommandCatalogService>()
-            // 注册表决定同名时加载技能还是命令，与上下文里的列表保持一致。
-            .optional::<skill_command_contracts::SlashCommandRegistryService>()
-    }
-
-    async fn apply(
-        &self,
-        context: cordis_plugin_sdk::PluginRunContext,
-        config: &Self::Input,
-    ) -> Result<(), io::Error> {
-        // `require` 保证 apply 运行时两个服务都已发布。
-        let runtime = context
-            .service_snapshot::<ToolRuntimeService>()
-            .map_err(io::Error::other)?;
-        let discovery = context
-            .service_snapshot::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>()
-            .map_err(io::Error::other)?;
-        let sources = Sources {
-            skills: context
-                .service_snapshot::<SkillCatalogService>()
-                .ok()
-                .map(|arc| (*arc).clone()),
-            commands: context
-                .service_snapshot::<CommandCatalogService>()
-                .ok()
-                .map(|arc| (*arc).clone()),
-            registry: context
-                .service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
-                .ok()
-                .map(|arc| (*arc).clone()),
-        };
-
-        // The inline commands of a loaded asset run before its body reaches the
-        // model. The shell service may be mounted after this plugin, so the tool
-        // only keeps a way to find it.
-        let inline = skill_command_contracts::InlineShell::new(
-            skill_command_contracts::lookup_shell_service(&context.context().clone()),
-        );
-        // 运行级规则服务在工具执行时按代次读取，发布它无需重挂工具。
-        let registrations = register_with_inline(
-            &runtime,
-            &discovery,
-            config,
-            sources,
-            Some(inline),
-            Some(context.context().clone()),
-        )?;
-
-        // 句柄归与 fiber 同寿命的任务所有；取消时 drop 即注销。
-        let cancellation = context.cancellation();
-        context
-            .spawn_task(async move {
-                cancellation.cancelled().await;
-                drop(registrations);
-            })
-            .map_err(io::Error::other)?;
-        Ok(())
+// The scope and the owner are opaque control receipts without a `Debug` impl.
+impl std::fmt::Debug for SkillToolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillToolConfig").finish_non_exhaustive()
     }
 }
 
@@ -140,7 +60,8 @@ pub fn register(
     register_with_inline(runtime, discovery, config, sources, None, None)
 }
 
-/// [`register`] with a way to run the inline commands of a loaded asset.
+/// [`register`] with a way to run the inline commands of a loaded asset, and
+/// with the context the run-level rules of the asset are looked up in.
 pub fn register_with_inline(
     runtime: &ToolRuntimeService,
     discovery: &codeagent_plugin_tool_runtime::ToolSessionDiscoveryService,
@@ -325,6 +246,3 @@ fn finish_definition(
     .with_effect(ToolEffect::ReadOnly);
     Ok(definition)
 }
-
-mod factory;
-pub use factory::{Activation, Factory};

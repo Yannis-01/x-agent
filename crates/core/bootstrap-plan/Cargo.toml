@@ -51,7 +51,6 @@ codeagent-plugin-tool-runtime = { path = "../plugins/tools-and-extensions/tool-r
 codeagent-plugin-tool-task = { path = "../plugins/tools-and-extensions/tool-task" }
 codeagent-plugin-tool-worktree = { path = "../plugins/tools-and-extensions/tool-worktree" }
 codeagent-plugin-workspace-management = { path = "../plugins/infrastructure/workspace-management" }
-codeagent-plugin-skill-tool = { path = "../plugins/tools-and-extensions/skill-tool" }
 codeagent-plugin-extension-context = { path = "../plugins/tools-and-extensions/extension-context" }
 codeagent-plugin-session-controller = { path = "../plugins/session-controller" }
 

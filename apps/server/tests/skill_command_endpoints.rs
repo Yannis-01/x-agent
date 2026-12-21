@@ -898,7 +898,7 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
 /// 执行一次工具调用要经过执行前的权限策略，而策略会读取这次调用所属会话的
 /// 元数据，所以调用必须属于一个真实存在的会话。本套件启动的服务没有创建
 /// 会话的接口（`Client::create_session` 返回 404），无法在这里执行调用；
-/// 加载技能和命令正文的逻辑由 `skill-tool` 自己的测试覆盖。
+/// 加载技能和命令正文的逻辑由 `skill-management` 自己的测试覆盖。
 #[tokio::test]
 async fn the_skill_tool_is_exposed_to_the_model() {
     use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolEffect, ToolSchemaQuery};

@@ -384,14 +384,16 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         service::<SlashCommandRegistryService>(Batch::Domain).optional(HttpServerService::NAME),
     );
-    plan.push(service::<SkillCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
+    // 技能目录同时把模型所用的 `Skill` 和 `skill_search` 工具登记到工具运行时；
+    // 工具运行时是可选依赖，挂载了它就必须先于技能目录。
+    plan.push(
+        service::<SkillCatalogService>(Batch::Domain)
+            .optional(HttpServerService::NAME)
+            .optional(ToolRuntimeService::NAME),
+    );
     plan.push(service::<CommandCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(service::<SubagentCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(service::<PluginManagementService>(Batch::Domain).optional(HttpServerService::NAME));
-    plan.push(PlanEntry::new(
-        codeagent_plugin_skill_tool::PLUGIN_ID,
-        Batch::Domain,
-    ));
     plan.push(PlanEntry::new(
         codeagent_plugin_extension_context::PLUGIN_ID,
         Batch::Domain,

@@ -177,6 +177,7 @@ async fn main() {
                     additional_root: None,
                     state_path: Some(data_dir.join("extensions/skills.json")),
                     max_file_bytes: 64 * 1024,
+                    tool: None,
                 },
             )
             .unwrap(),
