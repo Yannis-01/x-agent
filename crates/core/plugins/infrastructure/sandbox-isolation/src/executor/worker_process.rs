@@ -21,9 +21,7 @@ use core_runtime_services::worker_host::{
     },
     rpc::{ReadOnlyWorker, WorkerHostObservation, WorkerReadError},
 };
-use plugin_framework_contracts::plugin_management::{
-    PermissionSet, PluginRouting, ReplacePolicy, RuntimeKind, StateMigration,
-};
+use plugin_framework_contracts::plugin_management::{PermissionSet, PluginRouting, RuntimeKind};
 use std::{
     future::Future,
     io,
@@ -60,7 +58,6 @@ pub enum WorkerInvocationMode {
     TextTool,
     StatefulTextTool,
     ModelProvider,
-    MemoryRanker,
     ArtifactExecutor,
 }
 
@@ -306,16 +303,10 @@ impl RunningWorker {
                         "tool"
                     }
                     WorkerInvocationMode::ModelProvider => "provider",
-                    WorkerInvocationMode::MemoryRanker => "memory",
                     WorkerInvocationMode::ArtifactExecutor => "executor",
                 };
-                let memory_ranker = matches!(mode, WorkerInvocationMode::MemoryRanker);
                 if !matches!(manifest.capabilities.as_slice(), [declared]
-                    if declared.capability_type == capability_type
-                        && (!memory_ranker || (declared.name == "memory.rank" && declared.service_version == 1)))
-                    || (memory_ranker
-                        && (manifest.replace_policy != ReplacePolicy::Allowlisted
-                            || manifest.state_migration != StateMigration::None))
+                    if declared.capability_type == capability_type)
                 {
                     return Err(WorkerProcessError::UnsupportedPermissions);
                 }
@@ -447,7 +438,6 @@ impl RunningWorker {
                         let connect_mode = match mode {
                             Some(
                                 WorkerInvocationMode::TextTool
-                                | WorkerInvocationMode::MemoryRanker
                                 | WorkerInvocationMode::ArtifactExecutor,
                             ) => core_runtime_services::worker_host::RemoteConnectMode::Monitored {
                                 health,

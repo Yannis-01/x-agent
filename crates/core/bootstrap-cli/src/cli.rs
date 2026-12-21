@@ -4,20 +4,23 @@ use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureSource, OverrideLevel,
+    RefreshFuture, RefreshOutcome,
+};
 pub use core_bootstrap_runtime::host::FeatureFlagStartup;
 use core_bootstrap_runtime::host::FeatureFlagStartupFactory;
 use core_bootstrap_runtime::host::ReadyOutput;
 use core_bootstrap_runtime::mock_runtime::agent_loop::TextOperation;
 use core_bootstrap_runtime::{AssemblyRequest, HostAssembly};
-use core_bootstrap_runtime::{
-    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding,
-};
+use core_bootstrap_runtime::{LocalService, ReasonCode, WasiTextBinding, WorkerBinding};
 use std::{
     env,
     ffi::OsString,
     io,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    sync::Arc,
     sync::atomic::{AtomicU16, Ordering},
 };
 
@@ -91,14 +94,11 @@ mod shared_headless;
 #[path = "../tests/unit/cli/tests/wasi_cli.rs"]
 mod wasi_cli_tests;
 #[cfg(test)]
-#[path = "../tests/unit/cli/tests/worker_memory_cli.rs"]
-mod worker_memory_cli_tests;
-#[cfg(test)]
 #[path = "../tests/unit/cli/tests/worker_provider_cli.rs"]
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent --data-dir <path> [--mcp-config <JSON-or-path>]... [--strict-mcp-config] [--bind <loopback:port>] [--inspector <port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--mcp-config <JSON-or-path>]... [--strict-mcp-config] [--bind <loopback:port>] [--inspector <port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 /// Selected inspector port for this process; zero keeps the inspector disabled.
 static INSPECTOR_PORT: AtomicU16 = AtomicU16::new(0);
@@ -228,15 +228,53 @@ struct Options {
     model_config: Option<PathBuf>,
     model_streaming: bool,
     wasm_tools: Vec<WasiTextBinding>,
-    wasm_memory: Option<WasiMemoryBinding>,
     worker: Option<WorkerBinding>,
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
+    /// `--agent-teams` 或实验环境变量：注入 `team.enabled`。
+    agent_teams: bool,
     /// `serve --token` 提供的 HTTP 令牌；为空时由启动流程决定。
     token: Option<zeroize::Zeroizing<String>>,
 }
 
+/// 在宿主 provider 之上固定一个 `team.enabled = true` 的覆盖层。
+struct TeamFlagProvider {
+    inner: Option<Arc<dyn FeatureFlagProvider>>,
+}
+
+impl FeatureFlagProvider for TeamFlagProvider {
+    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation> {
+        if key == "team.enabled" {
+            return Some(FeatureEvaluation::new(
+                serde_json::Value::Bool(true),
+                FeatureSource::Override(OverrideLevel::Process),
+            ));
+        }
+        self.inner.as_ref()?.evaluate(key, attributes)
+    }
+
+    fn has_snapshot(&self) -> bool {
+        true
+    }
+
+    fn refresh<'a>(&'a self, can_publish: &'a (dyn Fn() -> bool + Sync)) -> RefreshFuture<'a> {
+        match &self.inner {
+            Some(inner) => inner.refresh(can_publish),
+            None => Box::pin(std::future::ready(RefreshOutcome::Retained)),
+        }
+    }
+}
+
+/// 命令行开关与环境变量任一为真即开启团队。
+fn teams_enabled(flag: bool, env_value: Option<&str>) -> bool {
+    flag || env_value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
     let mut data_dir = None;
     let mut mcp_startup = codeagent_plugin_mcp::McpStartup::default();
@@ -249,12 +287,12 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut model_config = None;
     let mut model_streaming = None;
     let mut wasm_tools = Vec::<WasiTextBinding>::new();
-    let mut wasm_memory = None;
     let mut worker = None;
     let mut windows_client_credentials = false;
     let mut managed_service = false;
     let mut disable_update = false;
     let mut acp = false;
+    let mut agent_teams = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -280,6 +318,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                 acp = true;
             }
             Some("--disable-update") => disable_update = true,
+            Some("--agent-teams") => agent_teams = true,
             Some("--profile") => {
                 let path = args
                     .next()
@@ -355,13 +394,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                 }
                 wasm_tools.push(binding);
             }
-            Some("--wasm-memory") if wasm_memory.is_none() => {
-                let value = args
-                    .next()
-                    .and_then(|value| value.into_string().ok())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
-                wasm_memory = Some(WasiMemoryBinding::parse(&value)?);
-            }
             Some(
                 flag @ ("--worker"
                 | "--worker-stateful"
@@ -369,7 +401,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                 | "--worker-text-tool"
                 | "--worker-stream-text-tool"
                 | "--worker-provider"
-                | "--worker-memory"
                 | "--worker-executor"),
             ) if worker.is_none() => {
                 let value = args
@@ -418,7 +449,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
             || model_streaming
             || managed_service
             || worker.is_some()
-            || wasm_memory.is_some()
             || !wasm_tools.is_empty())
     {
         return Err(io::Error::new(
@@ -432,37 +462,12 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
             "model streaming requires a configured loopback Provider",
         ));
     }
-    if let Some(memory) = &wasm_memory
-        && (model_provider.is_none()
-            || wasm_tools
-                .iter()
-                .any(|route| route.plugin_id() == memory.plugin_id())
-            || worker
-                .as_ref()
-                .is_some_and(|route| route.plugin_id() == memory.plugin_id()))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "WASI memory requires a loopback model and a distinct plugin identity",
-        ));
-    }
     if worker.as_ref().is_some_and(WorkerBinding::is_provider)
         && (model_provider.is_some() || !wasm_tools.is_empty())
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Worker Provider requires a single read-only model configuration",
-        ));
-    }
-    if worker.as_ref().is_some_and(WorkerBinding::is_memory)
-        && (wasm_memory.is_some()
-            || model_provider
-                .as_ref()
-                .is_none_or(|(address, _)| !address.ip().is_loopback() || address.port() == 0))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Worker Memory requires a configured loopback model and exclusive memory ranking",
         ));
     }
     Ok(Some(Options {
@@ -474,6 +479,15 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         settings: Default::default(),
         mcp_startup,
         acp,
+        agent_teams: agent_teams
+            || env::var("CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
         bind,
         inspector,
         profile,
@@ -481,7 +495,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         model_config,
         model_streaming,
         wasm_tools,
-        wasm_memory,
         worker,
         windows_client_credentials,
         managed_service,
@@ -536,28 +549,9 @@ fn parse_worker_binding(flag: &str, value: &str) -> io::Result<WorkerBinding> {
         "--worker-stateful-text-tool" => WorkerBinding::parse_stateful_text_tool(value)?,
         "--worker-text-tool" => WorkerBinding::parse_text_tool(value)?,
         "--worker-stream-text-tool" => WorkerBinding::parse_stream_text_tool(value)?,
-        "--worker-memory" => WorkerBinding::parse_memory(value)?,
         "--worker-executor" => WorkerBinding::parse_executor(value)?,
         _ => WorkerBinding::parse_provider(value)?,
     })
-}
-
-fn validate_memory_profile(
-    profile: &Profile,
-    wasm_memory: Option<&WasiMemoryBinding>,
-    worker: Option<&WorkerBinding>,
-) -> io::Result<()> {
-    if profile.runtime.memory_retrieval_enabled {
-        return Ok(());
-    }
-    let message = if wasm_memory.is_some() {
-        "WASI memory requires runtime.memory_retrieval_enabled"
-    } else if worker.is_some_and(WorkerBinding::is_memory) {
-        "Worker Memory requires runtime.memory_retrieval_enabled"
-    } else {
-        return Ok(());
-    };
-    Err(io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
 fn text_route_operations(
@@ -720,13 +714,26 @@ async fn run_service(
         model_config,
         model_streaming,
         wasm_tools,
-        wasm_memory,
         worker,
         windows_client_credentials,
         managed_service,
         disable_update,
+        agent_teams,
         token,
     } = options;
+    let feature_flags = if agent_teams {
+        feature_flags.map(|factory| {
+            Box::new(move || {
+                let mut startup = factory();
+                startup.provider = Some(Arc::new(TeamFlagProvider {
+                    inner: startup.provider.take(),
+                }));
+                startup
+            }) as FeatureFlagStartupFactory
+        })
+    } else {
+        feature_flags
+    };
     // SDK children can inherit a flag document independently of their YAML
     // profile. A shared resident must never retain the first client's flags.
     let settings = if matches!(sdk, Some(sdk_serve::Ready::Stdout)) {
@@ -864,9 +871,6 @@ async fn run_service(
         }
         None => Profile::default(),
     };
-    validate_memory_profile(&profile, wasm_memory.as_ref(), worker.as_ref()).inspect_err(|_| {
-        let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
-    })?;
     let model_configured = model_provider.is_some() || (acp && model_config.is_some());
     if profile.runtime.artifact_tool_enabled && (checkpoint_key.is_none() || !model_configured) {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -964,14 +968,11 @@ async fn run_service(
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let mut launchers = Vec::new();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    let has_plugin_config = worker.is_some() || !wasm_tools.is_empty() || wasm_memory.is_some();
+    let has_plugin_config = worker.is_some() || !wasm_tools.is_empty();
     let prepare_runtime = async |service: &mut LocalService| {
-        service
-            .configure_wasi(&wasm_tools, wasm_memory.as_ref())
-            .await?;
+        service.configure_wasi(&wasm_tools).await?;
         if let Some(binding) = worker {
-            // Memory 使用受管 Worker 的精确包选版和健康检查。
-            if binding.operation().is_some() || binding.is_provider() || binding.is_memory() {
+            if binding.operation().is_some() || binding.is_provider() {
                 service
                     .attach_installed_online_worker(binding, &profile)
                     .await?;
@@ -1257,7 +1258,6 @@ fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
                     | "--model-address"
                     | "--model-config"
                     | "--model-streaming"
-                    | "--wasm-memory"
                     | "--wasm-text-tool"
                     | "--worker"
                     | "--worker-stateful"
@@ -1265,10 +1265,13 @@ fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
                     | "--worker-text-tool"
                     | "--worker-stream-text-tool"
                     | "--worker-provider"
-                    | "--worker-memory"
                     | "--worker-executor"
                     | "--windows-client-credentials"
                     | "--managed-service"
             )
         )
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/cli/tests/agent_teams.rs"]
+mod agent_teams_tests;

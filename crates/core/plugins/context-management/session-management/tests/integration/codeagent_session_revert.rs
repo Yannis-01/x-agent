@@ -628,6 +628,7 @@ impl Harness {
             message_id: MessageId(message_id.into()),
             part_id: None,
             operation,
+            feedback: None,
         }
     }
 
@@ -1119,6 +1120,34 @@ fn summarize_requests_a_from_direction_compaction() {
 }
 
 #[test]
+fn summarize_passes_feedback_as_custom_instructions() {
+    let compact = FakeCompact::default();
+    let h = build(
+        FakeHistory::default(),
+        None,
+        Some(compact.clone()),
+        Some(model_ref("model-x")),
+    );
+    h.seed(vec![user("m1"), assistant("m2")]);
+
+    let result = futures_executor::block_on(h.revert.revert_session(SessionRevertParams {
+        session_id: h.sid(),
+        message_id: MessageId("m2".into()),
+        part_id: None,
+        operation: Some(RevertOperation::Summarize),
+        feedback: Some("focus on auth".to_owned()),
+    }));
+    result.expect("summarize with feedback succeeds");
+
+    let requests = compact.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].custom_instructions.as_deref(),
+        Some("focus on auth")
+    );
+}
+
+#[test]
 fn summarize_up_to_requests_an_up_to_direction_compaction() {
     let compact = FakeCompact::default();
     let h = build(
@@ -1540,6 +1569,7 @@ async fn cordis_adapter_publishes_the_service_and_emits_public_events() {
             message_id: MessageId("m2".into()),
             part_id: None,
             operation: Some(RevertOperation::Both),
+            feedback: None,
         })
         .await
         .expect("回退成功");
@@ -1819,12 +1849,24 @@ async fn http_revert_endpoint_returns_the_reverted_session() {
 
     let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["session"]["id"], "s");
+    let parsed: core_wire::responses::session::SessionRevertResponse200 =
+        serde_json::from_value(body.clone()).expect("response matches the revert contract");
+    assert_eq!(parsed.id, "s");
+    let revert = parsed.revert.expect("response carries the nested revert");
+    assert_eq!(revert.message_id, "m2");
+    assert_eq!(revert.operation.as_deref(), Some("both"));
+    assert_eq!(revert.diff, None);
+    assert_eq!(revert.removed_message_ids, Some(vec!["m2".to_owned()]));
+    assert!(
+        body.get("session").is_none(),
+        "response is not a wrapper: {body}"
+    );
+    assert_eq!(body["id"], "s");
     assert_eq!(body["revert"]["messageID"], "m2");
     assert_eq!(body["revert"]["operation"], "both");
-    assert_eq!(body["revert"]["diff"], serde_json::Value::Null);
+    assert!(body["revert"].get("diff").is_none());
     assert_eq!(
-        body["revert"]["removedMessageIDs"],
+        body["revert"]["removedMessageIds"],
         serde_json::json!(["m2"])
     );
     assert_eq!(fake.messages_snapshot().len(), 1);
@@ -2005,6 +2047,7 @@ async fn a_parent_revert_restores_a_child_session_file_change() {
             message_id: MessageId("m2".into()),
             part_id: None,
             operation: Some(RevertOperation::Both),
+            feedback: None,
         })
         .await
         .expect("both revert succeeds");

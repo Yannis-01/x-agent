@@ -25,7 +25,6 @@ fn only_stateless_business_bindings_use_read_only_worker_policy() {
         WorkerBinding::parse_text_tool(&text).unwrap(),
         WorkerBinding::parse_stream_text_tool(&text).unwrap(),
         WorkerBinding::parse_provider(&pin).unwrap(),
-        WorkerBinding::parse_memory(&pin).unwrap(),
     ] {
         assert!(matches!(
             binding.route_policy(&policy),

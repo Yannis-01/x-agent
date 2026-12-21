@@ -126,7 +126,7 @@ Core 依次使用 `enterprise.providers[接入 ID].modelDefaults[模型 ID].thin
 
 ## 权限模式旁路
 
-用例是权限模式需要模型协助分类或解释，最终权限判定仍由权限策略完成。当前 Core 提供通用进程内入口。权限模式的调用方需要由宿主接入，现有 [Probe](../crates/core/bootstrap/src/model_probe.rs) 可作为生产调用示例。
+用例是权限模式需要模型协助分类或解释，最终权限判定仍由权限策略完成。当前 Core 提供通用进程内入口。权限模式的调用方需要由宿主接入，现有 [Probe](../crates/core/plugins/model-management/model-custom/src/probe.rs) 可作为生产调用示例。
 
 1. 由可信宿主先认证主体并授权这次辅助推理。调用插件注入 `LlmRuntimeService`，再用 `bind` 传入 `CallContext` 和已验证的 `ModelRouteScope`。上下文中的工作区、主体须与作用域相符，且 `turn_id` 须留空。需要关联到某轮的旁路任务，由宿主另建具有独立授权、截止时间和取消信号的辅助上下文。
 2. 优先用 `route` 指定获准的接入 ID，并用 `model_id` 指定完整模型 ID。`target` 为 `None` 时沿用当前会话模型，无会话时使用个人及部署默认链。
@@ -193,7 +193,7 @@ V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置�
 2. AgentLoop 将请求转换成 `CallPurpose::Primary` 的 `AdapterCall`，直接调用 `runtime.prepare_call(None, Some(input.signal.clone())).await`，然后调用 `prepared.stream(input)`。此处的 `None` 表示使用运行时已经绑定的本轮模型。
 3. AgentLoop 逐块读取流，将 `TextDelta` 转给宿主，收到 `Finish` 后取得内核动作或失败。成功和失败中已有的可信用量均按终态记账。成功终态里的工具动作交给工具权限检查。
 
-按[目录路由绑定](../crates/core/bootstrap/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
+按[目录路由绑定](../crates/core/bootstrap-runtime/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
 
 ## 模型请求的 waterfall hook
 
@@ -288,3 +288,49 @@ async fn read_window(
 错误和中断不改变基线。差异不比全文短、基线失效或轮转后重新写全文。每个会话每秒最多写 10 条，活动文件达到 5 MiB 后在下次追加前轮转，最近三份历史按从新到旧命名为 `requests.1.jsonl.gz` 到 `requests.3.jsonl.gz`。已有文件达到 50 MiB 时只接受不超过 64 KiB 的 JSON 行，压缩后追加会超过 100 MiB 时跳过该条。已有文件达到或超过 100 MiB 时在下一次写入前轮转，避免持续停写。
 
 后台线程串行处理序列化、压缩和文件写入。队列满、限流、写入失败或进程强制退出时可能丢失记录，服务正常卸载或进入只读恢复时会排空队列。会话已关闭、删除或迁移时跳过旧路径的待写记录。每个写入线程独立累计写入失败次数，在第 1、2、4、8 次等 2 的幂次失败时输出警告，只附带错误类别和累计次数。写入失败不影响模型请求或后续记录。
+
+## 模型事件
+
+插件按职责从下面三个模块引入事件类型。事件名中的前缀标明发布插件。
+
+| 契约模块 | 包含的事件 |
+| --- | --- |
+| [`model_selection_contracts::events`](../crates/core/contracts/model-selection-contracts/src/events.rs) | 会话选模变化 |
+| [`model_providers_contracts::events`](../crates/core/contracts/model-providers-contracts/src/events.rs) | 目录更新、单模型更新、目录为空、权限丢失与恢复、账号新增、移除与切换 |
+| `model_access_contracts::events`（CodeAgentContracts 仓库的 `crates/model-access-contracts/src/events.rs`） | 重试、请求失败、流式降级、调用结果、排队状态和思考设置变化 |
+
+例如，订阅会话选模变化时引入 `model_selection_contracts::events::SessionModelChangedEvent`。用 Cordis 的 `Listener::<事件类型>::sync` 订阅。会话 ID 和工作区分别读取 `event.session_id` 和 `event.workspace`，模型 ID 等业务字段读取 `event.properties`。同一次模型调用的重试、流式降级、请求失败和调用结果共享 `model_request_id`。工作区订阅读取 `type` 和 `properties`，全局订阅读取 `payload.type` 和 `payload.properties`。同一会话 ID 重新绑定后，旧调用的延迟事件不会投递给新绑定。
+
+| 进程内事件 | 发布时机 | 客户端事件 |
+| --- | --- | --- |
+| `model-selection/session.model_changed` | 会话选模保存成功且发生变化 | 仅进程内 |
+| `cac-llm/catalog.updated` | 部署目录整体变化、默认路由变化或显式强制刷新成功 | `providers.refreshed` |
+| `cac-llm/catalog.model_updated` | 部署目录中只有一个可见模型增删或能力变化，与全量刷新共用版本号 | `catalog.model.updated` |
+| `cac-llm/session.model_permission_lost` | 会话选中模型不在目录，或请求最终收到 401、403 | `model.permission.lost` |
+| `cac-llm/session.model_permission_restored` | 同一模型重新可选，或此前被拒的模型调用成功 | `model.permission.restored` |
+| `cac-llm/catalog.empty` | 准备会话请求时发现目录获取失败且无可用路由 | `model.catalog.empty` |
+| `cac-llm/session.retry_scheduled` | 确认重试后、等待前 | `session.error`，`retry=true`、`final=false` |
+| `cac-llm/retry.streaming_fallback` | 内置协议请求流式输出，网关返回整包 JSON，改用非流式解码同一响应 | `streaming.fallback` |
+| `cac-llm/session.request_failed` | 运行失败且最后一个错误属于当前轮次的模型请求，取消时不发 | 由 `agent.completed` 统一推送一次 `session.error`，`final=true` |
+| `cac-llm/session.model_result_ready` | 主调用得到一次最终回复或公开错误 | 无头模式或启用 `emitSdkMessage` 时推送 `sdk.message` |
+
+### 公开事件与 SDK 字段
+
+[cac-llm 的公开事件注册](../crates/core/plugins/model-management/cac-llm/src/plugin/public_events.rs)随推理运行时激活。两条部署目录通知通过全局订阅发送，六条会话通知共用会话、工作区和代次检查。个人或工作区的私有目录变化只在进程内通知。
+
+- 收到 `providers.refreshed` 时，客户端用 `GET /api/v2/config/providers` 读取自己可见的目录。事件属性为 `{}`。不要在回读时加 `refresh=true`，否则会再次触发刷新通知。
+- 收到 `catalog.model.updated` 时，按 `revision` 判断版本，用 `model.providerID` 和 `model.id` 定位模型。`model.enabled=false` 表示该条目已移除。`model.limit` 只包含已知的上下文、输入和输出上限。需要完整目录时重新查询。
+
+`cac-llm` 根据启动方式和 `emitSdkMessage` 决定是否将本次调用结果写入公开事件日志。写入前筛除思考块和上游错误原文。未绑定的会话不回退到全局广播。
+
+[SDK 模型事件转换](../crates/core/plugins/interfaces-and-services/sdk-integration/src/plugin/sdk_event_adapter/conversions/model.rs)在输出时构造 `core_wire::events` 的各个 Properties 类型，再交给通用 SSE 编码器。只有 `kind = model_retry_scheduled` 的 `session.error` 进入重试转换，其他领域的错误和历史记录保持原有输出。
+
+SDK 从事件外层读取会话 ID。`model.permission.lost`、`model.permission.restored` 和 `model.catalog.empty` 按约定输出 `session_id`。`session.error`、`streaming.fallback` 和 `sdk.message` 的顶层属性沿用 `sessionID`。工作区订阅和全局订阅使用相同的属性结构。
+
+### 接入账号、思考开关与排队通知
+
+以下五个事件仅在进程内发布。调用方通过服务契约或模型流报告业务事实。
+
+- 账号写入方在持久化和激活都成功后调用 `ProviderAccountNotifications` 服务，传入 Provider ID 和变更前后的 `ProviderAccounts`。模型插件对比绑定和生效账号，发布 `model-custom/account.added`、`model-custom/account.removed`、`model-custom/account.switched`。仅用稳定账号 ID 和可选的认证版本，禁止传入密钥。同账号更新密钥不触发切换。
+- 会话配置写入方保存成功后调用 `ThinkingNotifications` 服务，传入会话 ID、保存前后的开关值。值变化才发布 `cac-llm/settings.thinking_changed`。单次请求的思考参数不触发通知。两个服务的调用示例见 [插件接入测试](../crates/core/plugins/model-management/model-custom/tests/plugin.rs)。
+- 企业适配器在主会话模型流中返回 `Chunk::Extension`，`kind` 为 `queue.status_changed`，`payload` 示例为 `{"queueCount":3,"estimatedWaitSeconds":20}`。首次或数值变化时发布 `cac-llm-enterprise/queue.status_changed`。独立队列驱动也可每次请求创建一个 `QueueNotifications`，收到网关状态后调用 `update`。没有会话时用 `QueueNotifications::for_workspace` 指明工作区。同一请求只使用一种上报方式。HTTP 429 不能证明已经排队。

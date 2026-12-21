@@ -462,6 +462,7 @@ impl KernelAssembly {
                     workspace: Some("ws-fixture".into()),
                     contexts: None,
                     tool_names: None,
+                    silent_sessions: None,
                 },
             )
             .await

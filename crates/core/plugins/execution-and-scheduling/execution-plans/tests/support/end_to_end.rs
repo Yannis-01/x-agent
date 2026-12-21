@@ -567,6 +567,7 @@ impl EndToEndHost {
                 ExecutionPlansConfig {
                     tool_authority: authority,
                     evaluator: Some(Arc::new(evaluator.clone())),
+                    workflow: None,
                 },
             )
             .await

@@ -546,9 +546,23 @@ fn boundary_input() -> EntryInput {
     })
 }
 
-/// `create_session` 只登记 init：第一次写入时才建转录，并先写 init 再写本次条目。
+/// 一条 user 消息：首条 user 消息触发内存转录转为持久化。
+fn user_prompt_input() -> EntryInput {
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(UserEntryInput::new(
+        chain("/w", "2026-12-01T12:00:02.000Z"),
+        Default::default(),
+        UserMessage::from_blocks(
+            MessageId::default(),
+            &[MessageBlock::Text { text: "hi".into() }],
+            false,
+        ),
+        true,
+    ))))
+}
+
+/// 首条 user 消息前的条目留在内存；首条 user 消息把 init、缓存条目与本次消息依次落盘。
 #[test]
-fn a_deferred_init_is_materialized_right_before_the_first_entry() {
+fn the_first_user_message_materializes_the_memory_transcript_in_order() {
     let transcript = Transcript::new();
     let backend = TestBackend::new("jsonl");
     let created = Arc::clone(&backend.created_locations);
@@ -565,22 +579,39 @@ fn a_deferred_init_is_materialized_right_before_the_first_entry() {
     assert!(created.lock().unwrap().is_empty());
     assert!(appended.lock().unwrap().is_empty());
 
-    resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
+    let deferred =
+        resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
+    assert_eq!(deferred.revision, 1);
+    assert!(created.lock().unwrap().is_empty());
+    assert!(appended.lock().unwrap().is_empty());
+    let records = resolve(transcript.read_events(
+        &TranscriptTarget::Session(session.clone()),
+        &ReadParams::default(),
+    ))
+    .unwrap();
+    assert_eq!(records.len(), 2_usize);
+    assert_eq!(records[0].entry["subtype"], "init");
+    assert_eq!(records[1].entry["subtype"], "revert_boundary");
+
+    let prompt =
+        resolve(transcript.append_entry(&session, user_prompt_input(), None, None)).unwrap();
+    let _ = prompt;
     assert_eq!(
         created.lock().unwrap().as_slice(),
         [(session.clone(), PathBuf::from("/project"))].as_slice()
     );
     let entries = appended.lock().unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
     assert_eq!(entries[0]["subtype"], "init");
     assert_eq!(entries[0]["cwd"], "/project");
     assert_eq!(entries[1]["subtype"], "revert_boundary");
+    assert_eq!(entries[2]["type"], "user");
 
     // 已落盘：后续写入不再重新建转录、不再补 init。
     drop(entries);
     resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
     assert_eq!(created.lock().unwrap().len(), 1);
-    assert_eq!(appended.lock().unwrap().len(), 3);
+    assert_eq!(appended.lock().unwrap().len(), 4);
 }
 
 /// 待落盘会话的读、flush、迁移、删除都不建转录文件，也不报路由缺失。
@@ -602,13 +633,14 @@ fn a_pending_session_answers_operations_without_touching_the_backend() {
         init_input("/project"),
     );
 
-    // 读：空转录，不是 BackendUnavailable。
+    // 读：内存视图包含 init，不触碰后端。
     let records = resolve(transcript.read_events(
         &TranscriptTarget::Session(session.clone()),
         &ReadParams::default(),
     ))
     .unwrap();
-    assert!(records.is_empty());
+    assert_eq!(records.len(), 1_usize);
+    assert_eq!(records[0].entry["subtype"], "init");
     // flush / 迁移：成功且不碰后端（迁移只改登记里的落点）。
     resolve(transcript.flush(&session)).unwrap();
     resolve(transcript.relocate_transcript(&session, Path::new("/moved"))).unwrap();
@@ -664,9 +696,9 @@ fn read_events_stream_routes_and_chunks_by_direction() {
     );
 }
 
-/// 待落盘会话没有文件：流式读取按空流回答，不是路由缺失。
+/// 待落盘会话没有文件：流式读取返回内存视图而不触碰后端。
 #[test]
-fn read_events_stream_answers_pending_sessions_with_an_empty_stream() {
+fn read_events_stream_answers_pending_sessions_with_the_memory_view() {
     let transcript = Transcript::new();
     transcript
         .register_store(Box::new(TestBackend::new("jsonl")))
@@ -684,7 +716,11 @@ fn read_events_stream_answers_pending_sessions_with_an_empty_stream() {
         ReadStreamParams::default(),
         ReadChunk::Batch(4),
     ));
-    assert!(items.is_empty(), "待落盘会话按空流回答，got {items:?}");
+    assert_eq!(items.len(), 1_usize);
+    let Ok(records) = &items[0] else {
+        panic!("pending memory stream should be readable");
+    };
+    assert_eq!(records[0].entry["subtype"], "init");
 }
 
 /// 路由不到会话时以一个 `Err` 项结束，不用空流掩盖「读不到历史」。
@@ -784,7 +820,7 @@ fn a_materialized_session_gets_an_absolute_path_from_its_backend() {
         None,
         init_input("/project"),
     );
-    resolve(transcript.append_entry(&session, boundary_input(), None, None)).unwrap();
+    resolve(transcript.append_entry(&session, user_prompt_input(), None, None)).unwrap();
 
     let path = resolve(transcript.get_transcript_path(&session))
         .unwrap()

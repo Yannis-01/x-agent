@@ -6,8 +6,8 @@ use crate::mock_runtime::agent_loop::{
 };
 use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
-    ServerState, memory_ranker::MemoryRanker, model_inference::BoundTurnRuntime,
-    scheduler::model_observation::TextObservation, turn_runner::selected_store,
+    ServerState, model_inference::BoundTurnRuntime, scheduler::model_observation::TextObservation,
+    turn_runner::selected_store,
 };
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use tokio::{sync::watch, task::spawn_blocking};
@@ -18,8 +18,6 @@ pub(in crate::scheduler) struct StaticDispatch<'a, P, G> {
     pub(in crate::scheduler) gateway: &'a G,
     pub(in crate::scheduler) observer: Option<&'a TextObservation>,
     pub(in crate::scheduler) checkpoint_key: Option<&'a CheckpointSealKey>,
-    pub(in crate::scheduler) memory_retrieval_enabled: bool,
-    pub(in crate::scheduler) memory_ranker: Option<MemoryRanker>,
     pub(in crate::scheduler) model_runtime: Option<&'a BoundTurnRuntime<'a>>,
 }
 
@@ -42,12 +40,6 @@ impl<P: KernelModelProvider, G: KernelTextGateway> StaticDispatch<'_, P, G> {
         }
         if let Some(key) = self.checkpoint_key {
             runner = runner.with_checkpoint_key(key);
-        }
-        if self.memory_retrieval_enabled {
-            runner = runner.with_memory_retrieval();
-            if let Some(ranker) = &self.memory_ranker {
-                runner = runner.with_memory_ranker(ranker.clone());
-            }
         }
         Ok(runner)
     }

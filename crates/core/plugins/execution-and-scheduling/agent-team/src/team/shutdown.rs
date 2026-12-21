@@ -190,8 +190,9 @@ impl ShutdownCoordinator {
             self.refuse_cancelled()?;
             let manifest = self.archive.load(team_name).await?;
             let member = find_member(&manifest, team_name, member_name)?;
-            if member.status != MemberStatus::Running {
-                // 幂等：不在运行中就没有可关闭的轮次，也不再写第二条请求。
+            let change = transition(Some(member.status), MemberTrigger::CloseRequested);
+            if change.next != Some(MemberStatus::ShutdownRequested) || !change.changed {
+                // 幂等：已在关闭中或状态不允许关闭时，不再写第二条请求。
                 return Ok(operation_result(
                     team_name,
                     member_name,

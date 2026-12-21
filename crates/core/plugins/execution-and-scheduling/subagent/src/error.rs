@@ -12,7 +12,15 @@
 //!
 //! 我们**不**改写上游原因字符串：`detail` 原样保留，运维才诊断得动。代价是它可能带上本机
 //! 路径，因此这些字符串**只**允许留在进程内错误对象里——不得进入工具载荷、SSE 事件正文或
-//! 日志属性。工具与 SSE 对外只给 [`SubagentError::code`] 加一句固定文案。
+//! 日志属性。工具与 SSE 对外只给 [`SubagentError::code`] 加一句固定文案，需要细分时再用
+//! `cause`（见下节）。
+//!
+//! # 可外传的原因码
+//!
+//! `detail` 里常见的上游码（`agent.runtime.loop_create_failed` 等）本身是稳定标识，丢掉它
+//! 只会让调用方看到“运行失败”却无从判断下一步。因此每个映射点同时写 `cause`：上游
+//! `AgentError::code` 原样使用；会话与任务侧用本模块定义的 `session.*` / `task.*` 分类码。
+//! `cause` 只由标识组成，可以进入工具拒绝文案；`detail` 仍然只留在进程内。
 
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::session::{ForkError, SessionError};
@@ -23,7 +31,8 @@ use subagent_contracts::{SubagentError, TaskError};
 ///
 /// `CancelledBeforeStart` 是取消而不是失败，单独保留；其余变体一律归到
 /// [`SubagentError::Runtime`]，并以 `AgentError::code`（上游承诺的稳定标识）作为
-/// `detail`。
+/// `detail` 与 `cause`：同一个码在两处取值相同，区别只在去向——`detail` 留在进程内，
+/// `cause` 可以随工具拒绝文案出门。
 ///
 /// 末尾的通配分支是**有意的**：上游 `code()` 才是契约，上游新增变体时一律落到 `Runtime`，
 /// 我们不需要逐变体跟进。`AgentError` 是无载荷枚举，`SessionNotFound` 也走这条路——它取不回
@@ -35,6 +44,7 @@ pub(crate) fn agent_error(error: AgentError) -> SubagentError {
         AgentError::CancelledBeforeStart => SubagentError::Cancelled,
         other => SubagentError::Runtime {
             detail: other.code().to_owned(),
+            cause: Some(other.code().to_owned()),
         },
     }
 }
@@ -52,7 +62,9 @@ pub(crate) fn agent_error(error: AgentError) -> SubagentError {
 /// 本任务之外，关闭方式是给 `subagent-contracts` 的 `SubagentError` 增加
 /// 这样一个变体（该枚举标记 `#[non_exhaustive]`，新增变体对消费方兼容），再把这里的映射改过去。
 ///
-/// `detail` 是上游原文，按模块级规则不得进入工具载荷、SSE 正文或日志属性。
+/// `detail` 是上游原文，按模块级规则不得进入工具载荷、SSE 正文或日志属性。会话侧没有上游
+/// 稳定码，因此 `cause` 用本层定义的 `session.*` 分类名（`session.transcript_failed` 等）：
+/// 它描述的是“会话的哪一步失败”，比外层 `runtime` 细、比原文安全。
 pub(crate) fn session_error(
     session_id: &impl std::fmt::Display,
     error: SessionError,
@@ -67,23 +79,29 @@ pub(crate) fn session_error(
         SessionError::Internal(detail) => SubagentError::Internal { detail },
         SessionError::AlreadyExists => SubagentError::Runtime {
             detail: "the session already exists".into(),
+            cause: Some("session.already_exists".into()),
         },
         SessionError::StaleRevision { .. } => SubagentError::Runtime {
             detail: "the session messages changed concurrently".into(),
+            cause: Some("session.changed_concurrently".into()),
         },
         SessionError::PersistenceDisabled | SessionError::PersistenceFenced => {
             SubagentError::Runtime {
                 detail: "the session cannot be persisted in this host".into(),
+                cause: Some("session.persistence_unavailable".into()),
             }
         }
         SessionError::FileAlreadyExists(_) => SubagentError::Runtime {
             detail: "the session transcript file already exists".into(),
+            cause: Some("session.transcript_exists".into()),
         },
         SessionError::Transcript(_) => SubagentError::Runtime {
             detail: "the session transcript operation failed".into(),
+            cause: Some("session.transcript_failed".into()),
         },
         SessionError::CloseIncomplete(_) => SubagentError::Runtime {
             detail: "the session did not close completely".into(),
+            cause: Some("session.close_incomplete".into()),
         },
     }
 }
@@ -132,21 +150,27 @@ pub(crate) fn fork_error(session_id: &SessionId, error: ForkError) -> SubagentEr
 /// 端口没有 `Conflict` 变体：登记簿不暴露状态版本号，状态被并发改动不是可区分的失败，因此
 /// 这里也没有对应的分支。
 ///
-/// `detail` 是上游原文，按模块级规则不得进入工具载荷、SSE 正文或日志属性。
+/// `detail` 是上游原文，按模块级规则不得进入工具载荷、SSE 正文或日志属性；`cause` 是本层
+/// 定义的 `task.*` 分类码（`task.registration_refused` 一类由调用点给），可以外传。
 pub(crate) fn task_error(error: TaskError) -> SubagentError {
     match error {
         TaskError::Unavailable => SubagentError::BackgroundUnavailable,
         TaskError::NotFound { task_id } => SubagentError::Task {
             detail: format!("task {task_id} was not found"),
+            cause: Some("task.not_found".into()),
         },
         TaskError::QuotaExhausted => SubagentError::Task {
             detail: "the task quota is exhausted".into(),
+            cause: Some("task.quota_exhausted".into()),
         },
         TaskError::InvalidInput { detail } => SubagentError::Task {
             detail: format!("invalid task request: {detail}"),
+            cause: Some("task.invalid_input".into()),
         },
+        // 上游新增变体先落到 `task.failed`：原因码是稳定分类，不转发上游自由文本。
         other => SubagentError::Task {
             detail: other.to_string(),
+            cause: Some("task.failed".into()),
         },
     }
 }

@@ -30,7 +30,9 @@ use context_management_contracts::session::{
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{BoxFuture, SessionId};
 use core_contracts::{AgentIdentity, ToolCallId};
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Runtime};
 use permission_contracts::events::{
     PermissionEffectOutcome, PermissionReply, PermissionRequestEffectResolved,
@@ -394,8 +396,14 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
-    let _child = scopes.0.bind_session("child", &workspace, 2).unwrap();
+    let _root = scopes
+        .0
+        .bind_session("root", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
+    let _child = scopes
+        .0
+        .bind_session("child", &workspace, 2, SessionVisibility::Public)
+        .unwrap();
     let context = runtime.context();
 
     let receipt = m
@@ -496,7 +504,10 @@ async fn root_asks_keep_their_session_and_complete_the_message_id() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
+    let _root = scopes
+        .0
+        .bind_session("root", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
 
     m.create_permission_ask(root_ask("root-completed", "c-1"))
         .await
@@ -538,8 +549,14 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
-    let _child = scopes.0.bind_session("child", &workspace, 2).unwrap();
+    let _root = scopes
+        .0
+        .bind_session("root", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
+    let _child = scopes
+        .0
+        .bind_session("child", &workspace, 2, SessionVisibility::Public)
+        .unwrap();
 
     let receipt = m
         .create_permission_ask(subagent_ask("bus-expire", "c-1"))

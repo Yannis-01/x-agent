@@ -120,6 +120,7 @@ use mcp_contracts::{
 };
 use std::{collections::BTreeMap, io};
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
     ApiError::bearer_required().into_response()
 }
@@ -157,7 +158,7 @@ fn mcp_error(error: McpError) -> Response {
         ),
     };
     ApiError::new(status, code, error.to_string())
-        .expect("valid mcp error mapping")
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
         .with_error_code(format!("mcp.{}", code.as_str()))
         .into_response()
 }

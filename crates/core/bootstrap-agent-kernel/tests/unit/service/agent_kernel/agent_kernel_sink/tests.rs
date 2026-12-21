@@ -10,6 +10,7 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventVisibility,
 };
 use core_contracts::sse_event::EventAppendInput;
+use core_runtime_services::event_scopes::SessionVisibility;
 use cordis_plugin_sdk::Runtime;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +27,7 @@ async fn mounted(workspace: &str) -> (Arc<dyn PublicationBus>, Arc<agent_event_j
         .call(|service, _| service.0.clone())
         .unwrap();
     registry
-        .bind_session("session-9", workspace, 1)
+        .bind_session("session-9", workspace, 1, SessionVisibility::Public)
         .unwrap();
     let journal = Arc::new(agent_event_journal::EventJournal::temporary().unwrap());
     let bus = context

@@ -22,7 +22,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::codeagent::event_envelope::public_envelope_for;
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::file_backup::{
     FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
@@ -37,6 +37,7 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
+use core_wire::requests::session::SessionTurnDiffsQuery;
 use core_wire::responses::session::{
     TurnDiffArray, TurnDiffArrayValueItem, TurnDiffArrayValueItemFilesItem,
     TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
@@ -271,16 +272,27 @@ fn mount_http(
         })?;
         http.register(ctx, Method::GET, &turn_diffs, {
             let backup = Arc::clone(&backup);
-            move |Path(session_id): Path<String>| {
+            move |Path(session_id): Path<String>, Query(query): Query<SessionTurnDiffsQuery>| {
                 let backup = Arc::clone(&backup);
-                async move { turn_diffs_of(&backup, session_id, false).await }
+                async move {
+                    let SessionTurnDiffsQuery {
+                        from,
+                        to,
+                        directory: _,
+                        workspace: _,
+                    } = query;
+                    let range = TurnRange::new(from, to).map_err(|detail| {
+                        ApiError::invalid_request("session.invalid_request", detail)
+                    })?;
+                    turn_diffs_of(&backup, session_id, false, range).await
+                }
             }
         })?;
         http.register(ctx, Method::GET, &turn_diff_summary, {
             let backup = Arc::clone(&backup);
             move |Path(session_id): Path<String>| {
                 let backup = Arc::clone(&backup);
-                async move { turn_diffs_of(&backup, session_id, true).await }
+                async move { turn_diffs_of(&backup, session_id, true, TurnRange::default()).await }
             }
         })?;
     }
@@ -382,12 +394,14 @@ async fn turn_diffs_of(
     backup: &FileBackup,
     session_id: String,
     summary_only: bool,
+    range: TurnRange,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
     let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
     // HTTP 轮次从 1 开始。没有文件变更的轮次会被省略，不能按结果数组重新编号。
     let turns = turns
         .iter()
+        .filter(|turn| range.contains(turn.summary.turn_index.saturating_add(1)))
         .map(|turn| ((turn.summary.turn_index + 1) as f64, turn));
     let value = if summary_only {
         let items: TurnDiffSummaryArray = turns
@@ -445,6 +459,37 @@ async fn turn_diffs_of(
     }
     .map_err(|error| ApiError::internal(format!("serialize turn diffs failed: {error}")))?;
     Ok(Json(value))
+}
+
+/// HTTP 轮次范围（1 起始闭区间）；缺省表示不限。
+#[derive(Clone, Copy, Default)]
+struct TurnRange {
+    from: Option<u64>,
+    to: Option<u64>,
+}
+
+impl TurnRange {
+    fn new(from: Option<i64>, to: Option<i64>) -> Result<Self, &'static str> {
+        let from = from.map(Self::bound).transpose()?;
+        let to = to.map(Self::bound).transpose()?;
+        if matches!((from, to), (Some(from), Some(to)) if from > to) {
+            return Err("from must not exceed to");
+        }
+        Ok(Self { from, to })
+    }
+
+    fn bound(value: i64) -> Result<u64, &'static str> {
+        u64::try_from(value)
+            .ok()
+            .filter(|value| *value >= 1_u64)
+            .ok_or("turn range bounds must be at least 1")
+    }
+
+    fn contains(self, turn_number: usize) -> bool {
+        let turn_number = u64::try_from(turn_number).unwrap_or(u64::MAX);
+        self.from.is_none_or(|from| turn_number >= from)
+            && self.to.is_none_or(|to| turn_number <= to)
+    }
 }
 
 /// 把一条文件在本会话的 hunk 拼成 unified diff 形态的 patch 文本。

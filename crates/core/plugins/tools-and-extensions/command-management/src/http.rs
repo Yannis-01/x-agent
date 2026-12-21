@@ -92,6 +92,7 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
     ApiError::bearer_required().into_response()
 }
@@ -115,7 +116,7 @@ fn extension_error(error: ExtensionError) -> Response {
         ),
     };
     ApiError::new(status, code, error.to_string())
-        .expect("valid command error mapping")
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
         .with_error_code(format!("command.{}", code.as_str()))
         .into_response()
 }

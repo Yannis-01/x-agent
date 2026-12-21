@@ -257,13 +257,15 @@ async fn a_failed_run_outcome_is_a_runtime_error_that_mentions_the_loop_failure(
         .dispatch_sync(input("say hi"), caller())
         .await
         .expect_err("a failed run is not a success");
-    let SubagentError::Runtime { detail } = error else {
+    let SubagentError::Runtime { detail, cause } = error else {
         panic!("a failed run maps to the runtime family");
     };
     assert_eq!(
         detail,
         "ModelRequest/HandlerFailed: the model request failed"
     );
+    // 同一份报告给出两条通道：原文留在 `detail`，可外传的原因只有稳定标识。
+    assert_eq!(cause.as_deref(), Some("loop.ModelRequest/HandlerFailed"));
 }
 
 #[tokio::test]
@@ -585,13 +587,17 @@ async fn a_background_run_that_fails_to_start_settles_the_task_as_failed() {
         "the upstream code is preserved in the detail: {error}"
     );
 
-    // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次，摘要固定。
+    // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次；摘要是固定分类加上游稳定码，
+    // 父级在任务通知里因此能看出“没跑起来”以及是运行时哪一步拒绝的。
     let plan = harness.last_plan().expect("a dispatch produces a plan");
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1, "the registered task is settled once");
     assert_eq!(finishes[0].0.task_id.as_str(), plan.agent_id.as_str());
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
-    assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
+    assert_eq!(
+        finishes[0].1.summary.as_deref(),
+        Some("start_failed: agent.runtime.worker_faulted")
+    );
     assert!(finishes[0].1.usage.is_none());
     assert_eq!(harness.tasks.register_count(), 1);
 }
@@ -611,6 +617,7 @@ async fn a_registration_refused_after_the_availability_check_is_a_task_failure()
         SubagentError::Task {
             detail: "the task runtime refused a registration it had reported as available"
                 .to_owned(),
+            cause: Some("task.registration_refused".to_owned()),
         }
     );
     assert_eq!(error.code(), "task");
@@ -651,6 +658,7 @@ async fn a_receipt_without_an_output_file_settles_the_registered_task_as_failed(
         SubagentError::Task {
             detail: "the task runtime registered a background task without an output file"
                 .to_owned(),
+            cause: Some("task.output_unavailable".to_owned()),
         }
     );
     assert_eq!(error.code(), "task");
@@ -660,7 +668,10 @@ async fn a_receipt_without_an_output_file_settles_the_registered_task_as_failed(
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1);
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
-    assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
+    assert_eq!(
+        finishes[0].1.summary.as_deref(),
+        Some("start_failed: task.output_unavailable")
+    );
     assert!(
         harness.runtime.requests().is_empty(),
         "the run is never submitted"
@@ -753,6 +764,7 @@ async fn a_registration_refused_after_the_fork_is_a_task_failure_that_names_the_
         error,
         SubagentError::Task {
             detail: "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind".to_owned(),
+            cause: Some("task.registration_refused".to_owned()),
         }
     );
     assert_eq!(error.code(), "task");
@@ -1014,6 +1026,54 @@ async fn a_silent_fork_can_be_terminated_through_the_same_entry() {
     assert_eq!(
         harness.runtime.aborts(),
         vec![SessionId::from("forked-session")]
+    );
+}
+
+#[tokio::test]
+async fn a_child_session_inherits_the_parent_sessions_current_working_directory() {
+    // 问题 #92：派发请求不带目录时，子会话必须落在父会话**当前**的工作目录里。原样把 `None`
+    // 交给会话服务会退到服务进程的工作目录——TUI 共用的服务进程在它自己的数据目录里运行，
+    // 子代理因此会在另一个代码仓里工作，打开子代理转录时父会话的目录断言也对不上子会话。
+    let harness = Harness::new();
+    harness
+        .session
+        .script_parent_cwd("C:/projects/parent-session");
+
+    harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect("the fake runtime completes the run");
+
+    let created = harness.session.created_sessions();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0].cwd,
+        Some(PathBuf::from("C:/projects/parent-session")),
+        "the child session starts in the parent session's current directory"
+    );
+}
+
+#[tokio::test]
+async fn an_explicitly_requested_working_directory_wins_over_the_parent_sessions() {
+    // 内部调用方可以显式指定目录（隔离派发也走这条通道）：计划的 `cwd` 优先于父会话目录。
+    let harness = Harness::new();
+    harness
+        .session
+        .script_parent_cwd("C:/projects/parent-session");
+    let mut request = input("say hi");
+    request.cwd = Some(PathBuf::from("C:/projects/isolation-worktree"));
+
+    harness
+        .dispatch_sync(request, caller())
+        .await
+        .expect("the fake runtime completes the run");
+
+    let created = harness.session.created_sessions();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0].cwd,
+        Some(PathBuf::from("C:/projects/isolation-worktree")),
+        "an explicitly requested directory is never replaced"
     );
 }
 

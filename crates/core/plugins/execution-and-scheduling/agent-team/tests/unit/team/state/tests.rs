@@ -73,6 +73,16 @@ fn termination_and_disband_remove_from_any_state() {
 }
 
 #[test]
+fn offline_recovery_from_a_close_request_returns_to_idle() {
+    let transition = transition(
+        Some(MemberStatus::ShutdownRequested),
+        MemberTrigger::OfflineRecovered,
+    );
+    assert_eq!(transition.next, Some(MemberStatus::Idle));
+    assert!(transition.changed);
+}
+
+#[test]
 fn an_unexpected_trigger_keeps_the_current_state() {
     let transition = transition(Some(MemberStatus::Idle), MemberTrigger::RoundSettled);
     assert_eq!(transition.next, Some(MemberStatus::Idle));

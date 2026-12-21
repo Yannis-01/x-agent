@@ -40,3 +40,20 @@ fn sdk_inventory_follows_listener_configuration() {
         }
     }
 }
+
+#[test]
+fn memory_workspace_routes_are_declared_in_normal_and_maintenance_modes() {
+    for maintenance in [false, true] {
+        let routes = super::declared_http_routes(maintenance);
+        for method in [Method::GET, Method::DELETE] {
+            assert!(
+                routes.iter().any(|route| {
+                    route.path == "/api/v2/memory/files"
+                        && route.method == method
+                        && route.plugin_id == "memory_management"
+                }),
+                "missing memory files {method} declaration in maintenance={maintenance}"
+            );
+        }
+    }
+}

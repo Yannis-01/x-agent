@@ -48,7 +48,10 @@ const REGISTER_ATTEMPTS: usize = 10;
 const REGISTER_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// 起步失败时的固定结算摘要：父级据此在任务台账里区分「没跑起来」与「跑完失败」。
-const START_FAILED_SUMMARY: &str = "start failed";
+///
+/// 与派发台账的失败分类同词（`start_failed`）：两处描述的是同一件事，用两个词会让读两张表
+/// 的人以为是两种失败。有原因码时摘要写成 `start_failed: <原因码>`。
+const START_FAILED_SUMMARY: &str = "start_failed";
 
 /// 同 id 重开持续被拒时的固定说明：上一轮在任务登记簿里还没收场。
 const PREVIOUS_ROUND_UNSETTLED_DETAIL: &str =
@@ -123,11 +126,23 @@ pub(crate) fn track(
 
 /// 把任务结算成「起步失败」：运行没有开始，任务不能停在 `Running` 上。
 ///
+/// `cause` 是调用点手里那条失败的可外传原因码（见
+/// [`crate::subagent::execution::failure`]）：有它就写进摘要，父级在任务通知里能直接看到
+/// “哪一步没跑起来”，而不是只有一句 `start_failed`。原因码只由标识组成，和错误对象的
+/// `detail` 不是一回事。
+///
 /// 结算失败只记一条固定 WARN——错误本身已经要返回给调用方，收尾失败是另一件事。
-pub(crate) fn settle_task(task_runtime: &dyn TaskRuntimePort, handle: &TaskHandle) {
+pub(crate) fn settle_task(
+    task_runtime: &dyn TaskRuntimePort,
+    handle: &TaskHandle,
+    cause: Option<&str>,
+) {
     let result = TaskTerminalResult {
         status: TaskTerminalStatus::Failed,
-        summary: Some(START_FAILED_SUMMARY.to_owned()),
+        summary: Some(match cause {
+            Some(cause) => format!("{START_FAILED_SUMMARY}: {cause}"),
+            None => START_FAILED_SUMMARY.to_owned(),
+        }),
         usage: None,
     };
     if task_runtime.finish(handle, result).is_err() {
@@ -140,15 +155,19 @@ pub(crate) fn settle_task(task_runtime: &dyn TaskRuntimePort, handle: &TaskHandl
 
 /// 起步失败的收尾：先删进度表项，再把已登记的任务结算成「起步失败」。
 ///
+/// `cause` 与 [`settle_task`] 同义：调用点把失败原因码一路带到这里，任务摘要因此能说明
+/// 卡在哪一步。
+///
 /// 没有句柄（静默计划、宿主没有任务运行时、装配未注入跟踪端口）时只删表项：没有任务可结算。
 pub(crate) fn abandon(
     task_runtime: &dyn TaskRuntimePort,
     progress: &SubagentProgress,
     session_id: &SessionId,
     handle: Option<&TaskHandle>,
+    cause: Option<&str>,
 ) {
     progress.forget(session_id);
     if let Some(handle) = handle {
-        settle_task(task_runtime, handle);
+        settle_task(task_runtime, handle, cause);
     }
 }

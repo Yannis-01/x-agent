@@ -101,7 +101,7 @@ pub struct DispatchPlan {
     /// 派发层已把实际生效的工具策略、模型、权限模式与轮次写回快照，执行层直接把它放进
     /// `AgentOptions.presenter`，不再逐字段取值。
     pub presenter: AgentPresenter,
-    /// 调用方显式指定的工作目录；`None` 表示跟随父会话/宿主默认。
+    /// 调用方显式指定的工作目录；`None` 表示跟随父会话当前的工作目录。
     pub cwd: Option<PathBuf>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,

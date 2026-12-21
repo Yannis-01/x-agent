@@ -154,6 +154,7 @@ async fn post_tool_use_reaches_backup_and_revert_through_published_services() {
             message_id: MessageId("m1".to_string()),
             part_id: None,
             operation: Some(RevertOperation::Both),
+            feedback: None,
         })
         .await
         .unwrap();

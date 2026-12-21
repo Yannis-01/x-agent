@@ -30,14 +30,14 @@ use std::sync::{Arc, Mutex};
 
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 
-/// session 插件按设计注册的端点数：列出、查询、读取消息、删除，各一份 v1 与 v2。
-const SESSION_ROUTES: usize = 5_usize;
+/// session 插件注册的端点数：v1 四个（列表/查询/消息/删除）+ v2 五个（多一个 activate）。
+const SESSION_ROUTES: usize = 9_usize;
 const ROUTES: [(Method, &str); 5_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
     (Method::GET, "/api/v1/session/{session_id}/message"),
     (Method::DELETE, "/api/v1/session/{session_id}"),
-    (Method::POST, "/api/v1/session/{session_id}/activate"),
+    (Method::POST, "/api/v2/session/{session_id}/activate"),
 ];
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
@@ -55,8 +55,8 @@ async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) 
     )
     .await;
     assert!(
-        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2_usize).await,
-        "the session plugin did not register its endpoints twice"
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin did not register its endpoints"
     );
     (dir, routes, runtime)
 }
@@ -84,10 +84,12 @@ async fn session_plugin_registers_exactly_the_designed_endpoints() {
             "{route:?} was not registered"
         );
     }
-    assert_eq!(
-        routes.len(),
-        SESSION_ROUTES * 2_usize,
-        "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES} session routes)"
+    assert_eq!(routes.len(), SESSION_ROUTES, "unexpected extra endpoints");
+    assert!(
+        routes
+            .router(Method::POST, "/api/v1/session/{session_id}/activate")
+            .is_none(),
+        "v1 activate is not declared by the v1 contract"
     );
 }
 
@@ -142,9 +144,15 @@ async fn list_excludes_the_current_session_without_shortening_the_page() {
     let mut created = Vec::new();
     for _ in 0..2_usize {
         let id = create_session(&runtime).await;
-        // 打开一次详情，让会话的 init 落盘：列表只扫描已落盘的转录。
-        let (status, body) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
-        assert_eq!(status, 200_u16, "{body}");
+        // 写入首条 user 消息让会话落盘：列表只扫描已落盘的转录。
+        runtime
+            .context()
+            .service_snapshot::<SessionService>()
+            .unwrap()
+            .api
+            .append_message(&id, support::user_message("m1", "hello"), None)
+            .await
+            .unwrap();
         created.push(id);
     }
     // 先看不剔除的列表，确定排序里的第一条，再把它设成当前会话。
@@ -155,8 +163,8 @@ async fn list_excludes_the_current_session_without_shortening_the_page() {
     let current = items[0]["id"].as_str().unwrap().to_owned();
     let (status, body) = call(
         &routes,
-        (Method::POST, "/api/v1/session/{session_id}/activate"),
-        &format!("/api/v1/session/{current}/activate"),
+        (Method::POST, "/api/v2/session/{session_id}/activate"),
+        &format!("/api/v2/session/{current}/activate"),
         None,
     )
     .await;
@@ -205,6 +213,24 @@ async fn get_and_list_return_the_session_response_shape() {
         );
     }
     assert_eq!(fetched["id"], id.as_str(), "{fetched}");
+
+    // 只有元数据、还没有首条 user 消息的会话未落盘：GET 仍可查到，但列表不列出。
+    let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
+    assert_eq!(status, 200_u16, "{listed}");
+    assert!(
+        !listed
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == id.as_str())),
+        "pending session should not be listed: {listed}"
+    );
+    runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap()
+        .api
+        .append_message(&id, support::user_message("m1", "hello"), None)
+        .await
+        .unwrap();
 
     let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
     assert_eq!(status, 200_u16, "{listed}");
@@ -474,6 +500,11 @@ async fn restoring_a_session_publishes_state_restored_and_waits_for_its_subscrib
         .service_snapshot::<SessionService>()
         .unwrap();
     let id = create_session(&runtime).await;
+    sessions
+        .api
+        .append_message(&id, support::user_message("m1", "hello"), None)
+        .await
+        .unwrap();
     sessions.api.close_session(&id, None).await.unwrap();
 
     // 订阅方先让出执行权再记录：发布方若不等待，`open_session` 会在它记录之前返回。

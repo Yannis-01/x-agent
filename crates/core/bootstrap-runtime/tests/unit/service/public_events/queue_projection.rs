@@ -14,7 +14,9 @@ use session_state_contracts::{
 };
 // State 沿用原先的队列事件名和信封。
 use cordis_rs::Event;
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use std::sync::Arc;
 
 /// 排队区里的一条输入。
@@ -97,7 +99,7 @@ async fn queue_events_project_into_queued_command_notifications() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _bound = scopes.0.bind_session("session-1", &workspace, 1).unwrap();
+    let _bound = scopes.0.bind_session("session-1", &workspace, 1, SessionVisibility::Public).unwrap();
 
     context
         .parallel::<QueueSnapshotEvent>(envelope(

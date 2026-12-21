@@ -97,8 +97,6 @@ fn serve_invocations(pipe: &mut WorkerIo) -> io::Result<()> {
     let health_fixture = version == "3.0.0";
     let capability = if cfg!(model_provider) {
         b"offline_model".as_slice()
-    } else if cfg!(memory_ranker) {
-        b"memory.rank".as_slice()
     } else if cfg!(note_executor) {
         b"executor.save_note".as_slice()
     } else if cfg!(stateful_migration) && !cfg!(stateful_text) {
@@ -232,29 +230,6 @@ fn serve_invocations(pipe: &mut WorkerIo) -> io::Result<()> {
                             bytes_field(&mut reply, 2, b"completed");
                             bytes_field(&mut reply, 3, b"hello from worker");
                             bytes_field(&mut reply, 5, &[8, 2, 16, 3, 24, 1]);
-                            bytes_field(&mut reply, 6, b"None");
-                            response(pipe, stream, &reply)?;
-                            continue;
-                        }
-                        if cfg!(memory_ranker) {
-                            assert!(request[1].starts_with(b"memory-rank-"));
-                            assert!(!request[8].is_empty());
-                            // 参考标识、来源、主体和作用域均由宿主管理。
-                            assert!([2, 3, 4, 9, 10, 11].into_iter().all(|index| request[index].is_empty()));
-                            let input = std::str::from_utf8(request[6]).unwrap();
-                            assert!(input.starts_with(r#"{"query":"#) && input.contains(r#","snippets":["#));
-                            assert!(!input.contains("forbidden"), "异主体候选不能跨 Worker IPC");
-                            if version == "4.0.0" {
-                                std::thread::sleep(std::time::Duration::from_millis(300));
-                            }
-                            let output = match version.as_str() {
-                                "2.0.0" => br#"{"indices":[0]}"#.as_slice(),
-                                "3.0.0" => br#"{"indices":[1,1]}"#.as_slice(),
-                                _ => br#"{"indices":[1,0]}"#.as_slice(),
-                            };
-                            bytes_field(&mut reply, 1, request[1]);
-                            bytes_field(&mut reply, 2, b"completed");
-                            bytes_field(&mut reply, 3, output);
                             bytes_field(&mut reply, 6, b"None");
                             response(pipe, stream, &reply)?;
                             continue;

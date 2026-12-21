@@ -35,6 +35,8 @@ pub struct SessionRevertParams {
     pub part_id: Option<CheckpointId>,
     /// 回退操作类型；`None` 视为 [`RevertOperation::Both`]。
     pub operation: Option<RevertOperation>,
+    /// summarize 操作的补充指令；其他操作忽略。
+    pub feedback: Option<String>,
 }
 
 impl SessionRevertParams {

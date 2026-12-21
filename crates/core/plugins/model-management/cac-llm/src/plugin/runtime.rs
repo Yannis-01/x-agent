@@ -1,6 +1,6 @@
 use crate::{
     CodecRegistry, ScopedModelRuntime, agent_model_config::AgentModelConfigs,
-    inference::SessionDefault,
+    inference::SessionDefault, model_events::ModelNotifications,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cac_llm_contracts::services::RequestLog;
@@ -90,10 +90,12 @@ impl Plugin for FixedCatalogRuntimePlugin {
         InjectSpec::none()
             .optional::<SessionProfiles>()
             .optional::<RequestLog>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
         install_hooks(&context)?;
+        let events = install_notifications(&context).await?;
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog: self.0.clone(),
@@ -105,6 +107,7 @@ impl Plugin for FixedCatalogRuntimePlugin {
                 session_models: None,
                 call_defaults: None,
                 generation: context.cancellation(),
+                events,
             })))
             .map_err(io::Error::other)?;
         Ok(())
@@ -133,10 +136,12 @@ impl Plugin for LlmRuntimePlugin {
             .optional::<TranscriptModelSelector>()
             .optional::<ModelCallDefaults>()
             .optional::<RequestLog>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
         install_hooks(&context)?;
+        let events = install_notifications(&context).await?;
         let catalog = context.service_snapshot().map_err(io::Error::other)?;
         let selector = context.service_snapshot().ok();
         let session_models = context.get::<TranscriptModelSelector>().ok();
@@ -152,10 +157,16 @@ impl Plugin for LlmRuntimePlugin {
                 session_models,
                 call_defaults,
                 generation: context.cancellation(),
+                events,
             })))
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+async fn install_notifications(context: &PluginRunContext) -> io::Result<ModelNotifications> {
+    super::public_events::register(context).await?;
+    ModelNotifications::new(context.clone())
 }
 
 /// 把本代次的 Cordis 根上下文登记为模型 hook 入口，退役时清除。
@@ -227,6 +238,7 @@ struct CatalogBinder {
     session_models: Option<ServiceRef<TranscriptModelSelector>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
     generation: GenerationCancellation,
+    events: crate::model_events::ModelNotifications,
 }
 
 impl LlmRuntimeBinder for CatalogBinder {
@@ -265,7 +277,8 @@ impl LlmRuntimeBinder for CatalogBinder {
                     CodecRegistry::https_builtins(),
                 )
                 .with_agent_models(&self.agent_models)
-                .with_request_log(self.request_log.clone()),
+                .with_request_log(self.request_log.clone())
+                .with_events(self.events.clone()),
             ));
         }
         Ok(Box::new(
@@ -282,7 +295,8 @@ impl LlmRuntimeBinder for CatalogBinder {
             )
             .with_agent_models(&self.agent_models)
             .with_call_defaults(self.call_defaults.clone())
-            .with_request_log(self.request_log.clone()),
+            .with_request_log(self.request_log.clone())
+            .with_events(self.events.clone()),
         ))
     }
 }

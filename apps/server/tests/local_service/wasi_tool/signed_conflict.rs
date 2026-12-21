@@ -198,7 +198,7 @@ async fn open(data: &Path, trust: TrustedKeyRing, include_count: bool) -> io::Re
                     WasiTextBinding::parse(&format!("count_characters={COUNT}@1.0.0")).unwrap(),
                 );
             }
-            service.configure_wasi(&bindings, None).await
+            service.configure_wasi(&bindings).await
         },
         |_| Ok(()),
     )

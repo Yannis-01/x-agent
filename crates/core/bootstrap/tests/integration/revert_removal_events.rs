@@ -291,7 +291,7 @@ async fn sdv_revert_removals_reach_the_event_stream_and_decode() {
     .await;
     assert_eq!(status, 200, "{reverted}");
     assert_eq!(
-        reverted["revert"]["removedMessageIDs"],
+        reverted["revert"]["removedMessageIds"],
         json!(["u2", "a2"]),
         "{reverted}"
     );

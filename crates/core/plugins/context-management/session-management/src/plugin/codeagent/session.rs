@@ -48,7 +48,9 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_contracts::{ModelRouteScope, SessionId};
-use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
+use core_runtime_services::event_scopes::{
+    EventScopeRegistry, EventScopesService, SessionVisibility,
+};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::llm::SessionModelRoutes;
 use core_runtime_services::public_events::PublicEventMappingService;
@@ -320,10 +322,22 @@ impl SessionEventSink for CordisEventSink {
         session: &str,
         workspace: &std::path::Path,
         generation: u64,
+        disable_persistence: bool,
     ) -> Result<(), String> {
         if let Some(scopes) = &self.scopes {
+            // 不落盘的会话只存在于进程内：绑定声明为静默，公开出口因此不写日志、不推送。
+            let visibility = if disable_persistence {
+                SessionVisibility::Silent
+            } else {
+                SessionVisibility::Public
+            };
             // 把业务实际工作目录交给宿主，SSE 不负责反查会话和建立 Namespace。
-            scopes.bind_session(session, &workspace.to_string_lossy(), generation)?;
+            scopes.bind_session(
+                session,
+                &workspace.to_string_lossy(),
+                generation,
+                visibility,
+            )?;
         }
         Ok(())
     }

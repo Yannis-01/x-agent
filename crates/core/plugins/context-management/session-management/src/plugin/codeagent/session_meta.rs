@@ -392,9 +392,15 @@ impl MetaEventPort for CordisMetaEvents {
         payload: MetaCreatePayload,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            self.emit::<SessionMetaCreateEvent>(envelope_for::<SessionMetaCreateEvent, _>(
-                session_id, payload,
-            ));
+            let envelope = envelope_for::<SessionMetaCreateEvent, _>(session_id, payload);
+            if let Err(error) = self.ctx.parallel::<SessionMetaCreateEvent>(envelope).await {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionMetaCreateEvent::NAME,
+                    error = %error,
+                    "session_meta_event_emit_failed"
+                );
+            }
         })
     }
 

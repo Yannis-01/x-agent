@@ -408,6 +408,7 @@ impl ForkExecution {
                 self.restore_planned_key(&mut plan, &planned_agent_id).await;
                 return Err(SubagentError::Task {
                     detail: REFUSED_REGISTRATION_AFTER_FORK_DETAIL.to_owned(),
+                    cause: Some("task.registration_refused".into()),
                 });
             }
             Err(error) => {
@@ -437,6 +438,7 @@ impl ForkExecution {
                     progress,
                     &child_session_id,
                     Some(&handle),
+                    error.cause(),
                 );
                 // 运行没有开始：工作副本由本层收尾。
                 isolation::release(&self.workspace, lease).await;

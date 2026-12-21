@@ -9,8 +9,16 @@
 //!
 //! 工具对外**从不**转发上游的错误原文：`Denied` 的 `reason` 是按 [`SubagentError::code`]
 //! 查 `denial_reason` 得到的固定句子，`code` 是那个稳定错误码。上游 `detail` 可能带本机路径，
-//! 它只留在进程内错误对象里。两个工具共用这一张表，因此同一个错误码在任何工具里都得到同一句话
-//! （团队侧工具用同一张表，拆分后两侧文案不会漂移）。
+//! 它只留在进程内错误对象里。两个工具共用这一张表，因此同一个错误码在任何工具里都得到同一句
+//! 固定文案（团队侧工具用同一张表，拆分后两侧文案不会漂移）。
+//!
+//! # 原因码
+//!
+//! `runtime` 与 `task` 两个类别背后可能是完全不同的故障（建会话失败、Loop 建不出来、模型请求
+//! 失败、任务登记被拒……）。只给类别时调用方看到的都是同一句“运行失败”，无从判断下一步。
+//! 因此 [`denial_reason_for`] 在固定句子之后追加 [`SubagentError::cause`] 给出的**稳定原因码**
+//! （例如 `agent.runtime.session_create_failed`）：原因码只由标识组成，和 `detail` 不是一回事；
+//! 自由文本、提示词与本机路径仍然不出进程。
 //!
 //! # 调用方身份
 //!
@@ -24,6 +32,7 @@ pub mod message_tool;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use subagent_contracts::SubagentError;
 use tool_execution_contracts::{
     ToolBodyOutput, ToolCallContext, ToolName, ToolRuntimeError, ToolSourceId,
 };
@@ -105,6 +114,26 @@ pub(crate) fn denied(code: &str) -> ToolBodyOutput {
     ToolBodyOutput::Denied {
         reason: denial_reason(code).to_owned(),
         code: Some(code.to_owned()),
+    }
+}
+
+/// 构造一次结构化拒绝：文案取 [`denial_reason_for`]，因此带得上可外传的原因码。
+pub(crate) fn denied_error(error: &SubagentError) -> ToolBodyOutput {
+    ToolBodyOutput::Denied {
+        reason: denial_reason_for(error),
+        code: Some(error.code().to_owned()),
+    }
+}
+
+/// 拒绝文案：固定句子，失败原因可外传时追加稳定原因码。
+///
+/// 原因码放在句末括号里，与固定句子用空格分开；`code` 仍是类别码，调用方按类别分支不会因为
+/// 原因码变化而失效。同一个错误码因此可能给出不同句子——类别说明“哪一类失败”，原因码说明
+/// “具体为什么”，这正是调用方区分“该重试”与“该改参数”所缺的信息。
+pub(crate) fn denial_reason_for(error: &SubagentError) -> String {
+    match error.cause() {
+        Some(cause) => format!("{} ({cause})", denial_reason(error.code())),
+        None => denial_reason(error.code()).to_owned(),
     }
 }
 

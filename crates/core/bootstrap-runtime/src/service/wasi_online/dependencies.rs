@@ -8,11 +8,7 @@ impl WasiSnapshot {
         if self.missing_optional_services == 0 {
             return;
         }
-        let role = if self.memory.is_some() {
-            "memory_ranker"
-        } else {
-            "text_tool"
-        };
+        let role = "text_tool";
         let missing = u32::try_from(self.missing_optional_services).unwrap_or(u32::MAX);
         // 当前宿主未开放业务服务，缺口均为无提供方。清单 v1 未声明功能映射。
         tracing::warn!(

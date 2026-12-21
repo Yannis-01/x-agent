@@ -8,6 +8,8 @@ mod env_access;
 mod hooks;
 mod https;
 mod inference;
+mod model_events;
+pub use model_events::QueueNotifications;
 pub mod model_port;
 mod model_registry;
 mod plugin;

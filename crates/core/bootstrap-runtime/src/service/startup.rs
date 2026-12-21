@@ -955,7 +955,6 @@ impl LocalService {
                     plugin_inventory,
                     installed_worker: None,
                     plugin_admin: None,
-                    wasi_memory: None,
                     wasi_online: None,
                     checkpoint_key: None,
                     deletion_fence,
@@ -1391,6 +1390,7 @@ async fn mount_sse_event_bus_with_journal(
                 contexts: None,
                 // 启动期的临时出口：内核就绪后由生产装配以带完整配置的版本替换。
                 tool_names: None,
+                silent_sessions: None,
             },
         )
         .await?;

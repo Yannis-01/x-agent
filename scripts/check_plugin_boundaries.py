@@ -253,7 +253,7 @@ BOOTSTRAP_PUBLIC_NAMES = frozenset({
     "revoke_local_plugin",
     # Worker, plugin inventory, and WASI bindings.
     "InstalledPluginInventory", "InstalledWorkerRuntime", "WorkerBinding",
-    "initialize_local_worker_state", "confirm_local_session_recovery", "WasiMemoryBinding",
+    "initialize_local_worker_state", "confirm_local_session_recovery",
     "WasiTextBinding", "WasiTextCatalog", "WasiTextGateway", "VerifiedWorkerProvider",
     "VerifiedWorkerTextTool", "WorkerTextGateway",
     # Status observation.

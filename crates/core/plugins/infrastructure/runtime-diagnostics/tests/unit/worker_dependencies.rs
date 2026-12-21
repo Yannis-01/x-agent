@@ -6,11 +6,11 @@ fn optional_dependency_diagnostic_distinguishes_absence_and_version_mismatch() {
         WorkerDependencyRole::Control, [],
     ).is_none());
     let diagnostic = OptionalDependencyDiagnostic::from_provider_availability(
-        WorkerDependencyRole::MemoryRanker,
+        WorkerDependencyRole::TextTool,
         [false, true],
     )
     .unwrap();
-    assert_eq!(diagnostic.role.label(), "memory_ranker");
+    assert_eq!(diagnostic.role.label(), "text_tool");
     assert_eq!(diagnostic.unavailable_provider_count, 1);
     assert_eq!(diagnostic.incompatible_version_count, 1);
 }

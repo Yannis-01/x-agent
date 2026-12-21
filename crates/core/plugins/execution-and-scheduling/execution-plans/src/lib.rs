@@ -37,6 +37,8 @@ mod descriptor;
 #[path = "../../goal/src/mod.rs"]
 pub mod goal;
 pub mod plugin;
+#[path = "../../workflow/src/mod.rs"]
+pub mod workflow;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{ExecutionPlansConfig, ExecutionPlansPlugin, Factory};

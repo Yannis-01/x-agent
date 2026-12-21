@@ -729,7 +729,6 @@ impl LocalService {
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
-        let wasi_memory = self.wasi_memory.take();
         bind_static_provider_admission(&mut self.state, &provider, is_provider_active);
         let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
@@ -748,9 +747,6 @@ impl LocalService {
                         .with_model_route(model_route);
                     if let Some(key) = checkpoint_key {
                         scheduler = scheduler.with_checkpoint_key(&key);
-                    }
-                    if let Some(ranker) = wasi_memory {
-                        scheduler = scheduler.with_memory_ranker(ranker);
                     }
                     scheduler
                         .run_with_maintenance(
@@ -1640,6 +1636,7 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
         routes.extend_from_slice(codeagent_plugin_slash_command::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_mcp::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_task_jobs::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_memory_management::memory_workspace::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_sdk_integration::HTTP_ROUTES);
         routes.extend_from_slice(
             codeagent_plugin_sdk_integration::plugin::session_events::HTTP_ROUTES,

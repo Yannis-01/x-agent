@@ -21,7 +21,8 @@ fn harness() -> Harness {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
-    };
+     bindings: Arc::default(),
+ };
     let session = Session::new(
         transcript,
         meta,

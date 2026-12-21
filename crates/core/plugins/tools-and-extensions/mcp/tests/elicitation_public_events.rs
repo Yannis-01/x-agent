@@ -16,7 +16,9 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use mcp_contracts::{
     ElicitationCompleted, ElicitationCompletedEvent, ElicitationMode, ElicitationOutcome,
     ElicitationRequested, ElicitationRequestedEvent, McpEvent,
@@ -103,7 +105,10 @@ async fn registers_elicitation_mappings_and_publishes_public_events() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("session", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let bus = context
         .get::<SseEventBusService>()
         .unwrap()

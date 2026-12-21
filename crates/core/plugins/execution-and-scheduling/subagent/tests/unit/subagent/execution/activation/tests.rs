@@ -264,7 +264,12 @@ async fn a_failed_report_settles_the_task_as_failed() {
     let finishes = rig.tasks.finishes();
     assert_eq!(finishes.len(), 1);
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
-    assert!(finishes[0].1.summary.is_none());
+    // 失败摘要不再是空：分类加可外传原因码，父级能据此判断卡在哪一步。这次报告没有循环
+    // 错误可指，原因取固定分类。
+    assert_eq!(
+        finishes[0].1.summary.as_deref(),
+        Some("run_failed: loop.failed")
+    );
     assert!(finishes[0].1.usage.is_none());
 }
 

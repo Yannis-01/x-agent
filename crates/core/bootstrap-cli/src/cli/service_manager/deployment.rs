@@ -19,11 +19,9 @@ impl DeploymentArguments {
                 | "--model-streaming"
                 | "--worker"
                 | "--worker-provider"
-                | "--worker-memory"
                 | "--worker-stateful"
                 | "--worker-stateful-text-tool"
                 | "--wasm-text-tool"
-                | "--wasm-memory"
                 | "--worker-text-tool"
                 | "--worker-stream-text-tool"
                 | "--worker-executor"
@@ -82,11 +80,6 @@ impl DeploymentArguments {
         public_args.extend(arguments.iter().cloned());
         let options = crate::cli::options(public_args.into_iter().map(OsString::from))?
             .ok_or_else(invalid)?;
-        crate::cli::validate_memory_profile(
-            &profile,
-            options.wasm_memory.as_ref(),
-            options.worker.as_ref(),
-        )?;
         // 安装定义前核对 Worker 执行器与附件 Profile，避免发布必然启动失败的服务。
         if options
             .worker

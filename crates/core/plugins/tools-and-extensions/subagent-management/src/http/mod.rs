@@ -470,7 +470,7 @@ fn unavailable() -> Response {
         ApiErrorCode::ServiceUnavailable,
         "subagent catalogue is not mounted",
     )
-    .expect("503 allows service_unavailable")
+    .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
     .with_error_code("agent.unavailable")
     .into_response()
 }
@@ -500,7 +500,7 @@ fn catalogue_error(error: AgentCatalogError) -> Response {
         ),
     };
     ApiError::new(status, code, error.to_string())
-        .expect("valid agent error mapping")
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
         .with_error_code(format!("agent.{}", code.as_str()))
         .into_response()
 }

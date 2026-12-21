@@ -448,6 +448,23 @@ pub fn with_catalog_publication<T>(
 }
 
 impl ModelCallDefaultsReader for CustomModels {
+    fn catalog_fetch_failed(&self, scope: Option<&ModelRouteScope>) -> bool {
+        let Ok(ids) = with_catalog_publication(Some(self), None, scope, |ids, _| ids) else {
+            return false;
+        };
+        ids.into_iter().any(|id| {
+            let model = ModelRef {
+                provider_id: Some(id),
+                model_id: String::new(),
+            };
+            self.output_provider(&model, scope)
+                .ok()
+                .flatten()
+                .and_then(|(provider, _)| provider.discovery)
+                .is_some_and(|discovery| discovery.fetch_failed())
+        })
+    }
+
     fn get<'a>(
         &'a self,
         model: &'a ModelRef,
@@ -704,6 +721,18 @@ impl Plugin for CustomModelPlugin {
                 published.providers.clear();
                 Ok::<_, Infallible>(())
             })
+            .map_err(io::Error::other)?;
+        let publisher = context.clone();
+        context
+            .provide(Arc::new(
+                model_providers_contracts::services::ProviderAccountNotifications(Arc::new(
+                    move |provider, before, after| {
+                        crate::account_events::accounts_published(
+                            &publisher, provider, before, after,
+                        )
+                    },
+                )),
+            ))
             .map_err(io::Error::other)?;
         context.provide(service.clone()).map_err(io::Error::other)?;
         context

@@ -14,7 +14,8 @@
 //!
 //! 入参不合法或调用方身份不完整时返回 [`ToolRuntimeError`]（这属于调用错误，不是业务拒绝）；
 //! 派发失败一律返回 [`ToolBodyOutput::Denied`]：`code` 是 [`crate::subagent`] 对外错误的稳定错误码，
-//! `reason` 是按码查表的固定句子（见 [`crate::tools`] 的映射表）。
+//! `reason` 是按码查表的固定句子；有可外传原因时再追加稳定原因码（见 [`crate::tools`] 的映射表
+//! 与 [`crate::tools::denial_reason_for`]），调用方因此能区分“哪一步失败”而不只是“失败了”。
 //!
 //! [`Subagent`]: subagent_contracts::subagent::Subagent
 
@@ -31,7 +32,7 @@ use tool_execution_contracts::{
     ToolResult, ToolRuntimeError,
 };
 
-use crate::tools::{AGENT_TOOL, denial_reason, parse_arguments, tool_caller, tool_name};
+use crate::tools::{AGENT_TOOL, denied_error, parse_arguments, tool_caller, tool_name};
 
 const DESCRIPTION: &str = "Launch a subagent to work on a task in its own session. The subagent reports back when it finishes; set run_in_background for work that may outlive the current turn.";
 
@@ -182,10 +183,7 @@ async fn dispatch(
         Ok(result) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
             dispatch_payload(&result),
         ))),
-        Err(error) => Ok(ToolBodyOutput::Denied {
-            reason: denial_reason(error.code()).to_owned(),
-            code: Some(error.code().to_owned()),
-        }),
+        Err(error) => Ok(denied_error(&error)),
     }
 }
 

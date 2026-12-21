@@ -213,12 +213,6 @@ async fn installed_wasi_components_dispatch_the_exact_configured_capabilities() 
     assert_eq!(calls.load(Ordering::Acquire), 3);
 }
 
-#[path = "wasi_tool/memory.rs"]
-mod memory;
-
-#[path = "wasi_tool/live_memory.rs"]
-mod live_memory;
-
 #[path = "wasi_tool/admin_client.rs"]
 mod admin_client;
 #[path = "wasi_tool/dependency_log.rs"]

@@ -1,6 +1,7 @@
 //! 受信任部署配置提供的开放模型接入。
 
 mod catalog_refresh;
+mod account_events;
 mod catalog_storage;
 mod config;
 mod discovery;
