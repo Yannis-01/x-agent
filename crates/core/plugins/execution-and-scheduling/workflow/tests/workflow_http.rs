@@ -283,7 +283,8 @@ fn run_requires_a_non_empty_session() {
         let (status, value) =
             post_json(&router, "/workflow/demo/run", json!({ "session_id": "" })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(value["error"], "invalid");
+        assert_eq!(value["error"]["code"], "invalid_request");
+        assert_eq!(value["error"]["error_code"], "workflow.invalid_request");
         // 反序列化拒绝返回的是纯文本正文，这里只看状态码。
         let request = Request::builder()
             .method("POST")
@@ -320,12 +321,18 @@ fn control_on_completed_run_is_conflict() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let (status, _) = post(&router, &format!("/workflow/{run_id}/abort")).await;
+        let (status, value) = post(&router, &format!("/workflow/{run_id}/abort")).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (status, _) = post(&router, &format!("/workflow/{run_id}/agents/a/skip")).await;
+        assert_eq!(value["error"]["code"], "conflict");
+        assert_eq!(value["error"]["error_code"], "workflow.conflict");
+        let (status, value) = post(&router, &format!("/workflow/{run_id}/agents/a/skip")).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (status, _) = post(&router, &format!("/workflow/{run_id}/agents/a/retry")).await;
+        assert_eq!(value["error"]["code"], "conflict");
+        assert_eq!(value["error"]["error_code"], "workflow.conflict");
+        let (status, value) = post(&router, &format!("/workflow/{run_id}/agents/a/retry")).await;
         assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"]["code"], "conflict");
+        assert_eq!(value["error"]["error_code"], "workflow.conflict");
     });
 }
 
@@ -445,7 +452,8 @@ fn missing_run_is_not_found() {
     runtime.block_on(async {
         let (status, value) = get(&router, "/workflow/missing").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(value["error"], "not_found");
+        assert_eq!(value["error"]["code"], "not_found");
+        assert_eq!(value["error"]["error_code"], "workflow.not_found");
         let (status, _) = post(&router, "/workflow/missing/abort").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = post_json(

@@ -241,6 +241,10 @@ async fn every_route_answers_401_without_a_principal() {
             payload["error"]["code"], "unauthorized",
             "the envelope names the refusal: {payload}"
         );
+        assert_eq!(
+            payload["error"]["error_code"], "session.subagent_recovery.unauthorized",
+            "the envelope carries the stable reason: {payload}"
+        );
     }
 }
 
@@ -279,11 +283,11 @@ async fn device_principals_are_refused_on_the_routes_the_plugin_cannot_scope() {
             "{method} {uri} refuses a device principal: {payload}"
         );
         assert_eq!(
-            payload["error"]["error_code"], "permission_denied",
+            payload["error"]["code"], "forbidden",
             "{method} {uri}: {payload}"
         );
         assert_eq!(
-            payload["error"]["code"], "forbidden",
+            payload["error"]["error_code"], "session.subagent_recovery.permission_denied",
             "{method} {uri}: {payload}"
         );
     }
@@ -325,7 +329,11 @@ async fn a_retired_generation_answers_503_instead_of_touching_services() {
         StatusCode::SERVICE_UNAVAILABLE,
         "a retired generation reports itself as unavailable: {payload}"
     );
-    assert_eq!(payload["error"]["error_code"], "unavailable", "{payload}");
+    assert_eq!(payload["error"]["code"], "service_unavailable", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "session.subagent_recovery.unavailable",
+        "{payload}"
+    );
 }
 
 #[tokio::test]
@@ -380,7 +388,11 @@ async fn the_recovery_routes_answer_from_the_subagent_ledger() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
-    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["code"], "invalid_request", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "session.subagent_recovery.invalid_request",
+        "{payload}"
+    );
 }
 
 #[tokio::test]
@@ -491,10 +503,6 @@ async fn a_parent_session_that_does_not_exist_is_a_404_not_a_500() {
         "{payload}"
     );
     assert_eq!(
-        payload["error"]["message"], "Session not found",
-        "{payload}"
-    );
-    assert_eq!(
         payload["error"]["details"]["cause"], "session_not_found",
         "the envelope keeps the stable cause: {payload}"
     );
@@ -516,10 +524,6 @@ async fn a_parent_session_that_does_not_exist_is_a_404_not_a_500() {
     assert_eq!(payload["error"]["code"], "not_found", "{payload}");
     assert_eq!(
         payload["error"]["error_code"], "session.subagent_recovery.not_found",
-        "{payload}"
-    );
-    assert_eq!(
-        payload["error"]["message"], "Session not found",
         "{payload}"
     );
     assert_eq!(
@@ -547,5 +551,9 @@ async fn an_oversized_body_is_refused_with_413() {
         StatusCode::PAYLOAD_TOO_LARGE,
         "a body beyond the read limit is refused with 413: {payload}"
     );
-    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["code"], "invalid_request", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "session.subagent_recovery.invalid_request",
+        "{payload}"
+    );
 }

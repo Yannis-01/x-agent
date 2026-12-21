@@ -18,7 +18,7 @@
 | 同步子代理 | ✅ 已落地 | 协同/子代理 | session / agent_runtime / tool_runtime | `Subagent::dispatch` → `SyncExecution::execute` | `create_session`→`run_agent`→`wait_submission` 返回 `SyncResult` |
 | 终止 / 续命 / 结果查询 / 批量等待 / 列表 | ✅ 已落地 | 协同/子代理 | 进程内派发台账（`DispatchGate`） | `terminate`/`resume_stopped`/`get_subagent_result`/`wait_subagents`/`list_subagents` | 终态、摘要、用量、输出位置可读；归属校验生效 |
 | 恢复候选 + 批量恢复 | ✅ 已落地（进程内） | 协同/子代理 | 派发台账 | `query_recovery_candidates`/`batch_recover` | 只列 `Failed` 且 `error_type` 已知的记录；推荐/手动分类；单个失败不影响其余 |
-| 2 条恢复 REST | ✅ 已落地 | 协同/HTTP | http-server（`HttpServerService`） | 插件 `src/http/recovery.rs`（代次守卫 + `core_wire::ErrorResponse`） | 候选裸数组、批量恢复逐个续跑；401/400/`unavailable` 按契约 |
+| 2 条恢复 REST | ✅ 已落地 | 协同/HTTP | http-server（`HttpServerService`） | 插件 `src/http/recovery.rs`（代次守卫 + `ApiError` 信封） | 候选裸数组、批量恢复逐个续跑；401/400/`service_unavailable` 按契约 |
 | 派发门控（深度 5 / 会话并发 10） | ✅ 已落地 | 协同/子代理 | `GateSettings`（3 个兼容环境变量） | `DispatchGate::reserve`（`subagent/dispatch/gate.rs`） | 超限返回 `NestedDepthExceeded`/`ConcurrencyExceeded`；先深度后并发 |
 | 模型取值解析（四类 + effort） | ✅ 已落地（上游） | 协同定义层 + agent-runtime | 定义层 `resolve_model` 解析别名与显式接入；接入标识可选仍未落地 |
 | 四个工具 + 有序清理 | ✅ 已落地 | 协同/工具 | tool_runtime | `tools/{agent_tool,team_tools,message_tool}.rs`；defer 内 `unregister` → `drain_registration` | 注册名恰为 `Agent/TeamCreate/TeamDelete/SendMessage`；清理不残留 |
