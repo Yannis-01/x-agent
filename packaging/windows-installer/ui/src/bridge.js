@@ -182,3 +182,102 @@
     },
   };
 })(window);
+
+// Windows "Make text bigger" (Settings > Accessibility > Text size) is folded into WebView2's
+// rasterization scale, so the fixed 920x600 CSS layout needs more physical pixels than the
+// DPI-sized native window provides and gets clipped. Grow the window by the text scale factor
+// (clamped to the monitor work area) and zoom the layout down to whatever viewport remains.
+(function (global) {
+  var DESIGN_WIDTH = 920;
+  var DESIGN_HEIGHT = 600;
+  var MIN_SCALE = 0.3;
+  var WORK_AREA_FILL = 0.96;
+  var growAttempted = false;
+
+  function computeFitScale(viewWidth, viewHeight) {
+    if (!(viewWidth > 0) || !(viewHeight > 0)) {
+      return 1;
+    }
+    var scale = Math.min(viewWidth / DESIGN_WIDTH, viewHeight / DESIGN_HEIGHT, 1);
+    if (scale >= 0.995) {
+      return 1;
+    }
+    return Math.max(scale, MIN_SCALE);
+  }
+
+  function applyFitScale() {
+    var doc = global.document;
+    if (!doc || !doc.body) {
+      return 1;
+    }
+    var scale = computeFitScale(global.innerWidth, global.innerHeight);
+    var zoom = scale === 1 ? "" : String(scale);
+    var targets = doc.querySelectorAll(".installer-window, #licenseModal > div");
+    for (var i = 0; i < targets.length; i += 1) {
+      targets[i].style.zoom = zoom;
+    }
+    var body = doc.body.style;
+    body.display = scale === 1 ? "" : "flex";
+    body.alignItems = scale === 1 ? "" : "center";
+    body.justifyContent = scale === 1 ? "" : "center";
+    return scale;
+  }
+
+  function tauriWindowApi() {
+    var tauri = global.__TAURI__;
+    if (tauri && tauri.window && typeof tauri.window.getCurrentWindow === "function") {
+      return tauri.window;
+    }
+    return null;
+  }
+
+  async function growWindowForTextScale() {
+    var api = tauriWindowApi();
+    if (!api || growAttempted) {
+      return;
+    }
+    if (global.innerWidth >= DESIGN_WIDTH - 1 && global.innerHeight >= DESIGN_HEIGHT - 1) {
+      return;
+    }
+    growAttempted = true;
+    var dpr = global.devicePixelRatio || 1;
+    var wantWidth = DESIGN_WIDTH * dpr;
+    var wantHeight = DESIGN_HEIGHT * dpr;
+    var ratio = 1;
+    var monitor = typeof api.currentMonitor === "function" ? await api.currentMonitor() : null;
+    var area = monitor && ((monitor.workArea && monitor.workArea.size) || monitor.size);
+    if (area && area.width > 0 && area.height > 0) {
+      ratio = Math.min(
+        1,
+        (area.width * WORK_AREA_FILL) / wantWidth,
+        (area.height * WORK_AREA_FILL) / wantHeight
+      );
+    }
+    var win = api.getCurrentWindow();
+    await win.setSize(
+      new api.PhysicalSize(Math.round(wantWidth * ratio), Math.round(wantHeight * ratio))
+    );
+    await win.center();
+  }
+
+  function start() {
+    applyFitScale();
+    growWindowForTextScale()
+      .catch(function (err) {
+        console.warn("Installer window auto-resize failed:", err);
+      })
+      .then(applyFitScale);
+  }
+
+  global.addEventListener("resize", applyFitScale);
+  if (global.document.readyState === "loading") {
+    global.document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
+  }
+
+  global.InstallerViewportFit = {
+    computeFitScale: computeFitScale,
+    applyFitScale: applyFitScale,
+  };
+})(window);

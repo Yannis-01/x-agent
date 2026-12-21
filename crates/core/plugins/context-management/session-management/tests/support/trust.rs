@@ -1,4 +1,4 @@
-//! 信任判定替身：按配置判断目录是否受信任，可切换为「查询失败」，并记录查询过的目录。
+//! 信任读写替身：按配置判断目录是否受信任，可切换为「查询失败」，并记录查询与写入过的目录。
 //!
 //! 判定与真实工作区信任一致：受信任的目录包含它的全部子目录。
 
@@ -18,6 +18,7 @@ pub struct FakeDirectoryTrust {
     trusted: Arc<Mutex<Vec<PathBuf>>>,
     failing: Arc<AtomicBool>,
     queries: Arc<Mutex<Vec<PathBuf>>>,
+    writes: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl FakeDirectoryTrust {
@@ -47,6 +48,14 @@ impl FakeDirectoryTrust {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// 经端口登记为受信任的目录，按写入顺序。
+    pub fn writes(&self) -> Vec<PathBuf> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl DirectoryTrust for FakeDirectoryTrust {
@@ -71,6 +80,30 @@ impl DirectoryTrust for FakeDirectoryTrust {
                 return Err(TrustUnavailable::new("workspace service unavailable"));
             }
             Ok(trusted)
+        })
+    }
+
+    fn trust_directory<'a>(
+        &'a self,
+        directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TrustUnavailable>> {
+        let directory = directory.to_path_buf();
+        let failing = self.failing.load(Ordering::SeqCst);
+        if !failing {
+            self.writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(directory.clone());
+            self.trusted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(directory);
+        }
+        Box::pin(async move {
+            if failing {
+                return Err(TrustUnavailable::new("workspace service unavailable"));
+            }
+            Ok(())
         })
     }
 }

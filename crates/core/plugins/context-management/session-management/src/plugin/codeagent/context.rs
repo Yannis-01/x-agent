@@ -28,8 +28,8 @@ use context_management_contracts::context::system_prompt_request::{
 };
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionInfoGetEvent, SessionService,
-    SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionInfoGetEvent,
+    SessionService, SessionStateRestoredEvent,
 };
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
@@ -404,6 +404,16 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
     })
     .options(ListenerOptions::global()))?;
     context.on(Listener::<SessionClosedEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            api.unregister_session(&session_id);
+            async { Ok(()) }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    // 删除未打开的会话时不会发 closed，只发 deleted；清理保持幂等。
+    context.on(Listener::<SessionDeletedEvent>::observer({
         let api = Arc::clone(api);
         move |_, envelope| {
             let (session_id, _) = unpack(envelope);

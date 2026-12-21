@@ -312,6 +312,11 @@ impl SessionMetaTitle {
         })
     }
 
+    /// 会话关闭或删除：丢弃该会话的失败退避记录。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        lock_retry_after(&self.retry_after).remove(session_id);
+    }
+
     /// 这个会话是否有标题生成在途。
     fn is_generating(&self, session_id: &SessionId) -> bool {
         lock_in_flight(&self.in_flight).contains(session_id)

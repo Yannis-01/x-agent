@@ -29,10 +29,12 @@ use context_management_contracts::session::service::session_meta::{
 };
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionCreatedEvent, SessionInfoGetEvent, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionInfoGetEvent,
+    SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::{
-    ParentType, SessionCreatedPayload, SessionStateRestoredPayload,
+    ParentType, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{
     MetaChangeAppliedPayload, MetaChangeDecision, MetaChangePayload, MetaCreatePayload,
@@ -47,7 +49,7 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::SessionId;
 
-use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for, unpack};
 use crate::codeagent::session_meta::config::SessionMetaConfig;
 use crate::codeagent::session_meta::events::MetaEventPort;
 use crate::codeagent::session_meta::session_meta::SessionMeta;
@@ -155,6 +157,31 @@ impl Plugin for SessionMetaPlugin {
             },
         )
         .options(ListenerOptions::global()))?;
+        // 会话关闭 / 删除后丢弃事实索引条目；未打开的会话删除只发 deleted。
+        let closed_facts = Arc::clone(&facts);
+        ctx.on(Listener::<SessionClosedEvent>::observer(
+            move |_ctx, envelope: EventEnvelope<SessionClosedPayload>| {
+                let (session_id, _) = unpack(envelope);
+                let facts = Arc::clone(&closed_facts);
+                async move {
+                    facts.remove(&session_id);
+                    Ok(())
+                }
+            },
+        )
+        .options(ListenerOptions::global()))?;
+        let deleted_facts = Arc::clone(&facts);
+        ctx.on(Listener::<SessionDeletedEvent>::observer(
+            move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
+                let (session_id, _) = unpack(envelope);
+                let facts = Arc::clone(&deleted_facts);
+                async move {
+                    facts.remove(&session_id);
+                    Ok(())
+                }
+            },
+        )
+        .options(ListenerOptions::global()))?;
         // 会话对象的元数据支撑字段：会话端点在返回前派发 `post/session/get`，这里就地补齐
         // `firstPrompt` / `customTitle` / `gitBranch`。字段表与取值口径在
         // `codeagent::session_meta::session_info`。
@@ -252,6 +279,13 @@ impl SessionFactsIndex {
             if let Some(entry) = sessions.get_mut(session_id) {
                 entry.directory = directory;
             }
+        });
+    }
+
+    /// 会话关闭或删除：丢弃该会话的事实条目。
+    fn remove(&self, session_id: &SessionId) {
+        self.with(|sessions| {
+            sessions.remove(session_id);
         });
     }
 
