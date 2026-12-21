@@ -367,7 +367,8 @@ pub fn scan_line_tags(line: &[u8]) -> Option<LineTags> {
     })
 }
 
-/// 只看行首的 `type`（`type=system` 时继续找紧随其后的顶层 `subtype`）预判条目类别。
+/// 只看行首的 `type`（`type=system` / `type=attachment` 时继续找紧随其后的顶层 `subtype`）
+/// 预判条目类别。
 ///
 /// 写入端把 `type` / `subtype` 排在最前；命中这个形状时只需扫描行首一小段而不是整行。
 /// 返回 `None` 表示形状不符合（缺少 `type`、含转义等），调用方应回退到 [`scan_line_tags`]。
@@ -389,7 +390,7 @@ pub fn scan_line_type_prefix(line: &[u8]) -> Option<Option<EntryType>> {
     let (disk_type, next) = scan_plain_string(line, at)?;
     let disk_type = std::str::from_utf8(disk_type).ok()?;
     let mut at = skip_json_ws(line, next);
-    if disk_type != "system" {
+    if !matches!(disk_type, "system" | "attachment") {
         return Some(EntryType::from_disk(disk_type, None));
     }
     if line.get(at) != Some(&b',') {

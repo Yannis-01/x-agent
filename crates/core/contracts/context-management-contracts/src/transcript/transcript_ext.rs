@@ -14,6 +14,21 @@ use crate::transcript::transcript::{
     UserEntryInput, UserMessage,
 };
 
+/// 元数据事实附件条目的 `subtype` 前缀；后缀为元数据字段名。
+pub const METADATA_CHANGE_SUBTYPE_PREFIX: &str = "metadata-change/";
+
+/// 元数据事实附件条目的 `subtype`：`metadata-change/{name}`。
+pub fn metadata_change_subtype(name: &str) -> String {
+    format!("{METADATA_CHANGE_SUBTYPE_PREFIX}{name}")
+}
+
+/// 是否为元数据事实附件条目的 `subtype`：前缀正确且字段名非空。
+pub fn is_metadata_change_subtype(subtype: &str) -> bool {
+    subtype
+        .strip_prefix(METADATA_CHANGE_SUBTYPE_PREFIX)
+        .is_some_and(|name| !name.is_empty())
+}
+
 // 普通条目只在这里声明一次磁盘标签；读写两侧使用同一份映射。
 // 消息角色和 system 边界有二级判别，单独处理，避免把不同语义塞进普通条目表。
 macro_rules! entry_disk_tags {
@@ -22,9 +37,13 @@ macro_rules! entry_disk_tags {
             /// 磁盘判别：(type, subtype?) → 条目类别；未知 type 返回 None。
             fn from_disk(disk_type: &str, subtype: Option<&str>) -> Option<Self> {
                 match (disk_type, subtype) {
+                    ("attachment", Some(subtype)) if is_metadata_change_subtype(subtype) => {
+                        Some(Self::MetadataChanged)
+                    }
+                    // 旧 `system/metadata_changed` 形态不再兼容。
+                    ("system", Some("metadata_changed")) => None,
                     ("system", Some("revert_boundary")) => Some(Self::RevertBoundary),
                     ("system", Some("compact_boundary")) => Some(Self::CompactBoundary),
-                    ("system", Some("metadata_changed")) => Some(Self::MetadataChanged),
                     ("system", Some("init")) => Some(Self::SessionInit),
                     ("user" | "assistant" | "system" | "attachment" | "extension", _) => {
                         Some(Self::TranscriptMessage)
@@ -41,7 +60,8 @@ macro_rules! entry_disk_tags {
                     Self::TranscriptMessage => None,
                     Self::RevertBoundary => Some(("system", Some("revert_boundary"))),
                     Self::CompactBoundary => Some(("system", Some("compact_boundary"))),
-                    Self::MetadataChanged => Some(("system", Some("metadata_changed"))),
+                    // 元数据事实的 subtype 携带字段名，落盘形态由写入方生成。
+                    Self::MetadataChanged => None,
                     Self::SessionInit => Some(("system", Some("init"))),
                     Self::Operation => Some(("operation", None)),
                     $(Self::$variant => Some(($tag, None)),)+

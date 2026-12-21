@@ -428,7 +428,10 @@ fn fast_count_line(line: &[u8]) -> Option<FastLine> {
     at = skip_ws(line, at + 1);
     let (disk_type, next) = plain_string(line, at)?;
     let disk_type = std::str::from_utf8(disk_type).ok()?;
-    if matches!(disk_type, "system" | "branch" | "operation" | "op") {
+    if matches!(
+        disk_type,
+        "system" | "attachment" | "branch" | "operation" | "op"
+    ) {
         return None;
     }
     let entry_type = EntryType::from_disk(disk_type, None)?;

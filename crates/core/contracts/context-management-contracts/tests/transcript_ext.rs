@@ -66,6 +66,19 @@ fn entry_type_from_disk_knows_new_tags() {
         EntryType::from_disk("system", Some("command")),
         Some(EntryType::TranscriptMessage)
     );
+    assert_eq!(
+        EntryType::from_disk("attachment", Some("metadata-change/cwd")),
+        Some(EntryType::MetadataChanged)
+    );
+    assert_eq!(
+        EntryType::from_disk("attachment", Some("metadata-change/")),
+        Some(EntryType::TranscriptMessage)
+    );
+    // 旧 `system/metadata_changed` 形态不再兼容。
+    assert_eq!(
+        EntryType::from_disk("system", Some("metadata_changed")),
+        None
+    );
     assert_eq!(EntryType::from_disk("unknown-entry", None), None);
 }
 
@@ -98,7 +111,6 @@ fn disk_tags_round_trip_for_every_non_message_entry() {
         EntryType::RevertBoundary,
         EntryType::CompactBoundary,
         EntryType::Operation,
-        EntryType::MetadataChanged,
         EntryType::SessionInit,
     ];
 
@@ -113,6 +125,7 @@ fn disk_tags_round_trip_for_every_non_message_entry() {
         );
     }
     assert_eq!(EntryType::TranscriptMessage.disk_tag(), None);
+    assert_eq!(EntryType::MetadataChanged.disk_tag(), None);
 }
 
 #[test]

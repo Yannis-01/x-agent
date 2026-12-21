@@ -1,7 +1,8 @@
 //! 转录条目到元数据投影的转换。
 //!
 //! 事实来源按优先级排列：
-//! 1. `MetadataChanged` 事件（`type=system` + `subtype=metadata_changed`）——新写入的唯一形式；
+//! 1. `MetadataChanged` 事件（`type=attachment` + `subtype=metadata-change/{name}` + `isMute=true`）
+//!    ——新写入的唯一形式；
 //! 2. 存量元数据条目（`session-metadata`、`custom-title`、`ai-title`、`tag`、`agent-setting`、
 //!    `worktree-state`、`thread-goal`、`pr-link` 等）——只在读取时投影成等价 KV，不追加事件，
 //!    也不删除旧条目。
@@ -9,13 +10,14 @@
 //! 转换逻辑集中在本模块，标题 / 目录 / worktree 等业务插件不解析旧条目。
 
 use context_management_contracts::session::session_meta::{MetaKey, MetaValue};
+use context_management_contracts::transcript::is_metadata_change_subtype;
 use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, MetadataEventSource, Revision,
 };
 use serde_json::Value;
 
-/// `MetadataChanged` 事件的盘上 `subtype`。
-pub use crate::codeagent::session::codec::METADATA_SUBTYPE;
+/// `MetadataChanged` 事件的盘上 `subtype` 前缀。
+pub use context_management_contracts::transcript::METADATA_CHANGE_SUBTYPE_PREFIX;
 
 /// 旧条目投影使用的写入方名：这些插件在目标态会通过统一 KV 写入同名键。
 ///
@@ -60,7 +62,11 @@ pub struct ProjectedChange {
 pub fn project_record(record: &EntryRecord) -> Vec<ProjectedChange> {
     let entry = &record.entry;
     let disk_type = entry["type"].as_str().unwrap_or_default();
-    if disk_type == "system" && entry["subtype"].as_str() == Some(METADATA_SUBTYPE) {
+    if disk_type == "attachment"
+        && entry["subtype"]
+            .as_str()
+            .is_some_and(is_metadata_change_subtype)
+    {
         return project_metadata_changed(entry, record.revision);
     }
     project_legacy(disk_type, entry, record.revision)
