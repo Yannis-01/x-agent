@@ -15,7 +15,9 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context::{
+    ContextPlugin, ContextPluginConfig,
+};
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use context_management_contracts::SessionId;
 use context_management_contracts::context::context_attachments::{
@@ -168,7 +170,9 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
         .await
         .unwrap();
     root.plugin(ContextAttachmentsPlugin, ()).await.unwrap();
-    root.plugin(ContextPlugin, ()).await.unwrap();
+    root.plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     let calls: AdapterCallLog = Arc::new(Mutex::new(Vec::new()));
     mount_recording_model(&root, &calls).await;
     root.plugin(codeagent_plugin_session_state::SessionStatePlugin, ())

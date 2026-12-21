@@ -191,7 +191,9 @@ async fn context_query_breaks_message_breakdown_down_by_type() {
     )
     .await
     .unwrap();
-    root.plugin(ContextPlugin, ()).await.unwrap();
+    root.plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     let _runtime = runtime;
 
     let path = format!("/api/v1/session/{SESSION_ID}/context");
