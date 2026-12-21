@@ -1,14 +1,14 @@
 mod compat;
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue,
-    OperationId, ReadChunk, ReadDirection, ReadOptions, ReadParams, ReadStreamParams, Revision,
-    StoreError, SubSessionSummary, TranscriptApi, TranscriptCompatibleBackend, TranscriptError,
-    TranscriptForkReport, TranscriptForkRequest, TranscriptMessageInput, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    MetadataChangedEntry, OperationId, ReadChunk, ReadDirection, ReadOptions, ReadParams,
+    ReadStreamParams, Revision, StoreError, SubSessionSummary, TranscriptApi,
+    TranscriptCompatibleBackend, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
+    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
+use context_management_contracts::transcript::{EntryTypeExt, metadata_change_subtype};
 use context_management_contracts::transcript::{
     chunked_entries_stream, empty_entry_stream, error_entry_stream,
 };
@@ -918,7 +918,7 @@ pub fn entry_value(input: EntryInput) -> EntryValue {
         EntryInput::PendingGoalReplacement(message) => {
             tagged_kind(EntryType::PendingGoalReplacement, &message)
         }
-        EntryInput::MetadataChanged(message) => tagged_kind(EntryType::MetadataChanged, &message),
+        EntryInput::MetadataChanged(message) => metadata_change_value(&message),
         EntryInput::SessionMetadata(message) => tagged_kind(EntryType::SessionMetadata, &message),
         EntryInput::SessionTokensAccumulated(message) => {
             tagged_kind(EntryType::SessionTokensAccumulated, &message)
@@ -979,6 +979,21 @@ fn tagged_kind<T: serde::Serialize>(kind: EntryType, payload: &T) -> EntryValue 
             "subtype".to_string(),
             serde_json::Value::String(subtype.to_string()),
         );
+    }
+    value
+}
+
+/// 元数据事实的磁盘形态：`type=attachment`、`subtype=metadata-change/{name}`、默认 `isMute=true`；
+/// 其余字段保持 `MetadataChangedEntry` 的原有形状。
+fn metadata_change_value(message: &MetadataChangedEntry) -> EntryValue {
+    let mut value = serde_json::to_value(message).unwrap_or(EntryValue::Null);
+    if let Value::Object(fields) = &mut value {
+        fields.insert("type".to_owned(), Value::String("attachment".to_owned()));
+        fields.insert(
+            "subtype".to_owned(),
+            Value::String(metadata_change_subtype(&message.name)),
+        );
+        fields.insert("isMute".to_owned(), Value::Bool(true));
     }
     value
 }

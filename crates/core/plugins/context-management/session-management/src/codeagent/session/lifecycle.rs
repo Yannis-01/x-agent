@@ -1067,12 +1067,12 @@ impl Session {
                         .filter(|cwd| !cwd.is_empty())
                         .map(PathBuf::from);
                 }
+                match cwd_meta_change(&entry) {
+                    CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+                    CwdMetaChange::Cleared => metadata_cwd = None,
+                    CwdMetaChange::NotCwd => {}
+                }
                 if entry.get("type").and_then(Value::as_str) == Some("system") {
-                    match cwd_meta_change(&entry) {
-                        CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
-                        CwdMetaChange::Cleared => metadata_cwd = None,
-                        CwdMetaChange::NotCwd => {}
-                    }
                     if init_timestamp.is_none() && looks_like_init(&entry) {
                         init_timestamp = timestamp_ms(&entry);
                     }
@@ -1484,14 +1484,13 @@ fn restore(
                 .filter(|cwd| !cwd.is_empty())
                 .map(PathBuf::from);
         }
-        // cwd 元数据事实与 init 都是 `type=system` 条目：其他类型不必做这些查找。
+        // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
+        match cwd_meta_change(&entry) {
+            CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+            CwdMetaChange::Cleared => metadata_cwd = None,
+            CwdMetaChange::NotCwd => {}
+        }
         if entry.get("type").and_then(Value::as_str) == Some("system") {
-            // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
-            match cwd_meta_change(&entry) {
-                CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
-                CwdMetaChange::Cleared => metadata_cwd = None,
-                CwdMetaChange::NotCwd => {}
-            }
             if init_timestamp.is_none() && looks_like_init(&entry) {
                 init_timestamp = timestamp_ms(&entry);
             }

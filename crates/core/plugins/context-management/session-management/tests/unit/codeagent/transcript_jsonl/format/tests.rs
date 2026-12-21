@@ -207,8 +207,8 @@ fn entry_type_from_disk_maps_every_variant_in_order() {
             EntryType::CompactBoundary,
         ),
         (
-            "system",
-            Some("metadata_changed"),
+            "attachment",
+            Some("metadata-change/cwd"),
             EntryType::MetadataChanged,
         ),
         ("summary", None, EntryType::Summary),
@@ -271,6 +271,12 @@ fn entry_type_from_disk_maps_every_variant_in_order() {
         ("user", Some("x"), Some(EntryType::TranscriptMessage)),
         ("assistant", None, Some(EntryType::TranscriptMessage)),
         ("attachment", None, Some(EntryType::TranscriptMessage)),
+        (
+            "attachment",
+            Some("metadata-change/cwd"),
+            Some(EntryType::MetadataChanged),
+        ),
+        ("system", Some("metadata_changed"), None),
         ("nope", None, None),
     ] {
         assert_eq!(
@@ -529,6 +535,7 @@ fn scan_line_type_prefix_matches_full_scan_for_common_shapes() {
         br#"{"type":"assistant","uuid":"a","_codeagentRevision":2}"#.as_slice(),
         br#"{"type":"attachment","message":{"type":"image"},"_codeagentRevision":3}"#.as_slice(),
         br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#.as_slice(),
+        br#"{"type":"attachment","subtype":"metadata-change/cwd","isMute":true,"_codeagentRevision":4}"#.as_slice(),
         br#"{"type":"system","subtype":"metadata_changed","_codeagentRevision":4}"#.as_slice(),
         br#"{"type":"summary","_codeagentRevision":5}"#.as_slice(),
         br#"{"type":"operation","subtype":"replace","_codeagentRevision":6}"#.as_slice(),

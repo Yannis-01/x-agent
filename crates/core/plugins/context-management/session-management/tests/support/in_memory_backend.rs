@@ -39,8 +39,8 @@ use uuid::Uuid;
 /// 磁盘 `type` / `subtype` 判别的回退边界。
 const REVERT_BOUNDARY_SUBTYPE: &str = "revert_boundary";
 
-/// 磁盘 `type="system"` / `subtype="metadata_changed"` 判别的元数据事件。
-const METADATA_SUBTYPE: &str = "metadata_changed";
+/// 磁盘 `type="attachment"` / `subtype="metadata-change/{name}"` 判别的元数据事件前缀。
+const METADATA_CHANGE_PREFIX: &str = "metadata-change/";
 
 /// 磁盘 `type="system"` / `subtype="init"` 判别的会话初始化条目。
 const INIT_SUBTYPE: &str = "init";
@@ -723,18 +723,25 @@ fn records_of(transcript: &SessionTranscript) -> Vec<EntryRecord> {
 fn matches_entry_type(entry: &EntryValue, entry_type: &EntryType) -> bool {
     let disk_type = entry["type"].as_str().unwrap_or_default();
     let subtype = entry["subtype"].as_str();
+    let is_metadata_change = disk_type == "attachment"
+        && subtype.is_some_and(|subtype| {
+            subtype
+                .strip_prefix(METADATA_CHANGE_PREFIX)
+                .is_some_and(|name| !name.is_empty())
+        });
     match entry_type {
         EntryType::TranscriptMessage => {
-            matches!(
-                disk_type,
-                "user" | "assistant" | "tool" | "attachment" | "extension"
-            ) || (disk_type == "system" && subtype.is_none())
+            !is_metadata_change
+                && (matches!(
+                    disk_type,
+                    "user" | "assistant" | "tool" | "attachment" | "extension"
+                ) || (disk_type == "system" && subtype.is_none()))
         }
         EntryType::SessionInit => disk_type == "system" && subtype == Some(INIT_SUBTYPE),
         EntryType::RevertBoundary => {
             disk_type == "system" && subtype == Some(REVERT_BOUNDARY_SUBTYPE)
         }
-        EntryType::MetadataChanged => disk_type == "system" && subtype == Some(METADATA_SUBTYPE),
+        EntryType::MetadataChanged => is_metadata_change,
         EntryType::CompactBoundary => disk_type == "system" && subtype == Some("compact_boundary"),
         EntryType::Operation => disk_type == "operation",
         _ => Some(disk_type) == plain_disk_type(entry_type),

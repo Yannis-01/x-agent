@@ -645,7 +645,7 @@ fn select_prefilter_decides_without_parsing_json() {
     assert!(selected.skips_before_parsing(modern_user, true));
     assert!(!selected.skips_before_parsing(modern_summary, true));
     assert!(selected.skips_before_parsing(
-        br#"{"type":"system","subtype":"metadata_changed","_codeagentRevision":1,"name":"cwd"}"#,
+        br#"{"type":"attachment","subtype":"metadata-change/cwd","_codeagentRevision":1,"name":"cwd"}"#,
         true
     ));
     assert!(selected.skips_before_parsing(

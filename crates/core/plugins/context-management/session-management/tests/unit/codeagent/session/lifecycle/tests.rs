@@ -21,8 +21,8 @@ fn harness() -> Harness {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
-     bindings: Arc::default(),
- };
+        bindings: Arc::default(),
+    };
     let session = Session::new(
         transcript,
         meta,
@@ -457,8 +457,9 @@ fn cwd_metadata_on_disk(
     deleted: bool,
 ) -> Value {
     serde_json::json!({
-        "type": "system",
-        "subtype": "metadata_changed",
+        "type": "attachment",
+        "subtype": "metadata-change/cwd",
+        "isMute": true,
         "session_id": session_id.as_str(),
         "plugin_name": plugin_name,
         "name": "cwd",
@@ -501,6 +502,34 @@ async fn open_restores_the_current_directory_from_the_last_cwd_metadata_fact() {
     assert_eq!(
         h.session.get_session_data_dir(&sid).unwrap(),
         project_dir.join("restored")
+    );
+}
+
+/// 旧 `system/metadata_changed` 形态不再被恢复链路识别。
+#[tokio::test]
+async fn open_ignores_legacy_system_cwd_metadata_fact() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", None),
+            serde_json::json!({
+                "type": "system",
+                "subtype": "metadata_changed",
+                "session_id": sid.as_str(),
+                "plugin_name": "session-meta-cwd",
+                "name": "cwd",
+                "value": "/old",
+                "deleted": false,
+                "source": "set",
+            }),
+        ],
+    );
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/proj"))
     );
 }
 
