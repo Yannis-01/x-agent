@@ -22,7 +22,7 @@ pub(super) fn register(
 }
 
 fn mappings() -> Vec<ErasedMapping> {
-    // 审批请求提出：补全消息归属并按继承树根路由后，信封原样发布。
+    // 审批请求提出：补全消息归属并按身份里的主会话路由后，信封原样发布。
     let asked =
         EventMapping::<PermissionRequestAsked>::envelope_typed(EventDelivery::Instance).into();
     // 审批请求到期。

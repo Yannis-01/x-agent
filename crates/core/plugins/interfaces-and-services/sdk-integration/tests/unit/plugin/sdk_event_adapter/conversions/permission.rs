@@ -50,8 +50,7 @@ fn sdv_asked_converts_to_sdk_fields() {
             "patterns": [],
             "always": [],
             "call_id": "call-1",
-            "message_id": "msg-1",
-            "inheritance_tree": { "agent_id": "root" }
+            "message_id": "msg-1"
         }),
     );
     assert_eq!(

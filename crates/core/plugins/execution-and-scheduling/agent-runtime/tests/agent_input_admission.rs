@@ -3,7 +3,6 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Listener;
-use core_contracts::SessionId;
 
 mod support;
 use support::gated::Fixture;
@@ -86,76 +85,6 @@ async fn a_failing_subscriber_rejects_the_input() {
         fixture.recorded().len(),
         1,
         "a failed admission must not start another run"
-    );
-    fixture
-        .runtime
-        .shutdown(ShutdownMode::Graceful)
-        .await
-        .unwrap();
-}
-
-/// 准入载荷携带调用方的继承树结构事实；它只是观察值，不改变准入结果。
-#[tokio::test]
-async fn the_admission_payload_carries_the_caller_tree() {
-    use std::sync::{Arc, Mutex};
-
-    let fixture = Fixture::start(true).await;
-    let mut parent = fixture.request("parent");
-    parent.agent_options.agent_id = "agent-a".into();
-    parent.agent_options.agent_name = "alpha".into();
-    fixture.run_to_completion(parent).await;
-
-    // 子代理以已登记的 A 为父；创建路径不派发准入，第二条输入才会走到 waterfall。
-    let mut child = RunAgentRequest::new(
-        "child".into(),
-        Prompt::text("child"),
-        AgentOptions::new("agent-b".into(), "beta"),
-    );
-    child.agent_options.parent_agent_id = Some("agent-a".into());
-    let child_receipt = fixture.runtime.run_agent(child).await.unwrap();
-    fixture
-        .runtime
-        .get(&SessionId::from("child"))
-        .unwrap()
-        .wait(child_receipt.submission_id)
-        .await
-        .unwrap();
-
-    let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
-    let sink = Arc::clone(&seen);
-    fixture
-        .ctx
-        .on::<ev::AgentInputAdmissionWaterfall>(Listener::around(
-            move |_, admission: ev::AgentInputAdmission, next| {
-                let sink = Arc::clone(&sink);
-                Box::pin(async move {
-                    *sink.lock().unwrap() = None;
-                    next.run(admission).await
-                })
-            },
-        ))
-        .unwrap();
-
-    let mut again = RunAgentRequest::new(
-        "child".into(),
-        Prompt::text("again"),
-        AgentOptions::new("agent-b".into(), "beta"),
-    );
-    again.agent_options.parent_agent_id = Some("agent-a".into());
-    let receipt = fixture.runtime.run_agent(again).await.unwrap();
-    fixture
-        .runtime
-        .get(&SessionId::from("child"))
-        .unwrap()
-        .wait(receipt.submission_id)
-        .await
-        .unwrap();
-
-    // 继承树字段保留给旧订阅方，运行时不再维护进程内索引：它恒为 `None`。
-    let tree = seen.lock().unwrap().clone();
-    assert!(
-        tree.is_none(),
-        "the runtime no longer maintains an in-process inheritance tree: {tree:?}"
     );
     fixture
         .runtime

@@ -39,9 +39,9 @@ pub struct PermissionRequestAskedProperties {
     /// 工具调用所属的消息 ID。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    /// 发起询问的代理继承树；子代理发起的请求才有。
+    /// 发起询问的代理身份；子代理发起的请求才有。
     ///
-    /// 这是进程内事件的路由事实：发布方在构造信封时按根节点确定对外路由的会话。它不进入对外载荷，
+    /// 这是进程内事件的路由事实：发布方在构造信封时按身份里的主会话确定对外路由的会话。它不进入对外载荷，
     /// 客户端只从 `sessionID` 读取最终路由。
     #[serde(skip_serializing)]
     pub identity: Option<AgentIdentity>,
@@ -57,7 +57,7 @@ pub struct PermissionRequestTimedOutProperties {
     /// 创建请求时其他插件补充的扩展数据，随事件原样传输。
     #[serde(default, skip_serializing_if = "EventExtras::is_empty")]
     pub extras: EventExtras,
-    /// 发起询问的代理继承树；子代理发起的请求才有。
+    /// 发起询问的代理身份；子代理发起的请求才有。
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
@@ -105,7 +105,7 @@ pub struct PermissionRequestResolvedProperties {
     pub extras: EventExtras,
     /// 审批记录的版本号。
     pub revision: u64,
-    /// 发起询问的代理继承树；子代理发起的请求才有。
+    /// 发起询问的代理身份；子代理发起的请求才有。
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
@@ -143,14 +143,14 @@ pub struct PermissionRequestEffectResolvedProperties {
     pub reason: Option<String>,
     /// 审批记录的版本号。
     pub revision: u64,
-    /// 发起询问的代理继承树；子代理发起的请求才有。
+    /// 发起询问的代理身份；子代理发起的请求才有。
     ///
     /// 这是进程内事件的路由事实，不进入对外载荷。
     #[serde(skip_serializing)]
     pub identity: Option<AgentIdentity>,
 }
 
-/// 子代理事件的最终路由会话；根节点自己发起时返回 `None`，调用方保持原会话。
+/// 子代理事件的最终路由会话：身份里的主会话；没有身份时返回 `None`，调用方保持原会话。
 pub fn permission_routing_session_id(identity: Option<&AgentIdentity>) -> Option<&str> {
     identity.map(|identity| identity.main_session_id.as_str())
 }
