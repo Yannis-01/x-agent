@@ -1,7 +1,7 @@
 //! `session-media` 的 v2 HTTP 端点：
 //!
-//! - `GET /api/v2/session/{session_id}/media`：列出会话媒体元信息；
-//! - `GET /api/v2/session/{session_id}/media/{media_type}/{media_id}`：读取一条媒体元信息。
+//! - `GET /api/v2/session/{sessionID}/media`：列出会话媒体元信息；
+//! - `GET /api/v2/session/{sessionID}/media/{type}/{mediaID}`：读取一条媒体元信息。
 //!
 //! 入参与响应形状取自 `core-openapi` 的 `session.media.list` / `session.media.get`。本模块只做
 //! URI 与 DTO 映射；媒体存在性、类型校验与错误分类由 `SessionMedia` 负责。
@@ -17,15 +17,16 @@ use context_management_contracts::session::session_media::{
 use cordis_plugin_sdk::PluginRunContext;
 use cordis_plugin_sdk::ServiceRef;
 use core_openapi::v2::session::{
-    SessionMediaItem, SessionMediaListQuery, SessionMediaListResponse,
+    SessionMediaGetPath, SessionMediaItem, SessionMediaListPath, SessionMediaListQuery,
+    SessionMediaListResponse,
 };
 
 use super::super::session_view::check_session_id;
 use crate::codeagent::session_media::SessionMedia;
 use crate::codeagent::session_media::path::{media_type_name, parse_media_type};
 
-const LIST_ROUTE: &str = "/api/v2/session/{session_id}/media";
-const GET_ROUTE: &str = "/api/v2/session/{session_id}/media/{media_type}/{media_id}";
+const LIST_ROUTE: &str = "/api/v2/session/{sessionID}/media";
+const GET_ROUTE: &str = "/api/v2/session/{sessionID}/media/{type}/{mediaID}";
 
 /// 把两个端点注册到当前运行代次的路由表。
 pub(super) fn register(
@@ -38,19 +39,28 @@ pub(super) fn register(
     http.register(context, Method::GET, LIST_ROUTE, {
         let media = media.clone();
         let sessions = sessions.clone();
-        move |Path(session_id): Path<String>, Query(query): Query<SessionMediaListQuery>| {
+        move |Path(path): Path<SessionMediaListPath>, Query(query): Query<SessionMediaListQuery>| {
             let media = media.clone();
             let sessions = sessions.clone();
-            async move { list_media(media, sessions, session_id, query).await }
+            async move { list_media(media, sessions, path.session_id, query).await }
         }
     })?;
     http.register(context, Method::GET, GET_ROUTE, {
         let media = media.clone();
         let sessions = sessions.clone();
-        move |Path((session_id, media_type, media_id)): Path<(String, String, String)>| {
+        move |Path(path): Path<SessionMediaGetPath>| {
             let media = media.clone();
             let sessions = sessions.clone();
-            async move { get_media(media, sessions, session_id, media_type, media_id).await }
+            async move {
+                get_media(
+                    media,
+                    sessions,
+                    path.session_id,
+                    path.media_type,
+                    path.media_id,
+                )
+                .await
+            }
         }
     })?;
     Ok(())

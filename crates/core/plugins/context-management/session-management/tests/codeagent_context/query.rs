@@ -75,7 +75,7 @@ async fn context_query_dispatches_the_post_query_waterfall() {
         }),
     )
     .await;
-    let path = format!("/api/v1/session/{SESSION_ID}/context");
+    let path = format!("/api/v1/session/{SESSION_ID}/context?directory=%2Ftmp&workspace=demo");
     let (status, body) = call(&routes, &path).await;
     assert_eq!(status, 200, "unexpected response: {body}");
     assert_eq!(

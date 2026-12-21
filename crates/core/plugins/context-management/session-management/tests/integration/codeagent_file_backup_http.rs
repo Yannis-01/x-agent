@@ -588,18 +588,27 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     );
 
     // HTTP 视图与业务查询一致。
-    let (status, body) = get(
-        &mounted.routes,
-        route(FILES),
-        &format!("/api/v1/session/{SESSION}/files"),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body["files"][0]["filePath"],
-        file.to_string_lossy().as_ref()
-    );
-    assert!(body["files"][0]["lastReadAt"].is_string(), "{body}");
+    for version in ["v1", "v2"] {
+        let template = format!("/api/{version}/session/{{sessionID}}/files");
+        let (status, body) = get(
+            &mounted.routes,
+            (Method::GET, &template),
+            &format!("/api/{version}/session/{SESSION}/files"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["files"][0]["filePath"],
+            file.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            body["files"][0]["size"],
+            std::fs::metadata(&file).unwrap().len()
+        );
+        assert!(body["files"][0]["lastReadAt"].is_string(), "{body}");
+        serde_json::from_value::<core_wire::responses::session::SessionFilesResponse>(body)
+            .expect("SDK can deserialize the session files response");
+    }
 
     let (status, body) = get(
         &mounted.routes,

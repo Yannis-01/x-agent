@@ -32,7 +32,10 @@ mod session_turn_diffs;
 pub use session_turn_diffs::SESSION_TURN_DIFFS;
 mod session_queue;
 mod session_summarize;
-pub use session_queue::{SESSION_QUEUE_ENQUEUE, SESSION_QUEUE_LIST, SESSION_QUEUE_REMOVE};
+pub use session_queue::{
+    QueueCommand, QueueItem, QueueItemPath, QueueReceipt, QueueRequest, QueueResponse,
+    SESSION_QUEUE_ENQUEUE, SESSION_QUEUE_LIST, SESSION_QUEUE_REMOVE,
+};
 pub use session_summarize::SESSION_SUMMARIZE;
 mod session_set_active;
 pub use session_set_active::SESSION_SET_ACTIVE;

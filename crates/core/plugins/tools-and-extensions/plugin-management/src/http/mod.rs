@@ -39,8 +39,8 @@ use axum::{
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::marketplace::{
-    MarketplaceAddBody, MarketplaceDetailPath, MarketplacePluginDetailPath, MarketplaceRefreshPath,
-    MarketplaceRemovePath,
+    MarketplaceAddBody, MarketplaceAutoUpdateRequest, MarketplaceDetailPath,
+    MarketplacePluginDetailPath, MarketplaceRefreshPath, MarketplaceRemovePath,
 };
 use core_wire::responses::marketplace::{
     MarketplaceAddResponse, MarketplaceAutoUpdateResponse, MarketplaceDetail,
@@ -49,6 +49,7 @@ use core_wire::responses::marketplace::{
     MarketplaceRefreshResponse, MarketplaceRemoveResponse, MarketplaceSourceSummary,
     MarketplaceSummary, PluginSourceSummary,
 };
+use core_wire::responses::plugin::PluginEnableResponse;
 use extension_management_contracts::requests::plugin::{
     PluginAddBody, PluginAddRequestScope, PluginDetailPath, PluginDetailQuery,
     PluginDetailQueryScope, PluginListQuery, PluginListQueryScope, PluginListQueryStatus,
@@ -665,12 +666,12 @@ impl HttpState {
             directory: body.directory.map(PathBuf::from),
         };
         match self.service.set_enabled(&request).await {
-            Ok(report) => Json(EnableResponse {
+            Ok(report) => Json(PluginEnableResponse {
                 success: true,
                 message: enabled_message(&report),
-                plugin_id: report.id,
-                scope: report.scope.as_str().to_owned(),
-                reverse_dependents: report.reverse_dependents,
+                plugin_id: Some(report.id),
+                scope: Some(report.scope.as_str().to_owned()),
+                reverse_dependents: Some(report.reverse_dependents),
             })
             .into_response(),
             Err(error) => failure(error),
@@ -903,7 +904,7 @@ impl HttpState {
         if let Err(response) = require_root(principal) {
             return response;
         }
-        let Ok(body) = parse_body::<AutoUpdateBody>(&body) else {
+        let Ok(body) = parse_body::<MarketplaceAutoUpdateRequest>(&body) else {
             return ApiError::invalid_request(
                 "marketplace.invalid_request",
                 "the request body does not match the contract",
@@ -935,7 +936,7 @@ impl HttpState {
     }
 }
 
-/// `POST /api/v2/plugin/enable` 的请求体。这条路由在契约里没有定义。
+/// `POST /api/v2/plugin/enable` 的兼容请求体，保留既有的可空目录处理。
 #[derive(serde::Deserialize)]
 struct EnableBody {
     #[serde(rename = "pluginId")]
@@ -943,26 +944,6 @@ struct EnableBody {
     enabled: bool,
     #[serde(default)]
     directory: Option<String>,
-}
-
-/// `POST /api/v2/plugin/enable` 的响应。
-#[derive(serde::Serialize)]
-struct EnableResponse {
-    success: bool,
-    message: String,
-    #[serde(rename = "pluginId")]
-    plugin_id: String,
-    scope: String,
-    #[serde(rename = "reverseDependents")]
-    reverse_dependents: Vec<String>,
-}
-
-/// `PATCH /api/v2/marketplaces/{marketplaceName}/auto-update` 的请求体。这条
-/// 路由在契约里没有定义。
-#[derive(serde::Deserialize)]
-struct AutoUpdateBody {
-    #[serde(rename = "autoUpdate")]
-    auto_update: bool,
 }
 
 /// 为当前代次登记全部插件管理路由。任何一条登记失败都会阻止插件激活。

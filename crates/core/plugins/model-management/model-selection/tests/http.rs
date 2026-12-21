@@ -352,6 +352,29 @@ async fn v1_catalog_projects_the_public_provider_rows() {
 }
 
 #[tokio::test]
+async fn catalog_refresh_is_opt_in_and_only_for_config_providers() {
+    let fixture = start(true).await;
+    for path in [
+        "/api/v1/config/providers?directory=%2Ftmp&workspace=demo",
+        "/api/v2/config/providers?refresh=false",
+        "/api/v1/models?refresh=true",
+    ] {
+        let (status, body, _) = request(
+            &fixture.router,
+            Method::GET,
+            path,
+            Some(RequestPrincipal::Launcher),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(!fixture.refreshed.load(Ordering::SeqCst), "{path}");
+        assert!(!fixture.contributed.load(Ordering::SeqCst), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn config_providers_versions_project_declarations_and_merge_contributions() {
     async fn refresh(path: &str) -> Value {
         let fixture = start(true).await;

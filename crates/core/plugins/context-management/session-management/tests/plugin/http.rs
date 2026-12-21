@@ -137,6 +137,40 @@ async fn list_takes_numeric_params_as_numbers_and_rejects_negative_ones() {
     }
 }
 
+#[tokio::test]
+async fn session_queries_keep_explicit_false_and_support_both_versions() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    append_messages(&runtime, &id, vec![support::user_message("m1", "hello")]).await;
+    for version in ["v1", "v2"] {
+        let list = format!("/api/{version}/session");
+        let query = "scope=all&roots=true&includeWorktrees=false&excludeCurrentSession=false&excludeTeam=false&includeArchived=false&withSubSession=false&limit=1&offset=0";
+        let (status, items) = call(
+            &routes,
+            (Method::GET, &list),
+            &format!("{list}?{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{version}: {items}");
+        assert_eq!(items[0]["id"], id.as_str(), "{items}");
+
+        let route = format!("{list}/{{sessionID}}/message");
+        let path = format!("{list}/{id}/message");
+        let (status, baseline) = call(&routes, (Method::GET, &route), &path, None).await;
+        assert_eq!(status, 200, "{baseline}");
+        let (status, filtered) = call(
+            &routes,
+            (Method::GET, &route),
+            &format!("{path}?role=all&skipGlobalScan=false&expandSubagent=false"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{filtered}");
+        assert_eq!(filtered, baseline, "{version}");
+    }
+}
+
 /// `excludeCurrentSession` 剔除当前会话，但不缩短本页：`limit` 之外多取一条，剔除后再截断。
 #[tokio::test]
 async fn list_excludes_the_current_session_without_shortening_the_page() {
@@ -243,6 +277,19 @@ async fn get_and_list_return_the_session_response_shape() {
 }
 
 /// `session.get` 返回前派发 `post/session/get`：订阅方写入的字段出现在响应里。
+#[tokio::test]
+async fn get_accepts_sdk_location_parameters_without_changing_session_lookup() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    for version in ["v1", "v2"] {
+        let route = format!("/api/{version}/session/{{sessionID}}");
+        let path = format!("/api/{version}/session/{id}?directory=%2Ftmp&workspace=demo");
+        let (status, body) = call(&routes, (Method::GET, &route), &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["id"], id.as_str());
+    }
+}
+
 #[tokio::test]
 async fn get_dispatches_the_session_info_get_waterfall() {
     let (_dir, routes, runtime) = mount().await;
