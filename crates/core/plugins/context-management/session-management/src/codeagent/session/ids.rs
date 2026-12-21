@@ -2,8 +2,9 @@
 
 use context_management_contracts::session::MessageId;
 use core_contracts::SessionId;
-use sha2::{Digest, Sha256};
-use uuid::{Builder, Uuid, Variant, Version};
+use uuid::Uuid;
+#[cfg(test)]
+use uuid::Variant;
 
 /// 当前 crate 版本，写入转录条目的 `version` 字段。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -29,23 +30,83 @@ pub fn generate_message_id(random: u128) -> MessageId {
 /// 回滚点与文件备份效果才会继续命中。摘要输入带会话 ID 与位置，因此同一会话内不同记录不会
 /// 重号，不同会话之间也不会串号。
 pub fn legacy_message_id(session_id: &SessionId, index: usize) -> MessageId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"codeagent.message-id.v1\0");
-    hasher.update(session_id.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(index.to_string().as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    MessageId(uuid_v4(u128::from_be_bytes(bytes)))
+    let bytes = legacy_message_id_bytes(session_id, index);
+    MessageId(std::str::from_utf8(&bytes).unwrap_or_default().to_owned())
+}
+
+/// 与 [`legacy_message_id`] 相同的 UUID 文本，直接写入定长栈缓冲，冷启动免字符串分配。
+pub fn legacy_message_id_bytes(session_id: &SessionId, index: usize) -> [u8; 36] {
+    const PREFIX: &[u8] = b"codeagent.message-id.v1\0";
+    let mut digits = [0_u8; 20];
+    let mut value = index;
+    let mut digit_len = 0_usize;
+    loop {
+        digits[digit_len] = b'0' + (value % 10) as u8;
+        digit_len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let session = session_id.as_str().as_bytes();
+    let total = PREFIX.len() + session.len() + 1 + digit_len;
+    let mut stack = [0_u8; 128];
+    let digest = if total <= stack.len() {
+        stack[..PREFIX.len()].copy_from_slice(PREFIX);
+        let mut at = PREFIX.len();
+        stack[at..at + session.len()].copy_from_slice(session);
+        at += session.len();
+        stack[at] = 0;
+        at += 1;
+        for position in 0..digit_len {
+            stack[at + position] = digits[digit_len - 1 - position];
+        }
+        ring::digest::digest(&ring::digest::SHA256, &stack[..total])
+    } else {
+        let mut input = Vec::with_capacity(total);
+        input.extend_from_slice(PREFIX);
+        input.extend_from_slice(session);
+        input.push(0);
+        for position in 0..digit_len {
+            input.push(digits[digit_len - 1 - position]);
+        }
+        ring::digest::digest(&ring::digest::SHA256, &input)
+    };
+    let bytes = digest.as_ref();
+    let mut raw = [0_u8; 16];
+    raw.copy_from_slice(&bytes[..16]);
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    format_uuid_bytes(&raw)
+}
+
+/// 小写带连字符 UUID 文本；与 `Uuid::to_string()` 输出一致。
+pub(crate) fn format_uuid(bytes: &[u8; 16]) -> String {
+    String::from_utf8_lossy(&format_uuid_bytes(bytes)).into_owned()
+}
+
+pub(crate) fn format_uuid_bytes(bytes: &[u8; 16]) -> [u8; 36] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0_u8; 36];
+    let mut at = 0_usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out[at] = b'-';
+            at += 1;
+        }
+        out[at] = HEX[(byte >> 4) as usize];
+        out[at + 1] = HEX[(byte & 0x0f) as usize];
+        at += 2;
+    }
+    out
 }
 
 /// 把 128 位随机数格式化为 UUID v4 文本：版本 4、变体 RFC 4122。
 fn uuid_v4(random: u128) -> String {
-    let mut builder = Builder::from_u128(random);
-    builder.set_version(Version::Random);
-    builder.set_variant(Variant::RFC4122);
-    builder.into_uuid().to_string()
+    let mut bytes = random.to_be_bytes();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format_uuid(&bytes)
 }
 
 /// 当前 UTC 时间的 ISO 8601 表示，毫秒精度，形如 `2026-12-01T08:00:00.123Z`。

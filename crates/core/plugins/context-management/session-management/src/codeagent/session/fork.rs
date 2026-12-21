@@ -59,9 +59,10 @@ use super::codec::{
 };
 use super::fork_origin::{ForkOrigin, ForkRequestParams};
 use super::ids::{generate_session_id, new_random, now_iso8601};
-use super::lifecycle::{next_generation, replay_records};
+use super::lifecycle::next_generation;
 use super::registry::SessionEntry;
 use super::replay::{ReplayOptions, replay_view};
+use super::restore::replay_records;
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
 use crate::codeagent::session_meta_title::CUSTOM_TITLE;
 

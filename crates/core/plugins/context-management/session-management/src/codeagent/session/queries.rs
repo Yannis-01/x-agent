@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
+use context_management_contracts::session::service::{SessionViewLog, SessionViewSlot};
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
     CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, ParentType,
@@ -127,6 +128,44 @@ impl MessageStreamSnapshot {
 
     pub(crate) fn load_many(&self, slots: &[SlotId]) -> Result<Vec<Message>, MessageStoreError> {
         self.store.load_many(slots)
+    }
+}
+
+pub(crate) struct ViewLogSnapshot {
+    slots: Arc<[SlotId]>,
+    store: Arc<MessageStore>,
+}
+
+impl SessionViewLog for ViewLogSnapshot {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn slot(&self, index: usize) -> Result<Option<SessionViewSlot>, SessionError> {
+        let Some(slot) = self.slots.get(index).copied() else {
+            return Ok(None);
+        };
+        let meta = self
+            .store
+            .slot_meta(slot)
+            .ok_or_else(|| SessionError::Internal("view slot metadata unavailable".into()))?;
+        Ok(Some(SessionViewSlot {
+            message_id_hash: meta.message_id_hash,
+            is_user: meta.flags.is_user_message(),
+            is_assistant: meta.flags.is_assistant(),
+            assistant_has_text: meta.flags.assistant_has_text(),
+            empty_message_id: meta.flags.empty_message_id(),
+        }))
+    }
+
+    fn message(&self, index: usize) -> Result<Option<Message>, SessionError> {
+        let Some(slot) = self.slots.get(index) else {
+            return Ok(None);
+        };
+        self.store
+            .load(*slot)
+            .map(Some)
+            .map_err(|error| SessionError::Internal(error.to_string()))
     }
 }
 
@@ -324,19 +363,21 @@ impl Session {
             .collect())
     }
 
-    /// 读取单个会话（AR-SE-40）：目录、父会话与创建时刻取注册表，未登记时取 init 条目；注册表、
-    /// init 条目与转录摘要三处都没有才是 `NotFound`。其余字段同 [`Session::list_sessions`]。
-    /// 会话累计 usage：只扫描 assistant 槽位并按页加载，避免为了 token 统计物化整份消息视图。
-    pub(crate) fn session_usage_totals(
+    /// 只读访问当前视图日志：仅对已登记会话生效，不触发开会话/恢复等副作用。
+    pub(crate) fn view_log_snapshot(
         &self,
         session_id: &SessionId,
-    ) -> Result<Option<serde_json::Value>, SessionError> {
-        self.with_entry(session_id, |entry| {
-            entry
-                .log
-                .usage_totals()
-                .map_err(|error| SessionError::Internal(error.to_string()))
-        })?
+    ) -> Result<ViewLogSnapshot, SessionError> {
+        if self.registered(session_id)?.is_none() {
+            return Err(SessionError::NotFound);
+        }
+        let (slots, store) = self.with_entry(session_id, |entry| {
+            (
+                Arc::<[SlotId]>::from(entry.log.view_slots()),
+                entry.log.store(),
+            )
+        })?;
+        Ok(ViewLogSnapshot { slots, store })
     }
 
     /// 为 `/message` 构造槽位快照；未登记会话先按断言打开，不物化消息正文。
@@ -365,6 +406,8 @@ impl Session {
         })
     }
 
+    /// 读取单个会话（AR-SE-40）：目录、父会话与创建时刻取注册表，未登记时取 init 条目；注册表、
+    /// init 条目与转录摘要三处都没有才是 `NotFound`。其余字段同 [`Session::list_sessions`]。
     pub(super) async fn get_session(
         &self,
         session_id: &SessionId,

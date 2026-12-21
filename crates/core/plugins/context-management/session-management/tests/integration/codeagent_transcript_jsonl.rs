@@ -1023,6 +1023,16 @@ async fn duplicate_uuid_skips_write_and_returns_original_receipt() {
     assert_eq!(duplicate.receipt_id, format!("{}:0", session.as_str()));
     assert_eq!(duplicate.uuid, "u-1");
 
+    let stale = store
+        .append_entry(
+            &session,
+            input_value(&user_input(&cwd, Some("u-1"), "stale")),
+            Some(0),
+            None,
+        )
+        .await;
+    assert!(matches!(stale, Err(TranscriptError::StaleRevision { .. })));
+
     let file = session_file(home.path(), working_dir(), session.as_str());
     let on_disk = lines(&file);
     assert_eq!(on_disk.len(), 1);
@@ -3928,4 +3938,294 @@ async fn read_events_selects_with_a_line_larger_than_the_read_buffer() {
         ..ReadParams::default()
     };
     assert_eq!(revisions_with(&store, &target, &backward).await, [1]);
+}
+
+/// 重新打开 store 后显式 uuid 的重复检测走 Bloom 预筛 + 精确历史扫描，不建全量索引。
+#[tokio::test]
+async fn duplicate_uuid_after_reopen_and_stream_read_uses_history_filter() {
+    let home = tempdir();
+    let cwd = entry_cwd(home.path());
+    let session = sid();
+    let first_receipt = {
+        let store = store(home.path());
+        store
+            .create_transcripts(&session, working_dir(), None)
+            .await
+            .unwrap();
+        store
+            .append_entry(
+                &session,
+                input_value(&user_input(&cwd, Some("hist-u1"), "first")),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    let file = session_file(home.path(), working_dir(), session.as_str());
+    let before = lines(&file).len();
+
+    // 新 store 重新打开：首次显式 uuid 写入前由写侧初始化建立 Bloom，不保留全量索引。
+    let store = Arc::new(store(home.path()));
+    let duplicate = store
+        .append_entry(
+            &session,
+            input_value(&user_input(&cwd, Some("hist-u1"), "retry")),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.revision, first_receipt.revision);
+    assert_eq!(duplicate.uuid, "hist-u1");
+    assert_eq!(lines(&file).len(), before);
+
+    // 新 uuid 不被 Bloom 误判：正常落盘并续号。
+    let fresh = store
+        .append_entry(
+            &session,
+            input_value(&user_input(&cwd, Some("fresh-u2"), "second")),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.revision, first_receipt.revision + 1);
+    assert_eq!(lines(&file).len(), before + 1);
+
+    // 完整流式读后再重复：复用流式扫描缓存里的 Bloom 与写侧状态。
+    let _ = collect_stream(Arc::clone(&store).read_events_stream(
+        &session_target(&session),
+        ReadStreamParams::default(),
+        ReadChunk::Batch(16),
+    ))
+    .await;
+    let duplicate_again = store
+        .append_entry(
+            &session,
+            input_value(&user_input(&cwd, Some("fresh-u2"), "retry-2")),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_again.revision, fresh.revision);
+    assert_eq!(lines(&file).len(), before + 1);
+}
+
+/// branch 形态流式读取与 read_events 基线拼接结果一致（含父修订截断与非自身 init 过滤）。
+#[tokio::test]
+async fn branch_stream_matches_read_events_baseline() {
+    let home = tempdir();
+    let cwd = entry_cwd(home.path());
+    let parent = sid();
+    let child = SessionId::from("branch-child-session");
+    let parent_file = session_file(home.path(), working_dir(), parent.as_str());
+    std::fs::create_dir_all(parent_file.parent().unwrap()).unwrap();
+    let parent_lines = vec![
+        json!({
+            "type": "system", "subtype": "init", "format": 2,
+            "uuid": "parent-init", "_codeagentRevision": 0,
+            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd,
+            "message": {"subtype": "init", "cwd": cwd, "permissionMode": "default"}
+        }),
+        json!({
+            "type": "user", "uuid": "p-1", "_codeagentRevision": 1,
+            "timestamp": "2026-01-01T00:00:01.000Z", "cwd": cwd,
+            "message": {"role": "user", "content": "p1"}
+        }),
+        json!({
+            "type": "user", "uuid": "p-2", "_codeagentRevision": 2,
+            "timestamp": "2026-01-01T00:00:02.000Z", "cwd": cwd,
+            "message": {"role": "user", "content": "p2"}
+        }),
+        json!({
+            "type": "user", "uuid": "p-3", "_codeagentRevision": 3,
+            "timestamp": "2026-01-01T00:00:03.000Z", "cwd": cwd,
+            "message": {"role": "user", "content": "p3"}
+        }),
+    ];
+    let mut parent_text = String::new();
+    for line in &parent_lines {
+        parent_text.push_str(&serde_json::to_string(line).unwrap());
+        parent_text.push('\n');
+    }
+    std::fs::write(&parent_file, parent_text).unwrap();
+
+    let child_file = session_file(home.path(), working_dir(), child.as_str());
+    let child_text = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({
+            "type": "branch", "format": 2,
+            "parentSessionId": parent.as_str(), "parentRevision": 3
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "type": "user", "uuid": "c-1", "_codeagentRevision": 3,
+            "timestamp": "2026-01-01T00:00:04.000Z", "cwd": cwd,
+            "message": {"role": "user", "content": "c1"}
+        }))
+        .unwrap()
+    );
+    std::fs::write(&child_file, child_text).unwrap();
+
+    let store = Arc::new(store(home.path()));
+    let target = session_target(&child);
+    let expected = store
+        .read_events(&target, &ReadParams::default())
+        .await
+        .unwrap();
+    assert_eq!(uuids(&expected), ["p-1", "p-2", "c-1"]);
+    let streamed = collect_stream(Arc::clone(&store).read_events_stream(
+        &target,
+        ReadStreamParams::default(),
+        ReadChunk::Batch(2),
+    ))
+    .await;
+    let streamed: Vec<EntryRecord> = streamed
+        .into_iter()
+        .flat_map(|batch| batch.expect("branch stream batch"))
+        .collect();
+    assert_eq!(uuids(&streamed), uuids(&expected));
+    assert_eq!(
+        streamed.len(),
+        expected.len(),
+        "branch stream must filter init/branch pointer and apply parent cut"
+    );
+}
+
+/// 嵌套 branch：祖先、父、子三层各自按父修订边界截断并过滤非自身 init。
+#[tokio::test]
+async fn nested_branch_stream_applies_cumulative_parent_cuts() {
+    let home = tempdir();
+    let cwd = entry_cwd(home.path());
+    let grandparent = SessionId::from("branch-grandparent");
+    let parent = SessionId::from("branch-parent");
+    let child = SessionId::from("branch-child-nested");
+    let write = |path: &std::path::Path, lines: Vec<Value>| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&serde_json::to_string(&line).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(path, text).unwrap();
+    };
+    let user = |uuid: &str, rev: u64, text: &str| {
+        json!({
+            "type": "user", "uuid": uuid, "_codeagentRevision": rev,
+            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd,
+            "message": {"role": "user", "content": text}
+        })
+    };
+    let init = |uuid: &str| {
+        json!({
+            "type": "system", "subtype": "init", "format": 2, "uuid": uuid,
+            "_codeagentRevision": 0, "timestamp": "2026-01-01T00:00:00.000Z",
+            "cwd": cwd, "message": {"subtype": "init", "cwd": cwd, "permissionMode": "default"}
+        })
+    };
+    write(
+        &session_file(home.path(), working_dir(), grandparent.as_str()),
+        vec![init("g-init"), user("g-1", 1, "g1"), user("g-2", 2, "g2")],
+    );
+    write(
+        &session_file(home.path(), working_dir(), parent.as_str()),
+        vec![
+            json!({"type": "branch", "format": 2, "parentSessionId": grandparent.as_str(), "parentRevision": 2}),
+            user("p-1", 2, "p1"),
+        ],
+    );
+    write(
+        &session_file(home.path(), working_dir(), child.as_str()),
+        vec![
+            json!({"type": "branch", "format": 2, "parentSessionId": parent.as_str(), "parentRevision": 3}),
+            user("c-1", 3, "c1"),
+        ],
+    );
+    let store = Arc::new(store(home.path()));
+    let target = session_target(&child);
+    let expected = store
+        .read_events(&target, &ReadParams::default())
+        .await
+        .unwrap();
+    assert_eq!(uuids(&expected), ["g-1", "p-1", "c-1"]);
+    let streamed: Vec<EntryRecord> = collect_stream(Arc::clone(&store).read_events_stream(
+        &target,
+        ReadStreamParams::default(),
+        ReadChunk::Batch(2),
+    ))
+    .await
+    .into_iter()
+    .flat_map(|batch| batch.expect("nested branch stream batch"))
+    .collect();
+    assert_eq!(uuids(&streamed), uuids(&expected));
+}
+
+/// 中间父级不是当前格式但本身仍是 branch 指针时，流式读取仍沿链补齐更早祖先。
+#[tokio::test]
+async fn branch_stream_follows_legacy_intermediate_branch_parent() {
+    let home = tempdir();
+    let cwd = entry_cwd(home.path());
+    let grandparent = SessionId::from("legacy-gp");
+    let parent = SessionId::from("legacy-parent");
+    let child = SessionId::from("legacy-child");
+    let write = |path: &std::path::Path, lines: Vec<Value>| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&serde_json::to_string(&line).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(path, text).unwrap();
+    };
+    let user = |uuid: &str, rev: u64, text: &str, format: u64| {
+        json!({
+            "type": "user", "uuid": uuid, "_codeagentRevision": rev, "format": format,
+            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd,
+            "message": {"role": "user", "content": text}
+        })
+    };
+    write(
+        &session_file(home.path(), working_dir(), grandparent.as_str()),
+        vec![
+            json!({"type": "system", "subtype": "init", "format": 2, "uuid": "g-init",
+                "_codeagentRevision": 0, "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd,
+                "message": {"subtype": "init", "cwd": cwd, "permissionMode": "default"}}),
+            user("g-1", 1, "g1", 2),
+            user("g-2", 2, "g2", 2),
+        ],
+    );
+    // 中间父层头记录缺少 format（旧格式/损坏），但自身是 branch 指针。
+    write(
+        &session_file(home.path(), working_dir(), parent.as_str()),
+        vec![
+            json!({"type": "branch", "parentSessionId": grandparent.as_str(), "parentRevision": 2}),
+            user("p-1", 2, "p1", 2),
+        ],
+    );
+    write(
+        &session_file(home.path(), working_dir(), child.as_str()),
+        vec![
+            json!({"type": "branch", "format": 2, "parentSessionId": parent.as_str(), "parentRevision": 3}),
+            user("c-1", 3, "c1", 2),
+        ],
+    );
+    let store = Arc::new(store(home.path()));
+    let target = session_target(&child);
+    let expected = store
+        .read_events(&target, &ReadParams::default())
+        .await
+        .unwrap();
+    assert_eq!(uuids(&expected), ["g-1", "p-1", "c-1"]);
+    let streamed: Vec<EntryRecord> = collect_stream(Arc::clone(&store).read_events_stream(
+        &target,
+        ReadStreamParams::default(),
+        ReadChunk::Batch(2),
+    ))
+    .await
+    .into_iter()
+    .flat_map(|batch| batch.expect("legacy branch stream batch"))
+    .collect();
+    assert_eq!(uuids(&streamed), uuids(&expected));
 }

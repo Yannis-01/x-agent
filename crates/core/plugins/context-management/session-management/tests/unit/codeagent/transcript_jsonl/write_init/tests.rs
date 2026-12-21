@@ -26,6 +26,24 @@ fn assert_matches_loaded(path: &std::path::Path) {
     );
     assert!(init.identity.is_empty(), "write init scan must stay lazy");
     assert!(!init.identity_loaded);
+    if !loaded.records.is_empty() {
+        assert!(init.bloom_loaded);
+        for record in &loaded.records {
+            if let Some(uuid) = record.entry.get("uuid").and_then(|value| value.as_str())
+                && !uuid.is_empty()
+            {
+                assert!(
+                    init.bloom.may_contain_uuid(uuid),
+                    "bloom must include {uuid}"
+                );
+            }
+        }
+        assert!(
+            !init
+                .bloom
+                .may_contain_uuid("missing-uuid-that-was-never-written")
+        );
+    }
     let with_identity = scan_blocking_impl(path, true);
     assert!(with_identity.identity_loaded || loaded.records.is_empty());
     assert_eq!(

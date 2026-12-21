@@ -261,3 +261,6 @@ workspace = true
 
 [dependencies.rmp-serde]
 workspace = true
+
+[dependencies.ring]
+version = "0.17"
