@@ -73,6 +73,11 @@ fn codes_are_stable() {
         AgentTeamError::BackgroundUnavailable.code(),
         "background_unavailable"
     );
+    assert_eq!(
+        AgentTeamError::InstanceLimit.code(),
+        "instance_limit",
+        "a capacity rejection has its own code, not the generic runtime one"
+    );
     assert_eq!(AgentTeamError::FeatureDisabled.code(), "feature_disabled");
     assert_eq!(
         AgentTeamError::Archive {

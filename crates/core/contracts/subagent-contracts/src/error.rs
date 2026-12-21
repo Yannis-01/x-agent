@@ -75,6 +75,14 @@ pub enum SubagentError {
         limit: u32,
     },
 
+    /// 代理运行时的实例容量已满，新建实例被拒绝；已有实例继续运行。
+    ///
+    /// 与 [`Self::ConcurrencyExceeded`] 的区别：后者是同一父会话的并发子代理上限，这里是
+    /// 运行时的全局实例容量。容量拒绝不是"这次派发本身失败"，而是"现在无法新建实例"，
+    /// 派发工具据此对模型说清该做什么，而不是把它当成可重试的运行失败。
+    #[error("the agent runtime instance limit was reached")]
+    InstanceLimit,
+
     /// 嵌套调用只能同步派发，不得请求后台或继承型。
     #[error("nested agents may only dispatch synchronously")]
     NestedAsyncSubagentNotAllowed,
@@ -201,6 +209,7 @@ impl SubagentError {
             Self::CatalogueUnavailable { .. } => "catalogue_unavailable",
             Self::NestedDepthExceeded { .. } => "nested_depth_exceeded",
             Self::ConcurrencyExceeded { .. } => "concurrency_exceeded",
+            Self::InstanceLimit => "instance_limit",
             Self::NestedAsyncSubagentNotAllowed => "nested_async_subagent_not_allowed",
             Self::BackgroundUnavailable => "background_unavailable",
             Self::InheritForkNotInteractive => "inherit_fork_not_interactive",

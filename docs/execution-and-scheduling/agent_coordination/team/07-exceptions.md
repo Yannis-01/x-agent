@@ -20,6 +20,7 @@
 | `ConcurrencyExceeded { running, limit }` | `concurrency_exceeded` | `{running} running subagents exceed the limit {limit}` | 派发门控 |
 | `NestedAsyncSubagentNotAllowed` | `nested_async_subagent_not_allowed` | `nested agents may only dispatch synchronously` | 嵌套层请求后台/继承型 |
 | `BackgroundUnavailable` | `background_unavailable` | `background execution is unavailable in this host` | `TaskRuntimePort` 不可用 / fork 桩 |
+| `InstanceLimit` | `instance_limit` | `the agent runtime instance limit was reached` | 派生/唤醒时运行时实例容量已满（已有实例继续运行） |
 | `InheritForkNotInteractive` | `inherit_fork_not_interactive` | `inherited subagents require an interactive session` | `Status.interactive == false` |
 | `SessionNotFound { session_id }` | `session_not_found` | `session {session_id} was not found` | `SessionService` |
 | `AgentNotFound { agent_id }` | `agent_not_found` | `agent {agent_id} was not found` | 台账/运行时 |
@@ -38,7 +39,7 @@
 | `InvalidMode { mode }` | `invalid_mode` | `the mode {mode} is not supported` | 权限模式六档校验 |
 | `UnsupportedRuntime { location }` | `unsupported_runtime` | `runtime location {location} is not supported` | 显式请求 tmux/iTerm2 |
 | `Meta { detail }` | `meta` | `the session metadata operation failed: {detail}` | `SessionMetaService`（`MetaError::NotActive` 等） |
-| `Runtime { detail }` | `runtime` | `the agent runtime call failed: {detail}` | `AgentRuntimeService`（`InstanceLimit`/`QueueFull`/`AgentOptionsConflict`/`ReportExpired`/`WorkerFaulted`…） |
+| `Runtime { detail }` | `runtime` | `the agent runtime call failed: {detail}` | `AgentRuntimeService`（`QueueFull`/`AgentOptionsConflict`/`ReportExpired`/`WorkerFaulted`…） |
 | `Task { detail }` | `task` | `the task operation failed: {detail}` | `TaskRuntimePort`（端口语义：`Unavailable`/`NotFound`/`Conflict`/`QuotaExhausted`/`InvalidInput`） |
 | `UnsupportedModelAlias { alias }` | `unsupported_model_alias` | `model alias {alias} is not supported yet` | 模型角色别名（裁决 N9） |
 | `ApprovalUnavailable` | `approval_unavailable` | `the approval service is unavailable` | `ApprovalReplyPort` 缺席 |
@@ -56,7 +57,7 @@
 | 系统错误 | worker 内 panic（unwrap None / 数组越界） | 边界收敛为 `AgentError::WorkerFaulted` / `AgentError::InstanceFaulted`，映射 `AgentCoordinationError::Runtime`（`detail` 保留上游说明），不传染调用方；不使用 panic 捕获做兜底 |
 | 系统错误 | 团队 13 类事件发布失败 | 只记日志、不阻塞主流程（fire-and-forget）；事件缺失时从档案或邮箱重新读取，以档案版本/消息 ID 去重恢复（F-TC-21） |
 | 系统错误 | 成员 run 结束后未 `dispose` 导致实例泄漏 | 团队在成员退出（正常、终止、失败）后显式 `dispose(member_session)`；`RuntimeConfig.max_instances = 128`，超限新建报 `AgentError::InstanceLimit` |
-| 系统错误 | 实例容量不足（`InstanceLimit`） | 派生/唤醒返回 `AgentCoordinationError::Runtime`（上游 `AgentError::InstanceLimit`）；派生失败时成员不登记进名册，避免"名册有、实例无"；提示先终止空闲成员 |
+| 系统错误 | 实例容量不足（`InstanceLimit`） | 派生/唤醒返回 `AgentCoordinationError::InstanceLimit`（上游 `AgentError::InstanceLimit`，码 `instance_limit`），工具据此告诉模型停止重复派发；派生失败时成员不登记进名册，避免"名册有、实例无"；提示先终止空闲成员 |
 | 系统错误 | 排队输入已满（`QueueFull`） | `max_pending_inputs = 64`；唤醒时 `QueueFull` 降级为"本轮不唤醒"（消息仍在邮箱，等 leader 下次 `Idle`），派生时降级为报错 |
 | 系统错误 | 读取已过期的执行结果（`ReportExpired`） | 这是 agent-runtime 的 `SubmissionReport` 保留窗口（`outcome_retention = 3600s`、`outcome_capacity = 1024`），与 Task 的 `read_output` 无关；团队**不依赖**回读报告：空闲原因/完成状态/失败原因在 run settle 时立即写入邮箱 |
 | 业务逻辑错误 | 唤醒/派生时请求的身份字段与实例当前身份不一致（`AgentOptionsConflict`） | 团队持有 `AgentOptions` 冻结快照（含 `extras`、`source`、`agent_type`），身份字段逐项复用；身份变更（成员名/颜色/角色）一律 `dispose` 后重建，禁止原地改 `extras`。运行期旋钮（`model`/`system_prompt`/`tool_policy`）由 Runtime 的默认合并规则刷新 |
