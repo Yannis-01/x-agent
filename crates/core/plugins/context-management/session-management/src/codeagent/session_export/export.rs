@@ -11,16 +11,20 @@ use std::time::Instant;
 
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::{Message, MessageBlock};
+use context_management_contracts::transcript::EntryType;
 use context_management_contracts::transcript::transcript::{
-    EntryRecord, ReadParams, ReadRange, TranscriptError, TranscriptTarget,
+    EntryRecord, ReadChunk, ReadDirection, ReadParams, ReadRange, ReadStreamParams,
+    TranscriptError, TranscriptTarget,
 };
 use core_contracts::SessionId;
+use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::codeagent::session::codec::{self, InitInfo, Projected};
 use crate::codeagent::session::queries::resolve_title;
-use crate::codeagent::session::replay::{ReplayOptions, replay_view};
+use crate::codeagent::session::replay::{ReplayOptions, inline_record, parse_op, replay_view};
 use crate::codeagent::session_meta::flatten_by_name;
+use crate::codeagent::transcript_jsonl::format::{RecordKind, record_kind};
 
 use super::publish::StagedFile;
 use super::{
@@ -36,6 +40,22 @@ const REFERENCE_ID_FIELDS: [&str; 4_usize] = ["url", "id", "digest", "path"];
 
 /// 附件引用里可作为显示名称的字段，按优先级排列。
 const REFERENCE_LABEL_FIELDS: [&str; 3_usize] = ["name", "filename", "title"];
+
+fn validate_request(request: &ExportRequest) -> Result<Option<String>, ExportError> {
+    let filename = request
+        .filename
+        .as_deref()
+        .map(filename::explicit_filename)
+        .transpose()?;
+    if let Some(directory) = &request.directory
+        && !directory.is_dir()
+    {
+        return Err(ExportError::InvalidInput(
+            "export output directory is not a directory".to_owned(),
+        ));
+    }
+    Ok(filename)
+}
 
 /// 导出读取的参数：全部条目按文件顺序排列，修订上界由版本选择决定。
 fn read_params(revision: ExportRevision) -> ReadParams {
@@ -110,137 +130,15 @@ impl SessionExport {
         if cancelled(cancel) {
             return Err(ExportError::Cancelled);
         }
-        let filename = request
-            .filename
-            .as_deref()
-            .map(filename::explicit_filename)
-            .transpose()?;
-        // 覆写的输出目录必须已经存在；会话目录在下面由注册表或 init 条目给出。
-        if let Some(directory) = &request.directory
-            && !directory.is_dir()
-        {
-            return Err(ExportError::InvalidInput(
-                "export output directory is not a directory".to_owned(),
-            ));
-        }
-        let exists = self
-            .transcript
-            .api
-            .session_exists(&request.session_id)
-            .await
-            .map_err(|error| match error {
-                TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
-                other => ExportError::Transcript(other),
-            })?;
-        if !exists {
-            return Err(ExportError::NotFound);
-        }
-        let target = TranscriptTarget::Session(request.session_id.clone());
-        let params = read_params(request.revision);
-        let read_started = Instant::now();
-        let records = self.read(&target, &params).await?;
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = request.session_id.as_str(),
-            records = records.len(),
-            read_ms = read_started.elapsed().as_millis() as u64,
-            "session export snapshot read"
-        );
-        let init = records
-            .iter()
-            .find_map(|record| match codec::project(&record.entry) {
-                Projected::Init(info) => Some(info),
-                Projected::Message(_) | Projected::Other => None,
-            });
-        // 指定了工作区时，会话必须记录为属于该工作区。
-        if request.workspace_id.is_some()
-            && init.as_ref().and_then(|init| init.workspace_id.clone()) != request.workspace_id
-        {
-            return Err(ExportError::NotFound);
-        }
-        let directory = match &request.directory {
-            Some(directory) => directory.clone(),
-            // 未登记的会话退回到 init 条目记录的目录。
-            None => self
-                .session_directory(&request.session_id, init.as_ref())
-                .ok_or(ExportError::NotFound)?,
-        };
-
-        // 遇到第一条消息才创建暂存文件：没有可导出的消息时不触碰输出目录。
-        let mut staged: Option<StagedFile> = None;
-        let mut body = Body::default();
-        for record in &records {
-            if let Some(agent) = agent_id(&record.entry)
-                && !body.agents.iter().any(|known| known == agent)
-            {
-                body.agents.push(agent.to_owned());
-            }
-            let Projected::Message(message) = codec::project(&record.entry) else {
-                continue;
-            };
-            if cancelled(cancel) {
-                // 未发布的暂存文件随句柄删除。
-                return Err(ExportError::Cancelled);
-            }
-            if staged.is_none() {
-                let mut file = StagedFile::create(&directory).map_err(write_error)?;
-                file.write(&render::header(&request.session_id, &directory))
-                    .map_err(write_error)?;
-                staged = Some(file);
-            }
-            staged
-                .as_mut()
-                .expect("the staged file exists after the first message")
-                .write(&codec::render_message(&message))
-                .map_err(write_error)?;
-            body.count += 1_usize;
-            if body.first_user_text.is_none() {
-                body.first_user_text = first_user_text(&message);
-            }
-            body.references.extend(attachment_references(&message));
-        }
-        let mut staged = staged.ok_or(ExportError::NotFound)?;
-        let source_revision = records.last().map_or(0_u64, |record| record.revision);
-        if request.include_subagents {
-            for agent in &body.agents {
-                if cancelled(cancel) {
-                    return Err(ExportError::Cancelled);
-                }
-                staged
-                    .write(&render::subagent_header(agent))
-                    .map_err(write_error)?;
-                let target = TranscriptTarget::Agent {
-                    session_id: request.session_id.clone(),
-                    agent_id: agent.clone(),
-                    explicit_path: None,
-                };
-                // 代理转录缺失或不可读一律按「没有可导出的内容」处理，在章节里写明状态。
-                let records = self.read(&target, &params).await.unwrap_or_default();
-                let mut written = 0_usize;
-                for record in &records {
-                    if let Projected::Message(message) = codec::project(&record.entry) {
-                        staged
-                            .write(&codec::render_message(&message))
-                            .map_err(write_error)?;
-                        written += 1_usize;
-                    }
-                }
-                if written == 0_usize {
-                    staged.write(SUBAGENT_UNAVAILABLE).map_err(write_error)?;
-                }
-            }
-        }
-        if !body.references.is_empty() {
-            let references = self
-                .resolve_references(&request.session_id, body.references)
-                .await;
-            staged.write("## References\n").map_err(write_error)?;
-            for reference in &references {
-                staged
-                    .write(&render::reference_line(reference))
-                    .map_err(write_error)?;
-            }
-        }
+        let filename = validate_request(request)?;
+        let (target, params, directory) = self.prepare_target(request).await?;
+        let (mut staged, body, source_revision) = self
+            .stream_main(request, &target, &params, &directory, cancel)
+            .await?;
+        self.append_subagents(request, &params, &mut staged, &body.agents, cancel)
+            .await?;
+        self.append_references(&request.session_id, body.references.clone(), &mut staged)
+            .await?;
         let filename = match filename {
             Some(filename) => filename,
             None => filename::title_filename(
@@ -263,6 +161,166 @@ impl SessionExport {
             byte_size,
             source_revision,
         })
+    }
+
+    /// 解析会话目标与输出目录；未登记的会话从 init 条目取目录与工作区归属。
+    async fn prepare_target(
+        &self,
+        request: &ExportRequest,
+    ) -> Result<(TranscriptTarget, ReadParams, PathBuf), ExportError> {
+        let exists = self
+            .transcript
+            .api
+            .session_exists(&request.session_id)
+            .await
+            .map_err(|error| match error {
+                TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
+                other => ExportError::Transcript(other),
+            })?;
+        if !exists {
+            return Err(ExportError::NotFound);
+        }
+        let target = TranscriptTarget::Session(request.session_id.clone());
+        let params = read_params(request.revision);
+        let init = if request.directory.is_none() || request.workspace_id.is_some() {
+            let init_params = ReadParams {
+                select: Some(vec![EntryType::SessionInit]),
+                limit: Some(1),
+                ..params.clone()
+            };
+            let init_records = self.read(&target, &init_params).await?;
+            init_records
+                .iter()
+                .find_map(|record| match codec::project(&record.entry) {
+                    Projected::Init(info) => Some(info),
+                    Projected::Message(_) | Projected::Other => None,
+                })
+        } else {
+            None
+        };
+        if request.workspace_id.is_some()
+            && init.as_ref().and_then(|init| init.workspace_id.clone()) != request.workspace_id
+        {
+            return Err(ExportError::NotFound);
+        }
+        let directory = match &request.directory {
+            Some(directory) => directory.clone(),
+            None => self
+                .session_directory(&request.session_id, init.as_ref())
+                .ok_or(ExportError::NotFound)?,
+        };
+        Ok((target, params, directory))
+    }
+
+    async fn append_subagents(
+        &self,
+        request: &ExportRequest,
+        params: &ReadParams,
+        staged: &mut StagedFile,
+        agents: &[String],
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), ExportError> {
+        if !request.include_subagents {
+            return Ok(());
+        }
+        for agent in agents {
+            if cancelled(cancel) {
+                return Err(ExportError::Cancelled);
+            }
+            staged
+                .write(&render::subagent_header(agent))
+                .map_err(write_error)?;
+            let target = TranscriptTarget::Agent {
+                session_id: request.session_id.clone(),
+                agent_id: agent.clone(),
+                explicit_path: None,
+            };
+            // 代理转录缺失或不可读一律按「没有可导出的内容」处理，在章节里写明状态。
+            let records = self.read(&target, params).await.unwrap_or_default();
+            let mut written = 0_usize;
+            for record in &records {
+                if let Projected::Message(message) = codec::project(&record.entry) {
+                    staged
+                        .write(&codec::render_message(&message))
+                        .map_err(write_error)?;
+                    written += 1_usize;
+                }
+            }
+            if written == 0_usize {
+                staged.write(SUBAGENT_UNAVAILABLE).map_err(write_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn append_references(
+        &self,
+        session_id: &SessionId,
+        references: Vec<ExportReference>,
+        staged: &mut StagedFile,
+    ) -> Result<(), ExportError> {
+        if references.is_empty() {
+            return Ok(());
+        }
+        let references = self.resolve_references(session_id, references).await;
+        staged.write("## References\n").map_err(write_error)?;
+        for reference in &references {
+            staged
+                .write(&render::reference_line(reference))
+                .map_err(write_error)?;
+        }
+        Ok(())
+    }
+
+    /// 流式消费主会话历史并写暂存文件；后端不实现流式读取时回退一次基线历史读取。
+    async fn stream_main(
+        &self,
+        request: &ExportRequest,
+        target: &TranscriptTarget,
+        params: &ReadParams,
+        directory: &std::path::Path,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(StagedFile, Body, u64), ExportError> {
+        let revision_to = params.range.to;
+        let stream_params = ReadStreamParams {
+            select: None,
+            key_values: None,
+            range: Default::default(),
+            limit: None,
+            direction: ReadDirection::Forward,
+            skip_file_history_snapshots: false,
+        };
+        let mut stream =
+            self.transcript
+                .api
+                .read_events_stream(target, stream_params, ReadChunk::Batch(512));
+        let mut writer = MainWriter {
+            session_id: &request.session_id,
+            directory,
+            staged: None,
+            body: Body::default(),
+            cancel,
+            source_revision: 0,
+        };
+        let mut saw_record = false;
+        while let Some(item) = stream.next().await {
+            let batch = item.map_err(|error| match error {
+                TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
+                other => ExportError::Transcript(other),
+            })?;
+            for record in batch {
+                saw_record = true;
+                writer.write_history_record(&record, revision_to)?;
+            }
+        }
+        if !saw_record {
+            // 兼容只实现 read_events 的转录后端：流式接口无内容时回退到基线历史视图读取。
+            for record in self.read(target, params).await? {
+                writer.write_visible_record(&record)?;
+            }
+        }
+        let staged = writer.staged.take().ok_or(ExportError::NotFound)?;
+        Ok((staged, writer.body, writer.source_revision))
     }
 
     /// 读取一个目标的完整历史；没有后端可路由说明会话没有转录，按未找到处理。
@@ -341,6 +399,94 @@ impl SessionExport {
         }
         references
     }
+}
+
+struct MainWriter<'a> {
+    session_id: &'a SessionId,
+    directory: &'a std::path::Path,
+    staged: Option<StagedFile>,
+    body: Body,
+    cancel: Option<&'a CancellationToken>,
+    source_revision: u64,
+}
+
+impl MainWriter<'_> {
+    /// 历史视图顺序消费一条原始记录：分支跳过，op 展开内联条目，消息/元数据直接写正文。
+    fn write_history_record(
+        &mut self,
+        record: &EntryRecord,
+        revision_to: Option<u64>,
+    ) -> Result<(), ExportError> {
+        if revision_to.is_some_and(|to| record.revision > to) {
+            return Ok(());
+        }
+        match record_kind(&record.entry) {
+            Some(RecordKind::Branch) | None => Ok(()),
+            Some(RecordKind::Op) => {
+                let Some(spec) = parse_op(&record.entry) else {
+                    return Ok(());
+                };
+                for entry in spec.with {
+                    let Ok(inline) = inline_record(&entry, record.revision) else {
+                        continue;
+                    };
+                    if revision_to.is_some_and(|to| inline.revision > to) {
+                        continue;
+                    }
+                    self.write_visible_record(&inline)?;
+                }
+                Ok(())
+            }
+            Some(RecordKind::Message) | Some(RecordKind::Metadata) => {
+                self.write_visible_record(record)
+            }
+        }
+    }
+
+    fn write_visible_record(&mut self, record: &EntryRecord) -> Result<(), ExportError> {
+        if is_pinned_entry(&record.entry) {
+            return Ok(());
+        }
+        self.write_record(record)?;
+        self.source_revision = record.revision;
+        Ok(())
+    }
+
+    fn write_record(&mut self, record: &EntryRecord) -> Result<(), ExportError> {
+        if let Some(agent) = agent_id(&record.entry)
+            && !self.body.agents.iter().any(|known| known == agent)
+        {
+            self.body.agents.push(agent.to_owned());
+        }
+        let Projected::Message(message) = codec::project(&record.entry) else {
+            return Ok(());
+        };
+        if cancelled(self.cancel) {
+            return Err(ExportError::Cancelled);
+        }
+        if self.staged.is_none() {
+            let mut file = StagedFile::create(self.directory).map_err(write_error)?;
+            file.write(&render::header(self.session_id, self.directory))
+                .map_err(write_error)?;
+            self.staged = Some(file);
+        }
+        self.staged
+            .as_mut()
+            .expect("the staged file exists after the first message")
+            .write(&codec::render_message(&message))
+            .map_err(write_error)?;
+        self.body.count += 1_usize;
+        if self.body.first_user_text.is_none() {
+            self.body.first_user_text = first_user_text(&message);
+        }
+        self.body.references.extend(attachment_references(&message));
+        Ok(())
+    }
+}
+
+fn is_pinned_entry(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("system")
+        && entry.get("subtype").and_then(Value::as_str) == Some("init")
 }
 
 /// 渲染过程中累计的正文信息。
