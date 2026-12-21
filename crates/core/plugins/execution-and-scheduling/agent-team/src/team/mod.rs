@@ -49,11 +49,11 @@ use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilitySt
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{
-    AgentTeam, CreateMemberRequest, CreateTeamRequest, HeartbeatThresholds, Identity,
+    AgentTeam, AllowedPath, CreateMemberRequest, CreateTeamRequest, HeartbeatThresholds, Identity,
     LivenessReport, Member, MemberDetail, MemberInfo, MemberModeChange, MemberModel,
-    MemberOperationResult, MemberOperationStatus, MemberStatus, ModeChangeResult, RuntimeBackend,
-    RuntimeLocation, SendMessageRequest, SendMessageResult, SetMemberModesRequest, TeamBackend,
-    TeamInfo, TeamManifest, TeamRole, TeamSummary,
+    MemberOperationResult, MemberOperationStatus, MemberStatus, ModeChangeResult, PathCapability,
+    RuntimeBackend, RuntimeLocation, SendMessageRequest, SendMessageResult, SetMemberModesRequest,
+    TeamBackend, TeamInfo, TeamManifest, TeamRole, TeamSummary,
 };
 use chrono::Utc;
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
@@ -62,6 +62,10 @@ use context_management_contracts::context::service::context_attachments::Context
 use context_management_contracts::parse_permission_mode;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::{
+    AddPermissionRuleRequest, EditPermissionRules, EditPermissionRulesService,
+    PermissionRuleSource, PermissionRuleValue, RuleBehavior,
+};
 use subagent_contracts::{BoxFuture, CallerContext};
 use uuid::Uuid;
 
@@ -73,6 +77,7 @@ use self::lifecycle::{LEADER_MAILBOX, leader_options, remove_member};
 use self::state::{MemberTrigger, transition};
 use self::types::is_single_segment;
 
+mod allowed_paths;
 pub mod approval;
 pub mod archive;
 pub mod attachments;
@@ -216,6 +221,8 @@ pub struct TeamPorts {
     pub session: Arc<SessionService>,
     /// 配置服务（可选）：建队时读一次 `teammateDefaultModel` 并快照进档案。
     pub settings: Option<Arc<SettingsProvider>>,
+    /// 规则编辑服务（可选）：派生成员时把 `allowed_paths` 写成会话级 allow 规则。
+    pub permission_rules: Option<Arc<EditPermissionRulesService>>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
 }
@@ -376,6 +383,7 @@ impl TeamCoordinator {
         name: &str,
         description: Option<&str>,
         teammate_mode: Option<RuntimeLocation>,
+        allowed_paths: Vec<AllowedPath>,
     ) -> Result<TeamInfo, AgentTeamError> {
         let name = name.trim();
         validate_team_name(name)?;
@@ -417,6 +425,14 @@ impl TeamCoordinator {
             RuntimeBackend::Iterm2 => TeamBackend::Iterm2,
         };
         let teammate_default_model = self.read_teammate_default_model(&caller.session_id).await;
+        // 允许路径在建队时归一化并写入审计字段：相对路径按 leader 会话的团队工作目录展开。
+        let cwd = self.ports.session.api.get_cwd(&caller.session_id).ok();
+        let allowed_paths = allowed_paths::normalize(
+            allowed_paths,
+            cwd.as_deref(),
+            caller.agent_id.as_str(),
+            Utc::now(),
+        );
         let now = Utc::now();
         let manifest = TeamManifest {
             team_id: Uuid::new_v4().to_string(),
@@ -426,7 +442,7 @@ impl TeamCoordinator {
             updated_at: now,
             leader_id: caller.agent_id.clone(),
             leader_session: Some(caller.session_id.clone()),
-            allowed_paths: Vec::new(),
+            allowed_paths,
             hidden_terminal_pages: Vec::new(),
             teammate_default_model,
             teammate_backend,
@@ -528,6 +544,64 @@ impl TeamCoordinator {
         // 依赖 leader 会话，这里保持缺省，事件按进程级全局流映射。
         self.ports.events.team_deleted(Some(team_name));
         Ok(())
+    }
+
+    /// 把团队允许路径写成成员会话的 allow 规则。
+    ///
+    /// 只追加 allow，不改既有 deny；单条失败或服务缺席只记 WARN，不阻断派生。相对路径按团队
+    /// 工作目录展开，没有工作目录时跳过该条，避免把成员目录猜成本机根目录。
+    async fn apply_allowed_paths(
+        &self,
+        manifest: &TeamManifest,
+        member: &Member,
+        leader_session: &SessionId,
+    ) {
+        if manifest.allowed_paths.is_empty() {
+            return;
+        }
+        let Some(rules) = self.ports.permission_rules.as_ref() else {
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                team_name = %manifest.name,
+                member_name = %member.name,
+                "the permission rule service is absent; allowed paths were skipped"
+            );
+            return;
+        };
+        let cwd = self.ports.session.api.get_cwd(leader_session).ok();
+        let session_id = member.member_agent_id.as_str().to_owned();
+        for allowed in &manifest.allowed_paths {
+            if !std::path::Path::new(&allowed.path).is_absolute() && cwd.is_none() {
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    team_name = %manifest.name,
+                    member_name = %member.name,
+                    "an allowed path is relative and the team working directory is unavailable"
+                );
+                continue;
+            }
+            for template in allowed_paths::rules_for(allowed, cwd.as_deref()) {
+                let request = AddPermissionRuleRequest {
+                    source: PermissionRuleSource::Session,
+                    behavior: RuleBehavior::Allow,
+                    rule_value: PermissionRuleValue {
+                        tool_name: template.tool.to_owned(),
+                        rule_content: Some(template.content),
+                    },
+                    directory: None,
+                    workspace: None,
+                    session_id: Some(session_id.clone()),
+                };
+                if rules.add_permission_rule(request).await.is_err() {
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        team_name = %manifest.name,
+                        member_name = %member.name,
+                        "an allowed-path session rule was not applied"
+                    );
+                }
+            }
+        }
     }
 
     /// 派生一个团队成员（只允许 leader 调用）。
@@ -640,6 +714,9 @@ impl TeamCoordinator {
             pre_plan_mode,
         };
         self.append_member(&team_name, member.clone()).await?;
+        // 会话建好、首轮提交之前把团队允许路径转成该成员的会话规则；失败只告警，不阻断派生。
+        self.apply_allowed_paths(&manifest, &member, &caller.session_id)
+            .await;
         let spawned = self
             .ports
             .lifecycle
@@ -1408,6 +1485,7 @@ impl AgentTeam for TeamCoordinator {
                 &request.name,
                 request.description.as_deref(),
                 request.teammate_mode,
+                request.allowed_paths,
             )
             .await
         })
@@ -1562,6 +1640,7 @@ impl AgentTeam for AgentTeamForCaller<'_> {
                     &request.name,
                     request.description.as_deref(),
                     request.teammate_mode,
+                    request.allowed_paths,
                 )
                 .await
         })

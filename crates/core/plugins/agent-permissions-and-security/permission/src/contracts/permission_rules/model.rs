@@ -5,29 +5,7 @@ use serde_json::Value;
 /// Rule scope uses the same evaluation identity.
 pub type RuleScope = EvaluationScope;
 
-/// 权限规则的来源。规则判断只区分“内置”和“用户”两类；用户类各来源合并使用，不按来源覆盖。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum PermissionRuleSource {
-    /// 用户全局配置。
-    UserSettings,
-    /// 附加配置目录。
-    AdditionalSettings,
-    /// 项目配置。
-    ProjectSettings,
-    /// 项目本地配置。
-    #[default]
-    LocalSettings,
-    /// 启动参数注入的配置。
-    FlagSettings,
-    /// 命令行参数。
-    CliArg,
-    /// 斜杠命令运行时添加。
-    Command,
-    /// 会话运行时添加。
-    Session,
-    /// 内置安全规则，不可被用户规则覆盖（拒绝类）。
-    Builtin,
-}
+pub use permission_contracts::PermissionRuleSource;
 
 /// One data-driven rule.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
