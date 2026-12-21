@@ -1,26 +1,18 @@
 //! 组装当前授权绑定，并核对签名过的 Provider 与工具配置。
 
+use crate::approval::{binding, binding_digest, risk};
 use crate::mock_runtime::agent_loop::{
-    ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelContext, TextProviderIdentity,
-    TurnCheckpoint, WaitingCheckpointBinding,
-};
-use crate::mock_runtime::application::{TurnSnapshot, TurnTransition};
-use crate::{
-    ServerState,
-    approval::{binding, binding_digest, is_runtime_approval_id, risk},
-    observability::turn_metrics,
-    persistence::durable_write,
+    ApprovalCapability, ApprovalRisk, KernelContext, TextProviderIdentity, TurnCheckpoint,
 };
 use authorization_and_approval_contracts::{
-    ApprovalBindingRecord, ApprovalOverview, LinkedApprovalState, NewApprovalRequest,
-    RuntimeApprovalBinding, StoredApprovalCheckpoint,
+    ApprovalBindingRecord, ApprovalOverview, NewApprovalRequest,
 };
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityRequest, RiskLevel};
-use core_contracts::{ApprovalId, TurnId, TurnState, WorkspaceId};
+use core_contracts::ApprovalId;
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{TurnRunnerError, capture_snapshot, selected_store};
+use super::TurnRunnerError;
 
 pub(in crate::turn_runner) struct RuntimeApproval {
     id: ApprovalId,
@@ -169,117 +161,4 @@ pub(super) fn now() -> Result<u64, TurnRunnerError> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .map_err(|_| TurnRunnerError::StateUnavailable)
-}
-
-pub(in crate::turn_runner) struct ResolvedCheckpoint {
-    pub(in crate::turn_runner) checkpoint: Option<TurnCheckpoint>,
-    pub(super) record: StoredApprovalCheckpoint,
-    pub(super) binding: RuntimeApprovalBinding,
-}
-
-impl ResolvedCheckpoint {
-    pub(in crate::turn_runner) fn load(
-        state: &ServerState,
-        turn_id: &TurnId,
-        waiting_version: i64,
-        key: &CheckpointSealKey,
-        closing: bool,
-    ) -> Result<Self, TurnRunnerError> {
-        let store = selected_store(state)?;
-        let record = store
-            .checkpoint(turn_id.as_str(), waiting_version)
-            .map_err(TurnRunnerError::CheckpointStorage)?
-            .ok_or(TurnRunnerError::NotActive)?;
-        let (id, checkpoint) = if closing {
-            let id = TurnCheckpoint::waiting_runtime_approval_id(
-                key,
-                &record.sealed_json,
-                WaitingCheckpointBinding {
-                    turn_id: &record.turn_id,
-                    session_id: &record.session_id,
-                    workspace_id: &record.workspace_id,
-                    subject_id: &record.owner_id,
-                    waiting_version,
-                },
-            )
-            .map_err(TurnRunnerError::Checkpoint)?;
-            (id, None)
-        } else {
-            let checkpoint = TurnCheckpoint::decode(key, &record.sealed_json)
-                .map_err(TurnRunnerError::Checkpoint)?;
-            if checkpoint.approval_binding().is_none() {
-                return Err(TurnRunnerError::ContextMismatch);
-            }
-            (checkpoint.approval_id().clone(), Some(checkpoint))
-        };
-        if !is_runtime_approval_id(id.as_str()) {
-            return Err(TurnRunnerError::ContextMismatch);
-        }
-        let binding = store
-            .binding(id.as_str())
-            .map_err(TurnRunnerError::CheckpointStorage)?
-            .ok_or(TurnRunnerError::NotActive)?;
-        Ok(Self {
-            checkpoint,
-            binding,
-            record,
-        })
-    }
-
-    pub(in crate::turn_runner) fn scope(
-        &self,
-        context: &mut KernelContext,
-    ) -> Result<(), TurnRunnerError> {
-        let record = &self.record;
-        let call = &mut context.call;
-        if call.turn_id.as_ref().map(|id| id.as_str()) != Some(record.turn_id.as_str())
-            || call.session_id.as_ref().map(|id| id.as_str()) != Some(record.session_id.as_str())
-            || call.subject_id.as_str() != record.owner_id
-            || call
-                .workspace_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() != record.workspace_id)
-        {
-            return Err(TurnRunnerError::ContextMismatch);
-        }
-        call.workspace_id = Some(WorkspaceId::from(record.workspace_id.as_str()));
-        Ok(())
-    }
-
-    pub(in crate::turn_runner) fn close(
-        self,
-        state: &ServerState,
-        disposition: LinkedApprovalState,
-    ) -> Result<TurnSnapshot, TurnRunnerError> {
-        let store = selected_store(state)?;
-        let mut app = state
-            .lock_app()
-            .map_err(|_| TurnRunnerError::StateUnavailable)?;
-        let turn_id = TurnId::from(self.record.turn_id.as_str());
-        let close = |change: &TurnTransition, promotion: Option<&TurnTransition>| {
-            store
-                .close_checkpoint(
-                    durable_write(change),
-                    &self.record,
-                    self.binding.as_record(),
-                    disposition,
-                    promotion.map(durable_write),
-                )
-                .map_err(TurnRunnerError::CheckpointStorage)
-        };
-        let result = if disposition == LinkedApprovalState::Expired {
-            app.transition_turn_with(
-                &turn_id,
-                self.record.waiting_version,
-                TurnState::Suspended,
-                close,
-            )
-        } else {
-            app.cancel_turn_with(&turn_id, self.record.waiting_version, close)
-        }?;
-        drop(app);
-        turn_metrics::record_terminal(result.state);
-        capture_snapshot(store, &result);
-        Ok(result)
-    }
 }

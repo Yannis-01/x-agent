@@ -8,7 +8,6 @@ use crate::mock_runtime::agent_loop::{
 use agent_runtime_contracts::{TurnContextReadError, TurnContextRequest};
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::{CallContext, ErrorCategory, TurnId, TurnState, WorkspaceId};
-use tokio::sync::watch;
 
 mod backend;
 pub(crate) use backend::{TurnContextPlugin, TurnContextService};
@@ -26,7 +25,6 @@ pub(super) fn prepare_turn(
     state: &ServerState,
     turn_id: &TurnId,
     scope: &CallContext,
-    scheduled: Option<(i64, watch::Receiver<bool>)>,
     max_context_bytes: usize,
 ) -> Result<PreparedTurn, TurnRunnerError> {
     let reader = state.turn_context().ok_or(TurnRunnerError::NoStorage)?;
@@ -35,19 +33,13 @@ pub(super) fn prepare_turn(
         session_id: scope.session_id.as_ref(),
         subject_id: &scope.subject_id,
         workspace_id: scope.workspace_id.as_ref(),
-        expected_state_version: scheduled.as_ref().map(|(version, _)| *version),
+        expected_state_version: None,
         max_context_bytes,
     };
     let conversation = reader
         .read_context(request)
         .map_err(read_context_error)?
         .ok_or(TurnRunnerError::MissingInput)?;
-    if request
-        .expected_state_version
-        .is_some_and(|version| version != conversation.state_version)
-    {
-        return Err(TurnRunnerError::NotActive);
-    }
     let session_id = conversation.session_id;
     let workspace = conversation.workspace_id;
     if !request.matches_scope(
@@ -70,7 +62,7 @@ pub(super) fn prepare_turn(
         })
         .transpose()?;
 
-    // SQLite 锁已释放。应用锁和停机读取守卫只在取得租约前短暂持有。
+    // SQLite 锁已释放。只在核对活动版本和领取执行权时持有应用锁。
     let app = state
         .lock_app()
         .map_err(|_| TurnRunnerError::StateUnavailable)?;
@@ -83,22 +75,12 @@ pub(super) fn prepare_turn(
                 && turn.state_version == conversation.state_version
         })
         .ok_or(TurnRunnerError::NotActive)?;
-    let stopping = if let Some((_, shutdown)) = scheduled.as_ref() {
-        if shutdown.has_changed().is_err() {
-            return Err(TurnRunnerError::Shutdown);
-        }
-        Some(shutdown.borrow())
-    } else {
-        None
-    };
-    if stopping.as_ref().is_some_and(|signal| **signal) || reader.check_execution_health().is_err()
-    {
+    if reader.check_execution_health().is_err() {
         return Err(TurnRunnerError::Shutdown);
     }
     let machine = active
         .claim_execution()
         .ok_or(TurnRunnerError::AlreadyClaimed)?;
-    drop(stopping);
     drop(app);
 
     Ok(PreparedTurn {

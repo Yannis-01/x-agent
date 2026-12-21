@@ -29,7 +29,7 @@ impl LocalService {
         let gateway = self.bind_tool_gateway(gateway).await?;
         let dispatch = Arc::new(NativeDispatch {
             runtime,
-            gateway,
+            _gateway: gateway,
             checkpoint_key: self.checkpoint_key.take(),
             settings: SchedulerSettings::from(&self.runtime_profile),
         });

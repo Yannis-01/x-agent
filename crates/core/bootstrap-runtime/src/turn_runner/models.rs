@@ -40,10 +40,6 @@ impl PendingApproval {
     pub fn usage(&self) -> KernelUsage {
         self.0.checkpoint.usage()
     }
-
-    pub(crate) fn is_durable(&self) -> bool {
-        self.0.checkpoint.approval_binding().is_some()
-    }
 }
 
 impl fmt::Debug for PendingApproval {
