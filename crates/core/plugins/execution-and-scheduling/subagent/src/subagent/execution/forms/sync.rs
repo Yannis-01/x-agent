@@ -25,7 +25,7 @@
 //!
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
-//!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+//!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话当前的工作目录。
 //!
 //! **1.1 隔离工作副本**：计划请求隔离时，先确认宿主提供这项能力（缺席就在建会话**之前**拒绝），
 //! 子会话建好之后为它建立副本；副本路径写进子会话元数据，运行收场（成功或失败）后收尾。
