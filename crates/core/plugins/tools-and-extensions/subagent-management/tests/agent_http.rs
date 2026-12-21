@@ -169,7 +169,11 @@ async fn agent_routes_require_a_request_principal() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
         assert_eq!(body["error"]["code"], "unauthorized", "{path}");
-        assert_eq!(body["error"]["message"], "Bearer token required", "{path}");
+        assert_eq!(body["error"]["error_code"], "auth.invalid_request");
+        assert_eq!(
+            body["error"]["message"], "Missing authentication token",
+            "{path}"
+        );
     }
 }
 
@@ -586,6 +590,24 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
 
     let (status, body) = send(
         &harness.router,
+        Method::GET,
+        "/api/v2/agent/crud014-ghost-e2e/detail",
+        None,
+        Some(RequestPrincipal::Launcher),
+        false,
+        &harness.workdir,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "agent.not_found");
+    assert_eq!(
+        body["error"]["message"],
+        r#"Agent "crud014-ghost-e2e" not found"#
+    );
+
+    let (status, body) = send(
+        &harness.router,
         Method::POST,
         "/api/v2/agent/delete",
         Some(json!({"agentType": "lifecycle", "source": "userSettings"})),
@@ -596,4 +618,5 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "agent.not_found");
 }

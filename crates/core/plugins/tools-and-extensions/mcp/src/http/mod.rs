@@ -122,19 +122,7 @@ use std::{collections::BTreeMap, io};
 
 /// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    api_error(
-        StatusCode::UNAUTHORIZED,
-        ApiErrorCode::Unauthorized,
-        "Bearer token required",
-    )
-}
-
-/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
-/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
-fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
-    ApiError::new(status, code, message)
-        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
-        .into_response()
+    ApiError::bearer_required().into_response()
 }
 
 /// 读端点接受任何已鉴别的调用者：启动器，或者带 read 作用域的设备令牌。
@@ -148,52 +136,77 @@ fn require_write(principal: Option<RequestPrincipal>) -> Result<(), Response> {
 }
 
 fn mcp_error(error: McpError) -> Response {
-    // 先按错误的种类确定状态码、类别和具体原因，再组成错误响应。
-    let message = error.to_string();
-    let (status, code, reason) = match error.kind() {
-        McpErrorKind::Invalid => {
-            return ApiError::invalid_request("validation", message).into_response();
-        }
-        McpErrorKind::NotFound => return ApiError::not_found("not_found", message).into_response(),
-        McpErrorKind::Conflict => (StatusCode::CONFLICT, ApiErrorCode::Conflict, "conflict"),
-        McpErrorKind::Unsupported => (
-            StatusCode::BAD_REQUEST,
-            ApiErrorCode::UnsupportedFeature,
-            "unsupported",
-        ),
-        McpErrorKind::PermissionDenied => (
-            StatusCode::FORBIDDEN,
-            ApiErrorCode::Forbidden,
-            "permission_denied",
-        ),
+    if let McpError::NotFound(name) = &error {
+        return ApiError::not_found("mcp.not_found", format!("MCP server {name} not found"))
+            .into_response();
+    }
+    let (status, code) = match error.kind() {
+        McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        McpErrorKind::NotFound => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
+        McpErrorKind::Conflict => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        McpErrorKind::Unsupported => (StatusCode::BAD_REQUEST, ApiErrorCode::UnsupportedFeature),
+        McpErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden),
         McpErrorKind::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             ApiErrorCode::ServiceUnavailable,
-            "unavailable",
         ),
-        McpErrorKind::Internal => return ApiError::internal(message).into_response(),
-        McpErrorKind::Timeout => (
-            StatusCode::GATEWAY_TIMEOUT,
-            ApiErrorCode::GatewayTimeout,
-            "timeout",
-        ),
-        // 499 是本产品使用的状态码，表示调用被取消；`ApiError` 对它没有限制。
-        // 类别取含义最接近的 `client_closed`。
+        McpErrorKind::Internal => (StatusCode::INTERNAL_SERVER_ERROR, ApiErrorCode::ServerError),
+        McpErrorKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, ApiErrorCode::GatewayTimeout),
         McpErrorKind::Cancelled => (
-            StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
+            StatusCode::from_u16(499).expect("valid cancellation status"),
             ApiErrorCode::ClientClosed,
-            "cancelled",
         ),
     };
-    ApiError::new(status, code, message)
+    ApiError::new(status, code, error.to_string())
         .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
-        // 具体的原因放在 `error_code` 里，客户端按它区分不同的情形。
-        .with_error_code(reason)
+        .with_error_code(format!("mcp.{}", code.as_str()))
         .into_response()
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    ApiError::invalid_request("validation", message).into_response()
+    ApiError::invalid_request("mcp.invalid_request", message).into_response()
+}
+
+// The untagged union cannot report which branch failed. Only inspect rejected
+// bodies, and never include credentials or arbitrary input in the message.
+fn add_validation(body: &[u8]) -> Response {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(body) else {
+        return validation("Invalid JSON request body");
+    };
+    let required: &[&str] = match fields.get("source").and_then(serde_json::Value::as_str) {
+        Some("market") => &["mcpId"],
+        Some("config") => &["name", "config"],
+        _ => {
+            return ApiError::validation_error(
+                "mcp.invalid_request",
+                "source",
+                "Invalid discriminator value",
+                &["market", "config"],
+            )
+            .into_response();
+        }
+    };
+    let missing: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|name| !fields.contains_key(*name))
+        .collect();
+    if missing.is_empty() {
+        return validation("Invalid MCP configuration");
+    }
+    let issues = missing
+        .iter()
+        .map(|name| serde_json::json!({"path": [name], "message": "Required"}))
+        .collect();
+    ApiError::invalid_request(
+        "mcp.invalid_request",
+        format!("Required: {}", missing.join(", ")),
+    )
+    .with_details(serde_json::Map::from_iter([(
+        "validation_errors".into(),
+        serde_json::Value::Array(issues),
+    )]))
+    .into_response()
 }
 
 /// 处理过程可能直接以 HTTP 响应结束。响应占用的空间较大，装箱后传递。
@@ -467,9 +480,9 @@ impl HttpState {
             return *rejected;
         }
         self.follow_directory(query.directory.as_deref()).await;
-        let request = match parse_body::<McpAddBody>(&body) {
+        let request = match serde_json::from_slice::<McpAddBody>(&body) {
             Ok(request) => request,
-            Err(rejected) => return *rejected,
+            Err(_) => return add_validation(&body),
         };
         let request = match request {
             McpAddBody::Market(_) => {

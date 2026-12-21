@@ -147,10 +147,7 @@ async fn create(
     let id = |value: Option<String>| value.map(SessionId::from);
     let permission_mode = match body.permission_mode.as_deref() {
         None | Some("") => None,
-        Some(name) => Some(
-            parse_permission_mode(name)
-                .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))?,
-        ),
+        Some(name) => Some(parse_permission_mode(name).ok_or_else(invalid_permission_mode)?),
     };
     let session_id = body.session_id.map(SessionId::from);
     let workspace = query.workspace.or(body.workspace_id);
@@ -322,6 +319,22 @@ pub(super) fn model_selection_unavailable() -> ApiError {
         "session model selection is unavailable",
     )
     .expect("service unavailable error supports HTTP 503")
+}
+
+pub(super) fn invalid_permission_mode() -> ApiError {
+    ApiError::validation_error(
+        "session.invalid_request",
+        "permission_mode",
+        "Invalid option",
+        &[
+            "default",
+            "acceptEdits",
+            "bypassPermissions",
+            "dontAsk",
+            "plan",
+            "auto",
+        ],
+    )
 }
 
 pub(super) fn invalid_request(message: &str) -> ApiError {

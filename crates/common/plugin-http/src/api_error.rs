@@ -245,6 +245,16 @@ impl ApiError {
         }
     }
 
+    /// SDK authentication failure when the request has no bearer token.
+    pub fn bearer_required() -> Self {
+        Self::checked(
+            StatusCode::UNAUTHORIZED,
+            ApiErrorCode::Unauthorized,
+            "Missing authentication token",
+        )
+        .with_error_code("auth.invalid_request")
+    }
+
     pub fn invalid_request(error_code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::checked(
             StatusCode::BAD_REQUEST,

@@ -53,7 +53,12 @@ async fn history_entries(
     }
     let directory = query.directory.trim();
     if directory.is_empty() {
-        return Err(invalid_request("directory is required"));
+        return Err(ApiError::validation_error(
+            "session.invalid_request",
+            "directory",
+            "directory is required",
+            &[],
+        ));
     }
     let limit = match query.limit {
         None => DEFAULT_LIMIT,

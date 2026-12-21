@@ -88,7 +88,7 @@ fn export_error(error: ExportError) -> ApiError {
         }
         ExportError::NotFound => ApiError::not_found(
             "session.export.not_found",
-            "session not found or has no messages",
+            "Session not found or has no messages",
         ),
         ExportError::FileAlreadyExists(_) => ApiError::new(
             StatusCode::CONFLICT,
