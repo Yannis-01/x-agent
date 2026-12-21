@@ -29,8 +29,6 @@ fn mappings_declare_domain_event_names_at_instance_level() {
         ev::ToolCallProgressEvent::NAME,
         ev::ToolCallFileEditedEvent::NAME,
         ev::ToolCallFileWatcherUpdatedEvent::NAME,
-        ev::LiveTokenEvent::NAME,
-        ev::LiveToolPhaseEvent::NAME,
     ];
     assert_eq!(mappings.len(), expected.len());
     for (mapping, name) in mappings.iter().zip(expected) {
