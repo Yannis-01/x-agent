@@ -132,3 +132,44 @@ async fn retries_and_interleaved_calls_do_not_share_failure_evidence() {
     assert_eq!(a.snapshot().diagnostics, AttemptDiagnostics::default());
     assert_eq!(b.snapshot().diagnostics.failure_stage, Some("send"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn active_stream_crosses_601_seconds_but_still_obeys_the_attempt_deadline() {
+    use futures_util::StreamExt;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use std::convert::Infallible;
+
+    let mut context = test_context();
+    context.deadline = Instant::now() + Duration::from_secs(700);
+    let frames = stream::iter([301, 300, 200]).then(|delay| async move {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"data: text\n\n")))
+    });
+    let started = TokioInstant::now();
+    let mut body = SseBody::new(StreamBody::new(Box::pin(frames)), SseTimers::start());
+    for _ in 0..2 {
+        let event = body
+            .next(&context, |_, _| {
+                Ok(SseEvent {
+                    value: Some(()),
+                    has_content: true,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(event, Some(()));
+    }
+    assert!(started.elapsed() >= Duration::from_secs(601));
+    let error = body
+        .next(&context, |_, _| {
+            Ok(SseEvent {
+                value: Some(()),
+                has_content: true,
+            })
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.public_code(), "timeout");
+    assert!(started.elapsed() < Duration::from_secs(702));
+}

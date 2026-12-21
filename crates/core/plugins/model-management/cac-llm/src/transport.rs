@@ -39,6 +39,23 @@ mod tests;
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1800);
+const DEFAULT_STREAM_IDLE: Duration = Duration::from_secs(480);
+const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1800);
+
+pub(crate) fn attempt_timers(
+    remaining: Duration,
+    (idle, total): (Option<Duration>, Option<Duration>),
+) -> TimerSet {
+    let end_to_end = remaining.min(total.unwrap_or(DEFAULT_ATTEMPT_TIMEOUT));
+    let stream_idle = idle.unwrap_or(DEFAULT_STREAM_IDLE).min(end_to_end);
+    TimerSet {
+        connect: CONNECT_TIMEOUT.min(end_to_end),
+        first_token: stream_idle,
+        stream_idle,
+        end_to_end,
+    }
+}
+
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ERROR_BYTES: usize = 8 * 1024;
 pub const HTTPS_MODEL_REQUEST_TARGET: &str =

@@ -534,3 +534,53 @@ fn bare_settings_model_uses_exact_id_and_only_breaks_ties_with_a_matching_hint()
         assert_eq!(select(id, None, "missing").model_id, "other");
     }
 }
+
+#[test]
+fn same_named_providers_pin_separate_extensions_and_refresh_only_on_change() {
+    use crate::replace_provider_snapshots;
+    use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
+    let declare = |value: serde_json::Value, origin: &str| {
+        let json = serde_json::json!({"enterprise":{"providers":{"one":{
+            "apiBaseUrl":"https://fixture.invalid/v1","apiKey":"fixture","mainModel":"main",
+            "extraBody":value,"metadataPassthrough":true,"extraMetadata":{"origin":origin}
+        }}}})
+        .to_string();
+        CustomSettings::parse(None, Some(json.as_bytes()))
+            .unwrap()
+            .prepare_models_with_request_options(
+                |profile, url, key, _| {
+                    Ok(Arc::new(HttpsModelGateway::with_profile(
+                        url,
+                        key,
+                        profile.profile(),
+                        HttpsCodecRegistry::builtins(),
+                    )?))
+                },
+                |_| unreachable!(),
+                false,
+                true,
+                |_| true,
+            )
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    let original = || declare(serde_json::json!({"top_k":4}), "a");
+    let published = replace_provider_snapshots(original(), &BTreeMap::new(), None, None).unwrap();
+    let old = &published["one"].registration.adapters["main"];
+    let retry = replace_provider_snapshots(original(), &published, None, None).unwrap();
+    assert!(Arc::ptr_eq(
+        old,
+        &retry["one"].registration.adapters["main"]
+    ));
+    for (value, origin) in [
+        (serde_json::json!({"top_k":5}), "a"),
+        (serde_json::json!({"top_k":4}), "b"),
+        (serde_json::json!([1]), "a"),
+    ] {
+        let next =
+            replace_provider_snapshots(declare(value, origin), &published, None, None).unwrap();
+        let changed = &next["one"].registration.adapters["main"];
+        assert!(old.identity() != changed.identity());
+    }
+}

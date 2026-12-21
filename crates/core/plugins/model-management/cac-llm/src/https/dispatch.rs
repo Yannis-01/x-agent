@@ -3,7 +3,7 @@
 use super::{HttpsModelProvider, ResponseFormat};
 use crate::hooks::{self, TerminalOutcome, filter_chunk};
 use crate::reasoning_policy::AgentPreference;
-use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
+use crate::transport::{HttpTransport, attempt_timers, model_request};
 use agent_model_inference_support::RequestBodyDebug;
 use agent_model_inference_support::observation::Truncation;
 use cac_llm_contracts::ModelRequestView;
@@ -18,13 +18,13 @@ use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, BlockHeader, CallFailure, CallMetadata, CallPurpose, Chunk,
     ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest, Endpoint,
     FirstFrameClass, HttpMethod, MessageContent, ModelReply, ProtocolCodec, Role, SendFailure,
-    SystemBlock, ThinkingConfig, TimerSet, Transport, TransportPreference,
+    SystemBlock, ThinkingConfig, Transport, TransportPreference,
 };
 use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
 use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tool_execution_contracts::services::text_tool_name as tool_name;
 
@@ -125,23 +125,30 @@ impl HttpsModelProvider {
         {
             agent.encoded(&context.controls);
         }
-        if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
+        let mut encoded = if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
             let thinking = self.chat_thinking(&context)?;
             if let Some(history) = &self.history
                 && call.purpose == CallPurpose::Primary
                 && !call.tools.is_empty()
             {
-                return agent_codec_openai_chat::OpenAiChatCodec::encode_with_history(
+                agent_codec_openai_chat::OpenAiChatCodec::encode_with_history(
                     call,
                     &context,
                     thinking,
                     |text| history.contains(scope, text),
-                );
+                )
+            } else {
+                agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(
+                    call, &context, thinking,
+                )
             }
-            agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
         } else {
             codec.encode(call, &context)
+        }?;
+        if let Some(options) = &self.extensions {
+            super::extensions::apply(&mut encoded.body, options, scope)?;
         }
+        Ok(encoded)
     }
 
     /// 合并模型控制项与本轮输出预算，确定上游返回 SSE 或 JSON。
@@ -316,13 +323,10 @@ impl HttpsModelProvider {
             sent: AtomicBool::new(false),
             json_fallback: AtomicBool::new(false),
         });
-        let timers = TimerSet {
-            connect: CONNECT_TIMEOUT,
-            first_token: Duration::from_secs(480),
-            stream_idle: Duration::from_secs(480),
-            end_to_end: CONNECT_TIMEOUT
-                .min(context.deadline.saturating_duration_since(Instant::now())),
-        };
+        let timers = attempt_timers(
+            context.deadline.saturating_duration_since(Instant::now()),
+            crate::env_access::timeouts(encoded.streaming),
+        );
         let signal = signal.clone();
         let mut frames = transport
             .send(encoded, &timers, &signal)
@@ -1168,6 +1172,14 @@ fn truncated_call_failure() -> CallFailure {
 }
 
 fn attempt_debug(provider: &HttpsModelProvider, call: Option<&AdapterCall>) -> RequestBodyDebug {
+    // The optional body dump includes all vendor fields. Never persist private extensions.
+    if provider.extensions.as_deref().is_some_and(|options| {
+        !options.body.is_empty()
+            || options.metadata_passthrough
+            || (options.allow_environment && crate::env_access::extra_body().is_some())
+    }) {
+        return RequestBodyDebug::default();
+    }
     match call {
         Some(call) => RequestBodyDebug::capture(
             provider.endpoint.path(),

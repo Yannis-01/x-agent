@@ -146,6 +146,16 @@ pub struct DiscoveredModel {
 pub type ModelDiscoveryFuture<'a> =
     Pin<Box<dyn Future<Output = io::Result<Vec<DiscoveredModel>>> + Send + 'a>>;
 
+/// Private request configuration pinned to one provider. Keep it out of catalog
+/// serialization, debug output and model defaults returned to clients.
+#[derive(Default, PartialEq)]
+pub struct RequestExtensions {
+    pub body: serde_json::Map<String, serde_json::Value>,
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+    pub metadata_passthrough: bool,
+    pub allow_environment: bool,
+}
+
 /// A gateway that can freeze validated settings alongside the model adapter.
 pub trait SettingsModelGateway: CustomModelGateway {
     /// Explicit models are registered separately. Gateways can report conflicts
@@ -166,6 +176,17 @@ pub trait SettingsModelGateway: CustomModelGateway {
                 })
                 .collect())
         })
+    }
+
+    /// Gateways without an extension encoder must not forward unknown provider options.
+    fn model_with_extensions(
+        &self,
+        id: &str,
+        defaults: ModelDefaults,
+        output_limit: Option<u32>,
+        _extensions: Arc<RequestExtensions>,
+    ) -> io::Result<Arc<dyn ModelAdapter>> {
+        self.model_with_defaults(id, defaults, output_limit)
     }
 
     fn model_with_defaults(

@@ -7,7 +7,7 @@ use core_contracts::{
     Modality, ModelAdapter, ModelCapabilities, ModelProviderInfo, ModelRef, ModelRole,
 };
 use model_providers_contracts::model_defaults::{
-    ModelDefaults, SettingsModelGateway, ThinkingFormat,
+    ModelDefaults, RequestExtensions, SettingsModelGateway, ThinkingFormat,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -108,6 +108,10 @@ pub struct CustomProviderSettings {
     top_p: Option<f64>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    extra_body: Option<serde_json::Value>,
+    extra_metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    metadata_passthrough: bool,
     #[serde(default)]
     pub disabled: bool,
     retry: Option<RetrySettings>,
@@ -212,6 +216,7 @@ pub(super) struct SettingsModelPolicy {
     temperature: Option<u64>,
     top_p: Option<u64>,
     pub(super) header_revision: Option<[u8; 32]>,
+    extensions: Arc<RequestExtensions>,
 }
 
 impl SettingsModelPolicy {
@@ -246,7 +251,12 @@ impl SettingsModelPolicy {
             .max_output_tokens;
         let mut defaults = self.defaults_for(model);
         defaults.thinking_format = defaults.thinking_format.or(discovered_format);
-        let adapter = gateway.model_with_defaults(model, defaults, output_limit)?;
+        let adapter = gateway.model_with_extensions(
+            model,
+            defaults,
+            output_limit,
+            self.extensions.clone(),
+        )?;
         Ok(RetryAdapter::configured(
             adapter,
             self.max_retries,
@@ -550,6 +560,23 @@ impl CustomSettings {
                 temperature: provider.temperature.map(f64::to_bits),
                 top_p: provider.top_p.map(f64::to_bits),
                 header_revision: provider.header_revision(),
+                extensions: Arc::new(RequestExtensions {
+                    body: provider
+                        .extra_body
+                        .as_ref()
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default(),
+                    metadata: provider
+                        .extra_metadata
+                        .as_ref()
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default(),
+                    metadata_passthrough: provider.metadata_passthrough,
+                    // A project can choose its own gateway. Never send it process-wide extras.
+                    allow_environment: allow_environment && !provider.from_project,
+                }),
             };
             let mut seen = BTreeSet::new();
             let models: Vec<_> = [

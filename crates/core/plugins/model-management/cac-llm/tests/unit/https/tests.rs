@@ -35,6 +35,7 @@ impl HttpsModelProvider {
             request_options: Arc::default(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
+            extensions: None,
             history: None,
             configured_output_limit: None,
             usage_mode: UsageMode::Strict,

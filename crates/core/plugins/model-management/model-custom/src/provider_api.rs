@@ -113,7 +113,7 @@ fn template_matches(template: &str, actual: &str) -> bool {
             (Some(template), Some(actual))
                 if template.starts_with('{') && template.ends_with('}') || template == actual =>
             {
-                continue
+                continue;
             }
             _ => return false,
         }
@@ -360,6 +360,12 @@ fn configure(
             api_base_url: base_url.or(api),
             protocol,
             credential_ref: api_key.map(Into::into),
+            extra_body: options.remove("extraBody").map(decode).transpose()?,
+            extra_metadata: options.remove("extraMetadata").map(decode).transpose()?,
+            metadata_passthrough: options
+                .remove("metadataPassthrough")
+                .map(decode)
+                .transpose()?,
             ..ProviderPatch::default()
         },
     })

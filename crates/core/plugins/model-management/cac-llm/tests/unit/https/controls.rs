@@ -213,3 +213,46 @@ async fn optional_hints_are_reported_without_inventing_wire_fields() {
         }
     }
 }
+
+#[tokio::test]
+async fn provider_extensions_reach_both_gateways_without_overriding_controls() {
+    use model_providers_contracts::model_defaults::RequestExtensions;
+    for profile in ["openai-chat", "openai-responses"] {
+        let mut gateway = Fixture::gateway(profile, None, vec![]).await;
+        gateway.provider.extensions = Some(Arc::new(RequestExtensions {
+            body: serde_json::from_value(json!({
+                "top_k":9,"tool_stream":true,"tools":[],"stream":true,"model":"wrong",
+                "tool_choice":"required","text":{},"input":[],"messages":[],"response_format":{},
+                "max_tokens":1,"max_output_tokens":1,"metadata":{}
+            }))
+            .unwrap(),
+            metadata: serde_json::from_value(json!({"session_id":"wrong","origin":"fixture"}))
+                .unwrap(),
+            metadata_passthrough: true,
+            ..Default::default()
+        }));
+        let mut controls = options();
+        controls.tool_choice = Some(ToolChoice::None);
+        controls.output_format = Some(JsonFormat(json!({"type":"json_object"})));
+        success(&gateway.send_with("low", controls, request()).await);
+        let body = gateway.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(body["top_k"], 9);
+        assert_eq!(body["tool_stream"], true);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tool_choice"], "none");
+        assert_eq!(body["model"], "hy4");
+        assert_eq!(body["stream"], false);
+        let user: Value =
+            serde_json::from_str(body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        assert_eq!(user, json!({"origin":"fixture","session_id":"session"}));
+        let (messages, format) = if profile == "openai-chat" {
+            ("messages", "/response_format/type")
+        } else {
+            ("input", "/text/format/type")
+        };
+        assert!(!body[messages].as_array().unwrap().is_empty());
+        assert_eq!(body.pointer(format).unwrap(), "json_object");
+        assert_ne!(body["max_tokens"], 1);
+        assert_ne!(body["max_output_tokens"], 1);
+    }
+}

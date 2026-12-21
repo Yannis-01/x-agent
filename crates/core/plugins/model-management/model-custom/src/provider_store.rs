@@ -45,6 +45,12 @@ pub struct ProviderPatch {
     pub credential_ref: Option<ProviderCredential>,
     pub disabled: Option<bool>,
     pub retry: Option<ProviderRetry>,
+    #[serde(rename = "extraBody")]
+    pub extra_body: Option<Document>,
+    #[serde(rename = "extraMetadata")]
+    pub extra_metadata: Option<Document>,
+    #[serde(rename = "metadataPassthrough")]
+    pub metadata_passthrough: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -874,6 +880,17 @@ fn edit(
             entry.insert("maxRetries".into(), max_retries.into());
         }
         provider.insert("retry".into(), SettingsValue::Object(entry));
+    }
+    for (key, value) in [
+        ("extraBody", patch.extra_body),
+        ("extraMetadata", patch.extra_metadata),
+    ] {
+        if let Some(fields) = value {
+            provider.insert(key.into(), SettingsValue::Object(fields));
+        }
+    }
+    if let Some(enabled) = patch.metadata_passthrough {
+        provider.insert("metadataPassthrough".into(), enabled.into());
     }
     match patch.disabled {
         Some(true) => {
