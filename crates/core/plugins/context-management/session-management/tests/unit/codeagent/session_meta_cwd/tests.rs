@@ -22,7 +22,6 @@ use tokio::time::{sleep, timeout};
 
 use super::SessionMetaCwd;
 use crate::support::trust::FakeDirectoryTrust;
-use codeagent_plugin_session_management::codeagent::transcript::PendingInits;
 use doubles::{CwdFakeMeta, CwdFakeSession, CwdFakeTranscript, RecordingEvents, RecordingScope};
 
 /// 写入方插件名与字段名：工作目录记在 `session-meta-cwd` 的 `cwd` 字段。
@@ -95,7 +94,6 @@ impl Fixture {
             &meta,
             &events,
             Some(Arc::new(trust.clone())),
-            PendingInits::default(),
             Some(Arc::new(scope.clone())),
         );
         Self {
@@ -949,10 +947,9 @@ async fn session_created_skips_session_meta_for_a_session_without_persistence() 
     );
 }
 
-/// 待落盘会话：创建钩子与 `cd` 都不写 cwd 记录（记账写入不制造会话文件），落盘后由第一条
-/// 消息补写；已有相同记录之后不再重复写。
+/// 待落盘会话：本插件照常写 cwd 记录，由 session-meta 在内存缓存并在物化后落盘。
 #[tokio::test]
-async fn a_pending_session_defers_the_cwd_record_until_it_is_materialized() {
+async fn a_pending_session_writes_cwd_through_session_meta() {
     let root = tempfile::tempdir().unwrap();
     let from = directory(root.path(), "from");
     let to = directory(root.path(), "to");
@@ -962,44 +959,20 @@ async fn a_pending_session_defers_the_cwd_record_until_it_is_materialized() {
     let transcript = CwdFakeTranscript::new();
     let meta = CwdFakeMeta::new();
     let events = RecordingEvents::new();
-    let pending = PendingInits::default();
-    pending.defer(
-        &session_id,
-        from.clone(),
-        None,
-        crate::codeagent::session::codec::init_entry(
-            &session_id,
-            &from,
-            context_management_contracts::context::context_token_meter::PermissionMode::Default,
-            None,
-            None,
-            None,
-            "2026-12-01T00:00:00.000Z",
-        ),
-    );
-    let business = doubles::business_with_pending(
-        &session,
-        &transcript,
-        &meta,
-        &events,
-        None,
-        pending.clone(),
-    );
+    let business = doubles::business(&session, &transcript, &meta, &events);
 
-    // 待落盘：创建钩子与 `cd` 都跳过记账。
     business.on_session_created(&session_id).await;
     business
         .set_cwd(&session_id, to.clone(), true)
         .await
         .unwrap();
-    assert!(meta.writes().is_empty(), "待落盘的会话不写 cwd 记录");
+    assert_eq!(meta.writes(), vec![cwd_write(&from), cwd_write(&to)]);
 
-    // 会话落盘后的第一条消息补写当前目录；之后不再重复写。
-    pending.forget(&session_id);
+    // 消息补写按值比对：已有相同记录时不再重复写。
     business.on_session_message(&session_id).await;
-    assert_eq!(meta.writes(), vec![cwd_write(&to)]);
+    assert_eq!(meta.writes(), vec![cwd_write(&from), cwd_write(&to)]);
     business.on_session_message(&session_id).await;
-    assert_eq!(meta.writes().len(), 1);
+    assert_eq!(meta.writes().len(), 2);
 }
 
 /// 已有 cwd 记录时消息补写不覆盖：worktree 的临时运行时目录切换（不动真实工作目录）后，

@@ -8,7 +8,7 @@
 
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Query, StatusCode};
 use axum::Extension;
-use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{SessionInfoGetEvent, SessionService};
 use context_management_contracts::session::{
     CreateSessionParams, ParentType, SessionError, SessionResponse,
 };
@@ -278,7 +278,32 @@ async fn create(
     if let Some(mode) = effective_permission_mode(context, &created.context.session_id).await {
         response["permission_mode"] = serde_json::Value::String(mode);
     }
+    let response = dispatch_info_get_waterfall(&context.root(), response).await;
     Ok(Json(response))
+}
+
+/// 派发 `post/session/get` waterfall：补齐 `gitBranch` 等会话对象上的领域字段。
+///
+/// 与 GET 会话端点一致，没有订阅方时原样返回；分发失败只记日志，不改变会话创建结果。
+pub(super) async fn dispatch_info_get_waterfall(
+    root: &Context,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let terminal_body = body.clone();
+    match root
+        .waterfall::<SessionInfoGetEvent, _, _>(body, move |body| async move { Ok(body) })
+        .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::warn!(
+                target: "codeagent_session_controller",
+                error = ?error,
+                "session_create_info_get_waterfall_failed"
+            );
+            terminal_body
+        }
+    }
 }
 
 /// 会话当前生效的权限模式，由权限插件提供；只保留契约里已知的模式。

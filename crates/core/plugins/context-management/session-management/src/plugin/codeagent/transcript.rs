@@ -5,8 +5,8 @@
 //! 装配时启用一个后端（transcript-jsonl 或 transcript-sqlite），由该后端在 apply 阶段调用 `register_store`。
 //!
 //! 同时发布延迟初始化登记表 [`PendingInits`]（`codeagent.transcript.pending-init`）：它把握的是
-//! [`Transcript`] 内部同一份状态，`session` 在 `create_session` 时往里登记 init 条目，
-//! `session-meta-cwd` / `session-meta-gitbranch` 用它判断会话是否已经落盘。
+//! [`Transcript`] 内部同一份内存 transcript 状态，`session` 在 `create_session` 时往里登记 init
+//! 与首条 user 消息前的缓冲条目。
 
 use std::convert::Infallible;
 use std::sync::Arc;

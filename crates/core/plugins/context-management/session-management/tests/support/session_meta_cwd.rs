@@ -781,36 +781,16 @@ pub fn business_with_trust(
     events: &RecordingEvents,
     trust: Option<Arc<dyn DirectoryTrust>>,
 ) -> Arc<SessionMetaCwd> {
-    business_with_pending(
-        session,
-        transcript,
-        meta,
-        events,
-        trust,
-        PendingInits::default(),
-    )
+    business_with_scope(session, transcript, meta, events, trust, None)
 }
 
-/// 同 [`business_with_trust`]，但由调用方提供待落盘登记表（延迟落盘的用例使用）。
-pub fn business_with_pending(
-    session: &Arc<CwdFakeSession>,
-    transcript: &CwdFakeTranscript,
-    meta: &CwdFakeMeta,
-    events: &RecordingEvents,
-    trust: Option<Arc<dyn DirectoryTrust>>,
-    pending: PendingInits,
-) -> Arc<SessionMetaCwd> {
-    business_with_scope(session, transcript, meta, events, trust, pending, None)
-}
-
-/// 同 [`business_with_pending`]，并可注入 `cd` 之后的作用域改绑端口。
+/// 同 [`business_with_trust`]，并可注入 `cd` 之后的作用域改绑端口。
 pub fn business_with_scope(
     session: &Arc<CwdFakeSession>,
     transcript: &CwdFakeTranscript,
     meta: &CwdFakeMeta,
     events: &RecordingEvents,
     trust: Option<Arc<dyn DirectoryTrust>>,
-    pending: PendingInits,
     scope: Option<Arc<dyn CwdScopeSwitch>>,
 ) -> Arc<SessionMetaCwd> {
     Arc::new(
@@ -825,7 +805,6 @@ pub fn business_with_scope(
                 lifecycle: Box::new(CwdFakeLifecycle::default()),
                 api: Box::new(meta.clone()),
             }),
-            pending,
             Arc::new(events.clone()),
             Arc::new(SystemClock),
         )

@@ -301,7 +301,7 @@ impl Session {
             .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
-            // 只登记待落盘的 init，不碰磁盘：会话文件在第一次真实写入时才创建（见 `PendingInits`）。
+            // 只登记待落盘的内存 transcript，不碰磁盘：首条 user 消息才创建会话文件（见 `PendingInits`）。
             self.inner.pending.defer(
                 &session_id,
                 workspace_cwd(&context).to_path_buf(),
