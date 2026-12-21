@@ -17,9 +17,12 @@ use axum::{
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::events::question::{QuestionInfo, QuestionOption, QuestionTool};
-use core_wire::requests::question::{QuestionRejectQuery, QuestionReplyBody};
-use core_wire::responses::question::{QuestionListResponse200, QuestionRequest};
-use serde::Deserialize;
+use core_wire::requests::question::{
+    QuestionListQuery, QuestionRejectQuery, QuestionReplyBody, QuestionReplyQuery,
+};
+use core_wire::responses::question::{
+    QuestionListResponse200, QuestionRejectResponse200, QuestionReplyResponse200, QuestionRequest,
+};
 use std::{io, sync::Arc};
 
 /// `question.list`：`GET /question`，v1 和 v2 的定义相同。
@@ -75,22 +78,9 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 
-/// 列表与回复共用的查询参数。
-///
-/// `directory` 是唯一真正参与收敛的维度；`workspace` 在契约里只是名义维度，不用作
-/// 隔离键，因此这里接受它但不据此过滤。
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuestionQuery {
-    directory: Option<String>,
-    #[allow(dead_code)]
-    workspace: Option<String>,
-}
-
-impl QuestionQuery {
-    fn directory(&self) -> Option<&str> {
-        self.directory.as_deref().filter(|value| !value.is_empty())
-    }
+// workspace 不参与隔离，空目录与未传目录等价。
+fn nonempty_directory(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.is_empty())
 }
 
 /// 为当前代次登记问答域的六个路由。
@@ -106,7 +96,8 @@ pub(crate) fn register(
             ctx,
             Method::GET,
             path,
-            move |principal: Option<Extension<RequestPrincipal>>, query: Query<QuestionQuery>| {
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  query: Query<QuestionListQuery>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.list(principal, query).await }
             },
@@ -120,7 +111,7 @@ pub(crate) fn register(
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
                   request_id: Path<String>,
-                  query: Query<QuestionQuery>,
+                  query: Query<QuestionReplyQuery>,
                   body: Json<QuestionReplyBody>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.reply(principal, request_id, query, body).await }
@@ -155,19 +146,20 @@ impl QuestionRoutes {
     async fn list(
         &self,
         principal: Option<Extension<RequestPrincipal>>,
-        Query(query): Query<QuestionQuery>,
+        Query(query): Query<QuestionListQuery>,
     ) -> Response {
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
+        let directory = nonempty_directory(query.directory.as_deref());
         let pending = match self
-            .with_service(|service| service.tool().store().list(&owner, None, query.directory()))
+            .with_service(|service| service.tool().store().list(&owner, None, directory))
         {
             Ok(pending) => pending,
             Err(response) => return response,
         };
         let body: QuestionListResponse200 = pending.iter().map(question_request).collect();
-        ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        no_store(Json(body))
     }
 
     /// 提交答案。
@@ -178,7 +170,7 @@ impl QuestionRoutes {
         &self,
         principal: Option<Extension<RequestPrincipal>>,
         Path(request_id): Path<String>,
-        Query(query): Query<QuestionQuery>,
+        Query(query): Query<QuestionReplyQuery>,
         body: Json<QuestionReplyBody>,
     ) -> Response {
         let Some(owner) = owner(principal) else {
@@ -188,12 +180,12 @@ impl QuestionRoutes {
             Ok(service) => service,
             Err(_) => return unavailable(),
         };
-        let pending = match service
-            .call(|service, _| owned(service, &owner, &request_id, query.directory()))
-        {
-            Ok(pending) => pending,
-            Err(_) => return unavailable(),
-        };
+        let directory = nonempty_directory(query.directory.as_deref());
+        let pending =
+            match service.call(|service, _| owned(service, &owner, &request_id, directory)) {
+                Ok(pending) => pending,
+                Err(_) => return unavailable(),
+            };
         let Some(pending) = pending else {
             return not_found();
         };
@@ -209,7 +201,9 @@ impl QuestionRoutes {
                 )))
         })
         .await
-        .map_or_else(tool_error, |()| boolean(true))
+        .map_or_else(tool_error, |()| {
+            no_store(Json::<QuestionReplyResponse200>(true))
+        })
     }
 
     /// 拒绝回答。拒绝与答复一样是一次性终态。
@@ -226,7 +220,7 @@ impl QuestionRoutes {
             Ok(service) => service,
             Err(_) => return unavailable(),
         };
-        let directory = query.directory.as_deref().filter(|value| !value.is_empty());
+        let directory = nonempty_directory(query.directory.as_deref());
         let pending =
             match service.call(|service, _| owned(service, &owner, &request_id, directory)) {
                 Ok(pending) => pending,
@@ -243,7 +237,9 @@ impl QuestionRoutes {
                 )))
         })
         .await
-        .map_or_else(tool_error, |()| boolean(true))
+        .map_or_else(tool_error, |()| {
+            no_store(Json::<QuestionRejectResponse200>(true))
+        })
     }
 
     fn with_service<T>(
@@ -349,8 +345,8 @@ fn owner(principal: Option<Extension<RequestPrincipal>>) -> Option<String> {
     }
 }
 
-fn boolean(value: bool) -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+fn no_store(body: impl IntoResponse) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
 fn unauthorized() -> Response {

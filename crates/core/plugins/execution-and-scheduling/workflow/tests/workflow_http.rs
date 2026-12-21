@@ -106,6 +106,14 @@ fn app_with_parts(
     sessions: Arc<Mutex<Vec<Option<String>>>>,
     dispatcher: Arc<FakeDispatcher>,
 ) -> Router {
+    router(workflow_service(dir, sessions, dispatcher))
+}
+
+fn workflow_service(
+    dir: &Path,
+    sessions: Arc<Mutex<Vec<Option<String>>>>,
+    dispatcher: Arc<FakeDispatcher>,
+) -> Arc<WorkflowService> {
     let registrar = FakeRegistrar { sessions };
     let service = WorkflowService::new(
         dir,
@@ -116,7 +124,7 @@ fn app_with_parts(
         Quota::default(),
         None,
     );
-    router(Arc::new(service))
+    Arc::new(service)
 }
 
 async fn body(response: axum::response::Response) -> (StatusCode, Value) {
@@ -448,4 +456,73 @@ fn missing_run_is_not_found() {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     });
+}
+
+/// 注册入口使用插件的路径提取器，独立 router 的测试覆盖不到这条链路。
+#[tokio::test]
+async fn registered_workflow_paths_reach_the_service_with_camel_case_captures() {
+    use agent_plugin_http::HttpRegistrar;
+    use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime};
+    use std::{convert::Infallible, io};
+
+    struct Routes(HttpRegistrar, Arc<WorkflowService>);
+
+    impl Plugin for Routes {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = io::Error;
+
+        fn name(&self) -> &str {
+            "test.workflow.routes"
+        }
+        fn prepare(&self, _: ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn inject(&self, _: &()) -> InjectSpec {
+            InjectSpec::none()
+        }
+        async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+            codeagent_plugin_execution_plans::workflow::api::http::register(
+                &ctx,
+                &self.0,
+                self.1.clone(),
+            )
+        }
+    }
+
+    let dir = TempDir::new();
+    let service = workflow_service(dir.path(), Default::default(), FakeDispatcher::new());
+    let routes = Arc::new(Mutex::new(Router::new()));
+    let target = routes.clone();
+    let registrar = HttpRegistrar::new(move |_, _, _, route| {
+        let mut router = target.lock().unwrap();
+        *router = std::mem::take(&mut *router).merge(route);
+        Ok(())
+    });
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let plugin = runtime
+        .context()
+        .plugin(Routes(registrar, service), ())
+        .await
+        .unwrap();
+    plugin.ready().await.unwrap();
+    let router = routes.lock().unwrap().clone();
+
+    // 未知工作流应由服务返回 404，捕获名不匹配会提前触发参数错误。
+    let results = [
+        post_json(
+            &router,
+            "/workflow/unknown/run",
+            json!({"session_id": "s1"}),
+        )
+        .await,
+        get(&router, "/workflow/missing").await,
+        post(&router, "/workflow/missing/abort").await,
+        post(&router, "/workflow/missing/agents/a/skip").await,
+        post(&router, "/workflow/missing/agents/a/retry").await,
+    ];
+    for (status, body) in results {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
 }

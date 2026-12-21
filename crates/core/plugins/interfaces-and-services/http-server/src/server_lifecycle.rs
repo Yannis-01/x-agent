@@ -15,6 +15,7 @@ use core_wire::requests::server::{
     ReloadExtensionType as WireReloadType, ReloadRequest, ReloadScope as WireReloadScope,
     ServerReloadQuery,
 };
+use core_wire::responses::instance::InstanceDisposeResponse200;
 use core_wire::responses::server::{ReloadResult, ReloadResultResultsValue};
 use std::{
     collections::BTreeMap,
@@ -382,7 +383,7 @@ pub(crate) async fn dispose(
             "server.instance.dispose completed with participant errors"
         );
     }
-    Json(true).into_response()
+    Json::<InstanceDisposeResponse200>(true).into_response()
 }
 
 /// Reload status mirrors the legacy service: no failures is a full success, a mix

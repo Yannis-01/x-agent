@@ -32,6 +32,7 @@ use context_management_contracts::session::session_archive::ArchiveError;
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
+use core_wire::responses::session::{SessionDeleteResponse200, SessionSetActiveResponse200};
 use serde::Deserialize;
 use std::{io, sync::Arc};
 
@@ -291,7 +292,7 @@ async fn activate(
     active: &ActiveSessionService,
     root: &Context,
     session_id: String,
-) -> Result<Json<bool>, ApiError> {
+) -> Result<Json<SessionSetActiveResponse200>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     let response = sessions
@@ -325,7 +326,7 @@ async fn delete(
     active: &ActiveSessionService,
     root: &Context,
     session_id: String,
-) -> Result<Json<bool>, ApiError> {
+) -> Result<Json<SessionDeleteResponse200>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     if let Ok(archive) = root.get::<SessionArchiveService>() {
