@@ -74,7 +74,8 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::memory::{
-    MemoryIndexService, MemoryStatsService, MemoryWorkspaceService,
+    MemoryAgentsService, MemoryExperienceService, MemoryGlobalService, MemoryIndexService,
+    MemoryMigrationService, MemoryRulesService, MemoryStatsService, MemoryWorkspaceService,
 };
 use context_management_contracts::services::{EffectLedgerService, SnapshotCaptureService};
 use context_management_contracts::session::service::{
@@ -389,12 +390,38 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .requires(FileSystemService::NAME),
     );
     plan.push(service::<MemoryStatsService>(Batch::Domain).requires(FileSystemService::NAME));
+    // 记忆管理第二阶段：全局/规则先于工作目录（工作目录可选协同条件规则），
+    // 随后 agent/经验/迁移；相对顺序保持 global → rules → agents → experience → migration。
+    plan.push(
+        service::<MemoryGlobalService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(SettingsProvider::NAME)
+            .requires(ContextPromptService::NAME),
+    );
+    plan.push(
+        service::<MemoryRulesService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(SettingsProvider::NAME),
+    );
     plan.push(
         service::<MemoryWorkspaceService>(Batch::Domain)
             .requires(FileSystemService::NAME)
             .requires(MemoryIndexService::NAME)
             .requires(MemoryStatsService::NAME),
     );
+    plan.push(
+        service::<MemoryAgentsService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(ContextPromptService::NAME),
+    );
+    plan.push(
+        service::<MemoryExperienceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryStatsService::NAME)
+            .optional(ContextAttachmentsService::NAME)
+            .optional(MemoryWorkspaceService::NAME),
+    );
+    plan.push(service::<MemoryMigrationService>(Batch::Domain).requires(FileSystemService::NAME));
 
     // 扩展资产目录：斜杠注册表、技能、命令与子代理目录。
     plan.push(

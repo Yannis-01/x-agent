@@ -3,7 +3,7 @@ name = "codeagent-plugin-memory-management"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Memory management plugin components: index contract, FTS5 index, recall stats and workspace memory"
+description = "Memory management plugin components: retrieval, stats, workspace, global, rules, agent, experience and migration"
 
 [package.metadata.codeagent]
 domain = "context-management"

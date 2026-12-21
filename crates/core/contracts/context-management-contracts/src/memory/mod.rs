@@ -2,10 +2,14 @@
 
 mod events;
 mod services;
+mod services_phase2;
 mod types;
+mod types_phase2;
 
 pub use events::{
-    MemoryDeleteEvent, MemoryDeletePayload, MemoryFirstRecallEvent, MemoryFirstRecallPayload,
+    MemoryDeleteEvent, MemoryDeletePayload, MemoryExperienceFeedbackAppliedEvent,
+    MemoryExperienceFeedbackAppliedPayload, MemoryExperienceInjectCompletedEvent,
+    MemoryExperienceInjectCompletedPayload, MemoryFirstRecallEvent, MemoryFirstRecallPayload,
     MemoryRecallEvent, MemoryRecallPayload, MemorySearchFirstRecallEvent, MemoryWriteEvent,
     MemoryWritePayload,
 };
@@ -13,7 +17,13 @@ pub use services::{
     MemoryIndex, MemoryIndexApi, MemoryIndexService, MemoryStatsApi, MemoryStatsService,
     MemoryWorkspaceApi, MemoryWorkspaceService, register_index,
 };
+pub use services_phase2::{
+    MemoryAgentsApi, MemoryAgentsService, MemoryExperienceApi, MemoryExperienceService,
+    MemoryGlobalApi, MemoryGlobalService, MemoryMigrationApi, MemoryMigrationService,
+    MemoryRulesApi, MemoryRulesService,
+};
 pub use types::*;
+pub use types_phase2::*;
 
 // Session SQLite memory storage ports retained from the shared contract crate.
 pub use context_management_external_contracts::memory::{

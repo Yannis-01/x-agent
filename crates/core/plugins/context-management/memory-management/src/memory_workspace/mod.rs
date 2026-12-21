@@ -31,8 +31,9 @@ pub use discover::discover_memory_files;
 pub use gate::{AutoMemCanUseTool, can_use_tool, create_auto_mem_can_use_tool};
 pub use http::HTTP_ROUTES;
 pub use recall::{
-    ATTACHMENT_NESTED_MEMORY, ATTACHMENT_RELEVANT_MEMORIES, MAX_RELEVANT_MEMORIES,
-    MAX_SESSION_BYTES, MEMORY_CHAR_BUDGET, MemoryEventEmitter, NoopMemoryEventEmitter,
+    ATTACHMENT_CONDITIONAL_RULES, ATTACHMENT_NESTED_MEMORY, ATTACHMENT_RELEVANT_MEMORIES,
+    MAX_RELEVANT_MEMORIES, MAX_SESSION_BYTES, MEMORY_CHAR_BUDGET, MemoryEventEmitter,
+    NoopMemoryEventEmitter,
 };
 pub use scan::{
     FRONTMATTER_MAX_LINES, MAX_ENTRYPOINT_BYTES, MAX_ENTRYPOINT_LINES, MAX_SCAN_FILES,
