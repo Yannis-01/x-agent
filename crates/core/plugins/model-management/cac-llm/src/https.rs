@@ -32,6 +32,7 @@ use std::{
 
 mod dispatch;
 mod reasoning;
+mod reasoning_history;
 mod registry;
 mod thinking;
 use registry::RegisteredCodec;
@@ -101,6 +102,7 @@ pub struct HttpsModelProvider {
     request_options: Arc<GatewayRequestOptions>,
     disable_thinking: bool,
     defaults: ModelDefaults,
+    history: Option<Arc<reasoning_history::History>>,
     configured_output_limit: Option<u32>,
     usage_mode: UsageMode,
     profile: Arc<str>,
@@ -190,6 +192,9 @@ impl HttpsModelProvider {
                 "the model protocol does not support thinking controls",
             ));
         }
+        self.history = (self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat)
+            && defaults.replay_reasoning == Some(true))
+        .then(Default::default);
         self.defaults = defaults;
         self.configured_output_limit = output_limit;
         Ok(self)
@@ -583,6 +588,7 @@ impl HttpsModelGateway {
             request_options: self.request_options.clone(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
+            history: None,
             configured_output_limit: None,
             usage_mode: UsageMode::GatewayFinal,
             profile: self.profile.clone(),

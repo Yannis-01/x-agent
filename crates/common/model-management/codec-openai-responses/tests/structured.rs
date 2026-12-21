@@ -139,22 +139,7 @@ async fn validates_every_call_before_delivering_any_tool_in_json_or_sse() {
                     .into_bytes(),
                 })])),
             };
-            let dc = DecodeContext {
-                streaming,
-                capabilities: Default::default(),
-                header: BlockHeader {
-                    attempt_id: 0,
-                    message_id: None,
-                    model_request_id: None,
-                    generation: None,
-                    resolved_model_id: "fixture".into(),
-                    resolved_model_name: None,
-                    logical_model_id: None,
-                    logical_model_name: None,
-                },
-                signal: call.signal.clone(),
-                transport: Arc::new(NoTransport),
-            };
+            let dc = decode_context(&call, streaming);
             let out = codec.decode_structured(fc, &dc).collect::<Vec<_>>().await;
 
             let count = out
@@ -179,5 +164,128 @@ async fn validates_every_call_before_delivering_any_tool_in_json_or_sse() {
                 assert!(matches!(out.last(), Some(Ok(Chunk::Finish(Err(_))))));
             }
         }
+    }
+}
+
+fn decode_context(call: &AdapterCall, streaming: bool) -> DecodeContext {
+    DecodeContext {
+        streaming,
+        capabilities: Default::default(),
+        header: BlockHeader {
+            attempt_id: 0,
+            message_id: None,
+            model_request_id: None,
+            generation: None,
+            resolved_model_id: "fixture".into(),
+            resolved_model_name: None,
+            logical_model_id: None,
+            logical_model_name: None,
+        },
+        signal: call.signal.clone(),
+        transport: Arc::new(NoTransport),
+    }
+}
+
+#[tokio::test]
+async fn declared_tools_and_summary_round_trip_json_and_interleaved_sse() {
+    for streaming in [false, true] {
+        let mut call = request();
+        let names = ["Read", "Write", "Bash", "mcp__fixture__echo"];
+        call.tools = names
+            .iter()
+            .map(|name| ToolSchema {
+                name: (*name).into(),
+                ..call.tools[0].clone()
+            })
+            .collect();
+        let codec = OpenAiResponsesCodec::for_call(ProtocolProfile::openai_responses(), &call);
+        let mut output = vec![
+            json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"hidden"}),
+        ];
+        output.extend(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| item(i, name, json!({"path":i.to_string()}))),
+        );
+        let response = json!({"id":"resp","status":"completed","output":output,"usage":{"input_tokens":5,"output_tokens":2}});
+        let mut frames = vec![];
+        if streaming {
+            for i in [3, 1, 2, 0] {
+                frames.push(json!({"type":"response.function_call_arguments.delta","output_index":i+1,"item_id":format!("fc_{i}"),"delta":"{"}));
+            }
+            frames.push(json!({"type":"response.reasoning_summary_text.delta","item_id":"r","output_index":0,"summary_index":0,"delta":"pl"}));
+            frames.push(json!({"type":"response.completed","response":response}));
+        } else {
+            frames.push(response);
+        }
+        let source = FrameStream {
+            status_code: Some(200),
+            frames: Box::pin(futures_util::stream::iter(frames.into_iter().map(
+                |frame| {
+                    Ok(Frame {
+                        event: None,
+                        data: frame.to_string().into_bytes(),
+                    })
+                },
+            ))),
+        };
+        let chunks = codec
+            .decode_structured(source, &decode_context(&call, streaming))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, Ok(Chunk::ReasoningDelta { .. }))),
+            streaming
+        );
+        let Some(Ok(Chunk::Finish(Ok(reply)))) = chunks.last() else {
+            panic!("expected complete tools")
+        };
+        assert_eq!(reply.finish, StopReason::ToolUse);
+        assert_eq!(reply.content.len(), 5);
+        assert!(
+            matches!(&reply.content[0],ContentBlock::Thinking{thinking,signature:None} if thinking=="plan")
+        );
+        call.messages.push(AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(reply.content.clone()),
+        });
+        for i in [2, 0, 3, 1] {
+            call.messages.push(AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: format!("call_{i}"),
+                    content: Some(MessageContent::Text(if i == 2 {
+                        "tool error".into()
+                    } else {
+                        i.to_string()
+                    })),
+                    is_error: Some(i == 2),
+                    cache_control: None,
+                }]),
+            });
+        }
+        let ctx = EncodeContext {
+            model: "fixture".into(),
+            capabilities: Default::default(),
+            controls: Default::default(),
+            max_output_tokens: None,
+        };
+        let request = codec.encode(&call, &ctx).ok().unwrap();
+        let wire: Value = serde_json::from_slice(&request.body).unwrap();
+        let input = wire["input"].as_array().unwrap();
+        assert_eq!(input.len(), 9);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(input[i + 1]["name"], *name);
+            assert_eq!(input[i + 1]["call_id"], format!("call_{i}"));
+        }
+        assert_eq!(
+            input[5],
+            json!({"type":"function_call_output","call_id":"call_2","output":"tool error"})
+        );
+        assert!(!wire.to_string().contains("hidden"));
+        assert!(!wire.to_string().contains("plan"));
     }
 }

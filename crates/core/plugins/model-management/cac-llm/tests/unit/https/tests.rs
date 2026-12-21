@@ -35,6 +35,7 @@ impl HttpsModelProvider {
             request_options: Arc::default(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
+            history: None,
             configured_output_limit: None,
             usage_mode: UsageMode::Strict,
             profile: HttpsModelProtocol::OpenAiChat.profile().into(),
@@ -1850,6 +1851,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                     [user, assistant, result] => {
                         assert_eq!(user["content"], "run echo");
                         assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+                        assert_eq!(assistant["reasoning_content"],"check input");
                         assert_eq!(
                             result,
                             &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
@@ -1895,7 +1897,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let adapter = gateway
         .model_with_defaults(
             &model.model_id,
-            serde_json::from_value(json!({"thinkingFormat":"qwen","reasoningTags":true})).unwrap(),
+            serde_json::from_value(
+                json!({"thinkingFormat":"qwen","reasoningTags":true,"replayReasoning":true}),
+            )
+            .unwrap(),
             None,
         )
         .unwrap();
@@ -1910,12 +1915,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         BTreeMap::from([(model.clone(), adapter)]),
     );
     let context = || {
-        CallContext::new(
+        let mut ctx = CallContext::new(
             "request".into(),
             "trace".into(),
             Instant::now() + Duration::from_secs(10),
             "owner".into(),
-        )
+        );
+        ctx.session_id = Some("replay-session".into());
+        ctx
     };
     let runtime = crate::ScopedModelRuntime::for_catalog(
         &catalog,
@@ -1926,7 +1933,11 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             contains: |profile| profile == "openai-chat",
             register: |_, _| unreachable!(),
         },
-    );
+    )
+    .with_fixed_target(model_access_contracts::inference::ModelTargetOptions {
+        route: model.provider_id.clone(),
+        model_id: Some(model.model_id.clone()),
+    });
     let mut call = AdapterCall {
         messages: vec![AdapterMessage {
             role: Role::User,

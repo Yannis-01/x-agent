@@ -27,6 +27,15 @@ pub(super) fn encode(
     context: &EncodeContext,
     thinking: ChatThinking<'_>,
 ) -> Result<EncodedRequest, CallFailure> {
+    encode_with_history(call, context, thinking, |_| false)
+}
+
+pub(super) fn encode_with_history(
+    call: &AdapterCall,
+    context: &EncodeContext,
+    thinking: ChatThinking<'_>,
+    verified: impl Fn(&str) -> bool,
+) -> Result<EncodedRequest, CallFailure> {
     if context
         .max_output_tokens
         .or(context.controls.max_output_tokens_override)
@@ -47,6 +56,7 @@ pub(super) fn encode(
             _ => return Err(ErrorCategory::Validation.into()),
         };
         let mut text = None;
+        let mut history = String::new();
         let mut tools = Vec::new();
         let mut results = Vec::new();
         match &message.content {
@@ -66,6 +76,16 @@ pub(super) fn encode(
                             if let Some(value) = context_attachment_text(payload) {
                                 text.get_or_insert_with(String::new).push_str(value);
                             }
+                        }
+                        ContentBlock::Thinking {
+                            thinking,
+                            signature: None,
+                        } if message.role == Role::Assistant
+                            && !call.tools.is_empty()
+                            && !thinking.is_empty()
+                            && verified(thinking) =>
+                        {
+                            history.push_str(thinking);
                         }
                         ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                         ContentBlock::ToolUse {
@@ -109,7 +129,7 @@ pub(super) fn encode(
         }
         let has_results = !results.is_empty();
         messages.extend(results);
-        if !tools.is_empty() {
+        let mut message = if !tools.is_empty() {
             let mut calls = Vec::with_capacity(tools.len());
             for (id, tool) in tools {
                 if !pending.insert(id.clone()) {
@@ -117,10 +137,16 @@ pub(super) fn encode(
                 }
                 calls.push(tool);
             }
-            messages.push(json!({"role": role, "content": text, "tool_calls": calls}));
+            json!({"role": role, "content": text, "tool_calls": calls})
         } else if let Some(text) = text.filter(|text| !has_results || !text.is_empty()) {
-            messages.push(json!({"role": role, "content": text}));
+            json!({"role": role, "content": text})
+        } else {
+            continue;
+        };
+        if !history.is_empty() {
+            message["reasoning_content"] = history.into();
         }
+        messages.push(message);
     }
     if !pending.is_empty() || messages.is_empty() {
         return Err(ErrorCategory::Validation.into());

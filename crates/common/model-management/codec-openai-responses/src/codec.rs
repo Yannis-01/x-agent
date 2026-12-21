@@ -116,7 +116,7 @@ impl ProtocolCodec for OpenAiResponsesCodec {
                         }
                         // A complete JSON response has no deltas. Kernel callers
                         // historically receive the completed block without a header.
-                        if !matches!(chunk, Chunk::TextDelta { .. })
+                        if !matches!(chunk, Chunk::TextDelta { .. } | Chunk::ReasoningDelta { .. })
                             && !(legacy && matches!(chunk, Chunk::Start(_)))
                         {
                             yield Ok(chunk);

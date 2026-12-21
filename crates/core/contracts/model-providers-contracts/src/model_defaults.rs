@@ -63,6 +63,9 @@ pub struct ModelDefaults {
     /// Parse a leading `<think>` or `<thinking>` block in structured Chat responses.
     #[serde(rename = "reasoningTags", skip_serializing_if = "Option::is_none")]
     pub reasoning_tags: Option<bool>,
+    /// Allow verified, unsigned assistant reasoning in subsequent Chat tool requests.
+    #[serde(rename = "replayReasoning", skip_serializing_if = "Option::is_none")]
+    pub replay_reasoning: Option<bool>,
     #[serde(
         rename = "reasoningEffortNone",
         skip_serializing_if = "Option::is_none"

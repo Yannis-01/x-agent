@@ -108,7 +108,7 @@ impl HttpsModelProvider {
         {
             return Err(ErrorCategory::Validation.into());
         }
-        self.encode_adapter_call(codec, &call, request.remaining_tokens, format)
+        self.encode_adapter_call(codec, &call, request.remaining_tokens, format, context)
     }
 
     fn encode_adapter_call(
@@ -117,6 +117,7 @@ impl HttpsModelProvider {
         call: &AdapterCall,
         budget: u64,
         format: ResponseFormat,
+        scope: &CallContext,
     ) -> Result<EncodedRequest, CallFailure> {
         let context = self.encode_context(budget, format)?;
         if let Some(agent) = AgentPreference::current()
@@ -126,6 +127,17 @@ impl HttpsModelProvider {
         }
         if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
             let thinking = self.chat_thinking(&context)?;
+            if let Some(history) = &self.history
+                && call.purpose == CallPurpose::Primary
+                && !call.tools.is_empty()
+            {
+                return agent_codec_openai_chat::OpenAiChatCodec::encode_with_history(
+                    call,
+                    &context,
+                    thinking,
+                    |text| history.contains(scope, text),
+                );
+            }
             agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
         } else {
             codec.encode(call, &context)
@@ -453,6 +465,12 @@ fn hooked_stream(
                 while let Some(mut chunk) = agent_model_inference_support::with_provider_mapper(
                     provider.error_mapper.clone(), chunks.next(),
                 ).await {
+                    if let Some(history) = &provider.history
+                        && matches!(&source, AttemptSource::Structured { call, .. } if call.purpose == CallPurpose::Primary)
+                        && let Chunk::Finish(Ok(reply)) = &chunk
+                    {
+                        history.record(&context, &reply.content);
+                    }
                     if let Chunk::Finish(Err(failure)) = &mut chunk {
                         let mut diagnostics = failure.diagnostics().copied().unwrap_or_default();
                         diagnostics.attempt = std::num::NonZeroU32::new(attempt);
@@ -1035,8 +1053,13 @@ fn encode_attempt(
             ) {
                 return Err(ErrorCategory::Validation.into());
             }
-            let encoded =
-                provider.encode_adapter_call(codec, call, *remaining_tokens, provider.format)?;
+            let encoded = provider.encode_adapter_call(
+                codec,
+                call,
+                *remaining_tokens,
+                provider.format,
+                context,
+            )?;
             Ok((encoded, Some(call.clone())))
         }
         AttemptSource::Kernel {
@@ -1067,7 +1090,7 @@ fn encode_for_source(
     match source {
         AttemptSource::Structured {
             remaining_tokens, ..
-        } => provider.encode_adapter_call(codec, call, *remaining_tokens, provider.format),
+        } => provider.encode_adapter_call(codec, call, *remaining_tokens, provider.format, context),
         AttemptSource::Kernel {
             messages,
             remaining_tokens,

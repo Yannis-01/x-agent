@@ -547,3 +547,82 @@ async fn five_interleaved_calls_keep_their_original_indices() {
     }
     assert_eq!(indices, [0, 1, 2, 3, 4]);
 }
+
+#[test]
+fn chat_history_requires_tools_and_verified_unsigned_assistant_text() {
+    use model_access_contracts::inference::{AdapterMessage, CallPurpose, ToolSchema};
+    let mut call = AdapterCall {
+        messages: vec![
+            AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text("task".into()),
+            },
+            AdapterMessage {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::Thinking {
+                        thinking: "plan\n".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "another adapter".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "signed".into(),
+                        signature: Some("opaque".into()),
+                    },
+                    ContentBlock::RedactedThinking {
+                        data: "hidden".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "answer".into(),
+                        citations: None,
+                        cache_control: None,
+                    },
+                ]),
+            },
+        ],
+        system: vec![],
+        tools: vec![],
+        metadata: Default::default(),
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: CancellationToken::new(),
+    };
+    let context = EncodeContext {
+        model: "fixture".into(),
+        capabilities: Default::default(),
+        controls: Default::default(),
+        max_output_tokens: None,
+    };
+    let encode_history = |call: &AdapterCall| {
+        let request = encode_with_history(call, &context, ChatThinking::Unspecified, |s| {
+            s != "another adapter"
+        })
+        .unwrap();
+        serde_json::from_slice::<Value>(&request.body).unwrap()["messages"][1].clone()
+    };
+    let plain = json!({"role":"assistant","content":"answer"});
+    assert_eq!(encode_history(&call), plain);
+    call.tools.push(ToolSchema {
+        name: "Read".into(),
+        description: None,
+        input_schema: json!({"type":"object"}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    });
+    let default = encode(&call, &context, ChatThinking::Unspecified).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&default.body).unwrap()["messages"][1],
+        plain
+    );
+    assert_eq!(
+        encode_history(&call),
+        json!({"role":"assistant","content":"answer","reasoning_content":"plan\n"})
+    );
+}

@@ -55,6 +55,16 @@ impl OpenAiChatCodec {
     ) -> Result<EncodedRequest, CallFailure> {
         super::structured::encode(call, context, thinking)
     }
+
+    /// Only replay text that the bound adapter can attribute to this session and model.
+    pub fn encode_with_history(
+        call: &AdapterCall,
+        context: &EncodeContext,
+        thinking: ChatThinking<'_>,
+        verified: impl Fn(&str) -> bool,
+    ) -> Result<EncodedRequest, CallFailure> {
+        super::structured::encode_with_history(call, context, thinking, verified)
+    }
 }
 
 impl ProtocolCodec for OpenAiChatCodec {
