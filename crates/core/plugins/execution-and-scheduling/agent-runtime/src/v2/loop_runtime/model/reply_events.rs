@@ -13,7 +13,6 @@
 //!
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
-use crate::v2::envelope::{envelope, public_envelope};
 use crate::v2::loop_runtime::LoopEngine;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
@@ -220,9 +219,8 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         // 对外公开事件：父消息（本轮的用户输入或工具结果）随信封标签带出，读侧整形
         // `message.created` 的 `info.parentID`。
-        let mut started = public_envelope(
+        let mut started = ev::EventEnvelope::now(
             ev::LlmReplyStartedEvent::NAME,
-            self.session_id.to_string(),
             ev::LlmReplyStarted {
                 session_id: self.session_id.clone(),
                 run_id: self.run_id.clone(),
@@ -232,7 +230,10 @@ impl<'a> ReplyEventEmitter<'a> {
                 model_id: self.announced_model_id.clone(),
                 mode: self.model.mode.clone(),
             },
-        );
+        )
+        .with_source(ev::SOURCE)
+        .with_session_id(self.session_id.to_string())
+        .with_visibility(ev::LlmReplyStartedEvent::VISIBILITY);
         if let Some(parent) = crate::plugin::parent_for_assistant(self.session_id.as_str()) {
             started = started.with_tags(std::collections::BTreeMap::from([(
                 crate::plugin::REPLY_PARENT_TAG.to_owned(),
@@ -259,9 +260,8 @@ impl<'a> ReplyEventEmitter<'a> {
             (outcome, _) => outcome,
         };
         // 对外公开事件：父消息随信封标签带出，读侧整形失败收尾的 `message.updated`。
-        let mut completed = public_envelope(
+        let mut completed = ev::EventEnvelope::now(
             ev::LlmReplyCompletedEvent::NAME,
-            self.session_id.to_string(),
             ev::LlmReplyCompleted {
                 session_id: self.session_id.clone(),
                 run_id: self.run_id.clone(),
@@ -273,7 +273,10 @@ impl<'a> ReplyEventEmitter<'a> {
                 created_at_ms: self.announced_at_ms,
                 outcome,
             },
-        );
+        )
+        .with_source(ev::SOURCE)
+        .with_session_id(self.session_id.to_string())
+        .with_visibility(ev::LlmReplyCompletedEvent::VISIBILITY);
         let mut tags = std::collections::BTreeMap::new();
         if let Some(parent) = crate::plugin::parent_for_assistant(self.session_id.as_str()) {
             tags.insert(crate::plugin::REPLY_PARENT_TAG.to_owned(), parent);
@@ -378,12 +381,10 @@ impl<'a> ReplyEventEmitter<'a> {
             },
         };
         // 公开内容块由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-        let event = envelope(
-            ev::LlmBlockReceivedEvent::NAME,
-            self.session_id.to_string(),
-            payload,
-        )
-        .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
+        let event = ev::EventEnvelope::now(ev::LlmBlockReceivedEvent::NAME, payload)
+            .with_source(ev::SOURCE)
+            .with_session_id(self.session_id.to_string())
+            .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
         let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_block_received", emitted);
     }
@@ -422,12 +423,10 @@ impl<'a> ReplyEventEmitter<'a> {
             chunk: chunk.to_owned(),
             display_delta,
         };
-        let event = envelope(
-            ev::LlmChunkReceivedEvent::NAME,
-            self.session_id.to_string(),
-            payload,
-        )
-        .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
+        let event = ev::EventEnvelope::now(ev::LlmChunkReceivedEvent::NAME, payload)
+            .with_source(ev::SOURCE)
+            .with_session_id(self.session_id.to_string())
+            .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
         let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_chunk_received", emitted);
     }
