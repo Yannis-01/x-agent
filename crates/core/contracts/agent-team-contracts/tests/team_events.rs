@@ -142,7 +142,7 @@ fn every_declared_event_uses_the_domain_envelope() {
 }
 
 #[test]
-fn the_event_tables_agree_and_live_is_a_prefix() {
+fn the_event_tables_agree_and_exclude_only_the_sandbox_events() {
     assert_eq!(
         TEAM_EVENT_NAMES.len(),
         13,
@@ -153,11 +153,19 @@ fn the_event_tables_agree_and_live_is_a_prefix() {
     unique.dedup();
     assert_eq!(unique.len(), 13, "every team event name must be unique");
 
-    assert_eq!(LIVE_TEAM_EVENT_NAMES.len(), 5);
+    assert_eq!(LIVE_TEAM_EVENT_NAMES.len(), 11);
+    let live: std::collections::BTreeSet<&str> = LIVE_TEAM_EVENT_NAMES.iter().copied().collect();
+    let sandbox: std::collections::BTreeSet<&str> = [
+        TeamSandboxPermissionRequestEvent::NAME,
+        TeamSandboxPermissionResponseEvent::NAME,
+    ]
+    .into_iter()
+    .collect();
+    let declared: std::collections::BTreeSet<&str> = TEAM_EVENT_NAMES.iter().copied().collect();
     assert_eq!(
-        LIVE_TEAM_EVENT_NAMES.as_slice(),
-        &TEAM_EVENT_NAMES[..LIVE_TEAM_EVENT_NAMES.len()],
-        "the live events are the first five declared events, in order"
+        live,
+        declared.difference(&sandbox).copied().collect(),
+        "every declared event except the two sandbox events is live"
     );
 }
 

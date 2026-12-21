@@ -179,6 +179,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, LoopOutcome,
@@ -212,6 +213,7 @@ use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
+use super::observe;
 use super::state::{MemberTrigger, transition};
 use crate::util::permission_mode;
 use crate::util::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
@@ -697,9 +699,21 @@ impl LifecycleInner {
             }
         };
         // 6. 任务登记：只在这一轮已受理之后登记，端口不可用时完全跳过（保持降级行为）。
+        let register_started = Instant::now();
         let task_id = self
             .register_round_task(&team_name, &member, &leader_session)
             .await;
+        observe::round_registered(
+            &team_name,
+            &member.name,
+            if task_id.is_some() {
+                "registered"
+            } else {
+                "unavailable"
+            },
+            u64::try_from(register_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            None,
+        );
         // 7. 事件：`run_agent` 已经受理，发 `running`。放在登记台账之前：此刻结算 future 还没
         //    被创建，事件顺序因此必然是 `running` → `idle`（多线程运行时上也不会倒序）。代价是
         //    不对称：若紧随其后的 `ledger.spawn` 失败（代次恰在此刻退出），事件流会留下一条没有
@@ -1255,9 +1269,21 @@ impl LifecycleInner {
                 "the member status could not be set to running after a wake-up"
             );
         }
+        let register_started = Instant::now();
         let task_id = self
             .register_round_task(team_name, &member, &leader_session)
             .await;
+        observe::round_registered(
+            team_name,
+            &member.name,
+            if task_id.is_some() {
+                "registered"
+            } else {
+                "unavailable"
+            },
+            u64::try_from(register_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            None,
+        );
         self.events.member_status_changed(
             team_name,
             &member.name,

@@ -91,6 +91,7 @@ pub mod location;
 pub mod mailbox;
 pub mod members;
 pub mod mode;
+pub(crate) mod observe;
 pub(crate) mod plan;
 pub mod probe;
 pub mod progress;
@@ -394,6 +395,7 @@ impl TeamCoordinator {
         teammate_mode: Option<RuntimeLocation>,
         allowed_paths: Vec<AllowedPath>,
     ) -> Result<TeamInfo, AgentTeamError> {
+        let started = Instant::now();
         let name = name.trim();
         validate_team_name(name)?;
         let entries = self.ports.archive.scan().await?;
@@ -462,6 +464,12 @@ impl TeamCoordinator {
         // 5. leader 的冻结选项：成员轮次结算后唤醒 leader 的唯一来路（裁决 95）。
         self.supply_leader_options(&stored);
         self.refresh_cache(&caller.session_id).await;
+        observe::creation_finished(
+            &stored.name,
+            "succeeded",
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            0,
+        );
         Ok(team_info(&stored))
     }
 
@@ -599,7 +607,7 @@ impl TeamCoordinator {
                     behavior: RuleBehavior::Allow,
                     rule_value: PermissionRuleValue {
                         tool_name: template.tool.to_owned(),
-                        rule_content: Some(template.content),
+                        rule_content: Some(template.content.clone()),
                     },
                     directory: None,
                     workspace: None,
@@ -611,6 +619,18 @@ impl TeamCoordinator {
                         team_name = %manifest.name,
                         member_name = %member.name,
                         "an allowed-path session rule was not applied"
+                    );
+                } else {
+                    let mut rules = BTreeMap::new();
+                    rules.insert(
+                        "content".to_owned(),
+                        serde_json::Value::String(template.content.clone()),
+                    );
+                    self.ports.events.permission_update(
+                        &manifest.name,
+                        template.tool,
+                        rules,
+                        "allow",
                     );
                 }
             }
@@ -1048,6 +1068,9 @@ impl TeamCoordinator {
             // 已知代价：若 save 的内容被磁盘优先合并掉、确认又失败，重试会对同一成员再发一次
             // ——这里接受"重复"而不是"丢失"（消费方可按成员与 revision 去重）。
             for change in &applied {
+                self.ports
+                    .events
+                    .mode_set_request(&team_name, &change.current_mode);
                 self.ports.events.member_mode_changed(
                     &team_name,
                     &change.member_name,
@@ -1218,9 +1241,16 @@ impl TeamCoordinator {
     /// 7 天）与"无活跃成员"是它防误删的全部边界。同一进程里重新装配本插件时，这个前提不再成立，
     /// 宿主需要保证没有别的活跃会话（见 [`recovery`] 的模块文档）。
     pub(crate) async fn sweep_orphans_as(&self) -> Result<Vec<String>, AgentTeamError> {
+        let started = Instant::now();
         let swept = self.ports.sweeper.sweep_all().await?;
         // 与显式调用同一口径：删掉的团队可能还留在 leader 身份缓存里。
         self.cache.clear_leader_identities();
+        observe::recovery_finished(
+            None,
+            "succeeded",
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            swept.len(),
+        );
         Ok(swept)
     }
 
