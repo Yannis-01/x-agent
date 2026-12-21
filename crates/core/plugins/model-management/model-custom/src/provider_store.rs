@@ -27,8 +27,41 @@ impl<'de> Deserialize<'de> for ProviderCredential {
     }
 }
 
+// 配置文件允许用数字 0 显式关闭重试。非零次数仍须写在 maxRetries 中。
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RetryValue {
+    Number(u32),
+    Options {
+        enabled: Option<bool>,
+        #[serde(rename = "maxRetries")]
+        max_retries: Option<u32>,
+    },
+}
+
+impl TryFrom<RetryValue> for ProviderRetry {
+    type Error = &'static str;
+
+    fn try_from(value: RetryValue) -> Result<Self, Self::Error> {
+        match value {
+            RetryValue::Number(0) => Ok(Self {
+                enabled: None,
+                max_retries: Some(0),
+            }),
+            RetryValue::Number(_) => Err("expected retry options or zero"),
+            RetryValue::Options {
+                enabled,
+                max_retries,
+            } => Ok(Self {
+                enabled,
+                max_retries,
+            }),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", try_from = "RetryValue")]
 pub struct ProviderRetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,

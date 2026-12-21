@@ -114,7 +114,7 @@ pub struct CustomProviderSettings {
     metadata_passthrough: bool,
     #[serde(default)]
     pub disabled: bool,
-    retry: Option<RetrySettings>,
+    retry: Option<crate::provider_store::ProviderRetry>,
     #[serde(default, rename = "modelCapabilities")]
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
     #[serde(default)]
@@ -265,13 +265,6 @@ impl SettingsModelPolicy {
             Some(self.credential_revision),
         ))
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RetrySettings {
-    enabled: Option<bool>,
-    max_retries: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -279,11 +279,14 @@ fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored()
 }
 
 #[test]
-fn custom_chat_keeps_protocol_fallback_budget_unless_retries_are_explicitly_disabled() {
+fn custom_chat_attempt_limit_distinguishes_missing_options_and_explicit_zero() {
     use codeagent_plugin_cac_llm::HttpsModelGateway;
     for (retry, attempts) in [
-        (None, 2),
-        (Some(serde_json::json!({"enabled":false})), 1),
+        (None, 11),
+        (Some(serde_json::json!(0)), 1),
+        (Some(serde_json::json!({})), 3),
+        (Some(serde_json::json!({"enabled":true})), 3),
+        (Some(serde_json::json!({"enabled":false,"maxRetries":5})), 1),
         (Some(serde_json::json!({"maxRetries":0})), 1),
         (Some(serde_json::json!({"maxRetries":2})), 3),
     ] {
@@ -291,7 +294,6 @@ fn custom_chat_keeps_protocol_fallback_budget_unless_retries_are_explicitly_disa
             "apiBaseUrl":"https://gateway.example/v1","apiKey":"fixture","mainModel":"hy4",
             "smallModel":"known","modelDefaults":{"known":{"thinkingFormat":"openai"}}
         }}}});
-        let known_attempts = if retry.is_none() { 1 } else { attempts };
         if let Some(retry) = retry {
             settings["enterprise"]["providers"]["gateway"]["retry"] = retry;
         }
@@ -308,7 +310,7 @@ fn custom_chat_keeps_protocol_fallback_budget_unless_retries_are_explicitly_disa
             .unwrap();
         let models = &registrations[0].adapters;
         assert_eq!(models["hy4"].retry_max_attempts().get(), attempts);
-        assert_eq!(models["known"].retry_max_attempts().get(), known_attempts);
+        assert_eq!(models["known"].retry_max_attempts().get(), attempts);
     }
 }
 
@@ -583,4 +585,23 @@ fn same_named_providers_pin_separate_extensions_and_refresh_only_on_change() {
         let changed = &next["one"].registration.adapters["main"];
         assert!(old.identity() != changed.identity());
     }
+}
+
+#[test]
+fn retry_shorthand_accepts_only_zero_and_preserves_strict_object_validation() {
+    use crate::provider_store::ProviderRetry;
+    for input in [
+        "1",
+        "-1",
+        "false",
+        r#"{"maxRetries":-1}"#,
+        r#"{"maxRetry":1}"#,
+    ] {
+        assert!(serde_json::from_str::<ProviderRetry>(input).is_err());
+    }
+    let disabled: ProviderRetry = serde_json::from_str("0").unwrap();
+    assert_eq!(
+        serde_json::to_value(disabled).unwrap(),
+        serde_json::json!({"maxRetries":0})
+    );
 }

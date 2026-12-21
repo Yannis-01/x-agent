@@ -1288,6 +1288,8 @@ impl PinnedRoute {
         request: KernelModelRequest<'_>,
         context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
+        let mut context = context;
+        context.enforce_model_single_shot();
         let model = self.route.model_ref.clone();
         let mut stream = self.dispatch_chunks(request, context.clone())?;
         let mut log = CallLog::start(

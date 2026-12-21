@@ -414,6 +414,7 @@ fn hooked_stream(
 ) {
     let status = Arc::new(Mutex::new(None));
     let status_slot = status.clone();
+    let budget = agent_model_inference_support::RetryBudget::current();
     (
         Box::pin(async_stream::stream! {
             let bus = provider.hook_bus();
@@ -444,15 +445,22 @@ fn hooked_stream(
                 if attempt > 1 {
                     observe_attempt(AttemptEvent::Start);
                 }
+                let physical_attempt = budget.as_ref().map_or(attempt, |b| b.attempt());
+                let can_repeat = budget.as_ref().is_none_or(|b| b.remaining() > 0);
+                // 每次物理发送独立收集等待提示，避免参数回退前的响应污染下一次重试。
+                let mut attempt_context = context.clone();
+                let retry_after = attempt_context.capture_model_retry_after();
                 let attempt_stream = run_attempt(
                     &attempt_provider,
                     codec.clone(),
                     &source,
-                    &context,
+                    &attempt_context,
                     bus.clone(),
                     &model,
                     purpose,
                     attempt,
+                    can_repeat,
+                    budget.is_some() && physical_attempt > 1,
                     &signal,
                     pending_request.take(),
                     pending_call.take(),
@@ -476,13 +484,16 @@ fn hooked_stream(
                         history.record(&context, &reply.content);
                     }
                     if let Chunk::Finish(Err(failure)) = &mut chunk {
+                        if let Some(wait) = retry_after.get() {
+                            context.report_model_retry_after(*wait);
+                        }
                         let mut diagnostics = failure.diagnostics().copied().unwrap_or_default();
-                        diagnostics.attempt = std::num::NonZeroU32::new(attempt);
+                        diagnostics.attempt = std::num::NonZeroU32::new(physical_attempt);
                         failure.set_diagnostics(diagnostics);
                     }
-                    if !visible && let Some(agent) = &agent
-                        && !matches!(chunk, Chunk::Start(_) | Chunk::Finish(_)) {
-                        agent.mark_visible();
+                    if !visible && !matches!(chunk, Chunk::Start(_) | Chunk::Finish(_)) {
+                        if let Some(agent) = &agent { agent.mark_visible(); }
+                        if let Some(budget) = &budget { budget.mark_visible(); }
                         visible = true;
                     }
                     yield chunk;
@@ -493,6 +504,11 @@ fn hooked_stream(
                     .take();
                 match next {
                     Some(AttemptRetry { request, call }) => {
+                        if let Some(budget) = &budget
+                            && (!context.model_route_still_current() || !budget.take_retry()) {
+                            yield Chunk::Finish(Err(ErrorCategory::Unavailable.into()));
+                            return;
+                        }
                         pending_request = request;
                         pending_call = call;
                         attempt += 1;
@@ -522,6 +538,8 @@ async fn run_attempt(
     model: &ModelRef,
     purpose: CallPurpose,
     attempt: u32,
+    can_repeat: bool,
+    replay: bool,
     signal: &CancellationToken,
     pending_request: Option<ModelRequestView>,
     pending_call: Option<AdapterCall>,
@@ -542,6 +560,8 @@ async fn run_attempt(
         &model,
         purpose,
         attempt,
+        can_repeat,
+        replay,
         &signal,
         pending_request,
         pending_call,
@@ -618,6 +638,7 @@ async fn run_attempt(
             &model,
             purpose,
             attempt,
+            can_repeat,
             &view,
             call.as_ref(),
             &signal,
@@ -684,6 +705,8 @@ async fn open_attempt(
     model: &ModelRef,
     purpose: CallPurpose,
     attempt: u32,
+    can_repeat: bool,
+    replay: bool,
     signal: &CancellationToken,
     pending_request: Option<ModelRequestView>,
     pending_call: Option<AdapterCall>,
@@ -740,10 +763,13 @@ async fn open_attempt(
     }
     let agent = AgentPreference::matching(context, &provider.model)
         .filter(|_| provider.codec.builtin.is_some());
+    // before Hook 可能异步等待，重发前再次核对路由代次。
+    if (replay || agent.as_ref().is_some_and(|agent| agent.fallback()))
+        && !context.model_route_still_current()
+    {
+        return Err(AttemptAction::Finish(ErrorCategory::Unavailable.into()));
+    }
     if let Some(agent) = &agent {
-        if agent.fallback() && !context.model_route_still_current() {
-            return Err(AttemptAction::Finish(ErrorCategory::Unavailable.into()));
-        }
         agent.sent(context);
     }
     let debug = attempt_debug(provider, call.as_ref());
@@ -778,7 +804,7 @@ async fn open_attempt(
                     call.as_ref(),
                     failure,
                     signal,
-                    allow_hook_retry(attempt),
+                    can_repeat && allow_hook_retry(attempt),
                 )
                 .await
             } else {
@@ -786,7 +812,8 @@ async fn open_attempt(
             };
             match outcome {
                 Ok(TerminalOutcome::Done(_))
-                    if rejected
+                    if can_repeat
+                        && rejected
                         && !signal.is_cancelled()
                         && !context.is_cancelled()
                         && !call.as_ref().is_some_and(|c| c.signal.is_cancelled())
@@ -817,6 +844,7 @@ async fn settle_attempt(
     model: &ModelRef,
     purpose: CallPurpose,
     attempt: u32,
+    can_repeat: bool,
     view: &ModelRequestView,
     call: Option<&AdapterCall>,
     signal: &CancellationToken,
@@ -836,7 +864,7 @@ async fn settle_attempt(
                         call,
                         reply,
                         signal,
-                        allow_hook_retry(attempt),
+                        can_repeat && allow_hook_retry(attempt),
                     )
                     .await
                 }
@@ -868,7 +896,7 @@ async fn settle_attempt(
                         call,
                         failure,
                         signal,
-                        allow_hook_retry(attempt),
+                        can_repeat && allow_hook_retry(attempt),
                     )
                     .await
                 }
