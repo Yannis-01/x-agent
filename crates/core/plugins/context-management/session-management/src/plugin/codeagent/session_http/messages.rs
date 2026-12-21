@@ -21,7 +21,6 @@ use core_contracts::SessionId;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 
 /// `limit` 契约上限（OpenAPI 的 `9007199254740991`）。
 const LIMIT_MAX: i64 = 9_007_199_254_740_991_i64;
@@ -30,10 +29,12 @@ const LIMIT_MAX: i64 = 9_007_199_254_740_991_i64;
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct MessagesQuery {
-    /// 会话目录断言：给出时必须是会话当前工作目录（或其规范路径）。
-    directory: Option<String>,
-    /// 工作区断言：给出时必须是会话记录的工作区标识。
-    workspace: Option<String>,
+    /// 契约保留参数：接受但不参与定位或归属校验。
+    #[serde(rename = "directory")]
+    _directory: Option<String>,
+    /// 契约保留参数：接受但不参与定位或归属校验。
+    #[serde(rename = "workspace")]
+    _workspace: Option<String>,
     /// 页大小；缺省返回全量。
     limit: Option<i64>,
     /// 取该消息之前的消息（开区间）。
@@ -80,19 +81,11 @@ pub(super) async fn messages(
     let limit = limit_param(query.limit)?;
     let role = parse_role(query.role)?;
     let cursor = parse_cursor(query.before, query.after, query.around)?;
-    reject_conflicting_bindings(query.directory.as_deref(), query.workspace.as_deref())?;
     let mut view = load_view(
         sessions,
         &session_id,
         parent_session_id.as_ref(),
         query.skip_global_scan == Some(true),
-    )
-    .await?;
-    validate_binding(
-        sessions,
-        &session_id,
-        query.directory.as_deref(),
-        query.workspace.as_deref(),
     )
     .await?;
     let messages = display_messages(
@@ -176,18 +169,6 @@ fn parse_cursor(
         .or_else(|| around.map(Cursor::Around)))
 }
 
-fn reject_conflicting_bindings(
-    directory: Option<&str>,
-    workspace: Option<&str>,
-) -> Result<(), ApiError> {
-    if directory.is_some() && workspace.is_some() {
-        return Err(invalid_request(
-            "directory and workspace are mutually exclusive",
-        ));
-    }
-    Ok(())
-}
-
 /// 读取模型视图：会话未登记时按 `skipGlobalScan` 与父会话断言决定是否从光盘恢复。
 async fn load_view(
     sessions: &SessionService,
@@ -213,48 +194,6 @@ async fn load_view(
         }
         Err(error) => Err(session_error(error)),
     }
-}
-
-/// 校验 `directory` / `workspace` 与会话记录一致；查询目录不参与定位。
-async fn validate_binding(
-    sessions: &SessionService,
-    session_id: &SessionId,
-    directory: Option<&str>,
-    workspace: Option<&str>,
-) -> Result<(), ApiError> {
-    if let Some(workspace) = workspace {
-        if workspace.trim().is_empty() {
-            return Err(invalid_request("workspace does not match session"));
-        }
-        let bound = sessions
-            .api
-            .get_workspace_id(session_id)
-            .map_err(session_error)?;
-        if bound.as_ref().map(|id| id.as_str()) != Some(workspace) {
-            return Err(invalid_request("workspace does not match session"));
-        }
-    }
-    if let Some(directory) = directory {
-        let requested = PathBuf::from(directory);
-        let cwd = sessions.api.get_cwd(session_id).map_err(session_error)?;
-        let matches = requested.is_absolute()
-            && (requested == cwd
-                || canonical_path(&cwd)
-                    .await
-                    .is_some_and(|path| path == requested));
-        if !matches {
-            return Err(invalid_request("directory does not match session"));
-        }
-    }
-    Ok(())
-}
-
-async fn canonical_path(path: &std::path::Path) -> Option<PathBuf> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || path.canonicalize().ok())
-        .await
-        .ok()
-        .flatten()
 }
 
 /// 展开目标会话的全部下级子代理会话（含嵌套）。返回 `(子会话 ID, 消息列表)`。
