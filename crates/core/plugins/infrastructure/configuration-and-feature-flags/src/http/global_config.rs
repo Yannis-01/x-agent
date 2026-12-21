@@ -393,29 +393,7 @@ fn omit_masked_fields(value: &mut Value) {
     }
 }
 
-// ConfigInfo 的 MCP 条目只描述传输。运行参数留在原配置中，环境变量和请求头
-// 的数字、布尔值按 MCP 插件读取配置时的规则转换成文本。
-fn normalize_mcp_servers(fields: &mut Map<String, Value>) {
-    let Some(Value::Object(servers)) = fields.get_mut("mcpServers") else {
-        return;
-    };
-    for server in servers.values_mut().filter_map(Value::as_object_mut) {
-        for key in ["enabled", "timeout", "tools", "oauth"] {
-            server.remove(key);
-        }
-        for key in ["env", "headers"] {
-            if let Some(Value::Object(entries)) = server.get_mut(key) {
-                for value in entries.values_mut() {
-                    if value.is_number() || value.is_boolean() {
-                        *value = Value::String(value.to_string());
-                    }
-                }
-            }
-        }
-    }
-}
-
-// 本地策略还支持字符串规则，例如同一个值可以匹配 MCP 名称、命令或地址。
+// 本地市场策略还支持字符串规则。
 // 无法用契约无损表达时，在桌面响应中省略该字段，避免只显示部分规则。
 // 插件仍然从原配置读取并执行完整策略。
 fn take_policy<T: serde::de::DeserializeOwned>(
@@ -436,10 +414,7 @@ pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
     fields.remove("model");
     fields.remove("provider");
     normalize_permission_mode_alias(fields);
-    normalize_mcp_servers(fields);
     retain_contract_hook_fields(fields);
-    let allowed = take_policy(fields, "allowedMcpServers");
-    let denied = take_policy(fields, "deniedMcpServers");
     let strict = take_policy(fields, "strictKnownMarketplaces");
     let blocked = take_policy(fields, "blockedMarketplaces");
     // A projection that cannot decode is bad client-visible data, not an
@@ -447,8 +422,6 @@ pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {
     let mut config: ConfigInfo = serde_path_to_error::deserialize(view).map_err(|error| {
         ApiError::invalid_request("config.invalid_request", error.to_string()).into_response()
     })?;
-    config.allowed_mcp_servers = allowed;
-    config.denied_mcp_servers = denied;
     config.strict_known_marketplaces = strict;
     config.blocked_marketplaces = blocked;
     Ok(config)

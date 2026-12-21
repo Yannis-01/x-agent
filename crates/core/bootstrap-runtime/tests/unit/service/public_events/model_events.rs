@@ -17,7 +17,9 @@ async fn check_model_delivery(mode: core_runtime_services::lifecycle::LaunchMode
         EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
     };
     use core_contracts::{ErrorCategory, structured_model::CallFailure};
-    use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+    use core_runtime_services::event_scopes::{
+        EventScopesService, SessionVisibility, normalize_workspace,
+    };
     use model_access_contracts::events::{
         ModelCallResult, SessionModelResultReady, SessionModelResultReadyEvent,
     };
@@ -84,7 +86,10 @@ async fn check_model_delivery(mode: core_runtime_services::lifecycle::LaunchMode
             .to_string_lossy(),
     )
     .unwrap();
-    let session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let session = scopes
+        .0
+        .bind_session("bound", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let event = |session_id: &str| {
         let result = envelope::<SessionModelResultReadyEvent, _>(
             "cac-llm",
@@ -277,7 +282,10 @@ async fn check_model_delivery(mode: core_runtime_services::lifecycle::LaunchMode
     assert_eq!(model_records(EventView::global(None)).len(), 3);
     // A pending request cannot publish into a newer binding with the same ID.
     let delayed = event("bound");
-    scopes.0.bind_session("bound", &workspace, 2).unwrap();
+    scopes
+        .0
+        .bind_session("bound", &workspace, 2, SessionVisibility::Public)
+        .unwrap();
     context
         .parallel::<SessionModelResultReadyEvent>(delayed)
         .await

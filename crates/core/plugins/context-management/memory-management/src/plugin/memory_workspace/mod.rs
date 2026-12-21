@@ -44,13 +44,25 @@ struct ContextEmitter {
 
 impl MemoryEventEmitter for ContextEmitter {
     fn emit_delete(&self, payload: MemoryDeletePayload) {
-        if self.context.emit::<MemoryDeleteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryDeleteEvent>(crate::event_envelope::envelope_for::<MemoryDeleteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_delete_event_dispatch_failed");
         }
     }
 
     fn emit_recall(&self, payload: MemoryRecallPayload) {
-        if self.context.emit::<MemoryRecallEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryRecallEvent>(crate::event_envelope::envelope_for::<MemoryRecallEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_recall_event_dispatch_failed");
         }
     }
@@ -58,7 +70,10 @@ impl MemoryEventEmitter for ContextEmitter {
     fn emit_first_recall(&self, payload: MemoryFirstRecallPayload) {
         if self
             .context
-            .emit::<MemoryFirstRecallEvent>(payload)
+            .emit::<MemoryFirstRecallEvent>(crate::event_envelope::envelope_for::<
+                MemoryFirstRecallEvent,
+                _,
+            >(payload))
             .is_err()
         {
             debug!("memory_first_recall_event_dispatch_failed");

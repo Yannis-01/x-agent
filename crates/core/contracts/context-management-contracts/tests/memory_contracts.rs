@@ -17,12 +17,21 @@ use std::sync::Arc;
 /// Assert the four event names and serialized payload shapes from design 3.1.6.9.
 #[test]
 fn sdv_memory_event_names_and_payload_shapes() {
-    assert_eq!(<MemoryWriteEvent as Event>::NAME, "memory.write");
-    assert_eq!(<MemoryDeleteEvent as Event>::NAME, "memory.delete");
-    assert_eq!(<MemoryRecallEvent as Event>::NAME, "memory.recall");
+    assert_eq!(
+        <MemoryWriteEvent as Event>::NAME,
+        "memory-management/memory.write"
+    );
+    assert_eq!(
+        <MemoryDeleteEvent as Event>::NAME,
+        "memory-management/memory.delete"
+    );
+    assert_eq!(
+        <MemoryRecallEvent as Event>::NAME,
+        "memory-management/memory.recall"
+    );
     assert_eq!(
         <MemoryFirstRecallEvent as Event>::NAME,
-        "memory.search.first_recall"
+        "memory-management/memory.search.first_recall"
     );
 
     let write = MemoryWritePayload {
@@ -228,4 +237,33 @@ fn sdv_memory_index_trait_object_is_usable() {
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].description, "fake");
+}
+
+/// SDV for memory event envelopes: Args is EventEnvelope and envelope fields carry type/source/properties.
+#[test]
+fn sdv_memory_events_use_envelopes() {
+    fn assert_envelope<E, P>()
+    where
+        E: Event<Args = context_management_contracts::EventEnvelope<P>, Output = ()>,
+    {
+    }
+    assert_envelope::<MemoryWriteEvent, MemoryWritePayload>();
+    assert_envelope::<MemoryDeleteEvent, MemoryDeletePayload>();
+    assert_envelope::<MemoryRecallEvent, MemoryRecallPayload>();
+    assert_envelope::<MemoryFirstRecallEvent, MemoryFirstRecallPayload>();
+    let write = MemoryWritePayload {
+        memory_dir: "/mem".into(),
+        filename: "a.md".into(),
+        memory_type: "user".into(),
+    };
+    let envelope = context_management_contracts::EventEnvelope::new(
+        "event-id",
+        <MemoryWriteEvent as Event>::NAME,
+        "2026-01-01T00:00:00.000Z",
+        write.clone(),
+    )
+    .with_source("memory-management");
+    assert_eq!(envelope.r#type, "memory-management/memory.write");
+    assert_eq!(envelope.source.as_deref(), Some("memory-management"));
+    assert_eq!(envelope.properties, write);
 }

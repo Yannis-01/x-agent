@@ -2,7 +2,7 @@
 ; All UX, environment checks, extraction, registry, PATH, shortcuts, and plugins live in Rust (codeagent-installer-ui.exe).
 
 Unicode true
-SetCompressor /SOLID lzma
+SetCompressor lzma
 RequestExecutionLevel user
 AutoCloseWindow true
 ShowInstDetails nevershow
@@ -70,7 +70,11 @@ Section "Main"
   SetOutPath "$PLUGINSDIR"
   File "${INSTALLER_UI_EXE}"
   SetOutPath "$PLUGINSDIR\payload"
+  ; Payload archives (core.zip, components/*.zip) are already DEFLATE-compressed;
+  ; skip redundant single-threaded LZMA re-compression over high-entropy ZIP data.
+  SetCompress off
   File /r "${PAYLOAD_GLOB}"
+  SetCompress auto
   SetOutPath "$PLUGINSDIR"
 
   StrCpy $R0 '--payload-dir "$PLUGINSDIR\payload"'

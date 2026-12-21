@@ -128,7 +128,7 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
             "modelDefaults":{"org/fixture":{"temperature":0.4,"max_output_tokens":256,"callControls":{
                 "thinking":{"enabled":{"budgetTokens":128}},"effortValue":"high",
                 "enablePromptCaching":true,"skipCacheWrite":true,
-                "toolChoice":{"any":{"disableParallelToolUse":true}},
+                "toolChoice":{"auto":{"disableParallelToolUse":true}},
                 "outputFormat":{"type":"json_object"},"speed":"fast","transport":"nonStream"
             }}}
         }}}}"#),
@@ -279,6 +279,10 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
         controls.enable_prompt_caching = Some(false);
         controls.skip_cache_write = Some(false);
         controls.transport = Some(model_access_contracts::inference::TransportPreference::Auto);
+        controls.tool_choice = Some(model_access_contracts::inference::ToolChoice::None);
+        controls.output_format = Some(model_access_contracts::inference::JsonFormat(
+            serde_json::json!({"type":"text"}),
+        ));
         controls.temperature = Some(0.0);
         controls.top_p = Some(0.5);
         controls.stop = Some(vec!["done".into()]);
@@ -307,7 +311,7 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
         "effortValue": "high",
         "enablePromptCaching": true,
         "skipCacheWrite": true,
-        "toolChoice": { "any": { "disableParallelToolUse": true } },
+        "toolChoice": { "auto": { "disableParallelToolUse": true } },
         "outputFormat": { "type": "json_object" },
         "speed": "fast",
         "transport": "nonStream"
@@ -327,6 +331,10 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
     assert_eq!((sent[1].temperature, sent[1].top_p), (Some(0.7), Some(0.8)));
     expected.max_output_tokens_override = Some(128);
     assert_eq!(sent[2].controls, expected);
+    expected.tool_choice = Some(model_access_contracts::inference::ToolChoice::None);
+    expected.output_format = Some(model_access_contracts::inference::JsonFormat(
+        serde_json::json!({"type":"text"}),
+    ));
     expected.temperature = Some(0.0);
     expected.top_p = Some(0.5);
     expected.stop = Some(vec!["done".into()]);
@@ -509,6 +517,14 @@ impl CustomModelGateway for FixtureAdapter {
 }
 
 impl ModelAdapter for FixtureAdapter {
+    fn model_capabilities(&self) -> core_contracts::ModelCapabilities {
+        let mut capabilities = core_contracts::ModelCapabilities::default();
+        capabilities.protocol.tool_choice = true;
+        capabilities.protocol.parallel_tool_calls = true;
+        capabilities.protocol.structured_outputs = true;
+        capabilities
+    }
+
     fn supports_stop_sequences(&self) -> bool {
         true
     }

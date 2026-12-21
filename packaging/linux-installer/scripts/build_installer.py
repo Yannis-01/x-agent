@@ -16,8 +16,7 @@ under `packaging/windows-installer/profiles/<profile>`, and outputs:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
+import gzip
 import json
 import os
 from pathlib import Path
@@ -27,11 +26,30 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
-import zipfile
 
 LINUX_INSTALLER_ROOT = Path(__file__).resolve().parents[1]
 WINDOWS_INSTALLER_ROOT = LINUX_INSTALLER_ROOT.parent / "windows-installer"
+_SHARED_SCRIPTS_DIR = str(WINDOWS_INSTALLER_ROOT / "scripts")
+if _SHARED_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_SCRIPTS_DIR)
+
+from installer_common import (  # noqa: E402
+    HashingWriter,
+    atomic_write_text,
+    default_core_version as _common_default_core_version,
+    detect_core_root as _common_detect_core_root,
+    dir_size_bytes,
+    find_latest_desktop_zip,
+    is_unix_executable_rel,
+    read_version_from_desktop_zip,
+    sha256_file,
+    stage_core_archive,
+    stage_profile_components,
+    write_zip_from_directory,
+    zip_unpacked_bytes,
+)
+
+_is_unix_executable_rel = is_unix_executable_rel
 
 PLATFORM_TARGETS = {
     "linux-x64": ("x86_64-unknown-linux-gnu", "x64"),
@@ -44,77 +62,23 @@ class LinuxInstallerBuildError(RuntimeError):
 
 
 def detect_core_root(linux_installer_root: Path = LINUX_INSTALLER_ROOT) -> Path | None:
-    candidate = linux_installer_root.parents[1]
-    if (candidate / "apps/server/Cargo.toml").is_file():
-        return candidate
-    return None
+    return _common_detect_core_root(linux_installer_root)
 
 
 def default_core_version(
     linux_installer_root: Path = LINUX_INSTALLER_ROOT,
     windows_installer_root: Path = WINDOWS_INSTALLER_ROOT,
 ) -> str:
-    core_root = detect_core_root(linux_installer_root)
-    if core_root is not None:
-        bootstrap_toml = core_root / "crates/core/bootstrap/Cargo.toml"
-        if bootstrap_toml.is_file():
-            data = tomllib.loads(bootstrap_toml.read_text(encoding="utf-8"))
-            ver = data.get("package", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-    ws_toml = windows_installer_root / "Cargo.toml"
-    data = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
-    return str(data["workspace"]["package"]["version"])
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def dir_size_bytes(path: Path) -> int:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-
-
-def zip_unpacked_bytes(zip_path: Path) -> int:
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        return sum(info.file_size for info in zf.infolist() if not info.is_dir())
-
-
-def _is_unix_executable_rel(rel_posix: str) -> bool:
-    if rel_posix.startswith("bin/"):
-        return True
-    return rel_posix.endswith((".sh", ".run")) or rel_posix == "uninstall"
+    return _common_default_core_version(linux_installer_root, windows_installer_root)
 
 
 def zip_directory_unix(source_dir: Path, out_zip: Path) -> None:
     """Create a ZIP preserving Unix 0755 permissions on executables cleanly on any host OS."""
-    out_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file_path in sorted(source_dir.rglob("*")):
-            if not file_path.is_file():
-                continue
-            rel = file_path.relative_to(source_dir).as_posix()
-            info = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
-            info.create_system = 3  # UNIX so permission bits stay intact across extraction hosts
-            mode = 0o755 if _is_unix_executable_rel(rel) else 0o644
-            info.external_attr = (0o100000 | mode) << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(info, file_path.read_bytes())
+    write_zip_from_directory(source_dir, out_zip, unix_permissions=True)
 
 
 def find_desktop_zip(zip_dir: Path, target_platform: str) -> Path:
-    matches = sorted(zip_dir.glob(f"codeagent-*-{target_platform}.zip"))
-    if not matches:
-        raise LinuxInstallerBuildError(
-            f"No codeagent-*-{target_platform}.zip found in {zip_dir}"
-        )
-    if len(matches) > 1:
-        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return matches[0]
+    return find_latest_desktop_zip(zip_dir, target_platform, LinuxInstallerBuildError)
 
 
 def normalize_host_arch(machine: str) -> str:
@@ -201,108 +165,33 @@ def stage_linux_payload(
     if profile_plugins.is_dir():
         shutil.copytree(profile_plugins, payload_dir / "plugins", dirs_exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="codeagent-linux-stage-") as tmp:
-        temp_stage = Path(tmp)
-        core_stage = temp_stage / "core"
-        (core_stage / "bin/tui").mkdir(parents=True, exist_ok=True)
-        (core_stage / "config").mkdir(parents=True, exist_ok=True)
+    entries: list[dict[str, object]] = [
+        stage_core_archive(
+            core_zip=payload_dir / "core.zip",
+            version=version,
+            profile=profile,
+            desktop_zip=desktop_zip,
+            core_bin=core_bin,
+            tui_bin=tui_bin,
+            core_arcname="bin/codeagent",
+            tui_arcname="bin/tui/codeagent-tui",
+            unix_permissions=True,
+            error_cls=LinuxInstallerBuildError,
+        )
+    ]
 
-        if desktop_zip is not None:
-            with zipfile.ZipFile(desktop_zip, "r") as zf:
-                names = set(zf.namelist())
-                if "bin/codeagent" not in names or "bin/tui/codeagent-tui" not in names:
-                    raise LinuxInstallerBuildError(
-                        f"Desktop ZIP {desktop_zip} must contain bin/codeagent and bin/tui/codeagent-tui"
-                    )
-                for member in sorted(names):
-                    if member.endswith("/"):
-                        continue
-                    rel = Path(member)
-                    if rel.is_absolute() or ".." in rel.parts:
-                        raise LinuxInstallerBuildError(f"Unsafe entry in desktop ZIP: {member}")
-                    dest = core_stage / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member, "r") as src, dest.open("wb") as dst:
-                        shutil.copyfileobj(src, dst)
-        else:
-            if not core_bin or not core_bin.is_file():
-                raise LinuxInstallerBuildError(f"Core binary not found: {core_bin}")
-            if not tui_bin or not tui_bin.is_file():
-                raise LinuxInstallerBuildError(f"TUI binary not found: {tui_bin}")
-            shutil.copy2(core_bin, core_stage / "bin/codeagent")
-            shutil.copy2(tui_bin, core_stage / "bin/tui/codeagent-tui")
-
-        default_yaml = core_stage / "config/default.yaml"
-        if not default_yaml.is_file():
-            default_yaml.write_text(
-                f'mode: local\nversion: "{version}"\nprofile: "{profile}"\n',
-                encoding="utf-8",
-            )
-
-        core_unpacked = dir_size_bytes(core_stage)
-        core_zip = payload_dir / "core.zip"
-        zip_directory_unix(core_stage, core_zip)
-        entries = [
-            {
-                "id": "core",
-                "rel_path": "core.zip",
-                "sha256": sha256_file(core_zip),
-                "size_bytes": core_zip.stat().st_size,
-                "unpacked_bytes": core_unpacked,
-            }
-        ]
-
-        seen_ids: set[str] = set()
-        for mf in sorted((payload_dir / "plugins").glob("*.plugin.json")):
-            parsed = json.loads(mf.read_text(encoding="utf-8-sig"))
-            if not _manifest_matches_linux(parsed):
-                continue
-            for comp in parsed.get("components") or []:
-                if not _manifest_matches_linux(comp):
-                    continue
-                comp_id = str(comp.get("id") or "").strip()
-                if not comp_id or comp_id in seen_ids:
-                    continue
-                seen_ids.add(comp_id)
-                rel_zip = str(comp.get("payload_zip") or f"components/{comp_id}.zip").replace("\\", "/")
-                dest_zip = payload_dir / rel_zip
-                dest_zip.parent.mkdir(parents=True, exist_ok=True)
-
-                profile_zip = profile_dir / rel_zip
-                profile_comp_dir = profile_dir / "components" / comp_id
-                if profile_zip.is_file():
-                    shutil.copy2(profile_zip, dest_zip)
-                    unpacked = zip_unpacked_bytes(dest_zip)
-                elif profile_comp_dir.is_dir():
-                    unpacked = dir_size_bytes(profile_comp_dir)
-                    zip_directory_unix(profile_comp_dir, dest_zip)
-                else:
-                    comp_stage = temp_stage / f"comp_{comp_id}"
-                    comp_stage.mkdir(parents=True, exist_ok=True)
-                    meta = {
-                        "component": comp_id,
-                        "profile": profile,
-                        "platform": "linux",
-                        "version": version,
-                        "packaged_at": datetime.now(timezone.utc)
-                        .isoformat(timespec="seconds")
-                        .replace("+00:00", "Z"),
-                    }
-                    (comp_stage / "component-meta.json").write_text(
-                        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
-                    )
-                    unpacked = dir_size_bytes(comp_stage)
-                    zip_directory_unix(comp_stage, dest_zip)
-
-                entries.append(
-                    {
-                        "id": comp_id,
-                        "rel_path": rel_zip,
-                        "sha256": sha256_file(dest_zip),
-                        "size_bytes": dest_zip.stat().st_size,
-                        "unpacked_bytes": unpacked,
-                    }
-                )
+    entries.extend(
+        stage_profile_components(
+            payload_dir=payload_dir,
+            profile_dir=profile_dir,
+            profile=profile,
+            version=version,
+            unix_permissions=True,
+            manifest_filter=_manifest_matches_linux,
+            extra_meta={"platform": "linux"},
+            error_cls=LinuxInstallerBuildError,
+        )
+    )
 
     manifest = {"version": version, "entries": entries}
     (payload_dir / "payload-manifest.json").write_text(
@@ -363,9 +252,59 @@ def _tar_add_tree(tar: tarfile.TarFile, root: Path, arc_prefix: str) -> None:
             tar.addfile(info)
         elif item.is_file():
             info.size = item.stat().st_size
-            info.mode = 0o755 if _is_unix_executable_rel(rel) or rel == "codeagent-installer-cli" else 0o644
+            info.mode = 0o755 if is_unix_executable_rel(rel) or rel == "codeagent-installer-cli" else 0o644
             with item.open("rb") as fh:
                 tar.addfile(info, fh)
+
+
+def _stream_self_extracting_run(
+    *,
+    cli_bin: Path,
+    payload_dir: Path,
+    output_run: Path,
+    version: str,
+    profile: str,
+    target_platform: str,
+) -> tuple[Path, str]:
+    """Stream `header + gzip(tar)` directly into `output_run` while computing SHA-256 in flight."""
+    if not cli_bin.is_file():
+        raise LinuxInstallerBuildError(f"Installer CLI binary not found: {cli_bin}")
+    if not (payload_dir / "payload-manifest.json").is_file():
+        raise LinuxInstallerBuildError(f"Payload manifest missing in {payload_dir}")
+
+    output_run.parent.mkdir(parents=True, exist_ok=True)
+    header_bytes = _render_run_header(version, profile, target_platform).encode("utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output_run.name}.", suffix=".tmp", dir=output_run.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as raw_out:
+            hasher = HashingWriter(raw_out)
+            hasher.write(header_bytes)
+            with gzip.GzipFile(filename="", mode="wb", fileobj=hasher, compresslevel=1, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w|") as tar:
+                    cli_info = tarfile.TarInfo(name="codeagent-installer-cli")
+                    cli_info.size = cli_bin.stat().st_size
+                    cli_info.mode = 0o755
+                    cli_info.mtime = 1767225600
+                    cli_info.uid = 0
+                    cli_info.gid = 0
+                    cli_info.uname = "root"
+                    cli_info.gname = "root"
+                    with cli_bin.open("rb") as fh:
+                        tar.addfile(cli_info, fh)
+                    _tar_add_tree(tar, payload_dir, "payload")
+            digest = hasher.hexdigest()
+        try:
+            tmp_path.chmod(0o755)
+        except OSError:
+            pass
+        os.replace(tmp_path, output_run)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return output_run, digest
 
 
 def build_self_extracting_run(
@@ -378,38 +317,15 @@ def build_self_extracting_run(
     target_platform: str,
 ) -> Path:
     """Bundle `codeagent-installer-cli` + `payload/` into a single-file POSIX `.run`."""
-    if not cli_bin.is_file():
-        raise LinuxInstallerBuildError(f"Installer CLI binary not found: {cli_bin}")
-    if not (payload_dir / "payload-manifest.json").is_file():
-        raise LinuxInstallerBuildError(f"Payload manifest missing in {payload_dir}")
-
-    output_run.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="codeagent-run-tar-") as tmp:
-        tar_path = Path(tmp) / "bundle.tar.gz"
-        with tarfile.open(tar_path, "w:gz") as tar:
-            cli_info = tarfile.TarInfo(name="codeagent-installer-cli")
-            cli_info.size = cli_bin.stat().st_size
-            cli_info.mode = 0o755
-            cli_info.mtime = 1767225600
-            cli_info.uid = 0
-            cli_info.gid = 0
-            cli_info.uname = "root"
-            cli_info.gname = "root"
-            with cli_bin.open("rb") as fh:
-                tar.addfile(cli_info, fh)
-            _tar_add_tree(tar, payload_dir, "payload")
-
-        header_bytes = _render_run_header(version, profile, target_platform).encode("utf-8")
-        with output_run.open("wb") as out:
-            out.write(header_bytes)
-            with tar_path.open("rb") as tf:
-                shutil.copyfileobj(tf, out)
-
-    try:
-        output_run.chmod(0o755)
-    except OSError:
-        pass
-    return output_run
+    built_path, _digest = _stream_self_extracting_run(
+        cli_bin=cli_bin,
+        payload_dir=payload_dir,
+        output_run=output_run,
+        version=version,
+        profile=profile,
+        target_platform=target_platform,
+    )
+    return built_path
 
 
 def installer_run_filename(version: str, profile: str, target_platform: str) -> str:
@@ -702,18 +618,24 @@ def build_linux_installer(
     use_zigbuild: bool | None = None,
     default_base_url: str = "",
     installer_root: Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[Path, str, Path]:
     """Build single-file `.run`, `.run.sha256`, and `install[-<profile>].sh`.
 
     Returns `(run_path, run_sha256_hex, install_sh_path)`.
     """
-    resolved_version = version or default_core_version()
     resolved_installer_root = (installer_root or WINDOWS_INSTALLER_ROOT).resolve()
     out_dir = (output_dir or (LINUX_INSTALLER_ROOT / "dist")).resolve()
     cargo_target_dir = (target_dir or (WINDOWS_INSTALLER_ROOT / "target")).resolve()
 
     if desktop_zip is None and desktop_zip_dir is not None and (core_bin is None or tui_bin is None):
         desktop_zip = find_desktop_zip(desktop_zip_dir, target_platform)
+
+    resolved_version = version
+    if resolved_version is None and desktop_zip is not None:
+        resolved_version = read_version_from_desktop_zip(desktop_zip)
+    if not resolved_version:
+        resolved_version = default_core_version()
 
     if cli_bin is None:
         cmd, _rust_target, bin_rel = cargo_build_spec(
@@ -727,9 +649,10 @@ def build_linux_installer(
         )
         cli_bin = cargo_target_dir / bin_rel
         if not skip_cargo_build:
-            env = {**os.environ, "CARGO_TARGET_DIR": str(cargo_target_dir)}
+            base_env = os.environ if env is None else env
+            run_env = {**base_env, "CARGO_TARGET_DIR": str(cargo_target_dir)}
             print(f"[cargo] {' '.join(cmd)}", flush=True)
-            subprocess.run(cmd, cwd=WINDOWS_INSTALLER_ROOT, env=env, check=True)
+            subprocess.run(cmd, cwd=WINDOWS_INSTALLER_ROOT, env=run_env, check=True)
 
     run_name = installer_run_filename(resolved_version, profile, target_platform)
     output_run = out_dir / run_name
@@ -747,7 +670,7 @@ def build_linux_installer(
             tui_bin=tui_bin,
             payload_dir=payload_dir,
         )
-        build_self_extracting_run(
+        _, digest = _stream_self_extracting_run(
             cli_bin=cli_bin,
             payload_dir=payload_dir,
             output_run=output_run,
@@ -756,19 +679,14 @@ def build_linux_installer(
             target_platform=target_platform,
         )
 
-    digest = sha256_file(output_run)
-    sha_path.write_text(f"{digest}  {output_run.name}\n", encoding="ascii")
+    atomic_write_text(sha_path, f"{digest}  {output_run.name}\n", encoding="ascii")
 
     install_sh_content = render_one_click_install_script(
         version=resolved_version,
         profile=profile,
         default_base_url=default_base_url,
     )
-    install_sh_path.write_bytes(install_sh_content.encode("utf-8"))
-    try:
-        install_sh_path.chmod(0o755)
-    except OSError:
-        pass
+    atomic_write_text(install_sh_path, install_sh_content, encoding="utf-8", mode=0o755)
 
     print(
         f"[installer] Built {output_run} ({output_run.stat().st_size} bytes) sha256={digest}",

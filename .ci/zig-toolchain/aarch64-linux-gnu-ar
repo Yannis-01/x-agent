@@ -1,0 +1,13 @@
+#!/bin/sh
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:/usr/local/cargo/bin:/usr/local/bin:$PATH"
+if [ "$(uname -s)-$(uname -m)" = "Linux-aarch64" ] && command -v ar >/dev/null 2>&1; then
+    exec ar "$@"
+fi
+if command -v aarch64-linux-gnu-ar >/dev/null 2>&1; then
+    exec aarch64-linux-gnu-ar "$@"
+fi
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER SCCACHE_START_SERVER
+if command -v cargo-zigbuild >/dev/null 2>&1; then
+    exec cargo-zigbuild zig ar -- "$@"
+fi
+exec zig ar "$@"

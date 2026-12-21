@@ -96,8 +96,7 @@ pub fn mappings() -> Vec<ErasedMapping> {
         EventMapping::<crate::AgentIdleEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<ev::AgentCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<crate::AgentFailedEvent>::envelope_typed(EventDelivery::Instance).into(),
-        // 排队区：入队后的全量快照与一次出队取走的条目。
-        // 实时流与工具进度：8 条信封事件（注册器形态）。
+        // 模型分片、内容块、工具执行与文件变更。
         EventMapping::<ev::LlmChunkReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<ev::LlmBlockReceivedEvent>::envelope_typed(EventDelivery::Instance).into(),
         EventMapping::<ev::ToolCallCompletedEvent>::envelope_typed(EventDelivery::Instance).into(),
@@ -107,8 +106,6 @@ pub fn mappings() -> Vec<ErasedMapping> {
             EventDelivery::Instance,
         )
         .into(),
-        EventMapping::<ev::LiveTokenEvent>::envelope_typed(EventDelivery::Instance).into(),
-        EventMapping::<ev::LiveToolPhaseEvent>::envelope_typed(EventDelivery::Instance).into(),
     ]
 }
 

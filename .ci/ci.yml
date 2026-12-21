@@ -82,21 +82,21 @@ jobs:
         name: Windows x64 Graphical Installer (NSIS + Tauri)
         "on": [push, manual]
         needs: [zip-win-x64]
-        run: python3 -B packaging/windows-installer/scripts/build_installer.py --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/windows-installer"
+        run: python3 -B packaging/windows-installer/scripts/build_installer.py --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/installer"
         log: package-windows-installer-x64.log
 
       - id: linux-installer-x64
         name: Linux x64 Self-Extracting Installer (.run + install.sh)
         "on": [push, manual]
         needs: [zip-linux-x64]
-        run: python3 -B packaging/linux-installer/scripts/build_installer.py --platform linux-x64 --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/linux-installer-x64"
+        run: python3 -B packaging/linux-installer/scripts/build_installer.py --platform linux-x64 --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/installer"
         log: package-linux-installer-x64.log
 
       - id: linux-installer-arm64
         name: Linux ARM64 Self-Extracting Installer (.run + install.sh)
         "on": [push, manual]
         needs: [zip-linux-arm64]
-        run: python3 -B packaging/linux-installer/scripts/build_installer.py --platform linux-arm64 --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/linux-installer-arm64"
+        run: python3 -B packaging/linux-installer/scripts/build_installer.py --platform linux-arm64 --desktop-zip-dir tmp/ci/packages --output-dir tmp/ci/packages --target-dir "${CARGO_TARGET_DIR:-target}/installer"
         log: package-linux-installer-arm64.log
 
       - id: idle-memory-check

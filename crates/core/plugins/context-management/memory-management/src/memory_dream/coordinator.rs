@@ -1,6 +1,6 @@
 //! Dream coordinator, task execution and service ports.
 //!
-//! TODO(memory-phase3-external: 进程启动 dream 调度入口待定时后台服务另行设计)：
+//! TODO(memory-external: 进程启动 dream 调度入口待定时后台服务另行设计)：
 //! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.1/3.1.6.4；当前只有
 //! turn_end 触发的后台任务，进程启动调度需宿主定时后台服务提供周期端口后再接入。
 
@@ -43,9 +43,9 @@ fn lock_generic<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Dream event notification port (SSE + memory.write + telemetry).
+/// Dream event notification port (SSE + memory-management/memory.write + telemetry).
 pub trait DreamEventEmitter: Send + Sync {
-    /// Emit `memory.write`.
+    /// Emit `memory-management/memory.write`.
     fn emit_write(&self, memory_dir: &str, filename: &str, memory_type: &str);
     /// Emit `dream.started`.
     fn emit_started(&self, properties: EventDreamStartedProperties);

@@ -1,5 +1,6 @@
 //! Single L2 crate with separately owned memory management components.
 pub mod descriptor;
+pub mod event_envelope;
 pub mod memory_agents;
 pub mod memory_auto_experience;
 pub mod memory_auto_workspace;

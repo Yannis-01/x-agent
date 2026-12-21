@@ -1,0 +1,13 @@
+#!/bin/sh
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:/usr/local/cargo/bin:/usr/local/bin:$PATH"
+if [ "$(uname -s)-$(uname -m)" = "Linux-aarch64" ] && command -v ranlib >/dev/null 2>&1; then
+    exec ranlib "$@"
+fi
+if command -v aarch64-linux-gnu-ranlib >/dev/null 2>&1; then
+    exec aarch64-linux-gnu-ranlib "$@"
+fi
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER SCCACHE_START_SERVER
+if command -v cargo-zigbuild >/dev/null 2>&1; then
+    exec cargo-zigbuild zig ranlib -- "$@"
+fi
+exec zig ranlib "$@"

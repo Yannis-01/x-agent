@@ -1743,6 +1743,122 @@ async fn ut_tool_hooks_are_installed_before_any_plugin_extension() {
     fiber.dispose().await.unwrap();
 }
 
+#[tokio::test]
+async fn ut_sidecar_apply_installs_session_activation_listeners() {
+    let authority = Arc::new(ToolAuthority::new());
+    let recorder = OperationRecordsHost::new(OperationRecordLimits {
+        max_operations: NonZeroUsize::new(16).unwrap(),
+        max_active: NonZeroUsize::new(8).unwrap(),
+        max_marks: NonZeroUsize::new(4).unwrap(),
+        max_query: NonZeroUsize::new(16).unwrap(),
+        max_storage_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
+    })
+    .unwrap()
+    .recorder();
+    let host = Arc::new(
+        ToolRuntimeHost::new(
+            Arc::clone(&authority),
+            ToolRuntimeLimits::default(),
+            tokio::runtime::Handle::current(),
+            recorder,
+        )
+        .unwrap(),
+    );
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
+        .await
+        .unwrap();
+    runtime
+        .context()
+        .spawn(
+            PreparedPlugin::prepare(
+                codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusPlugin,
+                codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusConfig {
+                    catalog: Default::default(),
+                    options: Default::default(),
+                    scopes: None,
+                    output: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut policy = SidecarPolicy::new("node", "unit", "workspace");
+    policy.idle_exit = None;
+    let bridge = SidecarBridge::new(
+        policy,
+        Arc::new(
+            codeagent_compatibility_plugin_host_manager::UnitProcessTransport::new("node", "unit"),
+        ),
+    );
+    let sidecar = ExtensionSidecarConfig {
+        bridge: bridge.clone(),
+        scope: authority.root_scope(),
+        workspace: Arc::from("workspace"),
+        discovery: crate::DiscoverySources::new(std::env::temp_dir(), None),
+        legacy_grants: None,
+    };
+    // 没有任何已登记插件时 session_opened 直接拒绝会话，先登记一个插件。
+    bridge
+        .register_plugin(PluginLoadRequest {
+            plugin_id: "demo".to_owned(),
+            ecosystem: "codeagent".to_owned(),
+            entry: "demo.js".to_owned(),
+            directory: "workspace".to_owned(),
+            worktree: "workspace".to_owned(),
+            scope: "user".to_owned(),
+            source_digest: None,
+            init: Default::default(),
+            grants: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let fiber = runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(ExtensionSidecarPlugin, sidecar).unwrap())
+        .await
+        .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let context = runtime.context();
+    context
+        .emit::<context_management_contracts::session::service::SessionCreatedEvent>(
+            EventEnvelope::new(
+                "00000000-0000-7000-8000-000000000000",
+                "test",
+                "1970-01-01T00:00:00.000Z",
+                context_management_contracts::session::session::SessionCreatedPayload {
+                    cwd: project.clone(),
+                    params: std::collections::BTreeMap::new(),
+                    parent_session_id: None,
+                    parent_type: Default::default(),
+                },
+            )
+            .with_session_id("s-1"),
+        )
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while bridge.session_cwd("s-1").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sidecar must record the session cwd"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bridge.is_session_open("s-1").await,
+        "the sidecar must accept the session after SessionCreatedEvent"
+    );
+    fiber.dispose().await.unwrap();
+}
+
 /// 把插件管理服务发布到运行时的测试插件。
 struct PublishManagement(Arc<plugin_management_contracts::PluginManagementService>);
 
@@ -1859,6 +1975,8 @@ async fn ut_sidecar_apply_registers_the_extension_service() {
         bridge,
         scope: authority.root_scope(),
         workspace: Arc::from("workspace"),
+        discovery: crate::DiscoverySources::new(std::env::temp_dir(), None),
+        legacy_grants: None,
     };
     let fiber = runtime
         .context()

@@ -40,7 +40,7 @@
 在既有本地 `memory` 模块新增五插件的数据模型、事件与服务槽，保持 phase1 类型/事件/方法签名不变：
 
 - 类型：`AgentMemoryScope`、`SnapshotAction`、`SnapshotCheckResult`、`SnapshotMeta`、`SyncedMeta`、`CustomAgentDefinition`、`PendingSnapshotUpdate`；`ExperienceCategory`、`ExperienceNature`、`TierLevel`、`ExperienceIndexEntry`、`ExperienceIndex`、`LexicalIndexStats`、`LexicalIndex`、`ExperienceDocument`、`RelevantSection`、`RankedExperience`、`RetrievalResult`、`FeedbackType`、`FeedbackResult`、`ExperienceRetrieveOptions`、`ExperienceListItem`、`ExperienceListResult`、`ExperienceFile`、`ExperienceFrontmatterMeta`；`MigrationReport`、`MigrationError`、`MigrationMapping`；`MemoryGlobalConfig`/`MemoryAgentsConfig` 配置快照可在对应子模块内定义，不污染公共类型。
-- 事件：保留 `memory.write/delete/recall/search.first_recall`；新增 `memory.experience_inject.completed`、`memory.experience_feedback.applied` 本地 Cordis 事件（payload 含 `injected_count`/`text_length`、`feedback_type`/`target_files`），不改变现有 SSE 名称与字段。
+- 事件：保留 `memory-management/memory.write`、`memory-management/memory.delete`、`memory-management/memory.recall`、`memory-management/memory.search.first_recall`；新增 `memory-management/memory.experience_inject.completed`、`memory-management/memory.experience_feedback.applied` 本地 Cordis 事件（payload 含 `injected_count`/`text_length`、`feedback_type`/`target_files`），不改变现有 SSE 名称与字段。
 - 服务槽与 trait：`MemoryGlobalService`（`codeagent.memory.global`，`MemoryGlobalApi`）、`MemoryRulesService`（`codeagent.memory.rules`，`MemoryRulesApi`）、`MemoryAgentsService`（`codeagent.memory.agents`，`MemoryAgentsApi`）、`MemoryExperienceService`（`codeagent.memory.experience`，`MemoryExperienceApi`）、`MemoryMigrationService`（`codeagent.memory.migration`，`MemoryMigrationApi`）。所有方法返回 `Result<T, MemoryError>`（字符串构建类返回 `String`）。
 - `MemoryError` 沿用 phase1 变体与 fail-soft 语义；不新增外部依赖。
 
@@ -74,7 +74,7 @@
   - `is_agent_memory_path(path, directory)` 先 lexical normalize（阻止 `..` 绕过）再前缀匹配三作用域目录；不用于删除白名单。
   - `get_memory_scope_display` 返回人类可读作用域名（user/project/local 对应文本）。
 - `load_agent_memory_prompt(agent_type, scope, directory)`：同步构建提示词，使用与 workspace 一致的五类记忆说明与 `## MEMORY.md` 内容（复用契约/本地最小格式化，不依赖 workspace 插件实现）；fire-and-forget 语义通过插件的后台任务/旁路执行确保目录创建与 `validate_memory_index` 不阻塞；同步方法内确保目录存在与索引校验失败仅 warn。scopeNote 按设计三条英文文案。
-- `list_agent_memories`/`get_agent_memory`/`delete_agent_memory`：分页（limit ≤500，offset 默认 0）；读取先归一化并在目标目录内；删除只允许 project/user 作用域（local/REMOTE 返回 `PathForbidden`），成功后经事件发射器发 `memory.delete`。
+- `list_agent_memories`/`get_agent_memory`/`delete_agent_memory`：分页（limit ≤500，offset 默认 0）；读取先归一化并在目标目录内；删除只允许 project/user 作用域（local/REMOTE 返回 `PathForbidden`），成功后经事件发射器发 `memory-management/memory.delete`。
 - 子代理记忆工具注入：`inject_memory_tools(tools, memory)` 在 `auto_memory_enabled`、`memory.is_some()`、`tools.is_some()` 时补齐 `Write`/`Edit`/`Read`（去重保序）；未声明 tools 原样返回。`create_system_prompt_getter(base, agent_type, memory, directory)` 返回闭包：每次调用重新判定开关与 memory，成立则 `base + "\n\n" + load_agent_memory_prompt(...)`，否则原样返回。
 - 快照：`get_snapshot_dir_for_agent` = `<project_config_dir>/agent-memory-snapshots/<agentType>/`；`check_agent_memory_snapshot` 三态：`snapshot.json` 缺失/解析失败→`none`；本地记忆目录无 `.md`→`initialize`（附 `updatedAt`）；`.snapshot-synced.json` 缺失或 `syncedFrom < updatedAt`→`prompt-update`（附新时间戳）；否则 `none`。`initialize_from_snapshot` 递归建本地目录，仅复制快照顶层文件（跳过 `snapshot.json`），写 `.snapshot-synced.json`（`syncedFrom`），复制/写失败 warn 不阻断。`initialize_agent_memory_snapshots` 仅处理 `memory=user` 的 agent，并发检查，initialize 立即初始化，prompt-update 写入 `pending_snapshot_update`。
 - 上下文提示词章节：在 `ContextPromptService` 可用时注册 `agent_memory` 段落（priority 120，易失段），按会话 cwd 渲染 agent 记忆指引/目录信息；注销移除。
@@ -93,15 +93,15 @@
   - V1（flag off，300ms）：仅当 knownTerms/keywordCandidates 均非空；加载 `_experienceIndex.json`；includes 匹配 weights problem_patterns=3.0/keywords=2.0/category=1.5/title=1.0/path=0.5；tier boost S/A/B/C/D=2.0/1.5/1.2/1.0/0.8 与 quality_score_factor=0.01；低质量惩罚 1→-8、2→-15、≥3 硬过滤；stage1 ≥3.5；stage2 加载 top-1 全文重排；MIN_FINAL_SCORE=6.0。
   - V2（flag on，2000ms）：加载 `lexical-v1.json`；BM25F 五字段 FIELD_WEIGHTS、k1=1.2/b=0.75；拒答门槛三选一（≥2 distinct token 命中 / ≥1 强信号命中 / BM25F 总分 ≥5.0），否则 `rejection_threshold`；强信号字段分与总分 ×2；错误签名即时反思 +2.0；低质量同阶梯与 ≥3 硬过滤；stage1 >0；top-5 并行加载全文；小节权重 SECTION_WEIGHTS 重排；衰减约束候选 score ≥ top1×0.5；top-3；MIN_FINAL_SCORE=6.0。
   - 检索结果结构 `RetrievalResult` 含 exit_reason 编码（0~6）与计数；超时返回空结果并不阻塞；`retrieve_experiences` 通过服务返回。
-  - 注入：V2 注入完整小节（做法→关键信号→场景→证据），字符预算按 token≈chars/4 控制 `INJECT_TOKEN_BUDGET=2000`；V1 仅 guidanceSummary（"做法/下次更快"小节首行）。命中记录 lastHitTracker（进程级单值），发 `memory.recall`（source=`experience`）和 `memory.experience_inject.completed`。
-- 反馈：`detect_feedback` 先做经验引用前置检查（"经验"或 referral 模式），再扫描强否定 64 / 弱否定 12 / 正面 15 模式；弱否定无显式引用时 fall-through 扫描正面。`apply_feedback` hit_paths 为空跳过；负面调用 `memory-stats.degrade_memory_stat`（best-effort）并累加索引条目 `low_quality_recall_count`（≥3 硬过滤）；正面仅写索引 `positive_feedback=true`（不调 stats）；写索引加文件锁并保留其它条目；处理完发 `memory.experience_feedback.applied`。
+  - 注入：V2 注入完整小节（做法→关键信号→场景→证据），字符预算按 token≈chars/4 控制 `INJECT_TOKEN_BUDGET=2000`；V1 仅 guidanceSummary（"做法/下次更快"小节首行）。命中记录 lastHitTracker（进程级单值），发 `memory-management/memory.recall`（source=`experience`）和 `memory-management/memory.experience_inject.completed`。
+- 反馈：`detect_feedback` 先做经验引用前置检查（"经验"或 referral 模式），再扫描强否定 64 / 弱否定 12 / 正面 15 模式；弱否定无显式引用时 fall-through 扫描正面。`apply_feedback` hit_paths 为空跳过；负面调用 `memory-stats.degrade_memory_stat`（best-effort）并累加索引条目 `low_quality_recall_count`（≥3 硬过滤）；正面仅写索引 `positive_feedback=true`（不调 stats）；写索引加文件锁并保留其它条目；处理完发 `memory-management/memory.experience_feedback.applied`。
 - 每轮预取门控：自动记忆/经验开关 → query_source（仅 main/repl_main_thread/sdk 主线程，fork/subagent/compact 拒绝）→ 长度（CJK trim≥4 或英文含空格）→ 非技术查询（6 组 greeting 模式 + 技术关键词，短查询无技术词拒绝）→ 提取最近错误签名（tool_result 错误/非零 exitCode 中错误码或 CLI flag，否则前 50 字符）→ 检索与 `relevant_experiences` 附件。非阻塞预取按会话存句柄，收集点消费已就绪结果或顺延下轮；注册 `relevant_experiences` 序列化器；监听 `AttachmentCollectEvent`；订阅 `LoopPromptWaterfall` 启动预取（与 workspace 并行）；`LoopLifecycleWaterfall` 的 `AfterTurnEnd` 触发反馈检测与 `apply_feedback`。
-- 列表/读取/删除：`list_experiences` 按索引 updatedAt 降序分页；`get_experience` 归一化校验目录边界；`delete_experience` 删除文件、更新索引并发 `memory.delete`。
+- 列表/读取/删除：`list_experiences` 按索引 updatedAt 降序分页；`get_experience` 归一化校验目录边界；`delete_experience` 删除文件、更新索引并发 `memory-management/memory.delete`。
 - 常量接缝：导出 `REFINE_INSTRUCTIONS`（7 步 + 相似度权重/tier 映射/低质量惩罚/反编造/SKILL 不可变/归档不硬删约束）、`SIMILARITY_WEIGHTS`、`SIMILARITY_MERGE_THRESHOLD=0.75`、`SIMILARITY_OVERLAP_THRESHOLD=0.45`、`TIER_THRESHOLDS`、`QUALITY_SCORE_DIMENSIONS`、`UTILITY_SCORE_DIMENSIONS`、`EXPERIENCE_FRONTMATTER_FIELDS`、`LOW_QUALITY_PENALTY`、`FIELD_WEIGHTS`、`BM25F_PARAMS`、`SCORING_WEIGHTS`、`BOOSTING`、`SECTION_WEIGHTS`、`build_refine_prompt`。
 
 ### D6 memory-migration
 
-- 触发：插件订阅 `memory.search.first_recall` 事件，收到 `payload.memory_dir` 后调用迁移；进程内首次触发后事件再到达也走幂等标记快速返回，失败仅 warn 不中断检索。
+- 触发：插件订阅 `memory-management/memory.search.first_recall` 事件，收到 `payload.memory_dir` 后调用迁移；进程内首次触发后事件再到达也走幂等标记快速返回，失败仅 warn 不中断检索。
 - 查找 `contextfs/memories`：若存在 `<memory_dir>/contextfs/memories` 或 `<memory_base>/contextfs/memories` 则处理；已存在 `.migrated-to-legacy` 标记（memories 目录或其父 contextfs 目录）返回空报告，不改磁盘。
 - 扫描结构 `<type>/<slug>/`：读取 `.meta.json` 与 `content.md`；`.meta.json` 缺失/坏 JSON 或 `content.md` 缺失记入 `errors`（错误信息截 200 字符）并继续；`state` 非 `active`（缺省 active）或类型未知计入 `skipped_count`。
 - 类型反向映射：`profile→user`、`preferences→feedback`、`entities|events→project`、`experiences→experience`、`tools|skills→reference`。
@@ -123,16 +123,16 @@
 - `contracts/core-plugins.json` 保持单一 `memory_management` 条目（domain `context-management`，directory `crates/core/plugins/context-management/memory-management`，package `codeagent-plugin-memory-management`，delivery `mvp`），不登记五个/13 个 plugin_id；运行 `python -B scripts/generate_core_plugin_catalog.py` 生成目录。
 - Cargo workspace 不新增 crate，维持单一 `memory-management` member；`bootstrap-runtime` 从 `codeagent_plugin_memory_management` 引入五个组件并在 phase1 组件之后按顺序挂载：`memory-global → memory-rules → memory-agents → memory-experience → memory-migration`；退役顺序逆序先于记忆基础服务。`bootstrap-plan` 在 `MemoryWorkspaceService` 之后声明对应条目及依赖（FileSystemService、ContextPromptService、ContextAttachmentsService、MemoryStatsService、SessionService 等提供方先于消费方）确保无晚发布重启。
 - 外部阻塞 TODO（本阶段允许且逐条记录）：
-  - `TODO(memory-phase2-external: agentloader/subagent/agent-runtime 契约缺口)`：`memory-agents` 快照三函数按设计归属 agent-runtime 域组件，但当前 `agent-runtime-contracts` 无快照端口、`agent-loader` 无定义加载钩子；本插件持有 `AgentMemorySnapshotPort` 接口并给出默认实现与三态测试，当前降级为服务内初始化；解除需在 agentloader/agent-runtime 契约增加加载钩子与快照端口并由对应插件调用 `initialize_agent_memory_snapshots`。
-  - `TODO(memory-phase2-external: agent-team/subagent spawn 环境转发接线)`：设计 AR-AGM-T01 的 pane teammate spawn 环境变量转发位于 `agent-team`/`subagent` 域；本插件导出 `TEAMMATE_INHERITED_ENV`/`inherited_spawn_env` 辅助与 canonical git root 共享测试，但无法修改其他业务域插件；解除需由 agent-team/subagent spawn 路径调用该辅助转发 `CODEAGENT3_REMOTE_MEMORY_DIR`。
-  - `TODO(memory-phase2-external: 子代理首轮提示词/工具注入宿主接线)`：AR-AGM-S01..S04 定义的自定义子代理加载链路位于 subagent/agent-runtime 域，本插件提供 `inject_memory_tools` 与 `create_system_prompt_getter` 并测试；当前未自动挂入子代理执行；解除需在子代理定义加载/系统提示词闭包调用本服务方法。
+  - `TODO(memory-external: agentloader/subagent/agent-runtime 契约缺口)`：`memory-agents` 快照三函数按设计归属 agent-runtime 域组件，但当前 `agent-runtime-contracts` 无快照端口、`agent-loader` 无定义加载钩子；本插件持有 `AgentMemorySnapshotPort` 接口并给出默认实现与三态测试，当前降级为服务内初始化；解除需在 agentloader/agent-runtime 契约增加加载钩子与快照端口并由对应插件调用 `initialize_agent_memory_snapshots`。
+  - `TODO(memory-external: agent-team/subagent spawn 环境转发接线)`：设计 AR-AGM-T01 的 pane teammate spawn 环境变量转发位于 `agent-team`/`subagent` 域；本插件导出 `TEAMMATE_INHERITED_ENV`/`inherited_spawn_env` 辅助与 canonical git root 共享测试，但无法修改其他业务域插件；解除需由 agent-team/subagent spawn 路径调用该辅助转发 `CODEAGENT3_REMOTE_MEMORY_DIR`。
+  - `TODO(memory-external: 子代理首轮提示词/工具注入宿主接线)`：AR-AGM-S01..S04 定义的自定义子代理加载链路位于 subagent/agent-runtime 域，本插件提供 `inject_memory_tools` 与 `create_system_prompt_getter` 并测试；当前未自动挂入子代理执行；解除需在子代理定义加载/系统提示词闭包调用本服务方法。
   - 沿用第一阶段两个外部 TODO（工具域 `is_memory_file` 消费、`@include external` 按请求目录审批查询），memory-global 同样以 `include_external` fail-closed 降级，不伪装审批已实现。
 
 ### D9 主会话检视修复（验收反馈）
 
 1. `memory-global` 路径安全（AR-GLOB-01 / 安全路径约束）：`resolve_memory_path` 对绝对路径先归一化并校验必须位于 managed 或 user 根目录内，根外绝对路径（即使不含 `..`）一律返回 `MemoryError::PathForbidden`；相对路径拒绝 `ParentDir`/`RootDir`/`Prefix`；新增根外临时文件与同前缀兄弟目录拒绝回归测试。
 2. `memory-experience` 真超时与取消（AR-EXP-R09 / AR-EXP-R13）：新增 `MemoryExperience::retrieve_experiences_async(query, memory_dir, options, cancel)`：阻塞检索在 `spawn_blocking` 中执行，外层用 `tokio::select!` + `tokio::time::timeout` 在 V1 300ms / V2 2s（可配置注入）到期时立即返回空 `RetrievalResult`（V1 `TimeoutStage1`、V2 `TimeoutStage2`），或收到取消令牌时丢弃迟到结果并返回空结果；`PendingPrefetch.cancel`、`payload.cancellation`（ESC/轮次取消）、会话关闭与替换预取均取消子任务并丢弃结果，不阻塞主轮；同步 API 保留并有界超时检查用于直接调用。测试通过可控 `retrieval_delay_ms` 慢路径验证真实超时耗时、exit_reason 与取消快速返回。
-3. `memory-experience` 遥测（AR-EXP-R13 / 3.1.6.7）：新增 `telemetry.rs`，以 `tracing` 结构化事件等价承载（本仓无 observability.emit 业务端口）：`cac_experience_retrieve` 字段锁定 `result_count/is_empty/duration_ms/exit_reason`（编码 0~6，V2 总超时固定 4=`timeout_stage2`），同步/异步所有退出路径均打点；预取收集点追加 `cac_experience_prefetch_collected`（`session_id_hash/count/duration_ms`，不记录明文 session id/路径/内容）；注入侧继续经 `memory.experience_inject.completed` 事件上报；`cac_experience_extract_error` 归属第三阶段 `memory-auto-experience` 提取链路，本阶段无提取发射点，按设计留待后续阶段接入。
+3. `memory-experience` 遥测（AR-EXP-R13 / 3.1.6.7）：新增 `telemetry.rs`，以 `tracing` 结构化事件等价承载（本仓无 observability.emit 业务端口）：`cac_experience_retrieve` 字段锁定 `result_count/is_empty/duration_ms/exit_reason`（编码 0~6，V2 总超时固定 4=`timeout_stage2`），同步/异步所有退出路径均打点；预取收集点追加 `cac_experience_prefetch_collected`（`session_id_hash/count/duration_ms`，不记录明文 session id/路径/内容）；注入侧继续经 `memory-management/memory.experience_inject.completed` 事件上报；`cac_experience_extract_error` 归属第三阶段 `memory-auto-experience` 提取链路，本阶段无提取发射点，按设计留待后续阶段接入。
 4. `memory-agents` 同步回调约束（AR-AGM-L01/L03）：`load_agent_memory_prompt` 先同步构建并返回提示词，随后用后台线程 fire-and-forget 执行目录创建与 `MEMORY.md` 悬空指针校验，失败仅记录 warn（固定消息+error kind，不打印路径/内容）；快照初始化内的索引校验失败也仅 warn；新增首次提示词仍见悬空行、后台清理后下次提示词干净、目录后台创建及目录创建失败不阻断提示词的回归测试。
 5. 外部 TODO 复核：phase2 三个 agent TODO 分别对应 AR-AGM-SN01..SN05（agentloader/agent-runtime 无加载钩子/快照端口）、AR-AGM-T01/T03（agent-team/subagent spawn 路径属其他责任田）、AR-AGM-S01..S04（子代理定义加载/系统提示词闭包接线属其他责任田）；phase1 两个 TODO 为工具域 `is_memory_file` 消费（AR-MEM-MD01..MD05）与 `@include external` 按请求目录审批（AR-WS-FP05/AR-GLOB-03，memory-global fail-closed 沿用）。均已在源码注释写明 AR 编号、当前 workaround 与解除条件，无范围内偷懒 TODO。
 
@@ -140,7 +140,7 @@
 
 | 文件/目录 | 作用 | 依据 |
 |---|---|---|
-| `crates/core/contracts/context-management-contracts/src/memory/{types,events,services,services_phase2}.rs` | 五组件类型、事件、服务槽 | 3.1.6.5/3.1.6.6 |
+| `crates/core/contracts/context-management-contracts/src/memory/{common,memory_global,memory_rules,memory_agents,memory_experience,memory_migration}/` | 五组件类型、通知事件、服务槽 | 3.1.6.5/3.1.6.6 |
 | `crates/core/plugins/context-management/memory-management/src/memory_global/` | 全局发现/提示词/Managed 保护 | AR-GLOB-01–03 |
 | `crates/core/plugins/context-management/memory-management/src/memory_rules/` | 规则发现/条件 globs/元数据保留 | AR-RULES-01–04 |
 | `crates/core/plugins/context-management/memory-management/src/memory_agents/` | 三作用域路径/提示词/工具注入/快照/teammate 辅助 | AR-AGM-M/L/S/SN/T |

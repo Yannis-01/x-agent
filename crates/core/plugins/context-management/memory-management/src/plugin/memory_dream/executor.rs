@@ -1,6 +1,6 @@
 //! Production dream executor backed by `SubagentService`.
 //!
-//! TODO(memory-phase3-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
+//! TODO(memory-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
 //! 工具 schema defer_loading 字段与 refreshTools 回调、运行时 canUseTool 权限回调)：
 //! AR-DREAM-D01/D02。当前优先 SilentFork（max_turns=5、ToolPolicy 白名单、system_prompt），父会话
 //! 非交互或 fork 不可用时降级 Sync；解除需 subagent/agent-runtime 契约扩展并暴露回调。

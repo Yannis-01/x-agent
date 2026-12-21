@@ -6,15 +6,14 @@ Supports both:
 - Native Windows builds (`cargo build` + `makensis.exe`)
 
 Consumes an already-built `codeagent-<version>-windows-x64.zip` (avoiding duplicate Core/TUI
-compilation in CI) or explicit `--core-bin` / `--tui-bin` paths, stages verified payload ZIPs
-in an isolated temporary directory, and compiles `CodeAgent-Setup-<version>[-<profile>]-x64.exe`.
+compilation in CI) or explicit `--core-bin` / `--tui-bin` paths, streams verified payload ZIPs
+into an isolated temporary directory without unpacking `desktop_zip` to disk, and compiles
+`CodeAgent-Setup-<version>[-<profile>]-x64.exe`.
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,10 +22,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
-import zipfile
 
 INSTALLER_ROOT = Path(__file__).resolve().parents[1]
+_SHARED_SCRIPTS_DIR = str(INSTALLER_ROOT / "scripts")
+if _SHARED_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_SCRIPTS_DIR)
+
+from installer_common import (  # noqa: E402
+    atomic_write_text,
+    default_core_version as _common_default_core_version,
+    detect_core_root as _common_detect_core_root,
+    dir_size_bytes,
+    find_latest_desktop_zip,
+    read_version_from_desktop_zip,
+    sha256_file,
+    stage_core_archive,
+    stage_profile_components,
+    write_zip_from_directory,
+    zip_unpacked_bytes,
+)
+
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 LLVM_RC_CANDIDATES = (
     "llvm-rc",
@@ -66,37 +81,15 @@ def vi_product_version(version: str) -> str:
 
 
 def detect_core_root(installer_root: Path = INSTALLER_ROOT) -> Path | None:
-    in_repo = installer_root.parents[1]
-    if (in_repo / "apps/server/Cargo.toml").is_file():
-        return in_repo
-    sibling = installer_root.parent / "AgentCore"
-    if (sibling / "apps/server/Cargo.toml").is_file():
-        return sibling
-    return None
+    return _common_detect_core_root(installer_root)
 
 
 def default_core_version(installer_root: Path = INSTALLER_ROOT) -> str:
-    core_root = detect_core_root(installer_root)
-    if core_root is not None:
-        bootstrap_toml = core_root / "crates/core/bootstrap/Cargo.toml"
-        if bootstrap_toml.is_file():
-            data = tomllib.loads(bootstrap_toml.read_text(encoding="utf-8"))
-            ver = data.get("package", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-    ws_toml = installer_root / "Cargo.toml"
-    data = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
-    return str(data["workspace"]["package"]["version"])
+    return _common_default_core_version(installer_root)
 
 
 def find_desktop_zip(zip_dir: Path) -> Path:
-    matches = sorted(zip_dir.glob("codeagent-*-windows-x64.zip"))
-    if not matches:
-        raise InstallerBuildError(f"No codeagent-*-windows-x64.zip found in {zip_dir}")
-    if len(matches) > 1:
-        # Pick the most recently modified archive if multiple exist in a reused directory.
-        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return matches[0]
+    return find_latest_desktop_zip(zip_dir, "windows-x64", InstallerBuildError)
 
 
 def find_makensis(installer_root: Path = INSTALLER_ROOT) -> Path:
@@ -249,42 +242,8 @@ def build_offline_ui(installer_root: Path = INSTALLER_ROOT, *, allow_npm_install
     return dist_dir
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def dir_size_bytes(directory: Path) -> int:
-    return sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
-
-
-def zip_unpacked_bytes(zip_path: Path) -> int:
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        return sum(info.file_size for info in zf.infolist())
-
-
 def zip_directory(source_dir: Path, dest_zip: Path) -> None:
-    dest_zip.parent.mkdir(parents=True, exist_ok=True)
-    if dest_zip.exists():
-        dest_zip.unlink()
-    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file_path in sorted(source_dir.rglob("*")):
-            if file_path.is_file():
-                arcname = file_path.relative_to(source_dir).as_posix()
-                zf.write(file_path, arcname)
-
-
-def read_version_from_desktop_zip(desktop_zip: Path) -> str | None:
-    with zipfile.ZipFile(desktop_zip, "r") as zf:
-        if "release.json" in zf.namelist():
-            meta = json.loads(zf.read("release.json").decode("utf-8"))
-            ver = meta.get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-    return None
+    write_zip_from_directory(source_dir, dest_zip, unix_permissions=False)
 
 
 def resolve_wrsb_bin(wrsb_bin: Path | None, *, require_sandbox: bool = False) -> Path | None:
@@ -349,64 +308,27 @@ def stage_payload(
         if sample_src.is_dir():
             shutil.copytree(sample_src, payload_dir / "plugins", dirs_exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="codeagent-payload-stage-") as tmp:
-        temp_stage = Path(tmp)
-        core_stage = temp_stage / "core"
-        (core_stage / "bin/tui").mkdir(parents=True, exist_ok=True)
-        (core_stage / "config").mkdir(parents=True, exist_ok=True)
+    icon_ico = installer_root / "crates/installer-app/icons/icon.ico"
+    entries: list[dict[str, object]] = [
+        stage_core_archive(
+            core_zip=payload_dir / "core.zip",
+            version=version,
+            profile=profile,
+            desktop_zip=desktop_zip,
+            core_bin=core_bin,
+            tui_bin=tui_bin,
+            core_arcname="bin/codeagent.exe",
+            tui_arcname="bin/tui/codeagent-tui.exe",
+            extra_files=(("codeagent.ico", icon_ico),),
+            unix_permissions=False,
+            error_cls=InstallerBuildError,
+        )
+    ]
 
-        if desktop_zip is not None:
-            with zipfile.ZipFile(desktop_zip, "r") as zf:
-                names = set(zf.namelist())
-                if "bin/codeagent.exe" not in names or "bin/tui/codeagent-tui.exe" not in names:
-                    raise InstallerBuildError(
-                        f"Desktop ZIP {desktop_zip} must contain bin/codeagent.exe and bin/tui/codeagent-tui.exe"
-                    )
-                for member in sorted(names):
-                    if member.endswith("/"):
-                        continue
-                    rel = Path(member)
-                    if rel.is_absolute() or ".." in rel.parts:
-                        raise InstallerBuildError(f"Unsafe entry in desktop ZIP: {member}")
-                    dest = core_stage / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member, "r") as src, dest.open("wb") as dst:
-                        shutil.copyfileobj(src, dst)
-        else:
-            if not core_bin or not core_bin.is_file():
-                raise InstallerBuildError(f"Core binary not found: {core_bin}")
-            if not tui_bin or not tui_bin.is_file():
-                raise InstallerBuildError(f"TUI binary not found: {tui_bin}")
-            shutil.copy2(core_bin, core_stage / "bin/codeagent.exe")
-            shutil.copy2(tui_bin, core_stage / "bin/tui/codeagent-tui.exe")
-
-        default_yaml = core_stage / "config/default.yaml"
-        if not default_yaml.is_file():
-            default_yaml.write_text(
-                f'mode: local\nversion: "{version}"\nprofile: "{profile}"\n',
-                encoding="utf-8",
-            )
-
-        icon_ico = installer_root / "crates/installer-app/icons/icon.ico"
-        if icon_ico.is_file():
-            shutil.copy2(icon_ico, core_stage / "codeagent.ico")
-
-        core_unpacked = dir_size_bytes(core_stage)
-        core_zip = payload_dir / "core.zip"
-        zip_directory(core_stage, core_zip)
-        entries = [
-            {
-                "id": "core",
-                "rel_path": "core.zip",
-                "sha256": sha256_file(core_zip),
-                "size_bytes": core_zip.stat().st_size,
-                "unpacked_bytes": core_unpacked,
-            }
-        ]
-
-        resolved_wrsb = resolve_wrsb_bin(wrsb_bin, require_sandbox=require_sandbox)
-        if resolved_wrsb is not None:
-            sandbox_stage = temp_stage / "comp_sandbox"
+    resolved_wrsb = resolve_wrsb_bin(wrsb_bin, require_sandbox=require_sandbox)
+    if resolved_wrsb is not None:
+        with tempfile.TemporaryDirectory(prefix="codeagent-sandbox-stage-") as tmp:
+            sandbox_stage = Path(tmp) / "comp_sandbox"
             sandbox_stage.mkdir(parents=True, exist_ok=True)
             shutil.copy2(resolved_wrsb, sandbox_stage / "wrsb.exe")
             for extra_name in ("LICENSE", "NOTICE"):
@@ -414,7 +336,6 @@ def stage_payload(
                 if extra_file.is_file():
                     shutil.copy2(extra_file, sandbox_stage / extra_name)
             sandbox_zip = payload_dir / "components/sandbox.zip"
-            sandbox_zip.parent.mkdir(parents=True, exist_ok=True)
             zip_directory(sandbox_stage, sandbox_zip)
             entries.append(
                 {
@@ -426,54 +347,22 @@ def stage_payload(
                 }
             )
 
-        seen_ids: set[str] = set()
-        for mf in sorted((payload_dir / "plugins").glob("*.plugin.json")):
-            parsed = json.loads(mf.read_text(encoding="utf-8-sig"))
-            for comp in parsed.get("components") or []:
-                comp_id = str(comp.get("id") or "").strip()
-                if not comp_id or comp_id in seen_ids:
-                    continue
-                if comp_id == "sandbox":
-                    raise InstallerBuildError(
-                        f"Component id 'sandbox' is reserved for the built-in sandbox; remove it from {mf.name}."
-                    )
-                seen_ids.add(comp_id)
-                rel_zip = str(comp.get("payload_zip") or f"components/{comp_id}.zip").replace("\\", "/")
-                dest_zip = payload_dir / rel_zip
-                dest_zip.parent.mkdir(parents=True, exist_ok=True)
-
-                profile_zip = profile_dir / rel_zip
-                profile_comp_dir = profile_dir / "components" / comp_id
-                if profile_zip.is_file():
-                    shutil.copy2(profile_zip, dest_zip)
-                    unpacked = zip_unpacked_bytes(dest_zip)
-                elif profile_comp_dir.is_dir():
-                    unpacked = dir_size_bytes(profile_comp_dir)
-                    zip_directory(profile_comp_dir, dest_zip)
-                else:
-                    comp_stage = temp_stage / f"comp_{comp_id}"
-                    comp_stage.mkdir(parents=True, exist_ok=True)
-                    meta = {
-                        "component": comp_id,
-                        "profile": profile,
-                        "version": version,
-                        "packaged_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                    }
-                    (comp_stage / "component-meta.json").write_text(
-                        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
-                    )
-                    unpacked = dir_size_bytes(comp_stage)
-                    zip_directory(comp_stage, dest_zip)
-
-                entries.append(
-                    {
-                        "id": comp_id,
-                        "rel_path": rel_zip,
-                        "sha256": sha256_file(dest_zip),
-                        "size_bytes": dest_zip.stat().st_size,
-                        "unpacked_bytes": unpacked,
-                    }
+    entries.extend(
+        stage_profile_components(
+            payload_dir=payload_dir,
+            profile_dir=profile_dir,
+            profile=profile,
+            version=version,
+            unix_permissions=False,
+            reserved_ids={
+                "sandbox": (
+                    "Component id 'sandbox' is reserved for the built-in sandbox; "
+                    "remove it from {manifest}."
                 )
+            },
+            error_cls=InstallerBuildError,
+        )
+    )
 
     manifest = {"version": version, "entries": entries}
     (payload_dir / "payload-manifest.json").write_text(
@@ -545,6 +434,7 @@ def build_windows_installer(
     allow_npm_install: bool = False,
     include_sample_plugin: bool = False,
     skip_cargo_build: bool = False,
+    env: dict[str, str] | None = None,
 ) -> tuple[Path, str]:
     """Build `CodeAgent-Setup-<version>[-<profile>]-x64.exe` and return `(exe_path, sha256)`."""
     if desktop_zip is None and desktop_zip_dir is not None:
@@ -562,7 +452,8 @@ def build_windows_installer(
         toolchain = "stable"
 
     # 1. Build offline frontend into ui/dist (required by tauri::generate_context!()).
-    build_offline_ui(installer_root, allow_npm_install=allow_npm_install)
+    if not (skip_cargo_build and (installer_root / "ui/dist/index.html").is_file()):
+        build_offline_ui(installer_root, allow_npm_install=allow_npm_install)
 
     # 2. Build or locate Rust installer binaries.
     cmd, run_env, rel_out = cargo_build_spec(
@@ -571,6 +462,7 @@ def build_windows_installer(
         toolchain=toolchain,
         locked=locked and (installer_root / "Cargo.lock").is_file(),
         offline=offline,
+        env=env,
         target_dir=resolved_target_dir,
     )
     if not skip_cargo_build:
@@ -617,7 +509,7 @@ def build_windows_installer(
 
     digest = sha256_file(output_exe)
     sha_file = output_exe.with_name(f"{output_exe.name}.sha256")
-    sha_file.write_text(f"{digest}  {output_exe.name}\n", encoding="ascii")
+    atomic_write_text(sha_file, f"{digest}  {output_exe.name}\n", encoding="ascii")
     size_mb = output_exe.stat().st_size / (1024 * 1024)
     print(f"Packaged {output_exe.name} ({size_mb:.2f} MB) sha256={digest}", flush=True)
     return output_exe, digest

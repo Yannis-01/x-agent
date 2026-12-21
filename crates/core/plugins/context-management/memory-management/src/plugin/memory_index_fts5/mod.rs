@@ -54,7 +54,8 @@ impl Plugin for MemoryIndexFts5Plugin {
         let write_index = Arc::clone(&index);
         context
             .on(
-                Listener::<MemoryWriteEvent>::observer_sync(move |_, payload| {
+                Listener::<MemoryWriteEvent>::observer_sync(move |_, envelope| {
+                    let payload = envelope.properties;
                     if let Err(error) = write_index.insert_memory(
                         &payload.memory_dir,
                         &payload.filename,
@@ -73,7 +74,8 @@ impl Plugin for MemoryIndexFts5Plugin {
         let delete_index = Arc::clone(&index);
         context
             .on(
-                Listener::<MemoryDeleteEvent>::observer_sync(move |_, payload| {
+                Listener::<MemoryDeleteEvent>::observer_sync(move |_, envelope| {
+                    let payload = envelope.properties;
                     if let Err(error) =
                         delete_index.delete_memory(&payload.memory_dir, &payload.filename)
                     {
