@@ -64,7 +64,7 @@ pub(crate) enum MissReason {
     Expired,
     /// 收益性校验所需的 token 数取不到：不交付预备摘要，回退到压缩引擎。
     TokensUnavailable,
-    /// 压缩后的 token 估算值不小于当前上下文的 token 数。
+    /// 压缩后的 token 估算值不小于当前上下文的 token 数（AR-PREP-B02 `insufficient_savings`）。
     InsufficientSavings,
     /// 该会话处于生成失败后的冷却期内。
     InCooldown,
@@ -140,10 +140,6 @@ pub(crate) fn validate(
     if tokens.after_compaction >= tokens.current {
         return Err(MissReason::InsufficientSavings);
     }
-    // NOTE(compact-prepare): 设计的校验链还有「压缩后仍达到自动压缩阈值」一步，这里不做。
-    // 预备档位低于自动压缩阈值，摘要覆盖到预备时的最后一条消息，压缩时原样保留的只是它之后
-    // 追加的消息；要让这部分连同摘要达到自动压缩阈值，追加的消息得占满几乎整个阈值，
-    // 上下文早在那之前就超出模型窗口。
     // 同一个预备摘要只交付一次：命中后由调用方删除作用域，不存在「已租出」的中间状态。
     // 边界与摘要消息以新生成的操作标识构造；压缩结果里的消息标识即由它而来。
     let operation_id = uuid::Uuid::new_v4().to_string();
@@ -156,9 +152,11 @@ pub(crate) fn validate(
     })
 }
 
-/// 收益性校验使用的压缩后消息列表：边界消息、摘要消息、锚点之后的消息。
+/// 收益性校验使用的压缩后消息列表：摘要消息 + 锚点之后保留的消息。
 ///
-/// 边界与摘要消息以占位操作标识生成，只用于计量；实际写入会话的消息由主流程构造。
+/// 设计口径是 `summary + tail`（`详细设计-内核-上下文-上下文管理-压缩.md` 第 605/653 行
+/// AR-PREP-B02 的 `insufficient_savings`），压缩边界只是位置标记、对模型不可见，不进入计量列表。
+/// 摘要消息以占位操作标识生成，只用于计量；实际写入会话的消息由主流程构造。
 /// 锚点不在入参消息里时返回 `None`。
 pub(crate) fn messages_after_compaction(
     messages: &[Message],
@@ -169,10 +167,7 @@ pub(crate) fn messages_after_compaction(
         return None;
     }
     let placeholder = "prepared-placeholder";
-    let mut after = vec![
-        boundary_message(placeholder),
-        summary_message(placeholder, summary_text),
-    ];
+    let mut after = vec![summary_message(placeholder, summary_text)];
     after.extend_from_slice(&messages[anchor_index + 1..]);
     Some(after)
 }

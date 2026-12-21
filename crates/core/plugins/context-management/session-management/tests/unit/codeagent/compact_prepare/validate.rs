@@ -228,13 +228,14 @@ fn validate_rejects_when_tokens_are_unavailable() {
     assert_eq!(miss_reason(input), Some(MissReason::TokensUnavailable));
 }
 
-/// UT for 压缩后的消息列表：边界消息、摘要消息加锚点之后的消息。
+/// UT for 收益性校验的压缩后列表：`summary + tail`，不含压缩边界。
 ///
 /// # Brief
-/// 入参消息为 `a`、锚点 `b`、`c`、`d`，按锚点下标 1 与摘要正文构造压缩后的消息列表，断言
-/// 共 4 条：前两条是边界与摘要消息，后两条是 `c`、`d`；锚点下标越界时返回空。
+/// 入参消息为 `a`、锚点 `b`、`c`、`d`，按锚点下标 1 切分：列表为「占位摘要消息、`c`、`d`」三条，
+/// 与设计口径 `summary + tail` 一致（AR-PREP-B02，压缩边界只是位置标记、对模型不可见）；
+/// 锚点下标越界时返回 `None`。
 #[test]
-fn messages_after_compaction_keeps_boundary_summary_and_tail() {
+fn messages_after_compaction_is_summary_plus_tail_without_boundary() {
     let mut messages = messages();
     messages.push(crate::support::user_message("c", "third"));
     messages.push(crate::support::user_message("d", "fourth"));
@@ -242,11 +243,16 @@ fn messages_after_compaction_keeps_boundary_summary_and_tail() {
     let after =
         messages_after_compaction(&messages, 1, "summary").expect("the anchor is in the messages");
 
-    assert_eq!(after.len(), 4);
-    assert!(matches!(after[0], Message::CompactBoundary(_)));
-    assert_eq!(after[1].head().id.0, "compact-summary-prepared-placeholder");
-    assert_eq!(after[2].head().id, MessageId("c".to_owned()));
-    assert_eq!(after[3].head().id, MessageId("d".to_owned()));
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[0].head().id.0, "compact-summary-prepared-placeholder");
+    assert_eq!(after[1].head().id, MessageId("c".to_owned()));
+    assert_eq!(after[2].head().id, MessageId("d".to_owned()));
+    assert!(
+        !after
+            .iter()
+            .any(|message| matches!(message, Message::CompactBoundary(_))),
+        "the boundary must not be measured: {after:?}"
+    );
     assert!(messages_after_compaction(&messages, 4, "summary").is_none());
 }
 
