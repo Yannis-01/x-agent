@@ -134,8 +134,8 @@ async fn question_routes_reject_requests_without_a_principal() {
         let response = request(&router, axum::http::Method::GET, path, None, None).await;
         assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
         assert_eq!(
-            body_json(response).await["code"],
-            json!("permission_denied")
+            body_json(response).await["error"]["code"],
+            json!("unauthorized")
         );
     }
 
@@ -226,7 +226,7 @@ async fn launcher_and_devices_keep_the_old_question_semantics() {
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
     assert_eq!(
-        body_json(response).await["code"],
+        body_json(response).await["error"]["error_code"],
         json!("question.not_found")
     );
 
@@ -240,7 +240,10 @@ async fn launcher_and_devices_keep_the_old_question_semantics() {
     )
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(response).await["code"], json!("validation"));
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        json!("validation")
+    );
     assert_eq!(store.len(), 1);
 
     // 启动器拒绝：200 true，等待方收到终态，挂起表清空。

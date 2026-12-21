@@ -42,21 +42,15 @@ pub struct DeclaredRoute {
 }
 
 impl DeclaredRoute {
-    /// The problem-details response served while the declaring plugin is not mounted.
+    /// The SDK error response served while the declaring plugin is not mounted.
     pub fn unavailable_response(&self) -> axum::response::Response {
-        let body = serde_json::json!({
-            "type": "https://codeagent/errors/unavailable",
-            "title": "unavailable",
-            "status": StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-            "code": "unavailable",
-            "detail": self.unavailable_message,
-            "instance": serde_json::Value::Null,
-            "request_id": serde_json::Value::Null,
-            "retryable": true,
-            "retry_after": serde_json::Value::Null,
-            "details": serde_json::Map::new(),
-        });
-        (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+        ApiError::from_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            self.unavailable_message,
+        )
+        .with_retryable(true)
+        .into_response()
     }
 }
 

@@ -33,7 +33,6 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::Extension;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cordis_plugin_sdk::{GenerationCancellation, PluginRunContext};
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
@@ -220,10 +219,7 @@ pub(crate) fn coordination_error(error: SubagentError) -> ErrorResponse {
 
 /// 按错误信封自带的状态码生成 HTTP 响应。
 pub(crate) fn error_response(error: ErrorResponse) -> Response {
-    // `ErrorResponse` 只会产生合法的 HTTP 状态码；越界值说明契约类型被误用。
-    let status =
-        StatusCode::from_u16(error.status).expect("ErrorResponse carries a valid HTTP status");
-    (status, axum::Json(error)).into_response()
+    agent_plugin_http::ApiError::from(error).into_response()
 }
 
 /// 读取并解码 JSON 请求体；超限与解码失败各自给出固定文案的 [`ErrorResponse`]。

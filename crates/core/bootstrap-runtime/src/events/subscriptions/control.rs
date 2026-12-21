@@ -67,7 +67,7 @@ pub(super) async fn subscribe(
     let replacement = match opened {
         Ok(subscription) => subscription,
         Err(error) => {
-            let response = error.response_for_headers().await;
+            let response = error.into_control_response();
             return Err(response_frame(response, "snapshot", request_id).await);
         }
     };

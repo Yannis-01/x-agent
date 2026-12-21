@@ -210,7 +210,71 @@ impl Validation {
     }
 }
 
+impl From<core_wire::ErrorResponse> for ApiError {
+    fn from(problem: core_wire::ErrorResponse) -> Self {
+        let status =
+            StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut details: Map<String, Value> = problem
+            .details
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        if let Some(id) = problem.request_id {
+            details.insert("request_id".into(), Value::String(id));
+        }
+        if let Some(instance) = problem.instance {
+            details.insert("instance".into(), Value::String(instance));
+        }
+        if let Some(seconds) = problem.retry_after {
+            details.insert("retry_after".into(), seconds.into());
+        }
+        Self::from_status(status, problem.code, problem.detail)
+            .with_details(details)
+            .with_retryable(problem.retryable)
+    }
+}
+
 impl ApiError {
+    /// Map an HTTP failure to its SDK category while keeping the business reason.
+    pub fn from_status(
+        status: StatusCode,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let status = if status.is_client_error() || status.is_server_error() {
+            status
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        let code = match status {
+            StatusCode::UNAUTHORIZED => ApiErrorCode::Unauthorized,
+            StatusCode::FORBIDDEN => ApiErrorCode::Forbidden,
+            StatusCode::NOT_FOUND => ApiErrorCode::NotFound,
+            StatusCode::CONFLICT => ApiErrorCode::Conflict,
+            StatusCode::GONE => ApiErrorCode::ResourceGone,
+            StatusCode::REQUEST_TIMEOUT => ApiErrorCode::Timeout,
+            StatusCode::TOO_MANY_REQUESTS => ApiErrorCode::RuntimeCapacityExceeded,
+            StatusCode::SERVICE_UNAVAILABLE => ApiErrorCode::ServiceUnavailable,
+            StatusCode::GATEWAY_TIMEOUT => ApiErrorCode::GatewayTimeout,
+            other if other.is_client_error() => ApiErrorCode::InvalidRequest,
+            _ => ApiErrorCode::ServerError,
+        };
+        let reason = reason.into();
+        let reason = if status == StatusCode::UNAUTHORIZED && reason == "permission_denied" {
+            "auth.invalid_request".to_owned()
+        } else {
+            reason
+        };
+        Self::checked(status, code, message).with_error_code(reason)
+    }
+
+    /// Preserve the service's retry decision in the SDK error details.
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.details
+            .insert("retryable".into(), Value::Bool(retryable));
+        self
+    }
+
     /// Validates the status and category. The default reason is `server.error`
     /// unless the category has a fixed alias or a request path is supplied.
     pub fn new(

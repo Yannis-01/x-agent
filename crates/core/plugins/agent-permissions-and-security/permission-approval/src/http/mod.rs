@@ -17,7 +17,7 @@ use agent_plugin_http::{ApiError, DeclaredRoute, HttpRegistrar, Json, Method, Pa
 use axum::{
     extract::Extension,
     handler::Handler,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_permission::contracts::permission::{
@@ -34,7 +34,6 @@ use context_management_contracts::session::{SessionError, service::session::Sess
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::permission::{
     PermissionExplainPath, PermissionListQuery, PermissionReplyPath, PermissionReplyRequest,
     PermissionReplyRequestReply, PermissionRuleAddRequest, PermissionRuleAddRequestRuleBehavior,
@@ -135,15 +134,7 @@ struct HttpState {
 }
 
 fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(StatusCode::UNAUTHORIZED.as_u16()),
-        ),
-    )
-        .into_response()
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 /// 宿主中间件已经完成令牌和浏览器校验；处理器只要求请求里带有已鉴别的身份。
@@ -162,11 +153,7 @@ fn kernel_principal(
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("validation", message, false)),
-    )
-        .into_response()
+    ApiError::invalid_request("permission.invalid_request", message).into_response()
 }
 
 /// 经当前代次的服务调用权限接口。规则、工作目录和解释服务由其他组件发布，每次请求都解析
@@ -717,15 +704,13 @@ fn deleted_source(source: PermissionRuleDeleteRequestSource) -> PermissionRuleSo
 }
 
 fn unavailable() -> Response {
-    (
+    ApiError::from_status(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new(
-            "permission.unavailable",
-            "permission service is unavailable",
-            true,
-        )),
+        "permission.unavailable",
+        "permission service is unavailable",
     )
-        .into_response()
+    .with_retryable(true)
+    .into_response()
 }
 
 fn request_failed(status: u16, detail: &str) -> Response {
@@ -735,12 +720,8 @@ fn request_failed(status: u16, detail: &str) -> Response {
     } else {
         "permission.request_failed"
     };
-    (
-        status,
-        Json(
-            ErrorResponse::new(code, detail, status.is_server_error()).with_status(status.as_u16()),
-        ),
-    )
+    ApiError::from_status(status, code, detail)
+        .with_retryable(status.is_server_error())
         .into_response()
 }
 

@@ -239,7 +239,7 @@ async fn every_route_answers_401_without_a_principal() {
             "{method} {path} rejects an unauthenticated request: {payload}"
         );
         assert_eq!(
-            payload["code"], "permission_denied",
+            payload["error"]["code"], "unauthorized",
             "the envelope names the refusal: {payload}"
         );
     }
@@ -279,10 +279,13 @@ async fn device_principals_are_refused_on_the_routes_the_plugin_cannot_scope() {
             "{method} {uri} refuses a device principal: {payload}"
         );
         assert_eq!(
-            payload["code"], "permission_denied",
+            payload["error"]["error_code"], "permission_denied",
             "{method} {uri}: {payload}"
         );
-        assert_eq!(payload["status"], 403, "{method} {uri}: {payload}");
+        assert_eq!(
+            payload["error"]["code"], "forbidden",
+            "{method} {uri}: {payload}"
+        );
     }
 
     // 守卫只针对设备身份：启动器仍走原来的处理器（候选查询对空台账返回空数组）。
@@ -322,7 +325,7 @@ async fn a_retired_generation_answers_503_instead_of_touching_services() {
         StatusCode::SERVICE_UNAVAILABLE,
         "a retired generation reports itself as unavailable: {payload}"
     );
-    assert_eq!(payload["code"], "unavailable", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "unavailable", "{payload}");
 }
 
 #[tokio::test]
@@ -377,7 +380,7 @@ async fn the_recovery_routes_answer_from_the_subagent_ledger() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
-    assert_eq!(payload["code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
 }
 
 #[tokio::test]
@@ -480,5 +483,5 @@ async fn an_oversized_body_is_refused_with_413() {
         StatusCode::PAYLOAD_TOO_LARGE,
         "a body beyond the read limit is refused with 413: {payload}"
     );
-    assert_eq!(payload["code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
 }

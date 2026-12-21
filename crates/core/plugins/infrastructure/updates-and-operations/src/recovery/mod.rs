@@ -27,7 +27,7 @@ use axum::{
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_runtime_services::maintenance::MaintenanceControl;
-use core_wire::{ErrorResponse, RecoveryResponse};
+use core_wire::RecoveryResponse;
 use std::{io, sync::Arc};
 use updates_and_operations_contracts::recovery::{
     RecoveryReportSource, RecoveryReportSourceBackend,
@@ -289,9 +289,7 @@ fn scan_problem(error: RecoveryServiceError) -> Response {
 }
 
 fn problem(status: StatusCode, code: &str, detail: &str, retryable: bool) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, retryable).with_status(status)),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(retryable)
         .into_response()
 }

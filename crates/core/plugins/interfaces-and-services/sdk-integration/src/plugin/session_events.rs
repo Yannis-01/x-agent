@@ -8,7 +8,7 @@
 use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
     Extension,
-    http::{Extensions, HeaderValue, StatusCode, header},
+    http::{Extensions, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use context_management_contracts::services::EventReadService;
@@ -358,6 +358,12 @@ impl EventReadError {
         self.into_response()
     }
 
+    /// 已升级的 WebSocket 控制帧沿用原有 payload，HTTP 错误才使用 SDK 信封。
+    pub fn into_control_response(self) -> Response {
+        let (status, problem) = self.into_problem();
+        (status, Json(problem)).into_response()
+    }
+
     fn into_problem(self) -> (StatusCode, ErrorResponse) {
         let (status, code, detail, retryable) = match self {
             Self::Unauthorized => (
@@ -410,13 +416,7 @@ impl EventReadError {
 
 impl IntoResponse for EventReadError {
     fn into_response(self) -> Response {
-        let (status, problem) = self.into_problem();
-        let mut response = (status, Json(problem)).into_response();
-        if status == StatusCode::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        }
-        response
+        let (_, problem) = self.into_problem();
+        agent_plugin_http::ApiError::from(problem).into_response()
     }
 }

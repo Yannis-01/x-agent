@@ -45,5 +45,16 @@ async fn passes_admission_rejections_through() {
         panic!("expected a rejection");
     };
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND.as_u16());
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "not_found");
+}
+
+#[test]
+fn rejected_turn_keeps_request_and_queue_details() {
+    let problem = admission_error(axum::http::StatusCode::TOO_MANY_REQUESTS,
+        br#"{"code":"queue_full","detail":"session queue is full","retryable":true,"request_id":"req","details":{"queue_capacity":"4"}}"#);
+    assert_eq!(problem["error"]["error_code"], "queue_full");
+    assert_eq!(
+        problem["error"]["details"],
+        serde_json::json!({"request_id":"req","retryable":true,"queue_capacity":"4"})
+    );
 }

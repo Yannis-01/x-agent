@@ -27,5 +27,8 @@ async fn a_missing_question_service_answers_unavailable() {
         .await
         .expect("read the body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is JSON");
-    assert_eq!(body["code"], serde_json::json!("unavailable"));
+    assert_eq!(
+        body["error"]["error_code"],
+        serde_json::json!("unavailable")
+    );
 }

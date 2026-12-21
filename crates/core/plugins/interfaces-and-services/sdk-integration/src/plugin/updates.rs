@@ -12,7 +12,6 @@ use axum::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
 use core_runtime_services::edge::UpdateRoutesService;
-use core_wire::ErrorResponse;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use serde::de::DeserializeOwned;
 use std::{convert::Infallible, future::ready, io, sync::Arc};
@@ -402,7 +401,7 @@ fn problem(status: StatusCode, code: &str, message: &str, retryable: bool) -> Re
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, message, retryable).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, message).with_retryable(retryable),
     )
         .into_response()
 }

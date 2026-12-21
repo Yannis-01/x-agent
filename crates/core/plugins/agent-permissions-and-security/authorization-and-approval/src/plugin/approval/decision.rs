@@ -272,7 +272,7 @@ impl IntoResponse for ApprovalHttpError {
                 ErrorResponse::new("unavailable", "approval persistence is unavailable", true),
             ),
         };
-        (status, Json(body.with_status(status))).into_response()
+        agent_plugin_http::ApiError::from(body.with_status(status)).into_response()
     }
 }
 
@@ -281,7 +281,7 @@ fn input_error(error: ApprovalInputError) -> Response {
         ApprovalInputError::InvalidRisk(detail) => validation(&detail, None),
         ApprovalInputError::ClockUnavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse::new(
+            agent_plugin_http::ApiError::from(ErrorResponse::new(
                 "unavailable",
                 "approval clock is unavailable",
                 true,
@@ -296,7 +296,7 @@ fn validation(detail: &str, request_id: Option<&str>) -> Response {
     if let Some(request_id) = request_id {
         error = error.with_request_id(request_id);
     }
-    (StatusCode::BAD_REQUEST, Json(error)).into_response()
+    agent_plugin_http::ApiError::from(error).into_response()
 }
 
 fn gateway_error(error: GatewayError) -> Response {
@@ -324,7 +324,7 @@ fn gateway_error(error: GatewayError) -> Response {
             ErrorResponse::new("conflict", error.to_string(), false),
         ),
     };
-    (status, Json(body)).into_response()
+    agent_plugin_http::ApiError::from(body.with_status(status)).into_response()
 }
 
 /// 决定受理后的统一回执响应。

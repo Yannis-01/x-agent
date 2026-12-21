@@ -9,7 +9,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts},
-    http::{Method, StatusCode, header},
+    http::{Method, header},
     response::{IntoResponse, Response},
     routing::{MethodFilter, on},
 };
@@ -113,7 +113,7 @@ fn template_matches(template: &str, actual: &str) -> bool {
             (Some(template), Some(actual))
                 if template.starts_with('{') && template.ends_with('}') || template == actual =>
             {
-                continue
+                continue;
             }
             _ => return false,
         }
@@ -428,12 +428,11 @@ fn reply<T: serde::Serialize>(value: T) -> Response {
 
 fn invalid() -> Response {
     (
-        StatusCode::BAD_REQUEST,
-        reply(ProviderCrudResponse {
-            success: false,
-            message: StoreError::InvalidRequest.reason().into(),
-            data: None,
-        }),
+        [(header::CACHE_CONTROL, "no-store")],
+        agent_plugin_http::ApiError::invalid_request(
+            StoreError::InvalidRequest.code(),
+            StoreError::InvalidRequest.reason(),
+        ),
     )
         .into_response()
 }

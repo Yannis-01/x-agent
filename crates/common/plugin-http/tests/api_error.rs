@@ -215,3 +215,56 @@ async fn bearer_required_returns_sdk_auth_error_and_challenge() {
         })
     );
 }
+
+#[tokio::test]
+async fn service_failures_keep_their_reason_and_retry_metadata() {
+    let mut failure =
+        core_wire::ErrorResponse::new("rate_limited", "Try again", true).with_request_id("req-1");
+    failure.retry_after = Some(7);
+    failure.details.insert("cause".into(), "quota".into());
+    let response = ApiError::from(failure).into_response();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({
+            "error": {
+                "code": "runtime_capacity_exceeded",
+                "error_code": "rate_limited",
+                "message": "Try again",
+                "details": {"cause": "quota", "request_id": "req-1", "retryable": true, "retry_after": 7}
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn service_errors_keep_status_and_distinguish_categories_from_reasons() {
+    for (status, reason, category, expected_reason) in [
+        (
+            401,
+            "permission_denied",
+            "unauthorized",
+            "auth.invalid_request",
+        ),
+        (403, "permission_denied", "forbidden", "permission_denied"),
+        (404, "question.not_found", "not_found", "question.not_found"),
+        (409, "conflict", "conflict", "conflict"),
+        (413, "validation", "invalid_request", "validation"),
+        (503, "unavailable", "service_unavailable", "unavailable"),
+    ] {
+        let response =
+            ApiError::from_status(StatusCode::from_u16(status).unwrap(), reason, "failure")
+                .into_response();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().contains_key("www-authenticate"),
+            status == 401
+        );
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], category);
+        assert_eq!(body["error"]["error_code"], expected_reason);
+        assert_eq!(body["error"]["message"], "failure");
+    }
+}
