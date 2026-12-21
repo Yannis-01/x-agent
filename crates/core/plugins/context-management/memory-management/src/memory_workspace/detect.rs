@@ -269,12 +269,7 @@ pub fn is_deletable_memory_path(
     }
     let normalized = normalize_path(raw);
     let key = path_key(&normalized);
-    if config.remote_memory_base {
-        return false;
-    }
-    if let Some(remote) = crate::memory_workspace::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR")
-        && within_key(&key, &path_key(Path::new(&remote)))
-    {
+    if is_remote_memory_path(&key, config) {
         return false;
     }
     if key.contains("/agent-memory-local/") || is_managed_memory_path(path, config) {
@@ -290,4 +285,16 @@ pub fn is_deletable_memory_path(
     }
     let project_agent = config.project_config_dir(directory).join("agent-memory");
     within_key(&key, &path_key(&project_agent))
+}
+
+/// Whether a normalized path key falls under the REMOTE memory mount or base.
+fn is_remote_memory_path(key: &str, config: &MemoryWorkspaceConfig) -> bool {
+    if config.remote_memory_base
+        && let Some(base) = &config.memory_base
+        && within_key(key, &path_key(base))
+    {
+        return true;
+    }
+    crate::memory_workspace::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR")
+        .is_some_and(|remote| within_key(key, &path_key(Path::new(&remote))))
 }

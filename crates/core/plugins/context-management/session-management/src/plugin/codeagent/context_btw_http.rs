@@ -1,4 +1,4 @@
-//! `context-btw` 的 HTTP 端点：`POST /api/v2/session/{session_id}/side-question`。
+//! `context-btw` 的 HTTP 端点：`POST /api/v2/session/{sessionID}/side-question`。
 //!
 //! 端点由 [`super::ContextBtwPlugin`] 在 `apply` 中经 `HttpServerService` 注册，随该插件的运行
 //! 代次一起生效和退役；请求/响应 DTO 全部来自既有契约（`core_wire` 的
@@ -37,7 +37,7 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::validate_session_id;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::SessionId;
-use core_wire::requests::session::SessionSideQuestionBody;
+use core_wire::requests::session::{SessionSideQuestionBody, SessionSideQuestionPath};
 use core_wire::responses::session::{
     SideQuestionResponse, SideQuestionResponseResult, SideQuestionUsage,
 };
@@ -48,7 +48,7 @@ use crate::codeagent::context_btw::{BtwFailure, ContextBtw};
 const LOG_TARGET: &str = "codeagent_context_btw";
 
 /// 端点路径：只注册 v2，理由见模块文档。
-const SIDE_QUESTION_V2_PATH: &str = "/api/v2/session/{session_id}/side-question";
+const SIDE_QUESTION_V2_PATH: &str = "/api/v2/session/{sessionID}/side-question";
 
 /// 把旁路提问端点注册到当前运行代次的 HTTP 路由上。
 ///
@@ -59,7 +59,8 @@ pub(super) fn register(
     btw: ContextBtw,
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, SIDE_QUESTION_V2_PATH, {
-        move |Path(session_id): Path<String>, Json(body): Json<SessionSideQuestionBody>| {
+        move |Path(SessionSideQuestionPath { session_id }): Path<SessionSideQuestionPath>,
+              Json(body): Json<SessionSideQuestionBody>| {
             let btw = btw.clone();
             async move { post(btw, session_id, body).await }
         }

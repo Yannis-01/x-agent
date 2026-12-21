@@ -16,7 +16,7 @@
 
 | 事项 | 规格中的说法 | 裁决 | 影响 |
 |---|---|---|---|
-| 注册表归属 | 工具域详设：独立 crate `agent-plugins-tool-jobs`；Agent 协同总览：ToolExecutor 内部子模块；逻辑视图：`execution_and_scheduling.background_jobs` | **独立 L2 `task_jobs`**（`crates/core/plugins/task-jobs/`），不占业务域；契约 `task-jobs-contracts` 进契约仓 | `background_jobs` 只保留进程内协作任务宿主与 Turn 调度器；注册表与会话同生命周期，按 DSH 的约定、实现、消费者分层独立演进 |
+| 注册表归属 | 工具域详设：独立 crate `agent-plugins-tool-jobs`；Agent 协同总览：ToolExecutor 内部子模块；逻辑视图：`execution_and_scheduling.background_jobs` | **独立 L2 `task_jobs`**（`crates/core/plugins/task-jobs/`），不占业务域；契约 `task-jobs-contracts` 进契约仓 | `background_jobs` 只保留进程内协作任务宿主与后台服务生命周期管理；注册表与会话同生命周期，按 DSH 的约定、实现、消费者分层独立演进 |
 | 模型面工具归属 | 工具契约与装配：TaskOutput/TaskStop 恒注册常开，归 3.6 任务与后台 | **独立 L2 `tool_task`**（`crates/core/plugins/tools-and-extensions/tool-task/`），归工具域；只依赖 `task-jobs-contracts` 的 `TaskJobs` 端口，自行向工具运行时登记 | 与 dsh 的 `dsh-tool-jobs` 同构：注册表实现不依赖工具契约，工具不依赖注册表实现；工具的 schema 与权限走工具运行时统一管线 |
 | 输出存储 | 规格单任务输出文件，5GB 上限；DSH 为有界内存环 | **输出文件为唯一事实源**，注册表只持路径与偏移，不搬运字节 | 5GB 输出不能进内存；观察者与模型读同一文件 |
 | 停止中间态 | 规格状态集无 `stopping`；DSH 有 `stopping` | **不新增对外状态**；终止请求到进程实际退出之间记为内部 `Stopping`，对外仍投影 `running`，`read` 的 `status` 同样返回 `running` | TUI 状态词汇不变；内部态只用于幂等与并发计数 |

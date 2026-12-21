@@ -10,7 +10,7 @@
 //! - **不做重放**：只按落盘顺序输出原始条目；`op` 与压缩边界的视图效果由 `read_events` 的重放负责。
 //! - **背压**：生产者在线程池上跑，通过容量为 [`CHANNEL_CAPACITY`] 的有界通道交付批次；消费方丢弃流
 //!   时通道关闭，生产者在下一次发送失败后退出。
-//! - **修订号**：优先取行内 `_codeagentRevision`；旧文件没有行内修订号时，正向按已解析条数编号，
+//! - **修订号**：优先取行内 `revision`；旧文件没有行内修订号时，正向按已解析条数编号，
 //!   反向先扫描一遍统计条数（只在检测到旧格式时发生）。
 //!
 //! 生产者必须运行在 tokio 运行时内（`spawn_blocking`），并在阻塞线程上做文件 IO。
@@ -31,7 +31,7 @@ use super::format::{
     record_kind, scan_line_tags, scan_line_type_prefix,
 };
 
-const LOG_TARGET: &str = "codeagent_transcript_jsonl";
+pub(super) const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
 /// 单次文件读取的字节上限：正向的 `BufReader` 容量、反向的块大小（与整体加载的流式路径一致）。
 pub(super) const READ_BUFFER_BYTES: usize = 1024 * 1024;
@@ -90,6 +90,28 @@ pub(super) fn spawn(
                             Err(error) if error.kind() == ErrorKind::NotFound => return None,
                             Err(error) => return Some(Err(io_error(&session_id, error))),
                         };
+                        if super::stream_parallel::eligible(&path, &params, chunk)
+                            && let Ok(Some(head)) = probe_head(&path, &session_id)
+                            && head.format == Some(FORMAT_VERSION)
+                            && !head.legacy
+                            && head.branch.is_none()
+                        {
+                            match super::stream_parallel::ParallelForward::new(
+                                path.clone(),
+                                session_id.clone(),
+                                chunk,
+                            ) {
+                                Ok(parallel) => {
+                                    self.state = State::Iter(Box::new(parallel)
+                                        as Box<dyn Iterator<Item = BatchItem> + Send>);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    self.state = State::Done;
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
                         let plan = StreamPlan::new(params, chunk);
                         let iterator: Box<dyn Iterator<Item = BatchItem> + Send> =
                             match plan.direction {
@@ -697,12 +719,12 @@ fn count_records<R: BufRead + Seek>(
 }
 
 /// 去掉行尾的 `\n` 与可能的 `\r`。
-fn strip_line_end(line: &[u8]) -> &[u8] {
+pub(super) fn strip_line_end(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-fn log_partial_tail(path: &Path) {
+pub(super) fn log_partial_tail(path: &Path) {
     tracing::debug!(
         target: LOG_TARGET,
         file = %path.display(),
@@ -710,7 +732,7 @@ fn log_partial_tail(path: &Path) {
     );
 }
 
-fn io_error(session_id: &SessionId, error: io::Error) -> TranscriptError {
+pub(super) fn io_error(session_id: &SessionId, error: io::Error) -> TranscriptError {
     TranscriptError::IoError {
         session_id: session_id.as_str().to_owned(),
         reason: error.to_string(),

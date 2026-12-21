@@ -32,7 +32,8 @@ use tokio::task::spawn_blocking;
 
 use super::super::format::last_compact_index;
 use super::super::format::{
-    FORMAT, FORMAT_VERSION, RecordKind, branch_entry, encode_line, record_kind,
+    FORMAT, FORMAT_VERSION, INTERNAL_MESSAGE_COUNT, RecordKind, branch_entry, encode_line,
+    entry_message_count, record_kind,
 };
 use super::super::layout::TRANSCRIPT_SUFFIX;
 use super::super::layout::{validate_agent_id, validate_session_id};
@@ -198,13 +199,22 @@ fn build_content(
             Ok((bytes, 0, cut))
         }
         TranscriptForkContent::Clone { full, cut } => {
-            let mut entries = clone_entries(records, *full, *cut, target_session_id)?;
-            // 目标文件的第一条条目声明格式版本（克隆文件不复制源文件的 init 条目）。
-            if let Some(first) = entries.first_mut().and_then(Value::as_object_mut) {
-                first.insert(FORMAT.to_owned(), Value::from(FORMAT_VERSION));
-            }
+            let entries = clone_entries(records, *full, *cut, target_session_id)?;
             let copied = u64::try_from(entries.len()).unwrap_or(u64::MAX);
-            for entry in entries {
+            let mut message_count = 0_u64;
+            for (index, mut entry) in entries.into_iter().enumerate() {
+                message_count = message_count.saturating_add(entry_message_count(&entry));
+                if let Some(fields) = entry.as_object_mut() {
+                    // 目标文件的第一条条目声明格式版本（克隆文件不复制源文件的 init 条目）。
+                    if index == 0 {
+                        fields.insert(FORMAT.to_owned(), Value::from(FORMAT_VERSION));
+                    }
+                    // 按目标文件自身记录序重算累积消息数，避免沿用源文件（或旧版本）的值。
+                    fields.insert(
+                        INTERNAL_MESSAGE_COUNT.to_owned(),
+                        Value::from(message_count),
+                    );
+                }
                 bytes.extend(encode_line(&entry));
             }
             // 复制出来的记录按下标重新编号（不写内部修订号），写入侧从复制条数续号。

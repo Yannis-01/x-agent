@@ -1,7 +1,7 @@
 //! `session-revert` 的 Cordis 适配入口：把 SessionRevert 绑定进 `SessionRevertService`，把
 //! `RevertEventPort` 映射到 `session-management/message/removed` 与 `session-management/session/reverted` 事件总线，并接线三处触发方：
 //! engine Stop hook（`agent-runtime/loop-stage` 的 `TurnEnd`）、compact 开始/结束事件（切换
-//! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{session_id}/revert`。
+//! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{sessionID}/revert`。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明依赖 → `apply` 装配业务实例并发布服务；调用方只依赖
@@ -33,7 +33,8 @@ use context_management_contracts::session::service::session_revert::{
     MessageRemovedEvent, SessionRevertedEvent,
 };
 use context_management_contracts::session::service::{
-    SessionHistoryService, SessionRevertService, SessionService,
+    SessionClosedEvent, SessionDeletedEvent, SessionHistoryService, SessionRevertService,
+    SessionService,
 };
 use context_management_contracts::session::session_revert::{
     MessageRemovedPayload, RevertError, RevertInfo, RevertOperation, RevertResult,
@@ -49,11 +50,13 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
-use core_wire::requests::session::{SessionRevertBody, SessionRevertRequestOperation};
+use core_wire::requests::session::{
+    SessionRevertBody, SessionRevertPath, SessionRevertRequestOperation,
+};
 use model_selection_contracts::services::ModelSelector;
 use subagent_contracts::SubagentService;
 
-use crate::codeagent::event_envelope::{envelope_for, public_envelope_for};
+use crate::codeagent::event_envelope::{envelope_for, public_envelope_for, unpack};
 use crate::codeagent::session_revert::{RevertEventPort, SessionRevert};
 
 /// 日志 target。
@@ -132,6 +135,7 @@ impl Plugin for SessionRevertPlugin {
             revert = revert.with_subagent_scope(coordination);
         }
         let revert = Arc::new(revert);
+        mount_session_cleanup(&ctx, &revert)?;
 
         // engine Stop hook：TurnEnd 时对会话最后一条消息落检查点。
         let turn_end = Arc::clone(&revert);
@@ -193,7 +197,39 @@ impl Plugin for SessionRevertPlugin {
     }
 }
 
-/// 注册 `POST /api/v{1,2}/session/{session_id}/revert`：body 为 `SessionRevertRequest`，
+/// 会话关闭或删除后回收回退插件的会话级锁槽位与 pending 标记。
+fn mount_session_cleanup(
+    ctx: &PluginRunContext,
+    revert: &Arc<SessionRevert>,
+) -> Result<(), ResourceError> {
+    let closed = Arc::clone(revert);
+    ctx.on(
+        Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let revert = Arc::clone(&closed);
+            async move {
+                revert.forget_session(&session_id);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    let deleted = Arc::clone(revert);
+    ctx.on(
+        Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let revert = Arc::clone(&deleted);
+            async move {
+                revert.forget_session(&session_id);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
+}
+
+/// 注册 `POST /api/v{1,2}/session/{sessionID}/revert`：body 为 `SessionRevertRequest`，
 /// 响应为契约的 `Session`（`revert` 嵌套在会话对象内）。
 fn register_http(
     ctx: &PluginRunContext,
@@ -201,13 +237,14 @@ fn register_http(
     revert: Arc<SessionRevert>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let path = format!("{prefix}/session/{{session_id}}/revert");
+        let path = format!("{prefix}/session/{{sessionID}}/revert");
         let revert = Arc::clone(&revert);
         http.register(
             ctx,
             Method::POST,
             &path,
-            move |Path(session_id): Path<String>, Json(body): Json<SessionRevertBody>| {
+            move |Path(SessionRevertPath { session_id }): Path<SessionRevertPath>,
+                  Json(body): Json<SessionRevertBody>| {
                 let revert = Arc::clone(&revert);
                 async move { revert_endpoint(revert, session_id, body).await }
             },

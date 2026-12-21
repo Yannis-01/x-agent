@@ -177,7 +177,7 @@ async fn post_fork(
     let router = routes
         .router(
             Method::POST,
-            &format!("/{version}/session/{{session_id}}/fork"),
+            &format!("/{version}/session/{{sessionID}}/fork"),
         )
         .expect("分叉路由必须按契约路径注册");
     let request = Request::builder()
@@ -200,7 +200,7 @@ async fn get_session(
     session_id: &str,
 ) -> (StatusCode, serde_json::Value) {
     let router = routes
-        .router(Method::GET, &format!("/{version}/session/{{session_id}}"))
+        .router(Method::GET, &format!("/{version}/session/{{sessionID}}"))
         .expect("会话详情路由必须注册");
     let request = Request::builder()
         .method(axum::http::Method::GET)
@@ -234,12 +234,12 @@ async fn fork_route_copies_the_source_session_and_returns_it() {
     // v1 与 v2 各注册一次分叉端点。
     assert!(
         routes
-            .router(Method::POST, "/api/v1/session/{session_id}/fork")
+            .router(Method::POST, "/api/v1/session/{sessionID}/fork")
             .is_some()
     );
     assert!(
         routes
-            .router(Method::POST, "/api/v2/session/{session_id}/fork")
+            .router(Method::POST, "/api/v2/session/{sessionID}/fork")
             .is_some()
     );
     let source = "11111111-1111-4111-8111-111111111111";

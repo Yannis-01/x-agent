@@ -159,7 +159,11 @@ async fn non_interactive_denial_is_classified() {
     let decision = evaluate_request(
         &root,
         non_interactive,
-        request("ask-tool", json!({ "isReadOnly": true })),
+        // 目录外的读取在 default 模式下询问；没有路径的只读调用不是文件操作，不会询问。
+        request(
+            "ask-tool",
+            json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" }),
+        ),
     )
     .await;
     assert_eq!(

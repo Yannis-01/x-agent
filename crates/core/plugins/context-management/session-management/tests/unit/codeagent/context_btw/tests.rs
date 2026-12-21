@@ -11,7 +11,10 @@ use context_management_contracts::SessionId;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
 use context_management_contracts::context::service::ContextBtwService;
-use context_management_contracts::session::MessageRevision;
+use context_management_contracts::session::service::{SessionClosedEvent, SessionDeletedEvent};
+use context_management_contracts::session::{
+    MessageRevision, SessionCloseReason, SessionClosedPayload, SessionDeletedPayload,
+};
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::{ErrorCategory, ModelRef, ModelUsage};
 use model_access_contracts::inference::{
@@ -26,6 +29,7 @@ use crate::codeagent::context_btw::{
     REPLY_TOOL_ATTEMPT, SIDE_QUESTION_PREAMBLE, USAGE_HINT, anchored_question, extract_reply,
     prepare_question, strip_in_progress_assistant,
 };
+use crate::codeagent::event_envelope::envelope_for;
 use crate::plugin::codeagent::context_btw::ContextBtwPlugin;
 use crate::support::btw_model::{BtwModel, BtwRecorder, BtwScript, mount_btw_model};
 use crate::support::btw_settings::{FakeSettings, mount_fake_settings};
@@ -246,6 +250,67 @@ async fn side_question_is_single_turn_without_tools() {
     let budget = call.budget.expect("旁路必须带预算");
     assert_eq!(budget.max_attempts.get(), 1_u32);
     mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn closed_and_deleted_events_drop_the_side_question_cache() {
+    let mounted = Mounted::start(BtwScript::text("42")).await;
+    let request = request_context();
+
+    mounted.ask_with("同一个问题", &request).await.unwrap();
+    mounted.ask_with("同一个问题", &request).await.unwrap();
+    assert_eq!(
+        mounted.recorder.calls().len(),
+        1_usize,
+        "关闭前同一问题命中缓存"
+    );
+
+    mounted
+        .runtime
+        .context()
+        .emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+            &sid(),
+            SessionClosedPayload {
+                cwd: None,
+                reason: SessionCloseReason::Other,
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
+        .unwrap();
+    wait_for_cache_clear(&mounted, &request, 2_usize).await;
+
+    mounted
+        .runtime
+        .context()
+        .emit::<SessionDeletedEvent>(envelope_for::<SessionDeletedEvent, _>(
+            &sid(),
+            SessionDeletedPayload {
+                parent_session_id: None,
+                parent_type: None,
+            },
+        ))
+        .unwrap();
+    wait_for_cache_clear(&mounted, &request, 3_usize).await;
+    mounted.dispose().await;
+}
+
+/// 事件监听异步执行：反复提问直到缓存失效、模型调用数达到期望。
+async fn wait_for_cache_clear(mounted: &Mounted, request: &RequestContext, expected: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let before = mounted.recorder.calls().len();
+            mounted.ask_with("同一个问题", request).await.unwrap();
+            if mounted.recorder.calls().len() >= expected || mounted.recorder.calls().len() > before
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cache is cleared after the lifecycle event");
+    assert_eq!(mounted.recorder.calls().len(), expected);
 }
 
 #[tokio::test]

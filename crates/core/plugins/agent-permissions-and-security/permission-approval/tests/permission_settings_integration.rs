@@ -103,7 +103,8 @@ async fn sdv_settings_from_configuration_plugin() {
 
     // 规则来自配置文件：allow 规则直接放行，deny 规则直接拒绝。
     let config = PermissionConfig::default();
-    let git = json!({ "command": "git status", "isReadOnly": true });
+    // Bash 在工具运行时里声明为可写；没有路径的只读调用会在模式判断之前放行，不能用它构造询问。
+    let git = json!({ "command": "git status", "isReadOnly": false });
     let allowed = evaluate_request(&root, config.clone(), request("Bash", git))
         .await
         .unwrap();
@@ -527,7 +528,7 @@ async fn sdv_rule_add_delete_load_through_configuration_plugin() {
     );
     assert_eq!(added.rule.raw_rule_string, "Bash(git status)");
     assert!(added.rule.editable);
-    let git = json!({ "command": "git status", "isReadOnly": true });
+    let git = json!({ "command": "git status", "isReadOnly": false });
     let allowed = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
         .await
         .unwrap();
@@ -585,7 +586,7 @@ async fn sdv_rule_add_delete_load_through_configuration_plugin() {
     .unwrap_err();
     assert!(matches!(missing, PermissionError::RuleNotFound(_)));
     assert_eq!(missing.http_status(), 404);
-    let git = json!({ "command": "git status", "isReadOnly": true });
+    let git = json!({ "command": "git status", "isReadOnly": false });
     let after = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
         .await
         .unwrap();
@@ -872,7 +873,7 @@ async fn sdv_always_allow_writes_rule_to_settings() {
         .map(|rule| rule.raw_rule_string.as_str())
         .collect();
     assert_eq!(written, ["Bash(git status)"]);
-    let git = json!({ "command": "git status", "isReadOnly": true });
+    let git = json!({ "command": "git status", "isReadOnly": false });
     let allowed = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
         .await
         .unwrap();
@@ -1062,7 +1063,11 @@ async fn sdv_default_mode_accepts_the_short_bypass_name() {
         let decision = evaluate_request(
             &root,
             PermissionConfig::default(),
-            request("ask-tool", json!({"isReadOnly": true})),
+            // 目录外的读取：bypass 放行，default 询问。没有路径的只读调用不是文件操作，不用于这里。
+            request(
+                "ask-tool",
+                json!({"isReadOnly": true, "resolvedFilePath": "/outside/a.txt"}),
+            ),
         )
         .await
         .unwrap();
@@ -1141,7 +1146,7 @@ async fn sdv_session_rules_through_rule_service() {
     assert!(added.success);
     assert_eq!(added.rule.source, "session");
     assert_eq!(added.rule.raw_rule_string, "Bash(git status)");
-    let git = json!({ "command": "git status", "isReadOnly": true });
+    let git = json!({ "command": "git status", "isReadOnly": false });
     assert!(matches!(
         evaluate_request(
             &root,

@@ -1,11 +1,4 @@
 //! Structured telemetry for elimination and limit enforcement.
-//!
-//! TODO(memory-external: 结构化 observability writeStructuredEvent 端口缺失)：
-//! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.7 与
-//! 《详细设计-内核-上下文-记忆管理.md》3.1.6.7（memory.eviction.* / enforce_limit.* 遥测经
-//! observability 插件统一发射）；当前仓 observability-service-contracts 只提供工具/存储遥测槽，
-//! 本插件以 tracing 固定 target/事件名/低基数字段等价承载。解除阻塞需 observability 契约提供
-//! 通用结构化事件端口后替换 emit_* 实现。
 
 use std::{
     collections::hash_map::DefaultHasher,

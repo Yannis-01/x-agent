@@ -40,9 +40,9 @@ use task_jobs_contracts::services::TaskJobsService;
 const ROUTES: [(&str, &str); 2] = [
     (
         "GET",
-        "/api/v2/session/{session_id}/subagent-recovery/candidates",
+        "/api/v2/session/{sessionID}/subagent-recovery/candidates",
     ),
-    ("POST", "/api/v2/session/{session_id}/subagent-recovery"),
+    ("POST", "/api/v2/session/{sessionID}/subagent-recovery"),
 ];
 
 /// 一次装配：宿主替身、HTTP 服务器替身与被挂载的插件。

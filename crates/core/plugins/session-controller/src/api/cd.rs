@@ -12,7 +12,7 @@ use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::service::SessionMetaCwdService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
-use core_wire::requests::session::SessionCdBody;
+use core_wire::requests::session::{SessionCdBody, SessionCdPath};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -29,11 +29,12 @@ pub fn register(
     root: Context,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let item = format!("{prefix}/session/{{session_id}}/cd");
+        let item = format!("{prefix}/session/{{sessionID}}/cd");
         http.register(ctx, Method::POST, &item, {
             let cwd = Arc::clone(&cwd);
             let root = root.clone();
-            move |Path(session_id): Path<String>, Json(body): Json<SessionCdBody>| {
+            move |Path(SessionCdPath { session_id }): Path<SessionCdPath>,
+                  Json(body): Json<SessionCdBody>| {
                 let cwd = Arc::clone(&cwd);
                 let root = root.clone();
                 async move { cd(&cwd, &root, &session_id, body).await }
@@ -45,8 +46,9 @@ pub fn register(
 
 /// 切换会话工作目录。
 ///
-/// `trust` 在契约里可省略，原样交给业务层：目录未受信任且 `trust` 缺省或为 `false` 时业务层返回
-/// `NotTrusted`（HTTP 403），下面映射成 `forbidden`；目录已受信任时 `trust` 不产生额外效果。
+/// `trust` 在契约里可省略，原样交给业务层：`Some(false)` 且目录未受信任时业务层返回
+/// `NotTrusted`（HTTP 403），下面映射成 `forbidden`；`Some(true)` 把目录登记为受信任；缺省
+/// （`None`）不拦截，保持向后兼容。
 async fn cd(
     cwd: &SessionMetaCwdService,
     root: &Context,
@@ -55,7 +57,7 @@ async fn cd(
 ) -> Result<Json<Value>, ApiError> {
     let session_id = SessionId::from(session_id.to_owned());
     let directory = PathBuf::from(body.directory);
-    let trust = body.trust.unwrap_or(false);
+    let trust = body.trust;
     let change = cwd
         .api
         .set_cwd(&session_id, directory, trust)

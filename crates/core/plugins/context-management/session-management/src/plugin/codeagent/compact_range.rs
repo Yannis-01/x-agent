@@ -16,8 +16,8 @@ use context_management_contracts::context::message_adapter::{
 use context_management_contracts::context::service::ContextPromptService;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionMetaService, SessionService,
-    SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionMetaService,
+    SessionService, SessionStateRestoredEvent,
 };
 use context_management_contracts::session_management::service::compact::CompactRangeService;
 use cordis_plugin_sdk::{
@@ -66,6 +66,7 @@ impl Plugin for CompactRangePlugin {
             .optional::<ContextPromptService>()
             .optional::<ContextTokenMeterService>()
             .optional::<SessionMetaService>()
+            .optional::<context_management_contracts::session::service::SessionViewLogService>()
             .optional::<ToolCatalogService>()
             .optional::<ModelSelector>()
             .optional::<ToolRuntimeService>()
@@ -165,6 +166,17 @@ fn subscribe_lifecycle(
             Listener::<SessionClosedEvent>::observer(move |_, envelope| {
                 let (session_id, _) = unpack(envelope);
                 closed_range.reset_session(&session_id);
+                async { Ok(()) }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+    let deleted_range = Arc::clone(range);
+    context
+        .on(
+            Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                deleted_range.forget_session(&session_id);
                 async { Ok(()) }
             })
             .options(ListenerOptions::global()),

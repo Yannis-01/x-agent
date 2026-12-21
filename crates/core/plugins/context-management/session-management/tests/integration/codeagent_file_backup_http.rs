@@ -47,13 +47,13 @@ use tower::ServiceExt;
 /// 测试用会话 ID（UUID 形状：HTTP 端点按它做形状校验）。
 const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 /// 设计里的文件视图端点：四个路径，V1 与 V2 各一份。
-const FILES: &str = "/api/v1/session/{session_id}/files";
-const DIFF: &str = "/api/v1/session/{session_id}/diff";
-const TURN_DIFFS: &str = "/api/v1/session/{session_id}/turn-diffs";
-const TURN_DIFF_SUMMARY: &str = "/api/v1/session/{session_id}/turn-diffs/summary";
+const FILES: &str = "/api/v1/session/{sessionID}/files";
+const DIFF: &str = "/api/v1/session/{sessionID}/diff";
+const TURN_DIFFS: &str = "/api/v1/session/{sessionID}/turn-diffs";
+const TURN_DIFF_SUMMARY: &str = "/api/v1/session/{sessionID}/turn-diffs/summary";
 /// V2 前缀的轮次 diff 端点（响应与 V1 相同）。
-const TURN_DIFFS_V2: &str = "/api/v2/session/{session_id}/turn-diffs";
-const WORKING_TREE: &str = "/api/v2/session/{session_id}/working-tree-diff";
+const TURN_DIFFS_V2: &str = "/api/v2/session/{sessionID}/turn-diffs";
+const WORKING_TREE: &str = "/api/v2/session/{sessionID}/working-tree-diff";
 /// 四对公开端点，加上一个 V2 内部端点。
 const ROUTE_COUNT: usize = 4 * 2 + 1;
 
@@ -419,10 +419,7 @@ async fn file_backup_registers_all_endpoints_for_both_versions() {
     assert!(
         mounted
             .routes
-            .router(
-                Method::GET,
-                "/api/v1/session/{session_id}/working-tree-diff"
-            )
+            .router(Method::GET, "/api/v1/session/{sessionID}/working-tree-diff")
             .is_none()
     );
     assert_eq!(mounted.routes.len(), ROUTE_COUNT, "不应注册额外端点");
@@ -648,7 +645,7 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
         diff.1
     );
     assert_eq!(diff.1[0]["additions"].as_f64(), Some(1.0), "{}", diff.1);
-    let v2 = "/api/v2/session/{session_id}/diff";
+    let v2 = "/api/v2/session/{sessionID}/diff";
     let (status, preview) = get(
         &mounted.routes,
         route(v2),
@@ -693,9 +690,9 @@ async fn turn_diffs_keep_the_original_turn_number_after_a_read_only_turn() {
         TURN_DIFFS,
         TURN_DIFF_SUMMARY,
         TURN_DIFFS_V2,
-        "/api/v2/session/{session_id}/turn-diffs/summary",
+        "/api/v2/session/{sessionID}/turn-diffs/summary",
     ] {
-        let uri = path.replace("{session_id}", SESSION);
+        let uri = path.replace("{sessionID}", SESSION);
         let (status, body) = get(&mounted.routes, route(path), &uri).await;
         assert_eq!(status, 200, "{uri}: {body}");
         assert_eq!(body.as_array().unwrap().len(), 1, "{uri}: {body}");

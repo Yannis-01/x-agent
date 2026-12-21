@@ -1,4 +1,4 @@
-//! compact 自己的 HTTP 入口：`POST /api/v1|v2/session/{session_id}/summarize`。
+//! compact 自己的 HTTP 入口：`POST /api/v1|v2/session/{sessionID}/summarize`。
 //!
 //! 错误统一使用 `ApiError` 信封：参数非法 400、会话不存在 404、压缩冲突 409、其余 500。
 
@@ -16,14 +16,16 @@ use context_management_contracts::session_management::compact::{
 };
 use context_management_contracts::session_management::service::compact::CompactService;
 use core_contracts::{ModelRef, SessionId};
-use core_wire::requests::session::{SessionSummarizeBody, SessionSummarizeRequestDirection};
+use core_wire::requests::session::{
+    SessionSummarizeBody, SessionSummarizePath, SessionSummarizeRequestDirection,
+};
 use core_wire::responses::session::{
     SessionSummarizeResponse, SessionSummarizeResponse200V1, SessionSummarizeResponseDirection,
     SessionSummarizeResponseResult, SessionSummarizeResponseTrigger,
 };
 
-const SUMMARIZE_V1_PATH: &str = "/api/v1/session/{session_id}/summarize";
-const SUMMARIZE_V2_PATH: &str = "/api/v2/session/{session_id}/summarize";
+const SUMMARIZE_V1_PATH: &str = "/api/v1/session/{sessionID}/summarize";
+const SUMMARIZE_V2_PATH: &str = "/api/v2/session/{sessionID}/summarize";
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(300);
 const LOG_TARGET: &str = "codeagent_compact_http";
 
@@ -36,7 +38,8 @@ pub(super) fn register(
     http.register(ctx, Method::POST, SUMMARIZE_V1_PATH, {
         let compact = compact.clone();
         let sessions = sessions.clone();
-        move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
+        move |Path(SessionSummarizePath { session_id }): Path<SessionSummarizePath>,
+              Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
             let sessions = sessions.clone();
             async move {
@@ -62,7 +65,8 @@ pub(super) fn register(
     })?;
     http.register(ctx, Method::POST, SUMMARIZE_V2_PATH, {
         let sessions = sessions;
-        move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
+        move |Path(SessionSummarizePath { session_id }): Path<SessionSummarizePath>,
+              Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
             let sessions = sessions.clone();
             async move {

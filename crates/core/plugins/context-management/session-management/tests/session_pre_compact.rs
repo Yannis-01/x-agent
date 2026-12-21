@@ -102,7 +102,7 @@ async fn messages(stack: &Stack, session_id: &SessionId) -> Value {
     let router = routes
         .router(
             agent_plugin_http::Method::GET,
-            "/api/v1/session/{session_id}/message",
+            "/api/v1/session/{sessionID}/message",
         )
         .expect("the message endpoint should be registered");
     let request = Request::builder()

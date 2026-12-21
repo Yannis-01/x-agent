@@ -67,7 +67,7 @@ fn fast_project_user(fields: &serde_json::Map<String, Value>) -> Option<Projecte
                 }
             }
             // 信封字段：参与解析但不进消息头 meta。
-            "format" | "_codeagentRevision" => {}
+            "format" | "revision" => {}
             _ => {
                 meta.insert(key.clone(), value.clone());
             }
@@ -308,4 +308,127 @@ fn usage_from_map(map: &serde_json::Map<String, Value>) -> Option<NormalizedToke
         cache_creation_input_tokens: field("cache_creation_input_tokens")?,
         cache_read_input_tokens: field("cache_read_input_tokens")?,
     })
+}
+
+/// 拥有所有权的标准 user 文本字段：不带 meta、单文本块。
+pub(crate) struct SimpleUserText {
+    pub(crate) id: String,
+    pub(crate) uuid: String,
+    pub(crate) timestamp: String,
+    pub(crate) text: String,
+    pub(crate) cwd: Option<String>,
+}
+
+/// 取走标准 user 文本条目：字段全部移出 `entry`，避免克隆；非标准形状原样保留并返回 `None`。
+pub(crate) fn take_simple_user_text(entry: &mut EntryValue) -> Option<SimpleUserText> {
+    if !fast_user_owned_eligible(entry) {
+        return None;
+    }
+    let Value::Object(mut fields) = std::mem::take(entry) else {
+        return None;
+    };
+    let uuid = take_string(&mut fields, "uuid")?;
+    let timestamp = take_string(&mut fields, "timestamp")?;
+    let cwd = match fields.remove("cwd") {
+        None => None,
+        Some(Value::String(text)) => Some(text),
+        Some(_) => return None,
+    };
+    let Value::Object(mut message) = fields.remove("message")? else {
+        return None;
+    };
+    let text = take_string(&mut message, "content")?;
+    let id = match message.remove("id") {
+        None => String::new(),
+        Some(Value::String(text)) => text,
+        Some(_) => return None,
+    };
+    Some(SimpleUserText {
+        id,
+        uuid,
+        timestamp,
+        text,
+        cwd,
+    })
+}
+
+/// 拥有所有权的 user 文本消息快速投影：只取常见标准字段并用 `remove` 移出字符串，
+/// 避免 `fast_project_user` 的字段克隆。任何非标准键/类型都返回 `None` 回退到原有路径。
+pub(super) fn fast_project_owned(entry: &mut EntryValue) -> Option<Projected> {
+    let simple = take_simple_user_text(entry)?;
+    let head = MessageHead {
+        id: MessageId(simple.id),
+        uuid: simple.uuid,
+        timestamp: simple.timestamp,
+        is_persist: true,
+        is_mute: false,
+        meta: BTreeMap::new(),
+    };
+    let body = ConversationMessage {
+        head,
+        subtype: None,
+        content: vec![MessageBlock::Text { text: simple.text }],
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+    };
+    Some(Projected::Message(Message::User(body)))
+}
+
+fn fast_user_owned_eligible(entry: &EntryValue) -> bool {
+    let Value::Object(fields) = entry else {
+        return false;
+    };
+    if fields.get(TYPE).and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "type" | "uuid" | "timestamp" => value.is_string(),
+            "sessionId" | "cwd" | "userType" | "version" => value.is_string(),
+            "isSidechain" => value.is_boolean(),
+            "format" | "_codeagentRevision" => true,
+            "parentUuid" | "logicalParentUuid" => value.is_null(),
+            "message" => value.is_object(),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    if fields.get("uuid").and_then(Value::as_str).is_none()
+        || fields.get("timestamp").and_then(Value::as_str).is_none()
+    {
+        return false;
+    }
+    let Some(Value::Object(message)) = fields.get("message") else {
+        return false;
+    };
+    let mut content_ok = false;
+    for (key, value) in message {
+        let valid = match key.as_str() {
+            "role" => value.is_string(),
+            "id" => value.is_string(),
+            "content" => {
+                content_ok = value.is_string();
+                content_ok
+            }
+            "synthesized" => value == &Value::Bool(false),
+            "metadata" => value.is_null(),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    content_ok
+}
+
+fn take_string(fields: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match fields.remove(key)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
 }

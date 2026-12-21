@@ -24,6 +24,7 @@ use crate::storage::{ModelWorkspaceMatch, SqliteStore};
 use agent_runtime_contracts::TurnAdmissionScope;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
+use context_management_contracts::message_facts_tags;
 use context_management_contracts::session::message_notification::events::MessageTextPart;
 use context_management_contracts::session::service::message_notification::{
     MessageBodyUpdatedEvent, MessageTextPartEvent,
@@ -32,6 +33,7 @@ use context_management_contracts::session::service::session_revert::events::Mess
 use context_management_contracts::session::service::{
     ActiveSessionService, MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent,
     SessionDeletedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
+    SessionViewLog, SessionViewLogApi, SessionViewLogService,
 };
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
@@ -42,7 +44,6 @@ use context_management_contracts::session::{
     Message, MessageBlock, MessageExt, SessionApi, SessionError,
 };
 use context_management_contracts::transcript::service::TranscriptService;
-use context_management_contracts::{EventEnvelope, message_facts_tags};
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -142,6 +143,9 @@ fn session_model_route(
 }
 
 /// 协调会话清理保护与归档互斥。
+///
+/// 冻结：本服务只承载目录清理保护与归档门禁，禁止继续在这里添加会话查询接口。
+/// 会话用量、视图日志等业务查询由契约服务提供（见 [`SessionViewLogService`]）。
 pub struct SessionDirectoryLookup(Session);
 
 impl Service for SessionDirectoryLookup {
@@ -162,13 +166,17 @@ impl SessionDirectoryLookup {
     pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
         self.0.inner.archive_gate.clone()
     }
+}
 
-    /// 会话累计 usage（避免经由 get_session 触发整份消息物化的 token 统计）。
-    pub(crate) fn session_usage_totals(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Option<serde_json::Value>, SessionError> {
-        self.0.session_usage_totals(session_id)
+struct SessionViewLogProvider(Session);
+
+impl SessionViewLogApi for SessionViewLogProvider {
+    fn view_log<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Box<dyn SessionViewLog>, SessionError>> {
+        let snapshot = self.0.view_log_snapshot(session_id);
+        Box::pin(async move { Ok(Box::new(snapshot?) as Box<dyn SessionViewLog>) })
     }
 }
 
@@ -257,6 +265,9 @@ impl Plugin for SessionPlugin {
         session.cleanup_swap_root();
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
+        ctx.provide(Arc::new(SessionViewLogService {
+            api: Box::new(SessionViewLogProvider(session.clone())),
+        }))?;
         let route_sessions = session.clone();
         let route_store = ctx.get::<SqliteStore>().ok();
         ctx.provide(Arc::new(SessionModelRoutes(Arc::new(

@@ -1,4 +1,4 @@
-//! `GET /api/v1|v2/session/{session_id}/children`：列出会话下、有子代理元数据的下级会话。
+//! `GET /api/v1|v2/session/{sessionID}/children`：列出会话下、有子代理元数据的下级会话。
 //!
 //! 响应是契约里的 `SessionArray`（`core-wire` 的 `Session` 数组），只填 `Session` 已经声明的
 //! 字段，不附加契约之外的顶层属性。数据来源分三层：
@@ -31,8 +31,8 @@ use subagent_contracts::subagent::{
     SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
 };
 
-/// `GET /api/{version}/session/{session_id}/children` 的路径后缀。
-pub const SESSION_CHILDREN_SUFFIX: &str = "/session/{session_id}/children";
+/// `GET /api/{version}/session/{sessionID}/children` 的路径后缀。
+pub const SESSION_CHILDREN_SUFFIX: &str = "/session/{sessionID}/children";
 
 /// `session.children` 的 HTTP 边界：只做鉴权与代次检查，组合逻辑交给 [`children`]。
 pub async fn session_children(

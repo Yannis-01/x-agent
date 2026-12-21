@@ -784,6 +784,22 @@ fn both_rolls_back_files_then_truncates_the_view() {
 }
 
 #[test]
+fn forget_session_clears_pending_revert_marker_and_lock_slot() {
+    let h = harness();
+    h.seed(vec![user("m1"), assistant("m2")]);
+    h.revert("m2", Some(RevertOperation::Both))
+        .expect("both revert succeeds");
+    assert!(h.revert.pending_revert(&h.sid()).is_some());
+
+    h.revert.forget_session(&h.sid());
+
+    assert!(
+        h.revert.pending_revert(&h.sid()).is_none(),
+        "关闭或删除后 pending 标记与锁槽位一并释放"
+    );
+}
+
+#[test]
 fn conversation_skips_file_rollback_but_truncates_and_emits() {
     let h = harness();
     h.seed(vec![user("m1"), assistant("m2")]);
@@ -1841,10 +1857,10 @@ async fn http_revert_endpoint_returns_the_reverted_session() {
         "v1 与 v2 各注册一条回退路由"
     );
     let v2 = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/revert")
+        .router(Method::POST, "/api/v2/session/{sessionID}/revert")
         .expect("v2 回退路由");
     let v1 = routes
-        .router(Method::POST, "/api/v1/session/{session_id}/revert")
+        .router(Method::POST, "/api/v1/session/{sessionID}/revert")
         .expect("v1 回退路由");
 
     let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
@@ -1948,7 +1964,7 @@ async fn http_revert_endpoint_maps_busy_to_conflict() {
 
     assert!(support::http::wait_for_routes(&routes, 2).await);
     let v2 = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/revert")
+        .router(Method::POST, "/api/v2/session/{sessionID}/revert")
         .expect("v2 回退路由");
     let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
     assert_eq!(status, 409, "{body}");

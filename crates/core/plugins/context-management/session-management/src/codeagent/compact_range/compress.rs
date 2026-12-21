@@ -6,7 +6,7 @@
 //! 区间端点取自模型看到的消息尾部 `<message-id>msg-N</message-id>` 标签，经 per-session
 //! [引用状态](super::state::RangeState) 解析回会话消息标识；也接受原始消息标识作为回退。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ use crate::codeagent::context_token_meter::replacement::{
     ReplacementInput, apply_replacement_accounting,
 };
 use crate::codeagent::model_service;
+use crate::codeagent::session::message_store::hash_message_id;
 use crate::codeagent::session_meta_usage;
 
 /// 工具名（用户指定；设计稿写作 `CompressRange`，改名只需改此常量）。
@@ -330,17 +331,24 @@ impl CompactRange {
                     ));
                 }
             };
+            let labels: Vec<&str> = pending
+                .iter()
+                .flat_map(|pending_range| {
+                    [
+                        pending_range.spec.start_id.as_str(),
+                        pending_range.spec.end_id.as_str(),
+                    ]
+                })
+                .collect();
+            let resolved = self.state.resolve_labels(session_id, &labels);
             let mut planned = Vec::with_capacity(pending.len());
             for pending_range in &mut pending {
-                let (start_idx, end_idx) = match self.locate_range(
-                    &view.messages,
-                    session_id,
-                    &pending_range.spec,
-                    anchor,
-                ) {
-                    Ok(range) => range,
-                    Err(error) => return Ok(partial_or_error(&committed, error)),
-                };
+                let (start_idx, end_idx) =
+                    match self.locate_range(&view.messages, &resolved, &pending_range.spec, anchor)
+                    {
+                        Ok(range) => range,
+                        Err(error) => return Ok(partial_or_error(&committed, error)),
+                    };
                 let fingerprint = fingerprint(&view.messages[start_idx..=end_idx]);
                 match &pending_range.fingerprint {
                     Some(previous) if previous != &fingerprint => {
@@ -465,6 +473,42 @@ impl CompactRange {
 
     /// 会话创建 / 恢复（含回退）后按当前消息顺序补齐 `msg-N` 映射。
     pub(crate) async fn rebuild_session(&self, session_id: &SessionId) {
+        if let Ok(service) = self
+            .run
+            .service_snapshot::<context_management_contracts::session::service::SessionViewLogService>()
+        {
+            match service.api.view_log(session_id).await {
+                Ok(view) => {
+                    let outcome = self.state.rebuild_with(session_id, |push| {
+                        view.for_each_slot(&mut |_, slot| {
+                            if labelable_slot(slot) {
+                                push(slot.message_id_hash);
+                            }
+                            true
+                        })
+                    });
+                    match outcome {
+                        Ok(()) => return,
+                        Err(error) => {
+                            tracing::warn!(
+                                target: LOG_TARGET,
+                                session_id = %session_id,
+                                error = ?error,
+                                "compact_range_view_log_slot_failed"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = %session_id,
+                        error = ?error,
+                        "compact_range_view_log_rebuild_failed"
+                    );
+                }
+            }
+        }
         match self.session_messages(session_id).await {
             Ok(view) => self.state.rebuild(session_id, &view.messages),
             Err(error) => tracing::warn!(
@@ -481,6 +525,11 @@ impl CompactRange {
         self.state.remove(session_id);
     }
 
+    /// 会话删除后清除引用状态与关闭墓碑。
+    pub(crate) fn forget_session(&self, session_id: &SessionId) {
+        self.state.forget(session_id);
+    }
+
     /// 校验单个区间并返回闭区间位置。
     ///
     /// 端点标签先经引用状态解析回消息标识；解析不到时按原始消息标识定位（兼容直接给出 UUID
@@ -488,25 +537,17 @@ impl CompactRange {
     fn locate_range(
         &self,
         messages: &[Message],
-        session_id: &SessionId,
+        resolved: &HashMap<String, u64>,
         spec: &RangeSpecInput,
         anchor: usize,
     ) -> Result<(usize, usize), Value> {
-        let start_id = self
-            .state
-            .resolve(session_id, &spec.start_id)
-            .map_or_else(|| spec.start_id.clone(), |id| id.0);
-        let end_id = self
-            .state
-            .resolve(session_id, &spec.end_id)
-            .map_or_else(|| spec.end_id.clone(), |id| id.0);
-        let Some(start) = position(messages, &start_id) else {
+        let Some(start) = position_for_label(messages, resolved, &spec.start_id) else {
             return Err(rejected(
                 "not_found",
                 format!("startId {} is not in the current context", spec.start_id),
             ));
         };
-        let Some(end) = position(messages, &end_id) else {
+        let Some(end) = position_for_label(messages, resolved, &spec.end_id) else {
             return Err(rejected(
                 "not_found",
                 format!("endId {} is not in the current context", spec.end_id),
@@ -611,6 +652,25 @@ fn compressed_message(start: &str, end: &str, summary: &str) -> Message {
 }
 
 /// 把模型侧标签解析成消息视图里的位置；标签解析失败时按原始消息标识定位。
+fn position_for_label(
+    messages: &[Message],
+    resolved: &HashMap<String, u64>,
+    label: &str,
+) -> Option<usize> {
+    if let Some(&hash) = resolved.get(label) {
+        return messages
+            .iter()
+            .position(|message| hash_message_id(&message.head().id.0) == hash);
+    }
+    messages
+        .iter()
+        .position(|message| message.head().id.0 == label)
+}
+
+fn labelable_slot(slot: context_management_contracts::session::service::SessionViewSlot) -> bool {
+    !slot.empty_message_id && (slot.is_user || (slot.is_assistant && slot.assistant_has_text))
+}
+
 fn position(messages: &[Message], label: &str) -> Option<usize> {
     messages
         .iter()

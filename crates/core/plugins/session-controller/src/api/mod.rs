@@ -34,10 +34,10 @@ use subagent_management_contracts::SubagentCatalogService;
 /// 一次输入请求体的字节上限，与转发层原有路由的限额一致。
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
-/// `POST /api/v2/session/{session_id}/prompt_async` 的 HTTP 路径。
-pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
-/// `POST /api/v2/session/{session_id}/abort` 的 HTTP 路径。
-pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
+/// `POST /api/v2/session/{sessionID}/prompt_async` 的 HTTP 路径。
+pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{sessionID}/prompt_async";
+/// `POST /api/v2/session/{sessionID}/abort` 的 HTTP 路径。
+pub const ABORT_PATH: &str = "/api/v2/session/{sessionID}/abort";
 /// `session.status` 契约在 v1 与 v2 的 HTTP 路径；两个版本共用同一处理器。
 pub const SESSION_STATUS_PATHS: [&str; 2] = ["/api/v1/session/status", "/api/v2/session/status"];
 /// 一次插件代次持有的依赖：受理输入的 Runtime、`agent` 的类型定义、会话、宿主根上下文与
@@ -181,7 +181,7 @@ fn agent_error(error: AgentError) -> Box<ErrorResponse> {
 
 /// 目录切换（`cd`）的业务错误映射。
 ///
-/// 不可访问的目录 400，未受信任且调用方没有声明 `trust=true` 的目录 403，会话不存在 404，转录
+/// 不可访问的目录 400，调用方显式声明不信任且目标未受信任的目录 403，会话不存在 404，转录
 /// 迁移失败 500。失败细节可能带本机路径，不回显给调用方。
 pub(super) fn cwd_error(error: CwdError) -> ApiError {
     match error {
@@ -197,7 +197,7 @@ pub(super) fn cwd_error(error: CwdError) -> ApiError {
             "directory is not trusted",
         )
         .unwrap_or_else(|_| ApiError::internal("directory is not trusted"))
-        .with_error_code("session.not_trusted"),
+        .with_error_code("workspace.not_trusted"),
         CwdError::NotFound => ApiError::not_found("session.not_found", "Session not found"),
         CwdError::Migration(_) => ApiError::internal("directory migration failed")
             .with_error_code("session.migration_failed"),

@@ -522,8 +522,8 @@ fn set_action(
 }
 
 #[tokio::test]
-async fn a_missing_token_budget_field_keeps_the_current_budget() {
-    // 重新提交文本相同的目标，请求里没有 `tokenBudget` 字段：目标保留现有的预算。
+async fn a_missing_token_budget_field_clears_the_current_budget() {
+    // 重新提交文本相同的目标，请求里没有 `tokenBudget` 字段：按 3.2 覆盖语义清除预算。
     let harness = Harness::new().with_goal(sample_goal()).await;
     let goal = handle(
         &harness.service(),
@@ -533,7 +533,7 @@ async fn a_missing_token_budget_field_keeps_the_current_budget() {
     .await
     .unwrap()
     .expect("the goal is returned");
-    assert_eq!(goal.token_budget, Some(1_000.0));
+    assert!(goal.token_budget.is_none());
 }
 
 #[tokio::test]
@@ -865,5 +865,5 @@ fn every_goal_error_maps_to_an_allowed_status_and_category() {
 
 #[test]
 fn the_route_is_the_versioned_session_goal_path() {
-    assert_eq!(GOAL_PATH, "/api/v2/session/{session_id}/goal");
+    assert_eq!(GOAL_PATH, "/api/v2/session/{sessionID}/goal");
 }

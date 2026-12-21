@@ -17,26 +17,16 @@ use axum::response::IntoResponse;
 use context_management_contracts::context::PermissionMode;
 use context_management_contracts::permission_mode_name;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::requests::team::{
+    TeamMemberShutdownPath, TeamMemberTerminatePath, TeamSendMessagePath, TeamSetMemberModesPath,
+};
 use core_wire::responses::team as wire;
-use serde::Deserialize;
 use subagent_contracts::CallerContext;
 
 use super::{
     Generation, authenticated, coordination_error, internal, permission_denied, read_json,
     scoped_principal, validation,
 };
-
-/// 成员路径参数：`{team_name}/members/{member_name}`。
-///
-/// 模板段用 `snake_case`（与既有插件路由一致），而 `core-wire` 的路径 DTO 把字段重命名成
-/// `teamName`/`memberName`，两者不匹配，因此在插件内本地解构。
-#[derive(Debug, Deserialize)]
-pub struct MemberPath {
-    /// 目标团队名。
-    pub team_name: String,
-    /// 目标成员名。
-    pub member_name: String,
-}
 
 /// `team.list`：列出团队摘要。
 ///
@@ -74,7 +64,7 @@ pub async fn list_teams(
 pub async fn set_member_modes(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    path: Path<String>,
+    path: Path<TeamSetMemberModesPath>,
     body: Body,
 ) -> Result<Json<wire::TeamSetMemberModeResponse>, ApiError> {
     let Some(generation) = generation else {
@@ -82,7 +72,7 @@ pub async fn set_member_modes(
     };
     scoped_principal(principal)?;
     let body = read_json::<core_wire::requests::team::TeamSetMemberModesBody>(body).await?;
-    let team_name = path.0;
+    let team_name = path.0.team_name;
     let caller = leader_caller(&generation, &team_name).await?;
     let request = SetMemberModesRequest {
         team_name,
@@ -123,13 +113,13 @@ pub async fn set_member_modes(
 pub async fn shutdown_member(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    path: Path<MemberPath>,
+    path: Path<TeamMemberShutdownPath>,
 ) -> Result<Json<wire::TeamMemberShutdownResponse>, ApiError> {
     let Some(generation) = generation else {
         return Err(super::unavailable());
     };
     scoped_principal(principal)?;
-    let MemberPath {
+    let TeamMemberShutdownPath {
         team_name,
         member_name,
     } = path.0;
@@ -152,13 +142,13 @@ pub async fn shutdown_member(
 pub async fn terminate_member(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    path: Path<MemberPath>,
+    path: Path<TeamMemberTerminatePath>,
 ) -> Result<Json<wire::TeamMemberTerminateResponse>, ApiError> {
     let Some(generation) = generation else {
         return Err(super::unavailable());
     };
     scoped_principal(principal)?;
-    let MemberPath {
+    let TeamMemberTerminatePath {
         team_name,
         member_name,
     } = path.0;
@@ -184,7 +174,7 @@ pub async fn terminate_member(
 pub async fn send_message(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    path: Path<String>,
+    path: Path<TeamSendMessagePath>,
     body: Body,
 ) -> Result<Json<wire::TeamMessageResponse>, ApiError> {
     let Some(generation) = generation else {
@@ -192,7 +182,7 @@ pub async fn send_message(
     };
     scoped_principal(principal)?;
     let body = read_json::<core_wire::requests::team::TeamMessageRequest>(body).await?;
-    let team_name = path.0;
+    let team_name = path.0.team_name;
     let caller = leader_caller(&generation, &team_name).await?;
     let request = SendMessageRequest {
         team_name,

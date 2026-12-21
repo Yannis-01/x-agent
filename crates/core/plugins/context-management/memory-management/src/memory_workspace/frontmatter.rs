@@ -74,13 +74,13 @@ pub fn parse_frontmatter(text: &str) -> Result<ParsedFrontmatter, String> {
 
 /// Return the body after the frontmatter block.
 pub fn strip_frontmatter(text: &str) -> &str {
-    let mut lines = text.lines();
+    let mut lines = text.split_inclusive('\n');
     match lines.next() {
-        Some(first) if first.trim_end_matches('\r').trim() == "---" => {
-            let mut offset = first.len() + 1;
+        Some(first) if first.trim_end_matches(['\r', '\n']).trim() == "---" => {
+            let mut offset = first.len();
             for line in lines.take(30) {
-                offset += line.len() + 1;
-                if line.trim_end_matches('\r').trim() == "---" {
+                offset += line.len();
+                if line.trim_end_matches(['\r', '\n']).trim() == "---" {
                     return text.get(offset.min(text.len())..).unwrap_or("");
                 }
             }

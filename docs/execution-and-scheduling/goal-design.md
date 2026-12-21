@@ -2185,7 +2185,7 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 |---|---|---|
 | `show` | 无 | 返回目标 |
 | `set`，没有目标或目标是 `complete` | `objective` 非空 | 创建，启动 Run |
-| `set`，已有未完成目标，文本相同 | `objective` 非空 | 不新建目标。不带 `tokenBudget` 字段时保留现有预算；目标因此从 `paused` 或 `budget_limited` 回到 `active` 时启动 Run，否则只改预算 |
+| `set`，已有未完成目标，文本相同 | `objective` 非空 | 不新建目标。不带 `tokenBudget` 字段时清除现有预算；目标因此从 `paused` 或 `budget_limited` 回到 `active` 时启动 Run，否则只改预算 |
 | `set`，已有未完成目标，文本不同，`confirmed` 为假或未提供 | `objective` 非空 | 写入待替换记录，返回 409（`session.goal.pending_replacement`） |
 | `set`，已有待替换记录，`confirmed` 为真 | 四项内容与记录一致 | 执行替换，启动 Run |
 | `budget` | 必须带 `tokenBudget`：给出预算是设置，传 `null` 是清除 | 设置或清除预算。`budget_limited` 的目标因此恢复时启动 Run |

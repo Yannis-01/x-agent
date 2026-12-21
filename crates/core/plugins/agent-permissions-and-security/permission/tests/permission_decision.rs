@@ -100,7 +100,8 @@ const MODES: [&str; 6] = [
 
 /// SDV for the six modes against every rule result.
 /// # Brief
-/// Deny and Allow pass through every mode; Ask is decided by each mode.
+/// Deny and Allow pass through every mode; Ask is decided by each mode. A read-only call without a
+/// target path is not a file operation and is allowed in every mode, including dontAsk.
 #[tokio::test]
 async fn sdv_mode_decision_matrix() {
     let (runtime, plugin) = mounted(config()).await;
@@ -124,13 +125,13 @@ async fn sdv_mode_decision_matrix() {
     let read_only = json!({ "isReadOnly": true });
     let cases: [(&str, Value, &str); 9] = [
         ("default", inside_read, "allow"),
-        ("default", read_only.clone(), "ask"),
+        ("default", read_only.clone(), "allow"),
         ("default", inside_write.clone(), "ask"),
         ("plan", read_only.clone(), "allow"),
         ("plan", json!({ "isReadOnly": false }), "deny"),
         ("acceptEdits", inside_write, "allow"),
         ("bypassPermissions", read_only.clone(), "allow"),
-        ("dontAsk", read_only.clone(), "deny"),
+        ("dontAsk", read_only.clone(), "allow"),
         ("auto", json!({ "isReadOnly": false }), "ask"),
     ];
     let outside_read = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" });
@@ -142,6 +143,24 @@ async fn sdv_mode_decision_matrix() {
             code(&decide(&root, "ask-tool", input).await),
             expected,
             "{mode}"
+        );
+    }
+    // 没有目标路径的只读调用不是文件操作：六种模式下一律允许，不进入模式判断。
+    for mode in MODES {
+        set_mode(&root, mode).await;
+        assert_eq!(
+            code(&decide(&root, "ask-tool", read_only.clone()).await),
+            "allow",
+            "{mode} read-only without a path"
+        );
+    }
+    // 显式的拒绝规则优先于无路径只读放行：没有路径不等于规则失效。
+    for mode in MODES {
+        set_mode(&root, mode).await;
+        assert_eq!(
+            code(&decide(&root, "deny-tool", read_only.clone()).await),
+            "deny",
+            "{mode} deny without a path"
         );
     }
     plugin.dispose().await.unwrap();
@@ -179,6 +198,71 @@ async fn sdv_mode_from_session_creation_decides() {
     assert_eq!(code(&decide(&root, "ask-tool", read_only).await), "allow");
     assert_eq!(code(&decide(&root, "ask-tool", write).await), "deny");
     plugin.dispose().await.unwrap();
+}
+
+/// 没有转录的静默 fork 子会话：首次权限判断继承父会话模式且不写会话元数据，Write 因此放行。
+#[tokio::test]
+async fn a_silent_fork_allows_write_without_metadata_persistence() {
+    use codeagent_plugin_permission::permission_evaluate::config::StoreSessionPermissionMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct FailingModeStore {
+        saves: AtomicUsize,
+    }
+    impl StoreSessionPermissionMode for FailingModeStore {
+        fn load_permission_mode(&self, _: &str) -> PermissionFuture<'_, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn save_permission_mode(&self, _: &str, _: &str) -> PermissionFuture<'_, ()> {
+            Box::pin(async move {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                Err(PermissionError::StoreFailure(
+                    "transcript backend unavailable".into(),
+                ))
+            })
+        }
+    }
+
+    let runtime = runtime();
+    let root = runtime.context();
+    let environment = mount_environment(&root).await;
+    let store = Arc::new(FailingModeStore::default());
+    let permission_config = PermissionConfig {
+        default_working_directory: Some(std::path::PathBuf::from(WORKSPACE)),
+        mode_store: Some(store.clone()),
+        ..config()
+    };
+    let plugin = mount_permission_with(&root, permission_config.clone()).await;
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("disablePersistence".to_owned(), json!(true));
+    params.insert("permission_mode".to_owned(), json!("bypassPermissions"));
+    root.emit::<SessionCreatedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionCreatedPayload {
+                cwd: WORKSPACE.into(),
+                params,
+                parent_session_id: None,
+                parent_type: Default::default(),
+            },
+        )
+        .with_session_id("s"),
+    )
+    .unwrap();
+
+    let write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let result = evaluate_request(&root, permission_config, request("Write", write)).await;
+    assert_eq!(code(&result), "allow");
+    assert_eq!(
+        store.saves.load(Ordering::SeqCst),
+        0,
+        "an in-memory session never persists its permission mode"
+    );
+    plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
 }
 /// SDV for the auto mode without a classifier.
 /// # Brief
@@ -599,7 +683,8 @@ async fn sdv_path_safety_dotfile_cdgit() {
     assert_eq!(code(&decide(&root, "ask-tool", plain).await), "ask");
     let git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
     assert_eq!(code(&decide(&root, "Bash", git).await), "deny");
-    let local_git = json!({ "command": "cd /work/project && git status", "isReadOnly": true });
+    // Bash 在工具运行时里声明为可写：这里同样按写操作构造，只读且无路径的调用会在模式判断之前放行。
+    let local_git = json!({ "command": "cd /work/project && git status", "isReadOnly": false });
     assert_eq!(code(&decide(&root, "Bash", local_git).await), "ask");
     plugin.dispose().await.unwrap();
 }
@@ -713,7 +798,7 @@ async fn sdv_orchestration_examples() {
         (
             "acceptEdits",
             "Bash",
-            json!({ "command": "ls", "isReadOnly": true }),
+            json!({ "command": "ls", "isReadOnly": false }),
             "ask",
         ),
         (
@@ -775,7 +860,12 @@ async fn sdv_non_interactive_launch_denies_asks() {
     let root = runtime.context();
     set_mode(&root, "default").await;
 
-    let denied = decide(&root, "ask-tool", json!({ "isReadOnly": true }))
+    // 目录外的读取在 default 模式下询问；非交互式启动没有可以答复的调用方，改为拒绝。
+    let denied = decide(
+        &root,
+        "ask-tool",
+        json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" }),
+    )
         .await
         .unwrap();
     let PermissionDecision::Deny { reasons, .. } = denied else {
@@ -811,7 +901,14 @@ async fn an_undeclared_launch_keeps_asks() {
     let root = runtime.context();
     set_mode(&root, "default").await;
     assert_eq!(
-        code(&decide(&root, "ask-tool", json!({ "isReadOnly": true })).await),
+        code(
+            &decide(
+                &root,
+                "ask-tool",
+                json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" })
+            )
+            .await
+        ),
         "ask"
     );
     plugin.dispose().await.unwrap();

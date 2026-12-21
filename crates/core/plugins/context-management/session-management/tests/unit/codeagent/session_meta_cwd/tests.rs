@@ -135,7 +135,7 @@ async fn cd_switches_the_working_directory_and_announces_the_directory_change() 
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
 
@@ -192,7 +192,7 @@ async fn cd_leaves_the_directory_the_session_was_created_in_untouched() {
 
     fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
 
@@ -214,7 +214,7 @@ async fn cd_resolves_the_target_directory() {
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, child.join(".."), false)
+        .set_cwd(&fixture.session_id, child.join(".."), Some(false))
         .await
         .unwrap();
 
@@ -243,7 +243,7 @@ async fn cd_to_the_current_directory_is_idempotent() {
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, current.clone(), false)
+        .set_cwd(&fixture.session_id, current.clone(), Some(false))
         .await
         .unwrap();
 
@@ -278,7 +278,7 @@ async fn cd_rebinds_the_session_scope_to_the_new_directory() {
 
     fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
 
@@ -300,7 +300,7 @@ async fn a_scope_rebind_failure_rolls_back_and_allows_retry() {
 
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
 
@@ -332,7 +332,7 @@ async fn a_scope_rebind_failure_rolls_back_and_allows_retry() {
     fixture.scope.clear_failure();
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
 
@@ -361,7 +361,7 @@ async fn cd_to_the_current_directory_keeps_the_session_scope() {
 
     fixture
         .business
-        .set_cwd(&fixture.session_id, current, false)
+        .set_cwd(&fixture.session_id, current, Some(false))
         .await
         .unwrap();
 
@@ -379,7 +379,7 @@ async fn a_failed_cd_keeps_the_session_scope() {
     fixture.transcript.fail_relocate(relocation_io_error());
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to, false)
+        .set_cwd(&fixture.session_id, to, Some(false))
         .await
         .unwrap_err();
     assert!(matches!(error, CwdError::Migration(_)), "实得 {error:?}");
@@ -396,7 +396,7 @@ async fn a_failed_cd_keeps_the_session_scope() {
     rollback.meta.fail_writes();
     rollback
         .business
-        .set_cwd(&rollback.session_id, to, false)
+        .set_cwd(&rollback.session_id, to, Some(false))
         .await
         .unwrap_err();
     assert!(
@@ -417,7 +417,7 @@ async fn a_rejected_cd_keeps_the_session_scope() {
 
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to, false)
+        .set_cwd(&fixture.session_id, to, Some(false))
         .await
         .unwrap_err();
 
@@ -440,7 +440,7 @@ async fn cd_idempotent_target_reports_the_resolved_directory() {
         .set_cwd(
             &fixture.session_id,
             current.join("..").join("current"),
-            false,
+            Some(false),
         )
         .await
         .unwrap();
@@ -461,9 +461,9 @@ async fn cd_idempotent_target_reports_the_resolved_directory() {
     );
 }
 
-/// 未受信任且调用方没有声明 `trust=true`：返回 `NotTrusted`，且不产生任何副作用。
+/// 未受信任且调用方显式声明 `trust=false`：返回 `NotTrusted`，且不产生任何副作用。
 #[tokio::test]
-async fn cd_rejects_an_untrusted_directory_without_a_declaration() {
+async fn cd_rejects_an_untrusted_directory_with_an_explicit_false_trust() {
     let fixture = Fixture::start_with_trusted_root(false);
     let from = fixture.directory("from");
     let to = fixture.directory("to");
@@ -471,7 +471,7 @@ async fn cd_rejects_an_untrusted_directory_without_a_declaration() {
 
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
 
@@ -494,9 +494,36 @@ async fn cd_rejects_an_untrusted_directory_without_a_declaration() {
         "被拦下时不得发布目录变更事件"
     );
     assert_eq!(fixture.trust.queries(), vec![to], "信任判定只看目标目录");
+    assert!(fixture.trust.writes().is_empty(), "被拦下时不得登记信任");
 }
 
-/// 未受信任但调用方声明 `trust=true`：放行，`trusted` 如实为 `false`。
+/// 未受信任且未声明 `trust`：不拦截，`trusted` 如实为 `false`，不写信任。
+#[tokio::test]
+async fn cd_switches_into_an_untrusted_directory_without_a_declaration() {
+    let fixture = Fixture::start_with_trusted_root(false);
+    let from = fixture.directory("from");
+    let to = fixture.directory("to");
+    fixture.register_at(&from);
+
+    let change = fixture
+        .business
+        .set_cwd(&fixture.session_id, to.clone(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(change.directory, to);
+    assert!(!change.trusted, "未受信任目录的 trusted 应为 false");
+    assert_eq!(fixture.cwd(), to);
+    assert!(
+        fixture.trust.writes().is_empty(),
+        "未声明信任时不得写信任状态"
+    );
+    let events = fixture.events.payloads();
+    assert_eq!(events.len(), 1, "切换成功应发布一次事件");
+    assert!(!events[0].trusted, "事件里的 trusted 同为 false");
+}
+
+/// 未受信任但调用方声明 `trust=true`：登记信任，响应与事件里的 `trusted` 为 `true`。
 #[tokio::test]
 async fn cd_switches_when_the_caller_declares_trust_for_an_untrusted_directory() {
     let fixture = Fixture::start_with_trusted_root(false);
@@ -506,16 +533,21 @@ async fn cd_switches_when_the_caller_declares_trust_for_an_untrusted_directory()
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), true)
+        .set_cwd(&fixture.session_id, to.clone(), Some(true))
         .await
         .unwrap();
 
     assert_eq!(change.directory, to);
-    assert!(!change.trusted, "声明信任只放行切换，不改变信任存储的判定");
-    assert_eq!(fixture.cwd(), to);
+    assert!(change.trusted, "声明信任并保存成功后 trusted 为 true");
+    assert_eq!(fixture.cwd(), to, "声明信任后切换目录");
+    assert_eq!(
+        fixture.trust.writes(),
+        vec![to.clone()],
+        "应登记目标目录的信任"
+    );
     let events = fixture.events.payloads();
     assert_eq!(events.len(), 1, "切换成功应发布一次事件");
-    assert!(!events[0].trusted, "事件里的 trusted 同样取信任存储的判定");
+    assert!(events[0].trusted, "事件里的 trusted 改为 true");
 }
 
 /// 已受信任的目录不需要声明：直接切换，`trusted` 为 `true`。
@@ -528,7 +560,7 @@ async fn cd_switches_into_a_trusted_directory_without_a_declaration() {
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), None)
         .await
         .unwrap();
 
@@ -537,6 +569,10 @@ async fn cd_switches_into_a_trusted_directory_without_a_declaration() {
     let events = fixture.events.payloads();
     assert_eq!(events.len(), 1);
     assert!(events[0].trusted);
+    assert!(
+        fixture.trust.writes().is_empty(),
+        "已受信任的目录不需要写信任状态"
+    );
 }
 
 /// 信任查询失败按未受信任处理：不带声明时拒绝，带声明时放行。
@@ -550,7 +586,7 @@ async fn cd_treats_a_failed_trust_query_as_untrusted() {
 
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
     assert_eq!(error, CwdError::NotTrusted(to.clone()));
@@ -558,16 +594,16 @@ async fn cd_treats_a_failed_trust_query_as_untrusted() {
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), true)
+        .set_cwd(&fixture.session_id, to.clone(), Some(true))
         .await
         .unwrap();
     assert_eq!(change.directory, to);
     assert!(!change.trusted, "查询失败时的 trusted 为 false");
 }
 
-/// 宿主没有注入信任端口时按未受信任处理：不带声明一律拒绝。
+/// 宿主没有注入信任端口时按未受信任处理：显式 `trust=false` 拒绝，`trust=true` 放行但无法登记。
 #[tokio::test]
-async fn cd_without_a_trust_source_requires_a_declaration() {
+async fn cd_without_a_trust_source_handles_explicit_and_omitted_trust() {
     let session = Arc::new(CwdFakeSession::new());
     let transcript = CwdFakeTranscript::new();
     let meta = CwdFakeMeta::new();
@@ -580,14 +616,20 @@ async fn cd_without_a_trust_source_requires_a_declaration() {
     session.register(&session_id, from.clone());
 
     let error = business
-        .set_cwd(&session_id, to.clone(), false)
+        .set_cwd(&session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
 
-    assert_eq!(error, CwdError::NotTrusted(to));
+    assert_eq!(error, CwdError::NotTrusted(to.clone()));
     assert_eq!(session.cwd_of(&session_id), Some(from));
     assert!(transcript.flush_calls().is_empty());
     assert!(events.payloads().is_empty());
+    let change = business
+        .set_cwd(&session_id, to.clone(), Some(true))
+        .await
+        .unwrap();
+    assert_eq!(change.directory, to);
+    assert!(!change.trusted, "缺少信任来源时无法登记，trusted 为 false");
 }
 
 /// 迁移失败：返回 Migration，会话保持原目录，且不更新 cwd、不发目录变更事件。
@@ -601,7 +643,7 @@ async fn a_failed_relocation_keeps_the_original_directory() {
 
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
 
@@ -636,7 +678,7 @@ async fn concurrent_cd_requests_for_one_session_run_serially() {
         let business = Arc::clone(&fixture.business);
         let session_id = fixture.session_id.clone();
         let target = second.clone();
-        tokio::spawn(async move { business.set_cwd(&session_id, target, false).await })
+        tokio::spawn(async move { business.set_cwd(&session_id, target, Some(false)).await })
     };
     // 等第一项进入迁移（此时它还握着串行锁）。
     wait_for_relocations(&fixture.transcript, 1).await;
@@ -645,7 +687,7 @@ async fn concurrent_cd_requests_for_one_session_run_serially() {
         let business = Arc::clone(&fixture.business);
         let session_id = fixture.session_id.clone();
         let target = third.clone();
-        tokio::spawn(async move { business.set_cwd(&session_id, target, false).await })
+        tokio::spawn(async move { business.set_cwd(&session_id, target, Some(false)).await })
     };
     // 给第二项足够时间跑到锁前：它必须还在排队。
     sleep(Duration::from_millis(50)).await;
@@ -685,14 +727,16 @@ async fn a_failed_cd_does_not_block_the_next_request() {
 
     let first = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await;
     assert!(first.is_err(), "第一项应因迁移失败而报错");
     fixture.transcript.clear_failures();
 
     let second = timeout(
         Duration::from_secs(5),
-        fixture.business.set_cwd(&fixture.session_id, to, false),
+        fixture
+            .business
+            .set_cwd(&fixture.session_id, to, Some(false)),
     )
     .await
     .expect("失败项不得占用下一项的串行锁")
@@ -716,7 +760,7 @@ async fn cd_validates_the_target_directory() {
     ] {
         let error = fixture
             .business
-            .set_cwd(&fixture.session_id, target.clone(), false)
+            .set_cwd(&fixture.session_id, target.clone(), Some(false))
             .await
             .unwrap_err();
         assert_eq!(
@@ -742,7 +786,7 @@ async fn unknown_session_is_not_found() {
     assert_eq!(
         fixture
             .business
-            .set_cwd(&missing, directory, false)
+            .set_cwd(&missing, directory, Some(false))
             .await
             .unwrap_err(),
         CwdError::NotFound
@@ -760,7 +804,7 @@ async fn cd_survives_a_session_lookup_failure() {
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
 
@@ -788,7 +832,7 @@ async fn cd_restores_a_session_that_is_only_in_storage() {
 
     let change = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
     assert_eq!(
@@ -805,7 +849,7 @@ async fn cd_restores_a_session_that_is_only_in_storage() {
     let unknown = SessionId::from("never-stored");
     let error = fixture
         .business
-        .set_cwd(&unknown, to, false)
+        .set_cwd(&unknown, to, Some(false))
         .await
         .unwrap_err();
     assert_eq!(error, CwdError::NotFound, "存储里也没有才是会话不存在");
@@ -822,7 +866,7 @@ async fn cd_skips_transcript_work_for_a_session_without_persistence() {
 
     fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
 
@@ -854,7 +898,7 @@ async fn a_failed_session_meta_write_rolls_the_directory_and_transcript_back() {
 
     let error = fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
 
@@ -963,7 +1007,7 @@ async fn a_pending_session_writes_cwd_through_session_meta() {
 
     business.on_session_created(&session_id).await;
     business
-        .set_cwd(&session_id, to.clone(), true)
+        .set_cwd(&session_id, to.clone(), Some(true))
         .await
         .unwrap();
     assert_eq!(meta.writes(), vec![cwd_write(&from), cwd_write(&to)]);
@@ -1015,7 +1059,7 @@ async fn forget_session_reclaims_the_lock_slot() {
     fixture.business.forget_session(&fixture.session_id);
     fixture
         .business
-        .set_cwd(&fixture.session_id, to.clone(), false)
+        .set_cwd(&fixture.session_id, to.clone(), Some(false))
         .await
         .unwrap();
     assert_eq!(fixture.cwd(), to);

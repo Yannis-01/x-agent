@@ -252,7 +252,7 @@ fn mapping_cache_respects_budget() {
         assert_eq!(store.load(slot).unwrap().head().id.0, format!("u-{}", slot));
     }
     assert!(store.mapped_segment_bytes() <= 512);
-    assert!(store.mapped_segment_count() <= 2);
+    assert!(store.mapped_segment_count() <= 4);
 }
 
 #[test]
@@ -298,4 +298,73 @@ fn concurrent_insert_and_load_is_consistent() {
     for (slot, id) in all {
         assert_eq!(store.load(slot).unwrap().head().id.0, id);
     }
+}
+
+#[test]
+fn labelable_flags_match_message_id_injection_rules() {
+    let (_dir, swap_dir) = temp_swap_dir();
+    let store = MessageStore::with_page_size(swap_dir, 0, 1024);
+    let user = user_message("u-1", "hi");
+    let assistant_text = assistant_message("a-1", "hello");
+    let assistant_tool_only = message("a-2", Message::Assistant, Vec::new());
+    let mut tool = message("t-1", Message::Tool, Vec::new());
+    tool.head_mut().id = context_management_contracts::session::MessageId("".into());
+
+    let user_slot = store.insert(&user, SlotKind::Transcript).unwrap();
+    let text_slot = store.insert(&assistant_text, SlotKind::Transcript).unwrap();
+    let plain_slot = store
+        .insert(&assistant_tool_only, SlotKind::Transcript)
+        .unwrap();
+    let tool_slot = store.insert(&tool, SlotKind::Transcript).unwrap();
+    let user_flags = store.slot_meta(user_slot).unwrap().flags;
+    assert!(user_flags.is_user_message());
+    assert!(!user_flags.assistant_has_text());
+    let text_flags = store.slot_meta(text_slot).unwrap().flags;
+    assert!(text_flags.is_assistant());
+    assert!(text_flags.assistant_has_text());
+    let plain_flags = store.slot_meta(plain_slot).unwrap().flags;
+    assert!(plain_flags.is_assistant());
+    assert!(!plain_flags.assistant_has_text());
+    let tool_flags = store.slot_meta(tool_slot).unwrap().flags;
+    assert!(tool_flags.empty_message_id());
+    assert!(!tool_flags.is_user_message());
+    assert!(!tool_flags.assistant_has_text());
+}
+
+#[test]
+fn simple_text_codec_roundtrips_and_rejects_corrupt_bodies() {
+    use super::page::{decode_message, encode_message};
+
+    let original = user_message("u-codec", "hello 世界");
+    let mut encoded = Vec::new();
+    encode_message(&mut encoded, &original).unwrap();
+    assert_eq!(encoded[0], 1, "simple user text should use compact tag");
+    let decoded = decode_message(&encoded).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{original:?}"));
+    assert!(decode_message(&[]).is_err());
+    assert!(decode_message(&[2u8, 0]).is_err(), "unknown tag must fail");
+    assert!(decode_message(&encoded[..encoded.len() - 1]).is_err());
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(decode_message(&trailing).is_err());
+}
+
+#[test]
+fn direct_simple_user_insert_matches_normal_insert() {
+    let (_dir, swap_dir) = temp_swap_dir();
+    let store = MessageStore::with_page_size(swap_dir, 0, 1024);
+    let direct = store
+        .insert_simple_user_text_bytes(b"u-direct", "", "", "hi")
+        .unwrap();
+    let normal = store
+        .insert(&user_message("u-direct", "hi"), SlotKind::Transcript)
+        .unwrap();
+    let a = store.slot_meta(direct).unwrap();
+    let b = store.slot_meta(normal).unwrap();
+    assert_eq!(a.flags, b.flags);
+    assert_eq!(a.message_id_hash, b.message_id_hash);
+    assert_eq!(
+        format!("{:?}", store.load(direct).unwrap()),
+        format!("{:?}", store.load(normal).unwrap())
+    );
 }

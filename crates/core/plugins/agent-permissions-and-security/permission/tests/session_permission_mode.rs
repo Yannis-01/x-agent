@@ -12,6 +12,7 @@ use codeagent_plugin_permission::{
 use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionCreatedPayload;
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin};
+use core_contracts::SessionId;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1058,4 +1059,87 @@ async fn sdv_mode_from_session_creation() {
     );
 
     plugin.dispose().await.unwrap();
+}
+
+/// SDV for an in-memory session without a transcript.
+/// # Brief
+/// A session created with `disablePersistence` uses its explicit or parent session's current
+/// permission mode on first lookup, never reads or writes the metadata store, and later switches
+/// stay in memory without failing.
+#[tokio::test]
+async fn an_in_memory_session_skips_metadata_and_inherits_the_parent_mode() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let store = Arc::new(MemoryModeStore::default());
+    let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
+    let created =
+        |session: &str, params: BTreeMap<String, serde_json::Value>, parent: Option<&str>| {
+            root.emit::<SessionCreatedEvent>(session_envelope(
+                session,
+                SessionCreatedPayload {
+                    cwd: Default::default(),
+                    params,
+                    parent_session_id: parent.map(SessionId::from),
+                    parent_type: Default::default(),
+                },
+            ))
+            .unwrap();
+        };
+
+    // 父会话的模式已初始化并持久化。
+    let mut parent_params = BTreeMap::new();
+    parent_params.insert(
+        "permission_mode".to_owned(),
+        serde_json::json!("bypassPermissions"),
+    );
+    created("parent", parent_params, None);
+    assert_eq!(
+        get(&root, "parent".to_owned())
+            .await
+            .unwrap()
+            .binding
+            .mode_id,
+        "bypassPermissions"
+    );
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+
+    // 之后任何写会话元数据的尝试都会失败，模拟没有转录的后端。
+    store.fail_saves(true);
+    let mut child_params = BTreeMap::new();
+    child_params.insert("disablePersistence".to_owned(), serde_json::json!(true));
+    created("child", child_params, Some("parent"));
+    let inherited = get(&root, "child".to_owned()).await.unwrap();
+    assert_eq!(inherited.binding.mode_id, "bypassPermissions");
+    assert_eq!(
+        store.saves.load(Ordering::SeqCst),
+        1,
+        "in-memory session initialization never writes metadata"
+    );
+    let switched = set(&root, "child".to_owned(), "dontAsk").await.unwrap();
+    assert_eq!(switched.binding.mode_id, "dontAsk");
+    assert_eq!(
+        store.saves.load(Ordering::SeqCst),
+        1,
+        "in-memory session switches stay in memory"
+    );
+
+    // 创建参数里显式给出的模式同样只进入内存。
+    let mut explicit_params = BTreeMap::new();
+    explicit_params.insert("disablePersistence".to_owned(), serde_json::json!(true));
+    explicit_params.insert("permission_mode".to_owned(), serde_json::json!("plan"));
+    created("explicit", explicit_params, None);
+    assert_eq!(
+        get(&root, "explicit".to_owned())
+            .await
+            .unwrap()
+            .binding
+            .mode_id,
+        "plan"
+    );
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
 }

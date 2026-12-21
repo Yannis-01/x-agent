@@ -458,11 +458,11 @@ async fn read_scope_reaches_the_read_only_side_channels_but_not_prompt_optimizat
             axum::routing::post(|| async { "optimized" }),
         )
         .route(
-            "/api/v2/session/{session_id}/suggestion",
+            "/api/v2/session/{sessionID}/suggestion",
             axum::routing::post(|| async { "suggested" }),
         )
         .route(
-            "/api/v2/session/{session_id}/recap",
+            "/api/v2/session/{sessionID}/recap",
             axum::routing::post(|| async { "recapped" }),
         )
         .layer(middleware::from_fn(move |request, next| {

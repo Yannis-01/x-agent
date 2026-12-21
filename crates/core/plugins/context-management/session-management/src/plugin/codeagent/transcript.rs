@@ -11,9 +11,13 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use context_management_contracts::session::service::{SessionClosedEvent, SessionDeletedEvent};
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+};
 
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::transcript::{PendingInits, Transcript};
 
 impl Service for PendingInits {
@@ -44,6 +48,30 @@ impl Plugin for Transcript {
         context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let closed = Arc::clone(input);
+        context.on(
+            Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                let transcript = Arc::clone(&closed);
+                async move {
+                    transcript.forget_session(&session_id);
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )?;
+        let deleted = Arc::clone(input);
+        context.on(
+            Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                let transcript = Arc::clone(&deleted);
+                async move {
+                    transcript.forget_session(&session_id);
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )?;
         // 登记表先于服务发布：消费方（session）注入时两者都已就绪，且与转录侧共享同一份状态。
         context.provide(Arc::new((*input).pending_inits()))?;
         context.provide(Arc::new(TranscriptService {

@@ -20,7 +20,7 @@
 //!
 //! # 端点
 //!
-//! `POST /api/v2/session/{session_id}/side-question` 由 `context_btw_http` 模块注册。只注册 v2：
+//! `POST /api/v2/session/{sessionID}/side-question` 由 `context_btw_http` 模块注册。只注册 v2：
 //! 本仓以 `core-openapi` 契约为准，`src/v1` 下没有这条路由。
 
 use std::convert::Infallible;
@@ -30,12 +30,17 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use context_management_contracts::context::service::{ContextBtwService, ContextService};
-use context_management_contracts::session::service::SessionService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionDeletedEvent, SessionService,
+};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+};
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::context_btw::{ContextBtw, use_count_registration};
+use crate::codeagent::event_envelope::unpack;
 
 #[path = "context_btw_http.rs"]
 mod context_btw_http;
@@ -91,6 +96,7 @@ impl Plugin for ContextBtwPlugin {
         }
         // 业务实例持有本代次：模型与上下文服务在调用时解析，缺席按能力降级。
         let btw = ContextBtw::new(ctx.clone());
+        mount_session_cleanup(&ctx, &btw)?;
         // HTTP 服务可选：没有它时只发布服务，不注册端点。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
@@ -99,4 +105,33 @@ impl Plugin for ContextBtwPlugin {
         ctx.provide(Arc::new(ContextBtwService { api: Box::new(btw) }))?;
         Ok(())
     }
+}
+
+/// 会话关闭或删除后丢弃旁路问答缓存。
+fn mount_session_cleanup(ctx: &PluginRunContext, btw: &ContextBtw) -> Result<(), ResourceError> {
+    let closed = btw.clone();
+    ctx.on(
+        Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let btw = closed.clone();
+            async move {
+                btw.forget_session(&session_id);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    let deleted = btw.clone();
+    ctx.on(
+        Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let btw = deleted.clone();
+            async move {
+                btw.forget_session(&session_id);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
 }

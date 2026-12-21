@@ -75,13 +75,14 @@ use context_management_contracts::transcript::{empty_entry_stream, error_entry_s
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 
-use super::format::{FORMAT_VERSION, RecordKind, entry_type, record_kind};
+use super::format::{FORMAT_VERSION, RecordKind, entry_message_count, entry_type, record_kind};
 use super::identity::IdentityState;
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
 };
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
+use super::uuid_bloom::UuidBloom;
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 use super::write_init::{WriteInit, WriteStamp};
 
@@ -89,6 +90,7 @@ const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
 mod append;
 mod branch;
+mod branch_stream;
 mod config;
 mod delete;
 mod fork;
@@ -108,9 +110,12 @@ pub use shared::SharedJsonlStore;
 struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
+    /// 已占号记录的累积消息数（写入端每条记录带上截至本条的累积值）。
+    message_count: u64,
     identity: IdentityState,
-    /// 是否已经从盘上加载完整 uuid 去重索引。
-    identity_loaded: bool,
+    /// 历史 uuid Bloom 预筛；`bloom_loaded` 为真时可排除不存在的 uuid。
+    bloom: UuidBloom,
+    bloom_loaded: bool,
     /// 是否已从盘上重建过。
     initialized: bool,
     /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
@@ -130,12 +135,14 @@ impl ChainRuntime {
         // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
         self.format_pending = !init.has_records;
         self.revision = init.revision;
+        self.message_count = init.message_count;
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
         if let Some(branch) = init.branch {
             self.revision = self.revision.max(branch.parent_revision);
         }
         self.identity = init.identity;
-        self.identity_loaded = init.identity_loaded;
+        self.bloom = init.bloom;
+        self.bloom_loaded = init.bloom_loaded;
         self.initialized = true;
         true
     }
@@ -145,15 +152,15 @@ fn is_initialized(runtime: &Mutex<ChainRuntime>) -> bool {
     runtime.lock().unwrap().initialized
 }
 
-fn identity_loaded(runtime: &Mutex<ChainRuntime>) -> bool {
-    runtime.lock().unwrap().identity_loaded
+fn bloom_loaded(runtime: &Mutex<ChainRuntime>) -> bool {
+    runtime.lock().unwrap().bloom_loaded
 }
 
-/// 显式 uuid 追加前合并盘上完整去重索引（生成 uuid 的元数据写入不需要扫描历史）。
-fn merge_loaded_identity(runtime: &Mutex<ChainRuntime>, loaded: IdentityState) {
+/// 显式 uuid 追加前补建历史 Bloom 预筛（不加载完整去重索引）。
+fn merge_loaded_bloom(runtime: &Mutex<ChainRuntime>, loaded: UuidBloom) {
     let mut rt = runtime.lock().unwrap();
-    rt.identity.merge(loaded);
-    rt.identity_loaded = true;
+    rt.bloom = loaded;
+    rt.bloom_loaded = true;
 }
 
 fn initialize(runtime: &Mutex<ChainRuntime>, init: WriteInit) -> bool {
@@ -166,8 +173,10 @@ fn rollback_failed_append(
     runtime: &Mutex<ChainRuntime>,
     uuid: Option<&str>,
     declared_format: bool,
+    message_count_delta: u64,
 ) {
     let mut runtime = runtime.lock().unwrap();
+    runtime.message_count = runtime.message_count.saturating_sub(message_count_delta);
     if let Some(uuid) = uuid {
         runtime.identity.remove(uuid);
     }
@@ -286,48 +295,61 @@ fn wrap_write_init_summary(
         stamp: WriteStamp,
         format: Option<u64>,
         max_revision: Option<Revision>,
+        message_count: u64,
         has_records: bool,
+        bloom: UuidBloom,
         failed: bool,
         done: bool,
     }
     impl futures_util::Stream for SummaryStream {
         type Item = Result<Vec<EntryRecord>, TranscriptError>;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            match Pin::new(&mut self.inner).poll_next(cx) {
+            let this = self.as_mut().get_mut();
+            match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
                     if !batch.is_empty() {
-                        self.has_records = true;
-                        let max = self.max_revision.unwrap_or(0);
-                        self.max_revision = Some(
+                        this.has_records = true;
+                        this.message_count =
+                            batch.iter().fold(this.message_count, |total, record| {
+                                total.saturating_add(entry_message_count(&record.entry))
+                            });
+                        let max = this.max_revision.unwrap_or(0);
+                        this.max_revision = Some(
                             batch
                                 .iter()
                                 .map(|record| record.revision)
                                 .fold(max, Revision::max),
                         );
+                        for record in &batch {
+                            this.bloom.add_entry(&record.entry);
+                        }
                     }
                     Poll::Ready(Some(Ok(batch)))
                 }
                 Poll::Ready(Some(Err(error))) => {
-                    self.failed = true;
+                    this.failed = true;
                     Poll::Ready(Some(Err(error)))
                 }
                 Poll::Ready(None) => {
-                    if !self.done {
-                        self.done = true;
-                        if !self.failed {
+                    if !this.done {
+                        this.done = true;
+                        if !this.failed {
                             let init = WriteInit {
-                                format: self.format,
+                                format: this.format,
                                 branch: None,
                                 read_failed: false,
-                                has_records: self.has_records,
-                                revision: self
+                                has_records: this.has_records,
+                                revision: this
                                     .max_revision
                                     .map_or(0, |revision| revision.saturating_add(1)),
+                                message_count: this.message_count,
                                 identity: super::identity::IdentityState::default(),
                                 identity_loaded: false,
+                                bloom: std::mem::take(&mut this.bloom),
+                                bloom_loaded: true,
                             };
-                            self.store
-                                .remember_write_init(self.path.clone(), self.stamp, init);
+                            this.store
+                                .remember_write_init(this.path.clone(), this.stamp, init);
                         }
                     }
                     Poll::Ready(None)
@@ -336,6 +358,7 @@ fn wrap_write_init_summary(
             }
         }
     }
+    let file_len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     Box::pin(SummaryStream {
         inner,
         store,
@@ -343,7 +366,9 @@ fn wrap_write_init_summary(
         stamp,
         format,
         max_revision: None,
+        message_count: 0,
         has_records: false,
+        bloom: UuidBloom::for_file_len(file_len),
         failed: false,
         done: false,
     })
@@ -654,6 +679,47 @@ impl JsonlStore {
         first_error.map_or(Ok(()), |reason| Err(io_error(session_id, reason)))
     }
 
+    /// 会话关闭或删除：尽力排空该会话写队列后，释放进程内的会话登记、路径缓存、
+    /// 迁移/操作锁槽位与读取缓存。
+    ///
+    /// 跨代次幂等回执（`receipts`）与删除栅栏（`deleted`）属于持久幂等/墓碑语义，保留不删。
+    pub(crate) async fn forget_session(&self, session_id: &SessionId) {
+        let _ = self.flush_queues(session_id).await;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let state = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(state) = state {
+            paths.push(state.file.clone());
+            let sidechains = state
+                .sidechains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            paths.extend(sidechains.values().map(|agent| agent.file.clone()));
+        }
+        if let Some(path) = self
+            .path_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id)
+        {
+            paths.push(path);
+        }
+        self.relocate_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        self.operation_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(sid, _), _| sid != session_id);
+        for path in &paths {
+            self.cache.invalidate(path);
+        }
+    }
+
     /// 记住一次完整读得到的写侧初始化状态（单槽，带文件身份快照）。
     fn remember_write_init(&self, path: PathBuf, stamp: WriteStamp, init: WriteInit) {
         if let Ok(mut slot) = self.write_init.lock() {
@@ -851,8 +917,15 @@ impl TranscriptStoreBackend for JsonlStore {
                             match super::stream::probe_head(&path, &session_id) {
                                 Ok(Some(head))
                                     if head.format == Some(super::format::FORMAT_VERSION)
-                                        && !head.legacy
-                                        && head.branch.is_none() =>
+                                        && head.branch.is_some() =>
+                                {
+                                    return self
+                                        .branch_entry_stream(session_id, path, params, chunk)
+                                        .await;
+                                }
+                                Ok(Some(head))
+                                    if head.format == Some(super::format::FORMAT_VERSION)
+                                        && !head.legacy =>
                                 {
                                     WriteStamp::of(&path).map(|stamp| {
                                         let inner = super::stream::spawn(

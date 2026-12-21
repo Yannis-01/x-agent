@@ -312,6 +312,11 @@ impl SessionMetaTitle {
         })
     }
 
+    /// 会话关闭或删除：丢弃该会话的失败退避记录。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        lock_retry_after(&self.retry_after).remove(session_id);
+    }
+
     /// 这个会话是否有标题生成在途。
     fn is_generating(&self, session_id: &SessionId) -> bool {
         lock_in_flight(&self.in_flight).contains(session_id)
@@ -524,7 +529,7 @@ impl SessionMetaTitle {
 
     /// 记录首条用户提示：只写 `first_prompt`，已有值时不再重复提交。
     ///
-    /// 写入失败只记调试日志：显示链还有转录摘要里的首条 prompt 可用，不影响本轮。
+    /// 写入失败只记调试日志，不影响本轮。
     async fn remember_first_prompt(&self, session_id: &SessionId, messages: &[Message]) {
         if let Err(error) = self.store_first_prompt(session_id, messages).await {
             tracing::debug!(

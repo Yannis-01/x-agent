@@ -18,7 +18,7 @@
 //! - [`goal::prompt`]、[`goal::evidence`] 与 [`goal::format`] 是三个只做文本转换的模块：分别生成
 //!   续推消息的正文、评估器阅读的证据，以及显示给用户的状态文本；
 //! - [`goal::command`] 是 `/goal` 斜杠命令，[`goal::http`] 是目标接口
-//!   `POST /api/v2/session/{session_id}/goal`：两条入口做的是同一组操作，都调用
+//!   `POST /api/v2/session/{sessionID}/goal`：两条入口做的是同一组操作，都调用
 //!   [`goal::service::GoalService`]；创建、确认替换、恢复目标，或者让预算触顶的目标继续时，由业务
 //!   接口向 Runtime 提交目标的第一条输入；
 //! - [`goal::events`] 在每次目标写入成功之后发布目标更新事件 `session.goal.updated`。

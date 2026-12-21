@@ -40,12 +40,14 @@ mod revert_removal_events;
 mod server_lifecycle;
 #[path = "integration/session_archive_http.rs"]
 mod session_archive_http;
+#[path = "integration/session_cd_trust_blackbox.rs"]
+mod session_cd_trust_blackbox;
 #[path = "integration/session_close_delete_cleanup.rs"]
 mod session_close_delete_cleanup;
-#[path = "integration/session_cwd_events_blackbox.rs"]
-mod session_cwd_events_blackbox;
 #[path = "integration/session_cwd_blackbox.rs"]
 mod session_cwd_blackbox;
+#[path = "integration/session_cwd_events_blackbox.rs"]
+mod session_cwd_events_blackbox;
 #[path = "integration/session_fork.rs"]
 mod session_fork;
 #[path = "integration/session_permission_mode_http.rs"]

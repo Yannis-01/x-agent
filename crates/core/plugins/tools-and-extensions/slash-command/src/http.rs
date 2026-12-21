@@ -28,7 +28,7 @@ use axum::{
 use cordis_plugin_sdk::Context;
 use core_contracts::{CancellationToken, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::requests::session::SessionCommandRequest;
+use core_wire::requests::session::{SessionCommandPath, SessionCommandRequest};
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use core_wire::responses::session::{
     SessionCommandResponse, SessionCommandResponseInfo, SessionCommandResponseInfoRole,
@@ -72,13 +72,13 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
     DeclaredRoute {
         method: Method::POST,
-        path: "/api/v1/session/{session_id}/command",
+        path: "/api/v1/session/{sessionID}/command",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "slash command registry is not mounted",
     },
     DeclaredRoute {
         method: Method::POST,
-        path: "/api/v2/session/{session_id}/command",
+        path: "/api/v2/session/{sessionID}/command",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "slash command registry is not mounted",
     },
@@ -211,9 +211,9 @@ pub(crate) fn register(
         registrar.register(
             ctx,
             Method::POST,
-            &format!("{prefix}/session/{{session_id}}/command"),
+            &format!("{prefix}/session/{{sessionID}}/command"),
             move |principal: Option<Extension<RequestPrincipal>>,
-                  Path(session_id): Path<String>,
+                  Path(SessionCommandPath { session_id }): Path<SessionCommandPath>,
                   headers: HeaderMap,
                   request_dir: RequestDirectory,
                   body: Json<SessionCommandRequest>| {
@@ -397,7 +397,7 @@ fn submission_id(idempotency_key: Option<String>) -> Result<String, ()> {
     }
 }
 
-/// `POST /api/v{1,2}/session/{session_id}/command`：客户端发送 `/名称 参数` 的入口。
+/// `POST /api/v{1,2}/session/{sessionID}/command`：客户端发送 `/名称 参数` 的入口。
 ///
 /// 客户端（例如 TUI）把用户输入的 `/名称 参数` 拆成命令名和参数后发到这里，
 /// 由服务端载入对应的技能或命令并执行：

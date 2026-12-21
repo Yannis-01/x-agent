@@ -25,6 +25,7 @@ use context_management_contracts::context::context_token_meter::{
 };
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{CreateSessionParams, Message};
+use context_management_contracts::session::session_meta::SetSessionMetaParams;
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
     Context, FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, Runtime,
@@ -47,8 +48,8 @@ use subprocess_contracts::{
     SubprocessSpec, SubprocessStdin,
 };
 
-const STATUSLINE_V2: (Method, &str) = (Method::POST, "/api/v2/session/{session_id}/statusline");
-const STATUSLINE_V1: (Method, &str) = (Method::POST, "/api/v1/session/{session_id}/statusline");
+const STATUSLINE_V2: (Method, &str) = (Method::POST, "/api/v2/session/{sessionID}/statusline");
+const STATUSLINE_V1: (Method, &str) = (Method::POST, "/api/v1/session/{sessionID}/statusline");
 /// 装配用例里配置的状态栏命令：任何 shell 都能执行，本身不输出任何内容。
 const COMMAND: &str = "printf hi";
 
@@ -140,6 +141,22 @@ async fn create(root: &Context, prompt: Option<&str>) -> SessionId {
         sessions
             .api
             .append_message(&id, support::user_message("m1", prompt), None)
+            .await
+            .unwrap();
+        let meta = root
+            .service_snapshot::<context_management_contracts::session::service::SessionMetaService>(
+            )
+            .unwrap();
+        meta.api
+            .set_session_meta(SetSessionMetaParams {
+                session_id: id.clone(),
+                plugin_name: "session-meta-title".to_owned(),
+                name: "first_prompt".to_owned(),
+                value: serde_json::json!(prompt),
+                operation_id: None,
+                expected_revision: None,
+                expected_metadata_projection_revision: None,
+            })
             .await
             .unwrap();
     }
@@ -805,6 +822,21 @@ async fn call_statusline(
     sessions
         .api
         .append_message(&id, support::user_message("m1", "T"), None)
+        .await
+        .unwrap();
+    let meta = root
+        .service_snapshot::<context_management_contracts::session::service::SessionMetaService>()
+        .unwrap();
+    meta.api
+        .set_session_meta(SetSessionMetaParams {
+            session_id: id.clone(),
+            plugin_name: "session-meta-title".to_owned(),
+            name: "first_prompt".to_owned(),
+            value: serde_json::json!("T"),
+            operation_id: None,
+            expected_revision: None,
+            expected_metadata_projection_revision: None,
+        })
         .await
         .unwrap();
     let (status, body) = call(

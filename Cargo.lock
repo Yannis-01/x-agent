@@ -182,6 +182,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-observation"
+version = "0.2.5"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "rand 0.9.5",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "agent-observation-codegen"
+version = "0.1.1"
+dependencies = [
+ "heck",
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_yaml",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "agent-plugin-http"
 version = "0.1.0"
 dependencies = [
@@ -2609,6 +2634,7 @@ dependencies = [
  "model-selection-contracts",
  "observability-service-contracts",
  "permission-contracts",
+ "ring",
  "rmp-serde",
  "rusqlite",
  "rustc-hash",

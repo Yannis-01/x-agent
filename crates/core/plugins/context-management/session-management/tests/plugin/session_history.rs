@@ -6,17 +6,19 @@
 
 use super::support;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBackupPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
 use context_management_contracts::session::MessageExt;
-use context_management_contracts::session::session_history::EffectRange;
+use context_management_contracts::session::service::{SessionClosedEvent, SessionDeletedEvent};
+use context_management_contracts::session::session_history::{EffectRange, ReversibleEffect};
 use context_management_contracts::session::session_revert::{RevertOperation, SessionRevertParams};
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, service::SessionHistoryService,
-    service::SessionRevertService, service::SessionService,
+    Message, MessageBlock, MessageId, SessionClosedPayload, SessionDeletedPayload,
+    service::SessionHistoryService, service::SessionRevertService, service::SessionService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
@@ -36,6 +38,83 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     })
     .await
     .expect("condition becomes true before timeout");
+}
+
+#[tokio::test]
+async fn closed_and_deleted_events_clear_memory_session_history() {
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let _fiber = ctx
+        .spawn(PreparedPlugin::prepare(SessionHistoryPlugin, ()).unwrap())
+        .await
+        .unwrap();
+    let history = ctx.service_snapshot::<SessionHistoryService>().unwrap();
+    let sid = SessionId::from("session-history-cleanup");
+    let range = EffectRange {
+        from: MessageId("m1".to_string()),
+        to: None,
+    };
+    let effect = ReversibleEffect {
+        message_id: MessageId("m1".to_string()),
+        service_key: "file".to_string(),
+        payload: json!({ "n": 1 }),
+        recorded_at: "2026-12-01T00:00:00.000Z".to_string(),
+        description: "undo file".to_string(),
+    };
+
+    history
+        .api
+        .record_effect(&sid, effect.message_id.clone(), effect.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        history.api.get_effects(&sid, range.clone()).unwrap().len(),
+        1
+    );
+    ctx.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &sid,
+        SessionClosedPayload {
+            cwd: None,
+            reason: context_management_contracts::session::SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
+    .unwrap();
+    wait_until(|| {
+        history
+            .api
+            .get_effects(&sid, range.clone())
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+
+    history
+        .api
+        .record_effect(&sid, effect.message_id.clone(), effect)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.api.get_effects(&sid, range.clone()).unwrap().len(),
+        1
+    );
+    ctx.emit::<SessionDeletedEvent>(envelope_for::<SessionDeletedEvent, _>(
+        &sid,
+        SessionDeletedPayload {
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
+    .unwrap();
+    wait_until(|| {
+        history
+            .api
+            .get_effects(&sid, range.clone())
+            .unwrap()
+            .is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]

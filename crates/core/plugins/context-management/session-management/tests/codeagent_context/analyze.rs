@@ -13,7 +13,7 @@ use tower::ServiceExt;
 
 /// 转录存储只接受 UUID 形状的会话 ID。
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
-const ROUTE: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/context");
+const ROUTE: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/context");
 
 /// 业务域替身回填的四类明细：skill 与 MCP 都是逐条，MCP 含一条未加载项。
 fn filled_details() -> TokenDetails {

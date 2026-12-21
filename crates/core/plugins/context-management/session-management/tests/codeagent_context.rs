@@ -57,7 +57,8 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionService,
+    SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session_meta_cwd::{
     CwdChangeKind, SessionCwdChangePayload,
@@ -68,8 +69,9 @@ use context_management_contracts::session::{
     ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageHead,
     MessageId, MessageRange, MessageRevision, MessageView, MessageWriteError, ParentType,
     ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi, SessionCloseReason,
-    SessionClosedPayload, SessionCreatedPayload, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload, SessionError,
+    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse, SessionRestoreSource,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{

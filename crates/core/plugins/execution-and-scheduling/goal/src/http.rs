@@ -1,4 +1,4 @@
-//! goal 的 HTTP 接口：`POST /api/v2/session/{session_id}/goal`（设计 9.3 节）。
+//! goal 的 HTTP 接口：`POST /api/v2/session/{sessionID}/goal`（设计 9.3 节）。
 //!
 //! 接口只有这一个，请求体里的 `action` 决定要做什么：查看、创建或替换目标、设置预算、暂停、
 //! 恢复、清除。它与 `/goal` 命令做的是同一组操作，都调用 goal 的业务接口，所以两条入口的行为
@@ -18,7 +18,9 @@ use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Pat
 use axum::response::IntoResponse;
 use context_management_contracts::SessionId;
 use cordis_plugin_sdk::PluginRunContext;
-use core_wire::requests::session::{GoalActionRequest, GoalActionRequestAction};
+use core_wire::requests::session::{
+    GoalActionRequest, GoalActionRequestAction, SessionGoalActionPath,
+};
 use core_wire::responses::session::ThreadGoal;
 
 use crate::goal::format::replacement_prompt;
@@ -29,8 +31,8 @@ use crate::goal::state::{GoalStatus, Rejection};
 use crate::goal::store::StoreError;
 use crate::goal::wire;
 
-/// 目标接口的路径。`{session_id}` 是路径参数，处理器用 `Path<String>` 取值。
-pub const GOAL_PATH: &str = "/api/v2/session/{session_id}/goal";
+/// 目标接口的路径。`{sessionID}` 是路径参数，处理器用 `SessionGoalActionPath` 取值。
+pub const GOAL_PATH: &str = "/api/v2/session/{sessionID}/goal";
 
 /// 登记目标接口的路由。
 ///
@@ -44,7 +46,8 @@ pub fn register(
         ctx,
         Method::POST,
         GOAL_PATH,
-        move |Path(session_id): Path<String>, Json(body): Json<GoalActionRequest>| {
+        move |Path(SessionGoalActionPath { session_id }): Path<SessionGoalActionPath>,
+              Json(body): Json<GoalActionRequest>| {
             let service = Arc::clone(&service);
             async move {
                 let session_id = SessionId::from(session_id);
@@ -154,22 +157,15 @@ async fn set(
     let was_active = current
         .as_ref()
         .is_some_and(|goal| goal.status == GoalStatus::Active);
-    // 重新提交文本相同的目标是对现有目标的更新。这时请求里没有 `tokenBudget` 字段表示不改动
-    // 预算，目标保留现有的预算。其余情况（没有目标、已有的目标已经完成、请求替换、确认替换）里
-    // 目标是一个新的目标，没有可以沿用的预算，按请求字面的内容处理：没有这个字段就是不带预算。
+    // 重新提交文本相同的目标是对现有目标的更新。按 3.2 的覆盖语义，请求里没有
+    // `tokenBudget` 字段也会清除现有预算。其余情况（没有目标、已有的目标已经完成、请求替换、
+    // 确认替换）里目标是一个新的目标，没有这个字段同样表示不带预算。
     //
     // 请求替换和确认替换必须按字面的内容：业务接口要求确认的内容与待替换记录一致，而记录里的
     // 预算是用户请求替换时给出的。
     //
     // 字段为 `null` 在任何情况下都表示清除预算。
     let token_budget = match token_budget {
-        None if !confirmed
-            && current.as_ref().is_some_and(|goal| {
-                goal.status != GoalStatus::Complete && goal.objective == objective
-            }) =>
-        {
-            current.as_ref().and_then(|goal| goal.token_budget)
-        }
         None => None,
         Some(budget) => budget.map(budget_from_wire).transpose()?,
     };
