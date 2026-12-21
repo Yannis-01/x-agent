@@ -320,6 +320,14 @@ TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
 SDK_INTEGRATION = Path("crates/core/plugins/interfaces-and-services/sdk-integration")
 MODEL_SELECTION_STORAGE = Path("crates/core/model-management/model-selection-storage")
+# 开发视图 §7: plugins reach isolated units only through the extension_management
+# contract sub-crate; crates/compatibility holds the kernel extension subsystem.
+COMPATIBILITY_ROOT = Path("crates/compatibility")
+EXTERNAL_WIRE = COMPATIBILITY_ROOT / "external-wire"
+# 开发视图 §7: the kernel extension subsystem depends only on contracts,
+# external-wire and ecosystem-registry, never on Core plugin implementations.
+EXTENSION_SUBSYSTEM_ALLOWED_TARGETS = {"contract", "external-contract"}
+EXTENSION_SUBSYSTEM_ALLOWED_CRATES = {"ecosystem-registry"}
 
 
 def layer_of(location):
@@ -453,6 +461,39 @@ def dependency_problems(root, location, name, dependency, base):
         )
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
+    # 开发视图 §7: plugins must not depend on non-contract crates under
+    # crates/compatibility. Isolation-unit capabilities are reached through the
+    # extension_management contract sub-crate. external-wire is a contract and
+    # stays allowed; the one existing implementation edge is registered below
+    # until ecosystem_compatibility consumes the port instead.
+    if (layer == "plugin" and target_layer == "adapter"
+            and destination.is_relative_to(COMPATIBILITY_ROOT)
+            and not destination.is_relative_to(EXTERNAL_WIRE)):
+        ecosystem_compatibility_dependency = (
+            location == Path("crates/core/plugins/tools-and-extensions/ecosystem-compatibility")
+            and destination == COMPATIBILITY_ROOT / "plugin-host-manager"
+        )
+        # 开发视图 §7：extension_management 可直接使用其实现组件（内核扩展子系统
+        # 是它的组成元素）；这是设计许可，区别于 ecosystem-compatibility 的迁移期例外。
+        extension_management_dependency = (
+            location == Path("crates/core/plugins/tools-and-extensions/extension-management")
+        )
+        if not (ecosystem_compatibility_dependency or extension_management_dependency):
+            problems.append(
+                f"{location}: plugins must not depend on the kernel extension subsystem "
+                f"({destination}); use the extension_management contract sub-crate"
+            )
+    # 开发视图 §7: crates/compatibility implementation crates depend only on
+    # contracts, external-wire and ecosystem-registry, never on plugin code.
+    if layer == "adapter" and location.is_relative_to(COMPATIBILITY_ROOT):
+        allowed = (target_layer in EXTENSION_SUBSYSTEM_ALLOWED_TARGETS
+                   or destination.name in EXTENSION_SUBSYSTEM_ALLOWED_CRATES
+                   or destination == EXTERNAL_WIRE)
+        if not allowed:
+            problems.append(
+                f"{location}: kernel extension subsystem may depend only on contracts, "
+                f"external-wire and ecosystem-registry (found {destination})"
+            )
     shared = {"contract", "wire", "common", "external-contract"}
     if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "adapter"}:
         problems.append(f"{location}: shared code must not depend on {destination}")

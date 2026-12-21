@@ -295,7 +295,20 @@ fn path_within(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.starts_with(&root)
 }
 
-pub(crate) use codeagent_extension_assets::normalize_absolute;
+/// 规范化绝对路径：能解析符号链接就解析，再去掉 Windows 的 `\\?\` 前缀。
+/// 内核扩展子系统只依赖契约、external-wire 与 ecosystem-registry（开发视图 §7），
+/// 路径规范化在本地实现，与 ext-assets 的磁盘格式行为保持一致。
+pub(crate) fn normalize_absolute(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => resolved,
+    }
+}
 
 impl RuntimeShared {
     /// 插件扩展的会话策略。

@@ -8,6 +8,7 @@ mod support;
 use core_contracts::agent_kernel::{FactKind, KernelErrorCode, RunLimits};
 use support::*;
 
+// covers: AK-F-002, AK-F-012
 sdv_dual!(admit_issues_fence_and_run_admitted_fact, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     assert_eq!(lease.fencing_token.0, 1);
@@ -20,6 +21,7 @@ sdv_dual!(admit_issues_fence_and_run_admitted_fact, store, {
     assert_eq!(revision(&store, "turn-1", "run-1").await, 1);
 });
 
+// covers: AK-F-002, AK-F-012
 sdv_dual!(admit_replay_same_digest_returns_original_lease, store, {
     let first = admit(&store, "turn-1", "run-1", "op-admit").await;
     let replay = store
@@ -31,6 +33,7 @@ sdv_dual!(admit_replay_same_digest_returns_original_lease, store, {
     assert_eq!(revision(&store, "turn-1", "run-1").await, 1);
 });
 
+// covers: AK-F-002, AK-F-012
 sdv_dual!(admit_replay_different_digest_conflicts, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     let mut changed = admit_request("turn-1", "run-1", "op-admit", None);
@@ -40,6 +43,7 @@ sdv_dual!(admit_replay_different_digest_conflicts, store, {
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
 });
 
+// covers: AK-F-002, AK-F-017
 sdv_dual!(admit_rejects_invalid_run_limits, store, {
     let mut request = admit_request("turn-1", "run-1", "op-admit", None);
     request.binding.limits = RunLimits {
@@ -106,6 +110,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-002
 sdv_dual!(admit_new_turn_with_expected_revision_is_rejected, store, {
     let error = store
         .admit(admit_request("turn-1", "run-1", "op-admit", Some(0)))

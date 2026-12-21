@@ -1,0 +1,143 @@
+{
+  "_comment": "规格条款→验收测试追溯基线。clauses 为受审条款集；required 为必须验收条款；pending 为已识别待补测试的缺口（须限期补齐，补齐后移除）；coverage 为当前 covers 标注快照。测试用 covers: 注释声明覆盖。",
+  "clauses": [
+    "AK-F-001",
+    "AK-F-002",
+    "AK-F-003",
+    "AK-F-004",
+    "AK-F-005",
+    "AK-F-006",
+    "AK-F-007",
+    "AK-F-008",
+    "AK-F-009",
+    "AK-F-010",
+    "AK-F-011",
+    "AK-F-012",
+    "AK-F-013",
+    "AK-F-014",
+    "AK-F-015",
+    "AK-F-016",
+    "AK-F-017",
+    "AK-F-018",
+    "UC-AK-01",
+    "UC-AK-02",
+    "UC-AK-03",
+    "UC-AK-04",
+    "UC-AK-05",
+    "UC-AK-06"
+  ],
+  "required": [
+    "AK-F-001",
+    "AK-F-002",
+    "AK-F-003",
+    "AK-F-004",
+    "AK-F-005",
+    "AK-F-006",
+    "AK-F-007",
+    "AK-F-008",
+    "AK-F-009",
+    "AK-F-010",
+    "AK-F-011",
+    "AK-F-012",
+    "AK-F-013",
+    "AK-F-014",
+    "AK-F-015",
+    "AK-F-016",
+    "AK-F-017",
+    "AK-F-018",
+    "UC-AK-01",
+    "UC-AK-02",
+    "UC-AK-03",
+    "UC-AK-04",
+    "UC-AK-05",
+    "UC-AK-06"
+  ],
+  "pending": {
+    "AK-F-004": "观测后改参拒绝（ModelRequestChanged）缺专门断言；sdv_loop_hooks 仅测 legacy 钩子兼容",
+    "AK-F-007": "运行中工具升级/目录修订缺专门断言",
+    "UC-AK-06": "运行中撤权缺专门断言",
+    "AK-F-015": "客户端重连状态对齐：已有持久事实重建断言，缺查询期间变更/通知触发重读且旧结果晚到场景（sdv_publish_coordinator）"
+  },
+  "coverage": {
+    "AK-F-001": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_static_boundary.rs"
+    ],
+    "AK-F-002": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_admission_control.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_admit.rs"
+    ],
+    "AK-F-003": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_golden.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_loop_hooks.rs"
+    ],
+    "AK-F-005": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs"
+    ],
+    "AK-F-006": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_commit.rs"
+    ],
+    "AK-F-008": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_gate.rs"
+    ],
+    "AK-F-009": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_digest_vectors.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_gate.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_mirror.rs"
+    ],
+    "AK-F-010": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs"
+    ],
+    "AK-F-011": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_barrier.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs"
+    ],
+    "AK-F-012": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_admit.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_commit.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_digest_vectors.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_mirror.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_sqlite_persistence.rs"
+    ],
+    "AK-F-013": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_resume.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_sqlite_persistence.rs"
+    ],
+    "AK-F-014": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_loop_diff.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_publication.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_publish_coordinator.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_scans.rs"
+    ],
+    "AK-F-016": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_barrier.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_scans.rs"
+    ],
+    "AK-F-017": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_loop_hooks.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_perf.rs"
+    ],
+    "AK-F-018": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_cross_host.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_static_boundary.rs"
+    ],
+    "UC-AK-01": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_cross_host.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_golden.rs"
+    ],
+    "UC-AK-02": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_golden.rs",
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_resume.rs"
+    ],
+    "UC-AK-03": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs"
+    ],
+    "UC-AK-04": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_fault.rs"
+    ],
+    "UC-AK-05": [
+      "crates/core/plugins/execution-and-scheduling/agent-kernel/tests/sdv_publish_coordinator.rs"
+    ]
+  }
+}

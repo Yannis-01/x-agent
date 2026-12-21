@@ -1,0 +1,104 @@
+"""Ratchet gate for cross-plugin Service dependencies (logical view 插件依赖关系).
+
+Authority: AgentDesign 逻辑视图「插件依赖关系」— consumers obtain services via
+Service slots (require/optional InjectSpec), never by referencing the provider
+implementation. The reviewed baseline (scripts/service_dependencies.json) freezes
+each plugin's declared require/optional service set. New required dependencies
+block (they change startup ordering and coupling); the baseline may only be
+relaxed through review. Service names are matched by their terminal identifier.
+
+This complements architecture-constraints (Cargo path edges): a plugin may consume
+another plugin's service through a contract trait without a path dependency, and
+that logical coupling is what this gate tracks.
+
+Exit codes: 0 = within baseline, 1 = new required dep / stale entry, 2 = source error.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+from collections import defaultdict
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE_PATH = Path(__file__).resolve().parent / "service_dependencies.json"
+PLUGIN_ROOT = ROOT / "crates/core/plugins"
+
+REQ = re.compile(r"\.require::<\s*([A-Za-z_][\w:]*)\s*>")
+OPT = re.compile(r"\.optional::<\s*([A-Za-z_][\w:]*)\s*>")
+
+
+def strip_comments(text):
+    text = re.sub(r"//[^\n]*", "", text)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return text
+
+
+def measure():
+    decl = defaultdict(lambda: {"require": set(), "optional": set()})
+    for manifest in PLUGIN_ROOT.rglob("Cargo.toml"):
+        crate = manifest.parent
+        src = crate / "src"
+        if not src.is_dir():
+            continue
+        pid = crate.name.replace("-", "_")
+        for p in src.rglob("*.rs"):
+            text = strip_comments(p.read_text(encoding="utf-8-sig"))
+            for m in REQ.findall(text):
+                decl[pid]["require"].add(m.split("::")[-1])
+            for m in OPT.findall(text):
+                decl[pid]["optional"].add(m.split("::")[-1])
+    return {k: {"require": sorted(v["require"]), "optional": sorted(v["optional"])}
+            for k, v in decl.items()}
+
+
+def check(current, baseline):
+    findings = []
+    base = {e["plugin"]: e for e in baseline}
+    for pid, entry in sorted(base.items()):
+        now = current.get(pid)
+        if now is None:
+            findings.append({"rule": "stale-service-baseline", "plugin": pid,
+                             "message": f"{pid}: baseline plugin no longer declares services; remove entry"})
+            continue
+        new_req = set(now["require"]) - set(entry["require"])
+        if new_req:
+            findings.append({"rule": "new-required-service", "plugin": pid,
+                             "message": f"{pid}: new required services {sorted(new_req)}; "
+                                        f"startup coupling change requires review"})
+        # optional growth is advisory-blocking too: it widens the coupling surface
+        new_opt = set(now["optional"]) - set(entry["optional"])
+        if new_opt:
+            findings.append({"rule": "new-optional-service", "plugin": pid,
+                             "message": f"{pid}: new optional services {sorted(new_opt)}; review required"})
+    for pid in sorted(set(current) - set(base)):
+        if current[pid]["require"] or current[pid]["optional"]:
+            findings.append({"rule": "unregistered-service-decl", "plugin": pid,
+                             "message": f"{pid}: new service declarations must be registered in baseline"})
+    return findings
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["plugins"]
+        current = measure()
+    except (OSError, ValueError, KeyError) as error:
+        print(f"service-deps error: {error}", file=sys.stderr)
+        return 2
+    findings = check(current, baseline)
+    for f in findings:
+        print(f"[{f['rule']}] {f['message']}")
+    print(f"Service dependencies: {len(current)} plugins measured, {len(findings)} findings")
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps({"measured": len(current), "findings": findings},
+                                          ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return int(bool(findings))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
