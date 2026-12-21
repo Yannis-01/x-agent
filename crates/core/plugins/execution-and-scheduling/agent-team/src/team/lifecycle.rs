@@ -208,6 +208,7 @@ use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
+use super::state::{MemberTrigger, transition};
 use crate::util::permission_mode;
 use crate::util::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
 
@@ -1130,6 +1131,12 @@ impl LifecycleInner {
             .pending(team_name, &session_id, &member.name, WAKE_SCAN_LIMIT)
             .await?;
         if pending.is_empty() {
+            return Ok(false);
+        }
+        // 状态机只允许 idle + RoundStarted 走向 running。
+        if transition(Some(member.status), MemberTrigger::RoundStarted).next
+            != Some(MemberStatus::Running)
+        {
             return Ok(false);
         }
         let Some(leader_session) = manifest.leader_session.clone() else {

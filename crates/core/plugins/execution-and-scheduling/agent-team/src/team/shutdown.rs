@@ -80,6 +80,7 @@ use super::lifecycle::{remove_member, write_member_status};
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::MemberLedger;
+use super::state::{MemberTrigger, transition};
 
 /// 邮箱里 leader 的收件人名：关闭请求的发送者名与 leader 的邮箱目录都用它。
 const LEADER_MAILBOX: &str = "leader";
@@ -281,6 +282,15 @@ impl ShutdownCoordinator {
                     member_name,
                     MemberOperationStatus::ShutdownRequested,
                 ));
+            }
+            // 状态机只允许 shutdown_requested + CloseAccepted 走向"移出名册"。
+            if transition(Some(member.status), MemberTrigger::CloseAccepted)
+                .next
+                .is_some()
+            {
+                return Err(AgentTeamError::Internal {
+                    detail: "the member could not leave the roster on close acceptance".to_owned(),
+                });
             }
             self.terminate_with_reason(team_name, member_name, NORMAL_EXIT_REASON)
                 .await

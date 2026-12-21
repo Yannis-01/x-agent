@@ -81,6 +81,7 @@ pub mod mode;
 pub mod probe;
 pub mod recovery;
 pub mod shutdown;
+mod state;
 pub mod types;
 
 use self::events::DISBANDED_REASON;
