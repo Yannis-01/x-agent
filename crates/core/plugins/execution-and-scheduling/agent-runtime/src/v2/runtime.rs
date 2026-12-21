@@ -59,6 +59,42 @@ use tool_execution_contracts::ToolAuthority;
 /// 恢复的会话出现与旧消息相同的标识。
 static NEXT_RUNTIME: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(initial_runtime_id()));
 
+/// 折叠成 [`AgentError::SessionUnavailable`] 之前的统一诊断入口：留下固定文案与稳定原因。
+///
+/// 该错误码是运行时对「本次输入拿不到它需要的服务或会话」的兜底分类，本身不携带原因：
+/// 调用方（子代理派发、会话控制器）只拿得到稳定错误码，运行时的滚动日志是定位
+/// 「为什么不可用」的唯一入口。所有产生点都必须经过这里，否则失败原因没有任何痕迹。
+///
+/// 属性只放标识与稳定原因，不放提示词、模型响应、工具参数、文件内容或本机路径。
+pub(super) fn session_unavailable(session_id: &SessionId, reason: &'static str) -> AgentError {
+    tracing::warn!(
+        target: crate::LOG_TARGET,
+        session_id = session_id.as_str(),
+        reason,
+        "session_unavailable"
+    );
+    AgentError::SessionUnavailable
+}
+
+/// 同 [`session_unavailable`]，额外记录一个上游失败对象。
+///
+/// `error` 只用于框架查找／服务调用／恢复端口这几类错误：它们的 `Debug` 只含服务名
+/// 与稳定枚举名，不含请求正文。
+pub(super) fn session_unavailable_caused(
+    session_id: &SessionId,
+    reason: &'static str,
+    error: &dyn std::fmt::Debug,
+) -> AgentError {
+    tracing::warn!(
+        target: crate::LOG_TARGET,
+        session_id = session_id.as_str(),
+        reason,
+        error = ?error,
+        "session_unavailable"
+    );
+    AgentError::SessionUnavailable
+}
+
 /// 插件代次内的单例 Runtime。
 ///
 /// 一个 Cordis 上下文对应一个 Runtime 和一个调度 Controller；Runtime 实现
