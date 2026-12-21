@@ -86,7 +86,7 @@ fn mappings_declare_domain_event_names_at_instance_level() {
     }
 }
 
-/// asked 的信封原样到达信封发布口：载荷保持业务字段，继承树不进入序列化结果。
+/// asked 的信封原样到达信封发布口：载荷保持业务字段，身份不进入序列化结果。
 #[tokio::test]
 async fn asked_envelope_reaches_the_publisher_without_shaping() {
     let (root, recording) = mounted().await;

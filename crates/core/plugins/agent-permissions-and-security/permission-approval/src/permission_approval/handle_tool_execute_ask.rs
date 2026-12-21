@@ -33,7 +33,7 @@ pub struct ToolExecuteAskRequest {
     pub reasons: Vec<String>,
     /// 发起请求的 Agent，子代理或团队成员发起时提供。
     pub agent: Option<ToolExecuteAskAgent>,
-    /// 发起请求的代理继承树；由工具运行时随询问带入（Agent Runtime 在准备调用时写入 `CallContext`）。
+    /// 发起请求的代理身份；由工具运行时随询问带入（Agent Runtime 在准备调用时写入 `CallContext`）。
     pub identity: Option<AgentIdentity>,
     /// 发起请求时会话的工作目录；由处理器在接管询问前查询并填入。
     pub directory: Option<std::path::PathBuf>,
@@ -359,7 +359,7 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
 
 /// 把工具运行时的询问事件转成处理器使用的请求。
 ///
-/// 继承树由工具运行时随询问带来：Agent Runtime 在准备调用时写入，工具运行时原样保留。
+/// 身份由工具运行时随询问带来：Agent Runtime 在准备调用时写入，工具运行时原样保留。
 pub(crate) fn tool_request(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> ToolExecuteAskRequest {
