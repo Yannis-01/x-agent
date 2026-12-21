@@ -701,9 +701,8 @@ async fn streaming_path_matches_full_read_path() {
 #[test]
 fn persisted_revision_holes_are_not_renumbered_by_the_loader() {
     let records = vec![
-        parse_record(br#"{"type":"user","uuid":"u-0","_codeagentRevision":0}"#, 0)
-            .expect("first record"),
-        parse_record(br#"{"type":"user","uuid":"u-2","_codeagentRevision":2}"#, 1)
+        parse_record(br#"{"type":"user","uuid":"u-0","revision":0}"#, 0).expect("first record"),
+        parse_record(br#"{"type":"user","uuid":"u-2","revision":2}"#, 1)
             .expect("record after the hole"),
     ];
     let loaded = LoadedTranscript {

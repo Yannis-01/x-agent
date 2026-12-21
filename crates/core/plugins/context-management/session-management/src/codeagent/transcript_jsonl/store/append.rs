@@ -17,8 +17,8 @@ use super::{
     ChainRuntime, JsonlStore, Target, delete_fenced, initialize, io_error, is_initialized,
 };
 use crate::codeagent::transcript_jsonl::format::{
-    AGENT_ID, FORMAT, FORMAT_VERSION, INTERNAL_REVISION, IS_SIDECHAIN, UUID, encode_line,
-    normalize_entry,
+    AGENT_ID, FORMAT, FORMAT_VERSION, INTERNAL_MESSAGE_COUNT, INTERNAL_REVISION, IS_SIDECHAIN,
+    UUID, encode_line, entry_message_count, normalize_entry,
 };
 use crate::codeagent::transcript_jsonl::identity::{IdentityOutcome, assign_identity};
 use crate::codeagent::transcript_jsonl::time;
@@ -35,6 +35,8 @@ struct QueuedWrite {
     recorded_uuid: Option<String>,
     /// 这条条目声明了文件格式版本：写失败时由下一条重新声明。
     declared_format: bool,
+    /// 这条条目贡献的消息数：写失败时从运行时累积值里扣回。
+    message_count_delta: u64,
 }
 
 impl JsonlStore {
@@ -269,16 +271,23 @@ impl JsonlStore {
             rt.identity.insert(uuid, revision);
         }
         let mut value = normalize_entry(value);
+        let message_count_delta = entry_message_count(&value);
+        let message_count = rt.message_count.saturating_add(message_count_delta);
         // 文件的第一条条目声明格式版本：空文件由这次写入补上，之后不再写。
         let declared_format = rt.format_pending;
         if let Value::Object(fields) = &mut value {
             fields.insert(INTERNAL_REVISION.to_owned(), Value::from(revision));
+            fields.insert(
+                INTERNAL_MESSAGE_COUNT.to_owned(),
+                Value::from(message_count),
+            );
             if declared_format {
                 fields.insert(FORMAT.to_owned(), Value::from(FORMAT_VERSION));
             }
         }
         let line = encode_line(&value);
         rt.revision += 1;
+        rt.message_count = message_count;
         rt.format_pending = false;
         let receipt =
             super::receipt_for(session_id, revision, uuid.clone().unwrap_or(generated_uuid));
@@ -288,6 +297,7 @@ impl JsonlStore {
             receipt,
             recorded_uuid: uuid,
             declared_format,
+            message_count_delta,
         }))
     }
 
@@ -305,6 +315,7 @@ impl JsonlStore {
             receipt,
             recorded_uuid,
             declared_format,
+            message_count_delta,
         } = write;
         match receiver.await {
             Ok(Ok(())) => {
@@ -318,14 +329,24 @@ impl JsonlStore {
                 Ok(receipt)
             }
             Ok(Err(reason)) => {
-                super::rollback_failed_append(runtime, recorded_uuid.as_deref(), declared_format);
+                super::rollback_failed_append(
+                    runtime,
+                    recorded_uuid.as_deref(),
+                    declared_format,
+                    message_count_delta,
+                );
                 if self.is_deleted(session_id) {
                     return Err(delete_fenced(session_id));
                 }
                 Err(io_error(session_id, reason))
             }
             Err(error) => {
-                super::rollback_failed_append(runtime, recorded_uuid.as_deref(), declared_format);
+                super::rollback_failed_append(
+                    runtime,
+                    recorded_uuid.as_deref(),
+                    declared_format,
+                    message_count_delta,
+                );
                 Err(io_error(
                     session_id,
                     format!("write receipt dropped: {error}"),

@@ -461,7 +461,8 @@ fn extension_metadata(mut meta: BTreeMap<String, Value>) -> BTreeMap<String, Val
         "userType",
         "version",
         "format",
-        "_codeagentRevision",
+        "revision",
+        "msg_count",
     ] {
         meta.remove(field);
     }

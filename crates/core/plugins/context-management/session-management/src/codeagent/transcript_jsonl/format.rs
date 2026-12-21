@@ -39,7 +39,10 @@ pub const PARENT_UUID: &str = "parentUuid";
 #[cfg(test)]
 pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
 /// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
-pub const INTERNAL_REVISION: &str = "_codeagentRevision";
+pub const INTERNAL_REVISION: &str = "revision";
+/// 内部消息计数（`msg_count`）：写入端为每条记录写入截至本条（含）的累积消息数，列表摘要从
+/// 尾行直接读取；读取时剥离，不暴露给调用方。
+pub const INTERNAL_MESSAGE_COUNT: &str = "msg_count";
 /// ISO 8601 写入戳。
 pub const TIMESTAMP: &str = "timestamp";
 /// 是否为旁链条目。
@@ -55,10 +58,14 @@ pub const IS_META: &str = "isMeta";
 )]
 pub const SESSION_ID: &str = "sessionId";
 /// 消息体。
+#[allow(
+    dead_code,
+    reason = "磁盘字段名表的一员；生产代码的 message 解析已内联在解析/快扫函数中"
+)]
 pub const MESSAGE: &str = "message";
 
 /// 落盘行顶层最先写出的键，按此顺序；条目里没有的键跳过。
-const LEADING_KEYS: [&str; 4] = [TYPE, SUBTYPE, UUID, TIMESTAMP];
+const LEADING_KEYS: [&str; 5] = [TYPE, SUBTYPE, UUID, TIMESTAMP, INTERNAL_REVISION];
 
 /// 按 `type` / `subtype` 判定条目类别。
 ///
@@ -179,28 +186,60 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 /// `revision` 原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
 /// `operation_id` 恒为 `None`。
 pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
+    parse_record_with_message_count(line, revision).map(|(record, _)| record)
+}
+
+/// 解析一行 JSON 为记录，并取出写入端随行携带的累积消息数（缺省或非无符号整数时为 `None`）。
+///
+/// 两个内部字段（修订号与累积消息数）都会从返回值里剥离；其余语义同 [`parse_record`]。
+pub(crate) fn parse_record_with_message_count(
+    line: &[u8],
+    revision: Revision,
+) -> Option<(EntryRecord, Option<u64>)> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
     let mut value: EntryValue = serde_json::from_slice(line).ok()?;
     record_kind(&value)?;
     let created_at = entry_timestamp_millis(&value).unwrap_or(0);
-    let revision = value
-        .as_object_mut()
-        .and_then(|fields| fields.remove(INTERNAL_REVISION))
-        .and_then(|revision| revision.as_u64())
-        .unwrap_or(revision);
-    Some(EntryRecord {
-        revision,
-        entry: value,
-        operation_id: None,
-        created_at,
-    })
+    let (revision, message_count) = value.as_object_mut().map_or((revision, None), |fields| {
+        let revision = fields
+            .remove(INTERNAL_REVISION)
+            .and_then(|revision| revision.as_u64())
+            .unwrap_or(revision);
+        let message_count = fields
+            .remove(INTERNAL_MESSAGE_COUNT)
+            .and_then(|count| count.as_u64());
+        (revision, message_count)
+    });
+    Some((
+        EntryRecord {
+            revision,
+            entry: value,
+            operation_id: None,
+            created_at,
+        },
+        message_count,
+    ))
+}
+
+/// 一条记录贡献的消息数：消息条目 1 条；操作条目按内联消息数计；其余 0。
+pub(crate) fn entry_message_count(entry: &EntryValue) -> u64 {
+    match record_kind(entry) {
+        Some(RecordKind::Message) => 1,
+        Some(RecordKind::Op) => entry
+            .get("op")
+            .and_then(|op| op.get("with"))
+            .and_then(Value::as_array)
+            .map_or(0, |with| with.len() as u64),
+        Some(RecordKind::Branch | RecordKind::Metadata) | None => 0,
+    }
 }
 
 /// 编码为一行：紧凑 JSON + 末尾 `\n`。
 ///
-/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp`，便于按行浏览与检索；
+/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp`、`revision`，便于按行
+/// 浏览与检索；
 /// 其余键（含嵌套对象里的键）按键名排序排在其后。读取方按键取值，不依赖键序。
 pub fn encode_line(value: &EntryValue) -> Vec<u8> {
     // 序列化 serde_json::Value 不会失败：键恒为字符串、数字有限、底层写入 Vec 无 IO。
@@ -276,7 +315,7 @@ pub fn entry_timestamp_millis(value: &EntryValue) -> Option<u64> {
     parse_iso8601_millis(value.get(TIMESTAMP)?.as_str()?)
 }
 
-/// 行内顶层判别信息：不做完整 JSON 解析，只扫描顶层 `type` / `subtype` / `_codeagentRevision`。
+/// 行内顶层判别信息：不做完整 JSON 解析，只扫描顶层 `type` / `subtype` / `revision`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineTags {
     /// 按 `type` / `subtype` 判定的条目类别，与 [`entry_type`] 同源。
@@ -330,7 +369,7 @@ pub fn scan_line_tags(line: &[u8]) -> Option<LineTags> {
                 subtype = Some(value);
                 at = next;
             }
-            b"_codeagentRevision" => {
+            b"revision" => {
                 if inline_revision.is_some() {
                     return None;
                 }
@@ -469,7 +508,7 @@ fn scan_string_or_skip(line: &[u8], at: usize) -> Option<(Option<&[u8]>, usize)>
     }
 }
 
-/// 顶层 `_codeagentRevision` 是否为可用的无符号整数；不是时照常跳过该值并返回 `false`。
+/// 顶层 `revision` 是否为可用的无符号整数；不是时照常跳过该值并返回 `false`。
 fn scan_inline_revision(line: &[u8], at: usize) -> Option<(bool, usize)> {
     let mut index = at;
     while line.get(index).is_some_and(u8::is_ascii_digit) {

@@ -529,7 +529,7 @@ impl SessionMetaTitle {
 
     /// 记录首条用户提示：只写 `first_prompt`，已有值时不再重复提交。
     ///
-    /// 写入失败只记调试日志：显示链还有转录摘要里的首条 prompt 可用，不影响本轮。
+    /// 写入失败只记调试日志，不影响本轮。
     async fn remember_first_prompt(&self, session_id: &SessionId, messages: &[Message]) {
         if let Err(error) = self.store_first_prompt(session_id, messages).await {
             tracing::debug!(

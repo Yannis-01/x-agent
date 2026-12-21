@@ -3,7 +3,7 @@
 //! 旧实现直接复用 [`super::load::LoadCache::load`]，把整份转录解析成 `Vec<EntryRecord>` 并留在
 //! 缓存里；写侧初始化只需要「格式版本、分支指针、最大修订号、uuid → 首个修订号」这几项，
 //! 大转录下完整记录树是纯浪费（1 GB 转录约多占数 GB 内存和多花数十秒）。这里分块流式扫描，
-//! 现代行只读行首的 `type` / `uuid` / `_codeagentRevision`，不再为每行构造并保留整棵 `Value`。
+//! 现代行只读行首的 `type` / `uuid` / `revision`，不再为每行构造并保留整棵 `Value`。
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -15,7 +15,8 @@ use context_management_contracts::transcript::transcript::{EntryRecord, EntryTyp
 use serde_json::Value;
 
 use super::format::{
-    BranchHead, RecordKind, UUID, branch_head, format_version, parse_record, record_kind,
+    BranchHead, RecordKind, UUID, branch_head, entry_message_count, format_version, parse_record,
+    record_kind,
 };
 use super::identity::IdentityState;
 use super::load::{READ_CHUNK_BYTES, STREAMING_THRESHOLD_BYTES};
@@ -31,6 +32,8 @@ pub(super) struct WriteInit {
     pub(super) has_records: bool,
     /// 下一条待分配的修订号（与 `LoadedTranscript::revision` 同义）。
     pub(super) revision: Revision,
+    /// 截至盘上最后一条记录的累积消息数（写入端逐条写进内部字段 `msg_count`）。
+    pub(super) message_count: u64,
     pub(super) identity: IdentityState,
     /// 是否已经建立完整 uuid 去重索引（仅首次需要按显式 uuid 去重时加载）。
     pub(super) identity_loaded: bool,
@@ -64,6 +67,7 @@ impl WriteInit {
             read_failed,
             has_records: false,
             revision: 0,
+            message_count: 0,
             identity: IdentityState::default(),
             identity_loaded: false,
         }
@@ -75,8 +79,10 @@ impl WriteInit {
 /// 只适用于现代、非分支转录（行内修订号与文件顺序的修订号一致，且不含分支指针）。
 pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> WriteInit {
     let mut max_revision: Option<Revision> = None;
+    let mut message_count = 0_u64;
     for record in records {
         max_revision = Some(max_revision.map_or(record.revision, |max| max.max(record.revision)));
+        message_count = message_count.saturating_add(entry_message_count(&record.entry));
     }
     WriteInit {
         format,
@@ -84,6 +90,7 @@ pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> Writ
         read_failed: false,
         has_records: !records.is_empty(),
         revision: max_revision.map_or(0, |revision| revision.saturating_add(1)),
+        message_count,
         identity: IdentityState::default(),
         identity_loaded: false,
     }
@@ -153,6 +160,7 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
         revision: state
             .max_revision
             .map_or(0, |revision| revision.saturating_add(1)),
+        message_count: state.message_count,
         identity: state.identity,
         identity_loaded: collect_identity,
     }
@@ -232,6 +240,7 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 struct ScanState {
     collect_identity: bool,
     records: u64,
+    message_count: u64,
     first_is_branch: bool,
     format: Option<u64>,
     branch: Option<BranchHead>,
@@ -249,6 +258,7 @@ fn process_line(line: &[u8], state: &mut ScanState) {
                 scanned.revision
             };
             state.records += 1;
+            state.message_count = state.message_count.saturating_add(scanned.message_count);
             state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
             if state.collect_identity
                 && let Some(uuid) = scanned.uuid
@@ -279,6 +289,9 @@ fn process_line(line: &[u8], state: &mut ScanState) {
         state.branch = branch_head(&record.entry);
     }
     state.records += 1;
+    state.message_count = state
+        .message_count
+        .saturating_add(entry_message_count(&record.entry));
     if !is_branch {
         state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
     }
@@ -296,11 +309,12 @@ fn process_line(line: &[u8], state: &mut ScanState) {
 struct ScannedLine {
     revision: Revision,
     uuid: Option<String>,
+    message_count: u64,
 }
 
-/// 现代行的行首快扫：`type` 在最前，`uuid` 紧随其后，`_codeagentRevision` 在排序键的最前。
+/// 现代行的行首快扫：`type` 在最前，`uuid`、`timestamp` 与 `revision` 都在行首字段区。
 ///
-/// 只有确认 `type` 属于已知的非分支条目、`uuid` 与 `_codeagentRevision` 都以写入端形状出现时才
+/// 只有确认 `type` 属于已知的非分支条目、`uuid` 与 `revision` 都以写入端形状出现时才
 /// 返回 `Some`；其余行（旧格式、分支指针、未知类别、转义键、缺失修订号）返回 `None` 交回完整解析。
 fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
     if line.last() != Some(&b'}') {
@@ -321,9 +335,7 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
     }
     at = skip_ws(line, at + 1);
     let (disk_type, next) = plain_string(line, at)?;
-    if !known_non_branch_type(disk_type) {
-        return None;
-    }
+    let message_count = fast_line_message_count(disk_type)?;
     let mut at = skip_ws(line, next);
     let mut uuid: Option<String> = None;
     let mut uuid_seen = false;
@@ -349,7 +361,7 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
                 uuid_seen = true;
                 at = skip_ws(line, next);
             }
-            b"_codeagentRevision" => {
+            b"revision" => {
                 let (value, next) = parse_u64(line, at)?;
                 revision = Some(value);
                 at = skip_ws(line, next);
@@ -364,22 +376,27 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
             return Some(ScannedLine {
                 revision: revision?,
                 uuid,
+                message_count,
             });
         }
     }
 }
 
-fn known_non_branch_type(disk_type: &[u8]) -> bool {
+/// 行首快扫能直接确定的消息贡献；`system`、`attachment`（可能带 metadata-change 子类型）与
+/// 操作条目要按子类型 / 内联载荷计数，返回 `None` 交回完整解析，避免与
+/// [`entry_message_count`] 口径不一致。
+fn fast_line_message_count(disk_type: &[u8]) -> Option<u64> {
     let Ok(disk_type) = std::str::from_utf8(disk_type) else {
-        return false;
+        return None;
     };
     if matches!(
         disk_type,
-        "branch" | "user" | "assistant" | "system" | "attachment" | "extension"
+        "branch" | "system" | "attachment" | "operation" | "op"
     ) {
-        return disk_type != "branch";
+        return None;
     }
-    EntryType::from_disk(disk_type, None).is_some() || matches!(disk_type, "operation" | "op")
+    let entry_type = EntryType::from_disk(disk_type, None)?;
+    Some(u64::from(entry_type == EntryType::TranscriptMessage))
 }
 
 #[cfg(test)]
