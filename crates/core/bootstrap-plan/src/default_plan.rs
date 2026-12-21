@@ -74,8 +74,10 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::memory::{
-    MemoryAgentsService, MemoryExperienceService, MemoryGlobalService, MemoryIndexService,
-    MemoryMigrationService, MemoryRulesService, MemoryStatsService, MemoryWorkspaceService,
+    MemoryAgentsService, MemoryAutoExperienceService, MemoryAutoWorkspaceService,
+    MemoryDreamService, MemoryEliminateService, MemoryExperienceService, MemoryGlobalService,
+    MemoryIndexService, MemoryMigrationService, MemoryRulesService, MemoryStatsService,
+    MemoryWorkspaceService,
 };
 use context_management_contracts::services::{EffectLedgerService, SnapshotCaptureService};
 use context_management_contracts::session::service::{
@@ -420,6 +422,31 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
             .optional(MemoryWorkspaceService::NAME),
     );
     plan.push(service::<MemoryMigrationService>(Batch::Domain).requires(FileSystemService::NAME));
+    // 记忆管理第三阶段：淘汰先于自动提取（提取前同步 enforce_memory_limit），
+    // agentloop 事件插件互相独立订阅但装配顺序固定为 workspace → experience → dream。
+    plan.push(
+        service::<MemoryEliminateService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryStatsService::NAME),
+    );
+    plan.push(
+        service::<MemoryAutoWorkspaceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryEliminateService::NAME)
+            .requires(MemoryStatsService::NAME)
+            .optional(ContextPromptService::NAME)
+            .optional(MemoryWorkspaceService::NAME),
+    );
+    plan.push(
+        service::<MemoryAutoExperienceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryExperienceService::NAME),
+    );
+    plan.push(
+        service::<MemoryDreamService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryStatsService::NAME),
+    );
 
     // 扩展资产目录：斜杠注册表、技能、命令与子代理目录。
     plan.push(

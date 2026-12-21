@@ -3,7 +3,7 @@ name = "codeagent-plugin-memory-management"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Memory management plugin components: retrieval, stats, workspace, global, rules, agent, experience and migration"
+description = "Memory management plugin components: retrieval, stats, workspace, global, rules, agent, experience, migration, elimination, auto extraction and dream consolidation"
 
 [package.metadata.codeagent]
 domain = "context-management"
@@ -24,12 +24,15 @@ core-wire = { workspace = true }
 environment-management-contracts = { workspace = true }
 fs-contracts = { workspace = true }
 model-access-contracts = { workspace = true }
+regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+subagent-contracts = { workspace = true }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 codeagent-plugin-fs = { path = "../../infrastructure/fs" }

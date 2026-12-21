@@ -2119,14 +2119,17 @@ dependencies = [
  "environment-management-contracts",
  "fs-contracts",
  "model-access-contracts",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
+ "subagent-contracts",
  "tempfile",
  "tokio",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
