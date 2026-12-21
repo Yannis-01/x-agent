@@ -32,6 +32,10 @@ use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
 use codeagent_plugin_memory_management::memory_agents::{MemoryAgentsConfig, MemoryAgentsPlugin};
+use codeagent_plugin_memory_management::memory_auto_experience::{AutoExperienceConfig, MemoryAutoExperiencePlugin};
+use codeagent_plugin_memory_management::memory_auto_workspace::{AutoWorkspaceConfig, MemoryAutoWorkspacePlugin};
+use codeagent_plugin_memory_management::memory_dream::{DreamConfig, MemoryDreamPlugin};
+use codeagent_plugin_memory_management::memory_eliminate::MemoryEliminatePlugin;
 use codeagent_plugin_memory_management::memory_experience::{MemoryExperienceConfig, MemoryExperiencePlugin};
 use codeagent_plugin_memory_management::memory_global::{MemoryGlobalConfig, MemoryGlobalPlugin};
 use codeagent_plugin_memory_management::memory_index::MemoryIndexPlugin;
@@ -122,8 +126,10 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::memory::{
-    MemoryAgentsService, MemoryExperienceService, MemoryGlobalService, MemoryIndexService,
-    MemoryMigrationService, MemoryRulesService, MemoryStatsService, MemoryWorkspaceService,
+    MemoryAgentsService, MemoryAutoExperienceService, MemoryAutoWorkspaceService,
+    MemoryDreamService, MemoryEliminateService, MemoryExperienceService, MemoryGlobalService,
+    MemoryIndexService, MemoryMigrationService, MemoryRulesService, MemoryStatsService,
+    MemoryWorkspaceService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -1043,6 +1049,25 @@ pub(super) async fn mount_context(
                 MemoryMigrationConfig,
             )
             .await?;
+        // 记忆管理第三阶段：淘汰 → 自动工作目录提取 → 自动经验提取 → 定时整理。
+        runtime
+            .mount_service::<_, MemoryEliminateService>(MemoryEliminatePlugin, ())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAutoWorkspaceService>(
+                MemoryAutoWorkspacePlugin,
+                AutoWorkspaceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAutoExperienceService>(
+                MemoryAutoExperiencePlugin,
+                AutoExperienceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryDreamService>(MemoryDreamPlugin, DreamConfig::default())
+            .await?;
     }
     Ok(())
 }
@@ -1771,6 +1796,10 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        MemoryDreamService::NAME,
+        MemoryAutoExperienceService::NAME,
+        MemoryAutoWorkspaceService::NAME,
+        MemoryEliminateService::NAME,
         MemoryMigrationService::NAME,
         MemoryExperienceService::NAME,
         MemoryAgentsService::NAME,

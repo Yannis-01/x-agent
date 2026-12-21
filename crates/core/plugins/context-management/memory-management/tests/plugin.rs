@@ -2,6 +2,14 @@
 
 #[path = "plugin/memory_agents.rs"]
 mod memory_agents;
+#[path = "plugin/memory_auto_experience.rs"]
+mod memory_auto_experience;
+#[path = "plugin/memory_auto_workspace.rs"]
+mod memory_auto_workspace;
+#[path = "plugin/memory_dream.rs"]
+mod memory_dream;
+#[path = "plugin/memory_eliminate.rs"]
+mod memory_eliminate;
 #[path = "plugin/memory_experience.rs"]
 mod memory_experience;
 #[path = "plugin/memory_global.rs"]

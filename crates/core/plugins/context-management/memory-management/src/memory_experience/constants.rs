@@ -224,22 +224,8 @@ pub fn low_quality_penalty(count: u32) -> f64 {
     }
 }
 
-/// Dream Phase 5 refine instructions exported for later compile-time reuse.
-pub const REFINE_INSTRUCTIONS: &str = "\
-You are refining the experience memory library. Follow these 7 steps systematically:
-Step 0: Scope selection (driven by the consolidation gate).
-Step 1: Completeness check of frontmatter fields.
-Step 2: Systematic evaluation of quality_score (6 dimensions) and utility_score (4 dimensions).
-Step 3: Similarity judgement using SIMILARITY_WEIGHTS (scenario 0.3, problemPatterns 0.25, keywords 0.20, solution 0.15, category 0.10); >= 0.75 merge, 0.45-0.75 cross-reference, < 0.45 independent.
-Step 4: Action decision: keep, update, downgrade, merge, or archive.
-Step 5: Update and generalize without fabricating anything.
-Step 6: Merge near duplicates into the higher utility primary.
-Step 7: Archive merged/obsolete entries under .archived/<category>/ without hard deletion.
-Tier mapping (by utility_score): S=85-100, A=70-84, B=50-69, C=30-49, D=0-29.
-LOW_QUALITY_PENALTY: 0=0, 1=-8, 2=-15, >=3=-22 plus hard filtering from default retrieval.
-Anti-fabrication: only reorganize/abstract/trim existing content; never invent new root causes, steps or boundary conditions; keep unverified fields unchanged or mark as pending verification; never generalize a one-off into always.
-SKILL invariant: do not extract or rewrite SKILL file content into experience files; keep existing SKILL-derived content unchanged.
-";
+/// Dream Phase 5 refine instructions shared with dream by contract.
+pub use context_management_contracts::memory::REFINE_INSTRUCTIONS;
 
 /// Build the refine prompt embedding the 7-step instructions and index summary.
 pub fn build_refine_prompt(
