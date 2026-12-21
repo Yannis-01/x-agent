@@ -193,7 +193,7 @@ V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置�
 2. AgentLoop 将请求转换成 `CallPurpose::Primary` 的 `AdapterCall`，直接调用 `runtime.prepare_call(None, Some(input.signal.clone())).await`，然后调用 `prepared.stream(input)`。此处的 `None` 表示使用运行时已经绑定的本轮模型。
 3. AgentLoop 逐块读取流，将 `TextDelta` 转给宿主，收到 `Finish` 后取得内核动作或失败。成功和失败中已有的可信用量均按终态记账。成功终态里的工具动作交给工具权限检查。
 
-按[目录路由绑定](../crates/core/bootstrap-runtime/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
+按[目录路由绑定](../crates/core/bootstrap-runtime/src/scheduler/dispatch/catalog.rs)、[V2 Loop 的模型请求阶段](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/phases/model_request.rs)、[运行时的 `prepare_call`](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[失败用量回归](../crates/core/plugins/model-management/cac-llm/tests/unit/inference.rs)阅读源码。
 
 ## 模型请求的 waterfall hook
 

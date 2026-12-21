@@ -1,9 +1,9 @@
-use super::{
-    LoopContext, LoopEngine,
-    llm::{LlmOptions, LlmRequest, LlmRequestState},
-    llm_request_invoke::configured_model,
-};
 use crate::v2::envelope::envelope;
+use crate::v2::loop_runtime::{
+    LoopContext, LoopEngine,
+    model::types::{LlmOptions, LlmRequest, LlmRequestState},
+    phases::model_request::configured_model,
+};
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
@@ -20,7 +20,7 @@ use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageCon
 
 impl LoopEngine {
     /// 上下文组装的业务调用：前后各发布一条通知，结束通知带组装结果或失败原因。
-    pub(super) async fn context_assembly(
+    pub(in crate::v2::loop_runtime) async fn context_assembly(
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
@@ -145,6 +145,7 @@ impl LoopEngine {
         Ok(message_count)
     }
 
+    /// 从宿主获取上下文服务并请求本轮的模型输入。
     async fn lookup_request_context(
         &self,
         session_id: &SessionId,
@@ -177,6 +178,7 @@ impl LoopEngine {
     }
 }
 
+/// 按会话、代理和所选模型组装上下文请求。
 async fn request_context(
     api: &dyn ContextApi,
     session_id: &SessionId,
@@ -199,6 +201,7 @@ async fn request_context(
         .await
 }
 
+/// 将上下文视图错误归类为阶段错误。
 fn context_error(error: ViewError) -> (LoopErrorReason, String) {
     let message = match error {
         ViewError::SessionAlreadyExists => "session context already exists",
@@ -289,5 +292,5 @@ fn close_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/loop_runtime/context_assembly_invoke.rs"]
+#[path = "../../../../tests/unit/v2/loop_runtime/context_assembly_invoke.rs"]
 mod tests;

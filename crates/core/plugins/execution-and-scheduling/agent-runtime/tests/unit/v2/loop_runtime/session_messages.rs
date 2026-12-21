@@ -448,7 +448,7 @@ fn changes_to_a_context_attachment_invalidate_the_saved_digest() {
 
 #[test]
 fn approval_resume_requires_exactly_one_durable_trailing_tool_call() {
-    use super::super::approval::pending_call;
+    use crate::v2::loop_runtime::recovery::approval::pending_call;
     let mut input = input_message("inspect", &InputOrigin::User, "submission");
     input.head_mut().uuid = "start".into();
     let mut first = block_message(&tool_use("first"), MESSAGE_ID).unwrap();

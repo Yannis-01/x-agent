@@ -65,9 +65,9 @@ let _ = plugin_ctx.emit::<LoopStageEvent>(event);
 | `PermissionRequestAsked`、`PermissionRequestResolved` | 使用信封的 `session_id`。询问时以 `call_id` 定位工具，按 `request_id` 配对，结束读取 `outcome` 的批准、拒绝、到期或取消 |
 
 - **运行结算**　`codeagent.run.loop_outcome` 保留循环结果，若 `abort_requested=true` 则对外的 `codeagent.outcome` 优先为 `cancelled`。实例故障只记录布尔值并将运行的 OTel 状态设为 ERROR。系统输入不取来源插件和详情，停止请求不取自由文本。旧通知缺失 `input_origin` 或 `usage` 时分别默认为用户和全零。用量按 [README](README.md) 区分已报告、未知和未核实，不能均摊到各次回复。
-- [模型阶段发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/phases.rs)在前置处理后发 `Before`，后置处理后发 `After`，这段时间可能包含多次尝试。若进入阶段时已停止或本轮已有错误，可能只有 `After` 且 `result=NotExecuted`，只计跳过次数。若已有起点，则正常结束阶段并保留跳过结论。
-- [模型回复发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/reply_events_invoke.rs)在响应开始标记或首个内容块到达后发布开始通知。此前即失败的尝试可能只有阶段通知。确保不同尝试的消息标识独立，放弃尝试用 `Abandoned` 结束。回复挂在同轮活动模型阶段下，找不到阶段时直接挂到 Run。首次等待从阶段开始计到首次观察到回复信号，不能当作网络首包时延。
-- [工具调用发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs)依赖模型回复中的工具块位置。准备期已有终态或执行前取消时，可能只有结束通知。插件在所属 Run 的 `codeagent.run.unpaired_tools.*` 中按结果计数，不补造工具耗时。没有对应工具块时两条通知都可能缺失。并发调用要有不同的调用标识，结束顺序可不同。
+- [模型阶段发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/phases/mod.rs)在前置处理后发 `Before`，后置处理后发 `After`，这段时间可能包含多次尝试。若进入阶段时已停止或本轮已有错误，可能只有 `After` 且 `result=NotExecuted`，只计跳过次数。若已有起点，则正常结束阶段并保留跳过结论。
+- [模型回复发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/model/reply_events.rs)在响应开始标记或首个内容块到达后发布开始通知。此前即失败的尝试可能只有阶段通知。确保不同尝试的消息标识独立，放弃尝试用 `Abandoned` 结束。回复挂在同轮活动模型阶段下，找不到阶段时直接挂到 Run。首次等待从阶段开始计到首次观察到回复信号，不能当作网络首包时延。
+- [工具调用发布点](../../execution-and-scheduling/agent-runtime/src/v2/loop_runtime/phases/tool_execution.rs)依赖模型回复中的工具块位置。准备期已有终态或执行前取消时，可能只有结束通知。插件在所属 Run 的 `codeagent.run.unpaired_tools.*` 中按结果计数，不补造工具耗时。没有对应工具块时两条通知都可能缺失。并发调用要有不同的调用标识，结束顺序可不同。
 - [审批发布点](../../agent-permissions-and-security/permission-approval/src/permission_approval/publish_permission_events.rs)从请求展示信息的 `tool_call.callID` 或 `call_id` 取调用标识。使用实际触发工具的会话和调用标识。询问时该会话只能有一个活动 Run，且其中恰有一个匹配的活动工具。结束时按会话和待决的 `request_id` 定位原 Run，等待期间启动其他 Run 不影响配对。缺失或歧义会跳过对应通知。不要用 Agent 整体的等待与恢复通知替代逐条审批。
 
 `ToolResult::Rejected` 和审批拒绝都保留 `rejected`，被取代的回复保留 `abandoned`，三者的 OTel 状态为 UNSET。若工具发布的是 `ToolResult::Failed`，即使 `kind=Rejected`，仍按故障记为 `failed`，另带 `codeagent.tool.failure=rejected`。发布方应沿用实际业务结果。

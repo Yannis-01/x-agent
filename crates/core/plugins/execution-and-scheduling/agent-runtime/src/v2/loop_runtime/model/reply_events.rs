@@ -13,8 +13,8 @@
 //!
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
-use super::LoopEngine;
 use crate::v2::envelope::{envelope, public_envelope};
+use crate::v2::loop_runtime::LoopEngine;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -27,17 +27,24 @@ use std::collections::BTreeMap;
 
 /// 本次运行选定的模型和模式，写进回复开始和结束事件；没有指定时相应字段为空。
 #[derive(Clone, Default)]
-pub(super) struct ReplyModel {
+pub(in crate::v2::loop_runtime) struct ReplyModel {
+    /// 模型提供方标识。
     pub provider_id: String,
+    /// 本次请求选择的模型标识。
     pub model_id: String,
+    /// 本次请求的模型模式。
     pub mode: String,
 }
 
 /// 一次 Run 内的模型回复事件发布器：认定助手消息，按内容块发布事件，并在尝试结束时收尾。
-pub(super) struct ReplyEventEmitter<'a> {
+pub(in crate::v2::loop_runtime) struct ReplyEventEmitter<'a> {
+    /// 发布回复事件的宿主上下文。
     plugin_ctx: &'a PluginRunContext,
+    /// 接收回复的会话标识。
     session_id: SessionId,
+    /// 产生回复的运行标识。
     run_id: RunId,
+    /// 产生回复的轮次标识。
     turn_id: TurnId,
     /// 当前这次模型回复的消息标识；这次回复里的所有内容块共用。
     message_id: String,
@@ -55,7 +62,9 @@ pub(super) struct ReplyEventEmitter<'a> {
     aborted: bool,
     /// 认定这条回复时使用的模型和时刻，结束事件原样带出。
     announced_model_id: String,
+    /// 发布回复开始事件的时间戳，单位为毫秒。
     announced_at_ms: u64,
+    /// 本次运行选择的模型和模式。
     model: ReplyModel,
     /// 本轮每个工具调用对应的模型回复内容块的位置。
     tool_blocks: BTreeMap<String, ev::BlockLocation>,
@@ -64,7 +73,7 @@ pub(super) struct ReplyEventEmitter<'a> {
 impl<'a> ReplyEventEmitter<'a> {
     /// 为一次 Run 创建发布器；消息标识在第一次读到响应开始标记时得到。
     /// `model` 是本次运行选定的模型和模式，写进回复开始事件。
-    pub(super) fn new(
+    pub(in crate::v2::loop_runtime) fn new(
         plugin_ctx: &'a PluginRunContext,
         session_id: SessionId,
         run_id: RunId,
@@ -91,36 +100,38 @@ impl<'a> ReplyEventEmitter<'a> {
     }
 
     /// 本次模型回复成功结束：发布结果为成功完成的回复结束事件。
-    pub(super) fn complete(&mut self) {
+    pub(in crate::v2::loop_runtime) fn complete(&mut self) {
         self.finish(ev::LlmReplyOutcome::Completed);
     }
 
     /// 记录当前这次尝试没有完成的原因，结束事件里带给订阅方。
-    pub(super) fn fail(&mut self, error: &str) {
+    pub(in crate::v2::loop_runtime) fn fail(&mut self, error: &str) {
         self.failure = Some(error.to_owned());
     }
 
     /// 记录当前这次尝试因运行中止而结束；对外输出中止语义，不泄露内部取消文案。
-    pub(super) fn abort(&mut self) {
+    pub(in crate::v2::loop_runtime) fn abort(&mut self) {
         self.aborted = true;
     }
 
     /// 取走本轮记录的工具调用位置，供工具执行阶段发布调用事件。
-    pub(super) fn take_tool_blocks(&mut self) -> BTreeMap<String, ev::BlockLocation> {
+    pub(in crate::v2::loop_runtime) fn take_tool_blocks(
+        &mut self,
+    ) -> BTreeMap<String, ev::BlockLocation> {
         std::mem::take(&mut self.tool_blocks)
     }
 
     /// 当前这次模型回复的消息标识，写入会话时使用。
     ///
     /// 内容块完成分片到达时消息标识一定已经得到，因为发布器先于会话写入处理同一个分片。
-    pub(super) fn message_id(&self) -> &str {
+    pub(in crate::v2::loop_runtime) fn message_id(&self) -> &str {
         &self.message_id
     }
 
     /// 产出这次回复的提供方与模型标识：写入会话时挂到助手消息上，随转录落盘。
     ///
     /// 模型标识优先取回复开始时解析出的模型（含回退），还没有解析结果时退回本次运行选定的模型。
-    pub(super) fn model_identity(&self) -> (&str, &str) {
+    pub(in crate::v2::loop_runtime) fn model_identity(&self) -> (&str, &str) {
         let model_id = if self.announced_model_id.is_empty() {
             self.model.model_id.as_str()
         } else {
@@ -133,7 +144,7 @@ impl<'a> ReplyEventEmitter<'a> {
     ///
     /// 分片与事件一一对应：`Start` → 回复开始、`BlockStart` → 内容块空状态、
     /// 增量 → 小块事件、`BlockCompleted` → 内容块完整状态。
-    pub(super) async fn on_chunk(&mut self, chunk: &Chunk) {
+    pub(in crate::v2::loop_runtime) async fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
             Chunk::Start(header) => self.begin_response(header),
             Chunk::BlockStart {
@@ -156,7 +167,8 @@ impl<'a> ReplyEventEmitter<'a> {
                     *block_index,
                     ev::LlmChunkField::ToolInput,
                     &delta.partial_json,
-                );
+                )
+                .await;
             }
             Chunk::BlockCompleted { block_index, block } => {
                 self.block_completed(*block_index, block);
@@ -221,9 +233,7 @@ impl<'a> ReplyEventEmitter<'a> {
                 mode: self.model.mode.clone(),
             },
         );
-        if let Some(parent) = crate::plugin::parent_for_assistant(
-            self.session_id.as_str(),
-        ) {
+        if let Some(parent) = crate::plugin::parent_for_assistant(self.session_id.as_str()) {
             started = started.with_tags(std::collections::BTreeMap::from([(
                 crate::plugin::REPLY_PARENT_TAG.to_owned(),
                 parent,
@@ -265,9 +275,7 @@ impl<'a> ReplyEventEmitter<'a> {
             },
         );
         let mut tags = std::collections::BTreeMap::new();
-        if let Some(parent) = crate::plugin::parent_for_assistant(
-            self.session_id.as_str(),
-        ) {
+        if let Some(parent) = crate::plugin::parent_for_assistant(self.session_id.as_str()) {
             tags.insert(crate::plugin::REPLY_PARENT_TAG.to_owned(), parent);
         }
         if self.aborted {
@@ -279,7 +287,9 @@ impl<'a> ReplyEventEmitter<'a> {
         if !tags.is_empty() {
             completed = completed.with_tags(tags);
         }
-        let emitted = self.plugin_ctx.emit::<ev::LlmReplyCompletedEvent>(completed);
+        let emitted = self
+            .plugin_ctx
+            .emit::<ev::LlmReplyCompletedEvent>(completed);
         LoopEngine::report_emit_failure("loop.llm_reply_completed", emitted);
     }
 
@@ -325,7 +335,11 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 内容块完成时发布它的完整状态，并记下工具调用所在的内容块。
     ///
     /// 块在此之前的分片里没有出现过时，开始时间取当前时间，所以这样的块起止时间相同。
-    pub(super) fn block_completed(&mut self, block_index: u32, block: &ContentBlock) {
+    pub(in crate::v2::loop_runtime) fn block_completed(
+        &mut self,
+        block_index: u32,
+        block: &ContentBlock,
+    ) {
         let started_at_ms = self.block_started_at_ms(block_index);
         let ended_at_ms = now_ms();
         if let ContentBlock::ToolUse { id, .. } = block {
@@ -420,6 +434,7 @@ impl<'a> ReplyEventEmitter<'a> {
 }
 
 impl Drop for ReplyEventEmitter<'_> {
+    /// 为尚未结束的回复尝试补发失败事件。
     fn drop(&mut self) {
         self.finish(ev::LlmReplyOutcome::Failed {
             error: if self.aborted {
@@ -471,7 +486,7 @@ fn completed_content(block: &ContentBlock) -> Option<ev::LlmBlockContent> {
 }
 
 /// 当前时间，Unix 纪元起的毫秒数；系统时间早于纪元时为 0。
-pub(super) fn now_ms() -> u64 {
+pub(in crate::v2::loop_runtime) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|passed| u64::try_from(passed.as_millis()).unwrap_or(u64::MAX))

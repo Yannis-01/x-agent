@@ -630,10 +630,10 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 | `agent-runtime/src/v2/runtime/state.rs`                                                              | `AgentEvent::LoopFinished` 不再对应独立事件                                                                          |
 | `agent-runtime/src/v2/runtime/instance.rs`、`worker.rs`                                               | 按 6.3 的顺序发布                                                                                                  |
 | `agent-runtime/src/v2/loop_runtime/handle.rs`                                                        | 删除 Loop 状态通知，句柄不再发事件                                                                                         |
-| `agent-runtime/src/v2/loop_runtime/engine.rs`、`phases.rs`                                            | 阶段事件改名；waterfall 改名                                                                                          |
-| `agent-runtime/src/v2/loop_runtime/context_assembly_invoke.rs`                                       | 发布上下文组装的开始和结束事件                                                                                              |
-| `agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs`、`reply_events_invoke.rs` | 事件改名，载荷改为 5.5、5.6 的领域类型，补上 `run_id` 和 `turn_id`；成功结束时也发布回复结束事件                                               |
-| `agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs`                                         | 发布工具调用的开始和结束事件，同时执行的调用在各自返回时发布结束事件，不等整批返回 |
+| `agent-runtime/src/v2/loop_runtime/engine.rs`、`phases/mod.rs`                                       | 阶段事件改名；waterfall 改名                                                                                          |
+| `agent-runtime/src/v2/loop_runtime/phases/context_assembly.rs`                                       | 发布上下文组装的开始和结束事件                                                                                              |
+| `agent-runtime/src/v2/loop_runtime/phases/model_request.rs`、`reply_events_invoke.rs` | 事件改名，载荷改为 5.5、5.6 的领域类型，补上 `run_id` 和 `turn_id`；成功结束时也发布回复结束事件                                               |
+| `agent-runtime/src/v2/loop_runtime/phases/tool_execution.rs`                                         | 发布工具调用的开始和结束事件，同时执行的调用在各自返回时发布结束事件，不等整批返回 |
 | `agent-runtime/Cargo.toml`                                                                           | 去掉对 `core-wire` 的依赖                                                                                          |
 | `bootstrap/src/service/startup.rs`                                                                   | 按 7 重新注册映射，转换逻辑抽到独立模块                                                                                        |
 | `session-controller/src/event.rs`                                                                    | 改为读取 `AgentLifecycle`、`AgentStatusChanged` 的领域载荷                                                               |

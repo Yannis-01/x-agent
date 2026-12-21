@@ -1,6 +1,6 @@
 //! Loop 扩展在指定边界串行运行。
 
-use super::LoopContext;
+use crate::v2::loop_runtime::LoopContext;
 use agent_runtime_contracts::execution_and_scheduling::{Phase, PhaseResult};
 use futures_util::future::BoxFuture;
 
@@ -41,7 +41,7 @@ pub trait LoopExtension: Send + Sync {
     fn finalize<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    /// 在归档前读取已结算的本轮成功状态及错误。
+    /// 在轮次业务结束后、最终结算前读取本轮结果和错误。
     fn turn_end<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }

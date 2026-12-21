@@ -4,11 +4,11 @@
 //! 模型回复的用量（usage）在流结束才拿到，所以只有本次回复的最后一个内容块带用量写入；
 //! 这条带用量的消息是后续上下文计量的锚点（见 `context-token-meter` 的 usage 锚点回溯）。
 
-use super::llm_request_invoke::result_text;
-use super::{LoopContext, LoopEngine};
 use crate::v2::input_origin::{
     INPUT_KIND_META_KEY, INPUT_ORIGIN_META_KEY, INPUT_ORIGIN_SYSTEM, INPUT_PLUGIN_META_KEY,
 };
+use crate::v2::loop_runtime::tools::result::result_text;
+use crate::v2::loop_runtime::{LoopContext, LoopEngine};
 use crate::v2::runtime::recovery;
 use agent_runtime_contracts::execution_and_scheduling::RecoveryPhase;
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -36,7 +36,7 @@ pub const MODEL_ID_META_KEY: &str = "modelId";
 pub const USER_PROMPT_META_KEY: &str = "isUserPrompt";
 
 /// 区分新增、恢复及未完成写入。
-pub(super) enum InputWrite {
+pub(in crate::v2::loop_runtime) enum InputWrite {
     Written,
     Restored,
     Failed,
@@ -50,7 +50,10 @@ impl LoopEngine {
     ///
     /// 会话服务是必需依赖：没有宿主上下文、服务未发布或未声明、写入失败，都记为循环开始阶段的
     /// 错误并结束本次运行。
-    pub(super) async fn append_user_input(&self, ctx: &mut LoopContext) -> InputWrite {
+    pub(in crate::v2::loop_runtime) async fn append_user_input(
+        &self,
+        ctx: &mut LoopContext,
+    ) -> InputWrite {
         let sessions = match self.plugin_ctx.as_ref().map(session_service) {
             Some(Ok(sessions)) => sessions,
             Some(Err((reason, error))) => {
@@ -119,7 +122,10 @@ impl LoopEngine {
     /// 停止状态已登记中断，或者运行令牌已取消，都按“被用户中止”处理：令牌只在受理中止时被取消，
     /// Pending 阶段被取消的运行不会进入轮次结算。
     /// 同一次运行最多写一条。会话服务缺失或写入失败记为结算阶段的错误，运行照常结束。
-    pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
+    pub(in crate::v2::loop_runtime) async fn append_interruption_notice(
+        &self,
+        ctx: &mut LoopContext,
+    ) {
         if ctx.internal.settlement.interruption_notice_written || ctx.internal.handed_off {
             return;
         }
@@ -154,7 +160,7 @@ impl LoopEngine {
     ///
     /// 没有待写入的通知时什么也不做。没有会话服务时通知丢弃：模型看不到它，也不记错误。
     /// 写入失败只记一条错误，通知丢弃，不设置停止信号，运行照常进行。
-    pub(super) async fn append_notice(&self, ctx: &mut LoopContext) {
+    pub(in crate::v2::loop_runtime) async fn append_notice(&self, ctx: &mut LoopContext) {
         let Some(notice) = ctx.pending_notice.take() else {
             return;
         };
@@ -190,7 +196,7 @@ fn record_notice_failure(ctx: &mut LoopContext, error: String) {
 
 /// 结算写入超过时限时的错误说明；调用方在前面加上是哪一条写入没有写成。
 ///
-/// 文字里的时长必须与 [`SETTLEMENT_TIMEOUT`](super::SETTLEMENT_TIMEOUT) 保持一致。
+/// 文字里的时长必须与 [`SETTLEMENT_TIMEOUT`](crate::v2::loop_runtime::context::SETTLEMENT_TIMEOUT) 保持一致。
 const SETTLEMENT_TIMEOUT_ERROR: &str = "the settlement writes exceeded their time limit of 3s";
 
 /// 一次结算写入没有写成的原因。
@@ -202,6 +208,7 @@ enum SettlementWriteError {
 }
 
 impl std::fmt::Display for SettlementWriteError {
+    /// 生成可写入运行报告的会话结算失败说明。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TimedOut => f.write_str(SETTLEMENT_TIMEOUT_ERROR),
@@ -239,10 +246,11 @@ async fn append_settling(
 }
 
 /// 会话服务缺失时的错误说明；会话服务是 Loop 的必需依赖。
-pub(super) const SESSION_SERVICE_REQUIRED: &str = "session service is required";
+pub(in crate::v2::loop_runtime) const SESSION_SERVICE_REQUIRED: &str =
+    "session service is required";
 
 /// 取会话写入服务。会话服务是必需依赖：未发布或未声明时按处理失败返回。
-pub(super) fn session_service(
+pub(in crate::v2::loop_runtime) fn session_service(
     plugin_ctx: &PluginRunContext,
 ) -> Result<ServiceRef<SessionService>, (LoopErrorReason, String)> {
     plugin_ctx
@@ -260,7 +268,7 @@ pub(super) fn session_service(
 /// 回执里这条消息的 `uuid`，失败时返回错误描述。
 ///
 /// 消息的 `uuid` 留空时由会话服务补全，回执里的值就是补全后的那个。
-pub(super) async fn append_message(
+pub(in crate::v2::loop_runtime) async fn append_message(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message: Message,
@@ -287,7 +295,10 @@ pub(super) async fn append_message(
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
 /// `message_id` 是这次模型回复的标识，与内容块事件里的 `messageID` 相同；
 /// 只有思考、正文和工具调用会写入会话，其他内容块返回 `None`。
-pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Message> {
+pub(in crate::v2::loop_runtime) fn block_message(
+    block: &ContentBlock,
+    message_id: &str,
+) -> Option<Message> {
     let block = match block {
         ContentBlock::Text { text, .. } => MessageBlock::Text { text: text.clone() },
         ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking {
@@ -312,7 +323,7 @@ pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Me
 /// `ModelUsage` 的缓存命中是输入 token 的**子集**，而会话用量契约里的 `input_tokens`
 /// 不含缓存命中（上下文估算按 input + cache_creation + cache_read 求和）：不拆开会让
 /// 缓存命中被算两次，所以写入前把命中部分从输入里减掉、单独记进 `cache_read`。
-pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
+pub(in crate::v2::loop_runtime) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
     if let Some(body) = message.conversation_mut() {
         body.usage = Some(NormalizedTokenUsage {
             input_tokens: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
@@ -332,7 +343,7 @@ pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
     clippy::too_many_arguments,
     reason = "会话、回复标识、内容块、用量与模型标识一一对应，合成参数结构反而要跨模块传递"
 )]
-pub(super) async fn append_completed_block(
+pub(in crate::v2::loop_runtime) async fn append_completed_block(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message_id: &str,
@@ -381,7 +392,7 @@ fn with_model_identity(mut message: Message, provider_id: &str, model_id: &str) 
 ///
 /// 会话服务拒绝写入或服务调用出错时立即返回错误，已经写入的结果不回滚；
 /// 返回的错误说明里带上出错的工具调用 ID。
-pub(super) async fn append_tool_results(
+pub(in crate::v2::loop_runtime) async fn append_tool_results(
     ctx: &mut LoopContext,
     sessions: &ServiceRef<SessionService>,
     calls: &[ContentBlock],
@@ -446,7 +457,7 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
 ///
 /// 例外是模型回复块对应的助手消息：它们的标识由 Loop 指定（见 [`block_message`]），其余字段仍留空。
 /// 追加输入也使用这个构造函数。
-pub(super) fn conversation_message(
+pub(in crate::v2::loop_runtime) fn conversation_message(
     wrap: fn(ConversationMessage) -> Message,
     content: Vec<MessageBlock>,
 ) -> Message {
@@ -457,7 +468,7 @@ pub(super) fn conversation_message(
 ///
 /// 类型始终是用户：组装模型请求时按用户消息发送，模型能看到它。
 /// 用户提交的输入是一条普通消息；插件生成的输入由 [`system_origin_message`] 标记。
-pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
+pub(in crate::v2::loop_runtime) fn user_message(text: &str, origin: &InputOrigin) -> Message {
     let message = plain_user_message(text);
     match origin {
         InputOrigin::User => prompt_message(message),
@@ -469,7 +480,11 @@ pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
 ///
 /// 受理回执把受理编号作为这次输入的 `message_id` 交给客户端，客户端据此把后续的助手回复
 /// 归到这次输入上。这条消息沿用同一个标识，事件里的消息标识才与回执一致。
-pub(super) fn input_message(text: &str, origin: &InputOrigin, submission_id: &str) -> Message {
+pub(in crate::v2::loop_runtime) fn input_message(
+    text: &str,
+    origin: &InputOrigin,
+    submission_id: &str,
+) -> Message {
     let mut message = user_message(text, origin);
     message.head_mut().id = MessageId(submission_id.to_owned());
     message
@@ -555,7 +570,7 @@ fn system_origin_message(mut message: Message, plugin: &str, kind: &str) -> Mess
 }
 
 /// 用户中止一次运行后写进会话的终止说明。
-pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
+pub(in crate::v2::loop_runtime) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
 
 /// 会话消息 `meta` 里标记轮间通知的键：值是 `true`。
 ///
@@ -583,7 +598,7 @@ fn notice_message(notice: &str) -> Message {
 ///
 /// 类型是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
 /// `synthesized` 标明它不是用户输入的，`meta` 供导出和读取会话历史的一方识别。
-pub(super) fn interruption_message() -> Message {
+pub(in crate::v2::loop_runtime) fn interruption_message() -> Message {
     let mut body = ConversationMessage::new(vec![MessageBlock::Text {
         text: INTERRUPTION_NOTICE.to_owned(),
     }]);
@@ -600,6 +615,7 @@ pub(super) fn interruption_message() -> Message {
 impl LoopEngine {
     // An unstarted queued input and a continuation can both have attempt > 1.
     // Require the journal to corroborate the transcript before skipping a write.
+    /// 核验已写入的用户消息和恢复记录，避免重复追加输入。
     fn resume_user_input(
         &self,
         ctx: &mut LoopContext,
@@ -642,9 +658,10 @@ impl LoopEngine {
                 {
                     return Err(());
                 }
-                if let Some(pending) =
-                    super::approval::pending_call(&view.messages, &saved.head.uuid)
-                {
+                if let Some(pending) = crate::v2::loop_runtime::recovery::approval::pending_call(
+                    &view.messages,
+                    &saved.head.uuid,
+                ) {
                     self.restore_approval(ctx, pending)?;
                     return Ok(Some(saved.head.uuid.clone()));
                 }
@@ -667,7 +684,8 @@ impl LoopEngine {
         Ok(candidate)
     }
 
-    pub(super) fn stage_turn(&self, ctx: &LoopContext) {
+    /// 为已完成的轮次登记可恢复的会话边界。
+    pub(in crate::v2::loop_runtime) fn stage_turn(&self, ctx: &LoopContext) {
         let Some(plugin) = self.plugin_ctx.as_ref() else {
             return;
         };
@@ -717,9 +735,11 @@ impl LoopEngine {
     }
 }
 
-// A persisted tool result must pair with precisely one earlier call. Reject
-// missing, ambiguous or failed results and changes of user within the run.
-pub(super) fn turn_receipt(messages: &[Message], first: &str) -> Option<(String, Vec<String>)> {
+/// 核对每项工具调用都有唯一的成功结果，返回会话摘要和已完成的调用标识。
+pub(in crate::v2::loop_runtime) fn turn_receipt(
+    messages: &[Message],
+    first: &str,
+) -> Option<(String, Vec<String>)> {
     use std::collections::BTreeSet;
     let start = messages.iter().position(|m| m.head().uuid == first)?;
     if first.is_empty() || !matches!(messages[start], Message::User(_)) {
@@ -770,7 +790,8 @@ pub(super) fn turn_receipt(messages: &[Message], first: &str) -> Option<(String,
     ))
 }
 
-pub(super) fn transcript_digest(messages: &[Message]) -> Option<String> {
+/// 对恢复校验涉及的消息字段生成摘要。
+pub(in crate::v2::loop_runtime) fn transcript_digest(messages: &[Message]) -> Option<String> {
     let mut rows = Vec::with_capacity(messages.len());
     for message in messages {
         let head = message.head();
@@ -801,5 +822,5 @@ pub(super) fn transcript_digest(messages: &[Message]) -> Option<String> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/loop_runtime/session_messages.rs"]
+#[path = "../../../../tests/unit/v2/loop_runtime/session_messages.rs"]
 mod session_messages;

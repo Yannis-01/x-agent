@@ -13,11 +13,19 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
     ├── mod.rs            # 声明 delegates / loop_runtime / runtime 三个模块
     ├── conversation_history.rs # V2 已完成问答的会话历史
     ├── loop_runtime/
-    │   ├── mod.rs        # LoopEngine / DefaultLoopFactory / DefaultLoopHandle：创建句柄、状态观测与取消受理
-    │   ├── engine.rs     # 每轮阶段编排、Finalize、续推与清理监听器汇总
-    │   ├── context.rs    # LoopContext（单 Run 私有，Runtime 不可见）
-    │   ├── phases.rs     # 公共业务阶段的钩子、事件与适配器协议
-    │   └── extensions.rs # LoopExtension / CleanupListener 扩展点
+    │   ├── mod.rs        # 模块入口与公开导出
+    │   ├── engine.rs     # LoopEngine 配置、扩展注册与 LoopFactory 实现
+    │   ├── handle.rs     # DefaultLoopHandle：单 Run 执行、状态观测、取消和报告封口
+    │   ├── policy.rs     # 运行策略，例如后台执行能力
+    │   ├── context/      # LoopContext、停止状态与 Turn 工作区
+    │   ├── runner/       # 轮次循环、单轮生命周期和轮次结束判定
+    │   ├── phases/       # 阶段执行骨架及上下文、模型、工具阶段
+    │   ├── model/        # 模型结果类型与回复事件
+    │   ├── tools/        # 工具批次与 Tool Runtime 适配
+    │   ├── session/      # 输入、续推、回复和工具结果的会话写入
+    │   ├── recovery/     # 审批恢复与接管
+    │   ├── extension/    # 生命周期、阶段、Prompt Waterfall 和 LoopExtension 扩展点
+    │   └── support/      # 日志等共享支持代码
     ├── runtime.rs        # AgentRuntimeController{ctx, service}：实现契约、代次装配与转发
     └── runtime/
         ├── service.rs    # AgentRuntimeService：内部调度函数（run_agent / accept_input）与实例注册表、请求规范化

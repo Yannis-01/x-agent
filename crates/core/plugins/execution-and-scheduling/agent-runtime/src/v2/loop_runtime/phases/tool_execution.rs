@@ -1,9 +1,11 @@
-use super::{
-    LoopContext, LoopEngine,
-    session_append_invoke::{SESSION_SERVICE_REQUIRED, append_tool_results, session_service},
-    tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
-};
 use crate::v2::envelope::envelope;
+use crate::v2::loop_runtime::{
+    LoopContext, LoopEngine,
+    model::reply_events::now_ms,
+    recovery::approval,
+    session::settlement::{SESSION_SERVICE_REQUIRED, append_tool_results, session_service},
+    tools::batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, ToolEvidence, ToolFailureKind, ToolResult,
 };
@@ -20,7 +22,7 @@ impl LoopEngine {
     /// 工具结果按调用顺序写入会话。写入失败记为工具阶段的错误：工具本身已经执行完，
     /// 但会话里缺少结果，所以本轮按失败结算。运行被中止后，写入超过结算时限的结果
     /// 各记一条同样的错误，阶段本身按完成处理，因为这一轮必然是被中断的。
-    pub(super) async fn tool_execution(
+    pub(in crate::v2::loop_runtime) async fn tool_execution(
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
@@ -150,7 +152,7 @@ impl LoopEngine {
             input: input.clone(),
             block,
             result: result.clone(),
-            ended_at_ms: super::reply_events_invoke::now_ms(),
+            ended_at_ms: now_ms(),
         };
         // 工具完成事件由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
         let event = envelope(
@@ -469,7 +471,9 @@ trait BatchRuntime {
 
     /// 一个调用即将执行。默认什么都不做；真实的工具运行时在这里发布开始事件。
     fn started(&self, _ctx: &LoopContext, _index: usize) {}
+    /// 向恢复流程报告该工具调用的执行结果。
     fn reconcile(&self, _ctx: &LoopContext, _index: usize, _result: &ToolResult) {}
+    /// 在工具实际启动前检查是否可以执行。
     fn authorize_start(&self, _ctx: &LoopContext, _index: usize) -> bool {
         true
     }
@@ -487,6 +491,7 @@ trait BatchRuntime {
 }
 
 impl BatchRuntime for LoopEngine {
+    /// 校验调用并准备本批次的一个工具。
     fn prepare<'a>(
         &'a self,
         ctx: &'a LoopContext,
@@ -495,6 +500,7 @@ impl BatchRuntime for LoopEngine {
         Box::pin(self.prepare_tool(ctx, call.id, call.name, call.input, call.message_id))
     }
 
+    /// 执行已经准备好的工具调用。
     fn invoke<'a>(
         &'a self,
         call: ToolPreparedCall,
@@ -502,11 +508,12 @@ impl BatchRuntime for LoopEngine {
         Box::pin(self.invoke_tool(call))
     }
 
+    /// 向恢复流程报告该工具调用的执行结果。
     fn reconcile(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
         if let (Some(plugin), Some(call)) = (self.plugin_ctx.as_ref(), tool_call_at(ctx, index)) {
-            let evidence = if super::approval::cancelled_before_grant(ctx) {
+            let evidence = if approval::cancelled_before_grant(ctx) {
                 ToolEvidence::NotExecuted
-            } else if super::approval::skip_completion(ctx) {
+            } else if approval::skip_completion(ctx) {
                 return;
             } else {
                 tool_evidence(result)
@@ -514,6 +521,7 @@ impl BatchRuntime for LoopEngine {
             let _ = crate::v2::runtime::recovery::tool(plugin, &ctx.input, call.id, evidence);
         }
     }
+    /// 在工具实际启动前检查是否可以执行。
     fn authorize_start(&self, ctx: &LoopContext, index: usize) -> bool {
         let Some(plugin) = self.plugin_ctx.as_ref() else {
             return true;
@@ -529,10 +537,12 @@ impl BatchRuntime for LoopEngine {
         )
         .is_ok()
     }
+    /// 发布单项工具调用的开始事件。
     fn started(&self, ctx: &LoopContext, index: usize) {
         self.notify_tool_started(ctx, index);
     }
 
+    /// 发布单项工具调用的结束事件。
     fn completed(
         &self,
         ctx: &LoopContext,
@@ -540,12 +550,13 @@ impl BatchRuntime for LoopEngine {
         result: &ToolResult,
         effective: Option<&serde_json::Value>,
     ) {
-        if !super::approval::skip_completion(ctx) {
+        if !approval::skip_completion(ctx) {
             self.notify_tool_completed(ctx, index, effective, result);
         }
     }
 }
 
+/// 将工具结果转换成恢复流程使用的执行证据。
 fn tool_evidence(result: &ToolResult) -> ToolEvidence {
     match result {
         ToolResult::Skipped
@@ -619,5 +630,5 @@ fn collected(slots: ResultSlots<ToolResult>) -> Vec<ToolResult> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/loop_runtime/tool_execution_invoke.rs"]
+#[path = "../../../../tests/unit/v2/loop_runtime/tool_execution_invoke.rs"]
 mod tests;
