@@ -2960,7 +2960,10 @@ async fn children_is_unavailable_without_the_subagent_metadata_service() {
         .send(axum::http::Method::GET, &children_path("/api/v2"), "")
         .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body_json(response).await["code"], "unavailable");
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+    assert_eq!(body["error"]["error_code"], "session.unavailable", "{body}");
+    assert!(body["error"]["message"].is_string(), "{body}");
 }
 
 #[tokio::test]
@@ -2979,6 +2982,30 @@ async fn children_requests_without_a_principal_are_refused() {
         .await
         .expect("route answers");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+    assert_eq!(
+        body["error"]["error_code"], "session.unauthorized",
+        "{body}"
+    );
+    assert_eq!(body["error"]["message"], "Bearer token required", "{body}");
+}
+
+#[tokio::test]
+async fn children_rejects_invalid_session_id_with_the_shared_error_envelope() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(axum::http::Method::GET, "/api/v2/session/%20/children", "")
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    assert_eq!(
+        body["error"]["error_code"], "session.invalid_request",
+        "{body}"
+    );
+    assert_eq!(body["error"]["message"], "invalid session id", "{body}");
 }
 
 #[tokio::test]
