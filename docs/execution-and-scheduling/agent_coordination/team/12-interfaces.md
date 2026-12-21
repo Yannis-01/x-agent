@@ -4,7 +4,7 @@
 
 ## 3.1.6.6 接口设计
 
-**实现状态（2026-12-09）**：✅ 团队端口与服务槽已落地（`AgentCoordinationService` / `codeagent.agent.coordination`，13 个方法）；✅ **5 条团队 REST 已在协同插件内注册**（`src/http/team.rs`，与 2 条子代理恢复同属一个插件，共 7 条），错误信封统一 `core_wire::ErrorResponse`；✅ 13 类 `team.*` 事件已有发射方与 `EventMapping`（见 [SSE 事件与映射](13-events-and-sse.md)）；Task 侧由 `TaskJobsService` + 插件内的 `TaskJobsRuntime` 适配器接通。**遗留**：成员明细没有 REST（见 §2.6）。
+**实现状态（2026-12-09）**：✅ 团队端口与服务槽已落地（`AgentCoordinationService` / `codeagent.agent.coordination`，13 个方法）；✅ **5 条团队 REST 已在协同插件内注册**（`src/http/team.rs`，与 2 条子代理恢复同属一个插件，共 7 条），错误信封统一 `ApiError`；✅ 13 类 `team.*` 事件已有发射方与 `EventMapping`（见 [SSE 事件与映射](13-events-and-sse.md)）；Task 侧由 `TaskJobsService` + 插件内的 `TaskJobsRuntime` 适配器接通。**遗留**：成员明细没有 REST（见 §2.6）。
 
 **Team 侧已落地**（`AgentTeam` 端口 13 方法、六层内部 trait、四个工具、档案/邮箱持久化）；**Task 侧已接通**（槽在契约仓 `task-jobs-contracts`，插件内适配器；服务是必需依赖，缺席时代次停在 `Pending`、不进入装配）。成员**每一轮**经 `TaskRuntimePort::register` 登记一条 `kind = local_agent` 的任务，结算时 `finish` 写终态。装配规则：不存在“不登记任务”的降级形态——服务缺席时不发布服务槽、不注册工具与 REST，成员轮次不会发生；`DisabledTaskRuntime` 桩已删除，成员任务一律登记真实注册表。
 
@@ -58,9 +58,9 @@
 | 契约模块 | `core-openapi::v2::team`（5 个接口）；请求/响应类型来自 `core-wire` |
 | 路径前缀 | 本文统一写 `/api/v2/...`；**插件只注册 v2 路径**，宿主按精确路径匹配，没有自动的 v1 别名（需要 v1 的插件各自显式再注册一次，本插件没有） |
 | 实现归属 | 由 `agent-coordination` 插件在 `apply` 阶段注册（`src/http/team.rs`）：`HttpServerService::registrar_for(ctx)` 取到 `HttpRegistrar`，再逐个 `HttpRegistrar::register(ctx, Method, path, handler)`；路径常量在 `src/http/mod.rs`，处理器闭包按代次捕获存活信号（代次退役后 503）。5 条团队路由与 2 条子代理恢复路由同属一个插件（共 7 条） |
-| 鉴权 | 宿主/server 统一承担，插件只做资源级校验。处理器只读 `Extension<RequestPrincipal>`：缺席 401。**四个写路由（改档位 / 关闭 / 终止 / 发消息）都由 handler 从团队档案反查 leader 会话与 leader 代理标识来铸造 `CallerContext`**（宿主中间件已完成人类鉴权，REST 是可信入口，不伪造空调用方）。因此端口里的 leader 归属校验（`ensure_leader` / `may_message`）在 REST 路径上**永远通过**：归属校验本身不产生 403（旧稿的 403 行已删除）。**`Device` 身份只在插件能按会话定域时放行**：`GET /team` 不接受会话查询参数，`Device` 一律 403；其余六条路由（四条团队写 + 两条恢复）的路径参数是团队名/父会话标识，插件无法证明它属于设备所属用户，`Device` 同样一律 403 `permission_denied`（`src/http/mod.rs::scoped_principal`，在读取档案与派发台账之前拒绝，对 Launcher 无影响）。团队不存在时档案读取失败按 404，旧档案缺 `leader_session` 时按 500 |
-| 错误信封 | 统一 `core_wire::ErrorResponse`（Problem Details 兼容）：`{"type","title","status","code","detail","instance","request_id","retryable","retry_after","details"}`。`code` 只有 `validation` / `not_found` / `permission_denied` / `internal` / `unavailable` 五个，状态码由 code 推出（`unavailable` 503、`internal` 500、`not_found` 404、`permission_denied` 403、其余 400），只有"缺身份"显式覆盖 401；`details.cause` 带协调层的稳定错误码 |
-| 错误码写法 | 下表的"语义码"是本设计的稳定标签，落到 `code`（五档）后由 `details.cause` 细分。**不使用** 409 `ALREADY_REQUESTED`、`NOT_RUNNING` 这类码：契约没有 |
+| 鉴权 | 宿主/server 统一承担，插件只做资源级校验。处理器只读 `Extension<RequestPrincipal>`：缺席 401。**四个写路由（改档位 / 关闭 / 终止 / 发消息）都由 handler 从团队档案反查 leader 会话与 leader 代理标识来铸造 `CallerContext`**（宿主中间件已完成人类鉴权，REST 是可信入口，不伪造空调用方）。因此端口里的 leader 归属校验（`ensure_leader` / `may_message`）在 REST 路径上**永远通过**：归属校验本身不产生 403（旧稿的 403 行已删除）。**`Device` 身份只在插件能按会话定域时放行**：`GET /team` 不接受会话查询参数，`Device` 一律 403；其余六条路由（四条团队写 + 两条恢复）的路径参数是团队名/父会话标识，插件无法证明它属于设备所属用户，`Device` 同样一律 403 `forbidden`（`error.error_code = team.permission_denied`，`src/http/mod.rs::scoped_principal`，在读取档案与派发台账之前拒绝，对 Launcher 无影响）。团队不存在时档案读取失败按 404 `team.not_found`，旧档案缺 `leader_session` 时按 500 `team.server_error` |
+| 错误信封 | 统一 `ApiError` 信封：`{"error":{"code","error_code","message","details"}}`。`error.code` 是 SDK 错误类别（`invalid_request` / `unauthorized` / `forbidden` / `not_found` / `conflict` / `server_error` / `service_unavailable`），`error.error_code` 是 `team.*` 稳定原因（例如 `team.invalid_request`），`details.cause` 继续带协调层的领域错误码 |
+| 错误码写法 | 下表的"语义码"（`missing_field`、`team_not_found` 等）是领域稳定标签，放在 `details.cause`；HTTP 层按其分类映射到 `error.code` 与 `error.error_code`。**不使用** 409 `ALREADY_REQUESTED`、`NOT_RUNNING` 这类码：契约没有 |
 
 #### 2.1 `team.list` —— 查询团队列表
 
@@ -94,13 +94,13 @@
 
 错误码：
 
-| HTTP | `code` | `details.cause` | 触发条件 |
+| HTTP | `error.code` | `details.cause` | 触发条件 |
 |:---:|---|---|---|
-| 400 | `validation` | —（处理器级固定文案） | `session_id` 为空串或带首尾空白 |
-| 401 | `permission_denied` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
-| 403 | `permission_denied` | —（处理器级固定文案） | 设备身份未点名会话 |
-| 500 | `internal` | `archive` / `archive_corrupt` | 团队目录不可读、档案解析失败等 |
-| 503 | `unavailable` | `cancelled` 等 | 所属代次已退役 |
+| 400 | `invalid_request` | —（处理器级固定文案） | `session_id` 为空串或带首尾空白 |
+| 401 | `unauthorized` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
+| 403 | `forbidden` | —（处理器级固定文案） | 设备身份未点名会话 |
+| 500 | `server_error` | `archive` / `archive_corrupt` | 团队目录不可读、档案解析失败等 |
+| 503 | `service_unavailable` | `cancelled` 等 | 所属代次已退役 |
 
 备注：
 
@@ -180,14 +180,14 @@
 
 错误码：
 
-| HTTP | `code` | `details.cause` | 触发条件 |
+| HTTP | `error.code` | `details.cause` | 触发条件 |
 |:---:|---|---|---|
-| 400 | `validation` | `missing_field` / `invalid_mode` / 请求体错误 / 团队名不合法 | `changes` 为空、`memberName` 为空、`mode` 不在六档、请求体不是合法 JSON、团队名不是单段路径名 |
-| 401 | `permission_denied` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
-| 403 | `permission_denied` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
+| 400 | `invalid_request` | `missing_field` / `invalid_mode` / 请求体错误 / 团队名不合法 | `changes` 为空、`memberName` 为空、`mode` 不在六档、请求体不是合法 JSON、团队名不是单段路径名 |
+| 401 | `unauthorized` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
+| 403 | `forbidden` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
 | 404 | `not_found` | `team_not_found` / `member_not_found` | `teamName` 不存在；任一成员不在册（整批失败） |
-| 500 | `internal` | `internal` / `archive` 等 | 档案已无 leader 会话（无法铸造调用方）、档案写入失败等。**不是 leader 的调用方在本路由上不可达**：handler 铸造的就是档案里的 leader |
-| 503 | `unavailable` | `cancelled` 等 | 所属代次已退役 |
+| 500 | `server_error` | `internal` / `archive` 等 | 档案已无 leader 会话（无法铸造调用方）、档案写入失败等。**不是 leader 的调用方在本路由上不可达**：handler 铸造的就是档案里的 leader |
+| 503 | `service_unavailable` | `cancelled` 等 | 所属代次已退役 |
 
 备注：
 
@@ -225,14 +225,14 @@
 
 错误码：
 
-| HTTP | `code` | `details.cause` | 触发条件 |
+| HTTP | `error.code` | `details.cause` | 触发条件 |
 |:---:|---|---|---|
-| 400 | `validation` | `missing_field` / 请求体错误 | 团队名不是单段路径名等入参问题 |
-| 401 | `permission_denied` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
-| 403 | `permission_denied` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
+| 400 | `invalid_request` | `missing_field` / 请求体错误 | 团队名不是单段路径名等入参问题 |
+| 401 | `unauthorized` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
+| 403 | `forbidden` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
 | 404 | `not_found` | `team_not_found` / `member_not_found` | `teamName` 不存在；成员不在册 |
-| 500 | `internal` | `internal` / `archive` / `mailbox` 等 | 档案已无 leader 会话、消息箱写入失败、档案写入失败等。**不是 leader 的调用方在本路由上不可达**：handler 铸造的就是档案里的 leader |
-| 503 | `unavailable` | `cancelled` 等 | 所属代次已退役 |
+| 500 | `server_error` | `internal` / `archive` / `mailbox` 等 | 档案已无 leader 会话、消息箱写入失败、档案写入失败等。**不是 leader 的调用方在本路由上不可达**：handler 铸造的就是档案里的 leader |
+| 503 | `service_unavailable` | `cancelled` 等 | 所属代次已退役 |
 
 备注：
 
@@ -270,14 +270,14 @@
 
 错误码：
 
-| HTTP | `code` | `details.cause` | 触发条件 |
+| HTTP | `error.code` | `details.cause` | 触发条件 |
 |:---:|---|---|---|
-| 400 | `validation` | `missing_field` | 团队名不是单段路径名等入参问题 |
-| 401 | `permission_denied` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
-| 403 | `permission_denied` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
+| 400 | `invalid_request` | `missing_field` | 团队名不是单段路径名等入参问题 |
+| 401 | `unauthorized` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
+| 403 | `forbidden` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
 | 404 | `not_found` | `team_not_found` / `member_not_found` | `teamName` 不存在；成员不在册 |
-| 500 | `internal` | `internal` / `runtime` / `archive` 等 | 档案已无 leader 会话、abort/dispose 失败、档案写入失败等。**不是 leader 的调用方在本路由上不可达**：handler 铸造的就是档案里的 leader |
-| 503 | `unavailable` | `cancelled` 等 | 所属代次已退役 |
+| 500 | `server_error` | `internal` / `runtime` / `archive` 等 | 档案已无 leader 会话、abort/dispose 失败、档案写入失败等。**不是 leader 的调用方在本路由上不可达**：handler 铸造的就是档案里的 leader |
+| 503 | `service_unavailable` | `cancelled` 等 | 所属代次已退役 |
 
 备注：
 
@@ -330,14 +330,14 @@
 
 错误码：
 
-| HTTP | `code` | `details.cause` | 触发条件 |
+| HTTP | `error.code` | `details.cause` | 触发条件 |
 |:---:|---|---|---|
-| 400 | `validation` | `missing_field` / 请求体错误 | `recipientName` 或 `message` 为空；`senderName` 不是单段路径名；请求体不是合法 JSON |
-| 401 | `permission_denied` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
-| 403 | `permission_denied` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
+| 400 | `invalid_request` | `missing_field` / 请求体错误 | `recipientName` 或 `message` 为空；`senderName` 不是单段路径名；请求体不是合法 JSON |
+| 401 | `unauthorized` | —（处理器级固定文案） | 缺宿主鉴别出的调用者身份 |
+| 403 | `forbidden` | —（处理器级固定文案） | `Device` 身份：本路由无法按会话定域（见「鉴权」） |
 | 404 | `not_found` | `team_not_found` / `member_not_found` | `teamName` 不存在；收件人不在册 |
-| 500 | `internal` | `internal` / `archive` / `mailbox` 等 | 档案已无 leader 会话、调用方不是本团队（`may_message` 拒绝）、消息箱写入失败等。**归属校验本身不返回 403 的 `not_owner`**：handler 铸造的 leader 调用方本来就通过归属校验；403 只来自设备身份守卫 |
-| 503 | `unavailable` | `cancelled` 等 | 所属代次已退役 |
+| 500 | `server_error` | `internal` / `archive` / `mailbox` 等 | 档案已无 leader 会话、调用方不是本团队（`may_message` 拒绝）、消息箱写入失败等。**归属校验本身不返回 403 的 `not_owner`**：handler 铸造的 leader 调用方本来就通过归属校验；403 只来自设备身份守卫 |
+| 503 | `service_unavailable` | `cancelled` 等 | 所属代次已退役 |
 
 备注：
 

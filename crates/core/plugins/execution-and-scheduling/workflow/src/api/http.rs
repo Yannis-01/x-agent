@@ -3,6 +3,9 @@
 //! 路由按冻结契约的路径与语义实现：模板、运行列表、运行、详情、中止、跳过、重试。
 //! 运行请求立即返回"已启动"（`status: "running"`），随后用列表/详情查询进展。
 //! 字段采用契约里的 camelCase 名称；传输 DTO 的最终对齐留给接线阶段。
+//!
+//! 失败统一 `ApiError` 信封（`{"error":{"code","error_code","message","details"}}`）：
+//! `error_code` 是 `workflow.*` 稳定原因，`code` 是 SDK 错误类别。
 
 use std::sync::Arc;
 
@@ -11,8 +14,6 @@ use agent_plugin_http::{
     StatusCode as ApiStatus,
 };
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cordis_plugin_sdk::PluginRunContext;
@@ -90,8 +91,8 @@ async fn templates(State(service): State<Arc<WorkflowService>>) -> Json<Workflow
 /// `GET /workflow/list`。
 async fn list(
     State(service): State<Arc<WorkflowService>>,
-) -> Result<Json<WorkflowRunsListResponse>, Response> {
-    let runs = service.runs().map_err(failure)?;
+) -> Result<Json<WorkflowRunsListResponse>, ApiError> {
+    let runs = service.runs().map_err(api_error)?;
     Ok(Json(WorkflowRunsListResponse {
         runs: runs
             .iter()
@@ -142,11 +143,11 @@ async fn run(
     State(service): State<Arc<WorkflowService>>,
     Path(workflow_name): Path<String>,
     Json(body): Json<RunBody>,
-) -> Result<Json<WorkflowRunResponse>, Response> {
+) -> Result<Json<WorkflowRunResponse>, ApiError> {
     if body.session_id.is_empty() {
-        return Err(Response(
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid" })),
+        return Err(ApiError::invalid_request(
+            "workflow.invalid_request",
+            "session_id must not be empty",
         ));
     }
     let caller = CallerIdentity::new(&body.session_id, &body.session_id);
@@ -157,7 +158,7 @@ async fn run(
             Some(&caller),
             now_ms(),
         )
-        .map_err(failure)?;
+        .map_err(api_error)?;
     // 冻结契约的响应只有四个字段；运行标识通过运行时列表取得。
     Ok(Json(WorkflowRunResponse {
         workflow_name: workflow_name.clone(),
@@ -171,8 +172,8 @@ async fn run(
 async fn detail(
     State(service): State<Arc<WorkflowService>>,
     Path(run_id): Path<String>,
-) -> Result<Json<WorkflowRunDetail>, Response> {
-    let detail = service.detail(&run_id).map_err(failure)?;
+) -> Result<Json<WorkflowRunDetail>, ApiError> {
+    let detail = service.detail(&run_id).map_err(api_error)?;
     let (script_path, journal_path, transcript_subdir) = run_paths(&service, &run_id);
     let output_path = service
         .directory()
@@ -226,8 +227,8 @@ async fn detail(
 async fn abort(
     State(service): State<Arc<WorkflowService>>,
     Path(run_id): Path<String>,
-) -> Result<Json<WorkflowAbortResponse>, Response> {
-    service.abort(&run_id, now_ms()).map_err(failure)?;
+) -> Result<Json<WorkflowAbortResponse>, ApiError> {
+    service.abort(&run_id, now_ms()).map_err(api_error)?;
     Ok(Json(WorkflowAbortResponse {
         run_id,
         aborted: true,
@@ -238,8 +239,8 @@ async fn abort(
 async fn skip(
     State(service): State<Arc<WorkflowService>>,
     Path((run_id, agent_id)): Path<(String, String)>,
-) -> Result<Json<WorkflowSkipAgentResponse>, Response> {
-    service.skip(&run_id, &agent_id).map_err(failure)?;
+) -> Result<Json<WorkflowSkipAgentResponse>, ApiError> {
+    service.skip(&run_id, &agent_id).map_err(api_error)?;
     Ok(Json(WorkflowSkipAgentResponse {
         run_id,
         agent_id,
@@ -251,34 +252,13 @@ async fn skip(
 async fn retry(
     State(service): State<Arc<WorkflowService>>,
     Path((run_id, agent_id)): Path<(String, String)>,
-) -> Result<Json<WorkflowRetryAgentResponse>, Response> {
-    service.retry(&run_id, &agent_id).map_err(failure)?;
+) -> Result<Json<WorkflowRetryAgentResponse>, ApiError> {
+    service.retry(&run_id, &agent_id).map_err(api_error)?;
     Ok(Json(WorkflowRetryAgentResponse {
         run_id,
         agent_id,
         retried: true,
     }))
-}
-
-/// 路由错误响应。
-struct Response(StatusCode, Json<Value>);
-
-impl IntoResponse for Response {
-    fn into_response(self) -> axum::response::Response {
-        (self.0, self.1).into_response()
-    }
-}
-
-/// 把服务错误映射成 HTTP 状态码与固定错误码。
-fn failure(error: ServiceError) -> Response {
-    let (status, code) = match error {
-        ServiceError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-        ServiceError::Rejected(_) | ServiceError::Control(_) => (StatusCode::CONFLICT, "conflict"),
-        ServiceError::Run(_) | ServiceError::Io(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-        }
-    };
-    Response(status, Json(json!({ "error": code })))
 }
 
 /// 一条进度条目的 JSON 形状（条目结构由实现定义，不进入契约）。
@@ -342,12 +322,10 @@ pub fn register(
             let service = Arc::clone(&run);
             async move {
                 if body.session_id.is_empty() {
-                    return Err(ApiError::new(
-                        ApiStatus::BAD_REQUEST,
-                        ApiErrorCode::InvalidRequest,
+                    return Err(ApiError::invalid_request(
+                        "workflow.invalid_request",
                         "session_id must not be empty",
-                    )
-                    .expect("bad request allows the invalid-request code"));
+                    ));
                 }
                 let caller = CallerIdentity::new(&body.session_id, &body.session_id);
                 service
@@ -547,24 +525,19 @@ fn retry_result(
 /// 服务错误到宿主 HTTP 错误的固定映射。
 fn api_error(error: ServiceError) -> ApiError {
     match error {
-        ServiceError::NotFound(_) => ApiError::new(
-            ApiStatus::NOT_FOUND,
-            ApiErrorCode::NotFound,
-            "the workflow run was not found",
-        )
-        .expect("not found allows the not-found code"),
+        ServiceError::NotFound(_) => {
+            ApiError::not_found("workflow.not_found", "the workflow run was not found")
+        }
         ServiceError::Rejected(_) | ServiceError::Control(_) => ApiError::new(
             ApiStatus::CONFLICT,
             ApiErrorCode::Conflict,
             "the workflow request was rejected",
         )
-        .expect("conflict allows the conflict code"),
-        ServiceError::Run(_) | ServiceError::Io(_) => ApiError::new(
-            ApiStatus::INTERNAL_SERVER_ERROR,
-            ApiErrorCode::ServerError,
-            "the workflow failed",
-        )
-        .expect("server errors allow the server-error code"),
+        .expect("conflict allows the conflict code")
+        .with_error_code("workflow.conflict"),
+        ServiceError::Run(_) | ServiceError::Io(_) => {
+            ApiError::internal("the workflow failed").with_error_code("workflow.server_error")
+        }
     }
 }
 /// 把 Unix 毫秒格式化成 UTC 的 RFC 3339 秒级时间戳。

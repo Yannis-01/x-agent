@@ -20,7 +20,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Extension;
 use axum::http::header;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use core_contracts::{AgentId, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::session::SubagentRecoveryRequest;
@@ -29,10 +29,7 @@ use subagent_contracts::subagent::{
     RecoveryCandidate, RecoveryCandidateErrorType, RecoveryCandidateStatus,
 };
 
-use super::{
-    Generation, coordination_error, error_response, read_json, scoped_principal, unavailable,
-    validation,
-};
+use super::{Generation, coordination_error, read_json, scoped_principal, unavailable, validation};
 
 /// `session.subagent_recovery_list`：扫描父会话内的崩溃子代理候选。
 ///
@@ -41,33 +38,28 @@ pub async fn list_candidates(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
     path: Path<String>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let Some(generation) = generation else {
-        return error_response(unavailable());
+        return Err(unavailable());
     };
-    if let Err(error) = scoped_principal(principal) {
-        return error_response(error);
-    }
+    scoped_principal(principal)?;
     let parent_session = SessionId::from(path.0);
 
-    match generation
+    let candidates = generation
         .services()
         .subagent
         .query_recovery_candidates(&parent_session)
         .await
-    {
-        Ok(candidates) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(
-                candidates
-                    .into_iter()
-                    .map(candidate)
-                    .collect::<Vec<wire::RecoveryCandidate>>(),
-            ),
-        )
-            .into_response(),
-        Err(error) => recovery_failure(error),
-    }
+        .map_err(coordination_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(
+            candidates
+                .into_iter()
+                .map(candidate)
+                .collect::<Vec<wire::RecoveryCandidate>>(),
+        ),
+    ))
 }
 
 /// `session.resumeSubagent`：批量恢复一批子代理，逐个续跑。
@@ -79,17 +71,12 @@ pub async fn resume(
     principal: Option<Extension<RequestPrincipal>>,
     path: Path<String>,
     body: Body,
-) -> Response {
+) -> Result<Json<wire::RecoveryPipelineResult>, ApiError> {
     let Some(generation) = generation else {
-        return error_response(unavailable());
+        return Err(unavailable());
     };
-    if let Err(error) = scoped_principal(principal) {
-        return error_response(error);
-    }
-    let body = match read_json::<SubagentRecoveryRequest>(body).await {
-        Ok(body) => body,
-        Err(error) => return error_response(error),
-    };
+    scoped_principal(principal)?;
+    let body = read_json::<SubagentRecoveryRequest>(body).await?;
     // 空选择与空白标识是入参错误：批量恢复没有可做的动作，回一个空结果会掩盖调用方的 bug。
     if body.agent_ids.is_empty()
         || body
@@ -97,58 +84,40 @@ pub async fn resume(
             .iter()
             .any(|agent_id| agent_id.trim().is_empty())
     {
-        return error_response(validation(
+        return Err(validation(
             "agentIds must contain at least one non-empty identifier",
         ));
     }
     let parent_session = SessionId::from(path.0);
     let agent_ids: Vec<AgentId> = body.agent_ids.into_iter().map(AgentId::from).collect();
 
-    match generation
+    let result = generation
         .services()
         .subagent
         .batch_recover(&parent_session, &agent_ids)
         .await
-    {
-        Ok(result) => Json(wire::RecoveryPipelineResult {
-            attempts: result
-                .attempts
-                .into_iter()
-                .map(|attempt| wire::RecoveryAttemptResult {
-                    agent_id: attempt.agent_id.as_str().to_owned(),
-                    success: attempt.success,
-                    // 续跑不产出新的输出文件位置：报告的摘要与终态都在台账里。
-                    output_file: None,
-                    error: attempt.error.map(Some),
-                })
-                .collect(),
-            // 已废弃字段：契约保留它只为兼容既有客户端，恢复响应不再携带状态载荷。
-            #[allow(deprecated)]
-            status_payload: None,
-            rejected_agent_ids: result
-                .rejected_agent_ids
-                .into_iter()
-                .map(|agent_id| agent_id.as_str().to_owned())
-                .collect(),
-        })
-        .into_response(),
-        Err(error) => recovery_failure(error),
-    }
-}
-
-fn recovery_failure(error: subagent_contracts::SubagentError) -> Response {
-    match error {
-        subagent_contracts::SubagentError::SessionNotFound { .. } => {
-            ApiError::not_found("session.subagent_recovery.not_found", "Session not found")
-                .with_details(
-                    [("cause".into(), error.code().into())]
-                        .into_iter()
-                        .collect(),
-                )
-                .into_response()
-        }
-        other => error_response(coordination_error(other)),
-    }
+        .map_err(coordination_error)?;
+    Ok(Json(wire::RecoveryPipelineResult {
+        attempts: result
+            .attempts
+            .into_iter()
+            .map(|attempt| wire::RecoveryAttemptResult {
+                agent_id: attempt.agent_id.as_str().to_owned(),
+                success: attempt.success,
+                // 续跑不产出新的输出文件位置：报告的摘要与终态都在台账里。
+                output_file: None,
+                error: attempt.error.map(Some),
+            })
+            .collect(),
+        // 已废弃字段：契约保留它只为兼容既有客户端，恢复响应不再携带状态载荷。
+        #[allow(deprecated)]
+        status_payload: None,
+        rejected_agent_ids: result
+            .rejected_agent_ids
+            .into_iter()
+            .map(|agent_id| agent_id.as_str().to_owned())
+            .collect(),
+    }))
 }
 
 /// 领域候选 → 传输候选；`apiError` 由失败类型推导（见模块文档）。
