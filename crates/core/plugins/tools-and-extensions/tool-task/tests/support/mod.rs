@@ -5,7 +5,7 @@ use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, Service, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{AgentId, CallContext, SessionId, ToolCallId};
 use serde_json::Value;
 use std::{
@@ -22,7 +22,95 @@ pub struct Mounted {
     pub authority: Arc<ToolAuthority>,
     pub service: Arc<ToolRuntimeService>,
     plugin: cordis_plugin_sdk::FiberHandle,
+    registry: Option<RecordingRegistry>,
     _runtime: Runtime,
+}
+
+/// Records what the plugin registered with the permission exempt registry.
+#[derive(Clone, Default)]
+pub struct RecordingRegistry {
+    /// Every call the plugin made, in order.
+    pub calls: Arc<std::sync::Mutex<Vec<RecordedCall>>>,
+}
+
+/// One recorded registry interaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordedCall {
+    /// A registration with the given source and tool names.
+    Register { source: String, tools: Option<Vec<String>> },
+    /// An unregistration.
+    Unregister,
+}
+
+/// A `ManagePermissionExemptTools` that records calls instead of storing them.
+pub struct Recorder(pub RecordingRegistry);
+
+impl permission_contracts::ManagePermissionExemptTools for Recorder {
+    fn register(
+        &self,
+        source: tool_execution_contracts::ToolSourceId,
+        tools: Option<Vec<tool_execution_contracts::ToolName>>,
+    ) -> permission_contracts::PermissionExemptRegistration {
+        self.0.calls.lock().unwrap().push(RecordedCall::Register {
+            source: source.as_str().to_owned(),
+            tools: tools.map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| tool.as_str().to_owned())
+                    .collect()
+            }),
+        });
+        permission_contracts::PermissionExemptRegistration::new()
+    }
+    fn unregister(
+        &self,
+        _registration: &permission_contracts::PermissionExemptRegistration,
+    ) {
+        self.0.calls.lock().unwrap().push(RecordedCall::Unregister);
+    }
+    fn is_exempt(
+        &self,
+        _source: &tool_execution_contracts::ToolSourceId,
+        _name: &tool_execution_contracts::ToolName,
+    ) -> bool {
+        false
+    }
+}
+
+/// A plugin that publishes a recording exempt registry.
+pub struct ProvidesRegistry(pub RecordingRegistry);
+
+impl cordis_plugin_sdk::Plugin for ProvidesRegistry {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::io::Error;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        permission_contracts::PermissionExemptToolsService::NAME
+    }
+
+    fn prepare(&self, _config: ()) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    fn inject(&self, _input: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
+        cordis_plugin_sdk::InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: cordis_plugin_sdk::PluginRunContext,
+        _input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let registry = self.0.clone();
+        context
+            .provide(Arc::new(
+                permission_contracts::PermissionExemptToolsService::new(Arc::new(Recorder(registry))),
+            ))
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    }
 }
 
 fn limits() -> ToolRuntimeLimits {
@@ -50,6 +138,14 @@ fn recorder() -> observability_service_contracts::OperationRecorder {
 
 /// Mounts the tool runtime and the task tools; the registry is supplied by the test.
 pub async fn mount(jobs: Arc<dyn TaskJobs>) -> Result<Mounted, Box<dyn std::error::Error>> {
+    mount_with(jobs, None).await
+}
+
+/// Mounts the stack with an optional exempt registry; returns it alongside the stack.
+pub async fn mount_with(
+    jobs: Arc<dyn TaskJobs>,
+    registry: Option<RecordingRegistry>,
+) -> Result<Mounted, Box<dyn std::error::Error>> {
     let authority = Arc::new(ToolAuthority::new());
     let host = Arc::new(
         ToolRuntimeHost::new(
@@ -65,6 +161,14 @@ pub async fn mount(jobs: Arc<dyn TaskJobs>) -> Result<Mounted, Box<dyn std::erro
     root.spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host).unwrap())
         .await
         .unwrap();
+    if let Some(registry) = &registry {
+        root.spawn(PreparedPlugin::prepare(
+            ProvidesRegistry(registry.clone()),
+            (),
+        )?)
+        .await
+        .unwrap();
+    }
     let service = root
         .reflect()
         .get::<ToolRuntimeService>(ServiceVisibility::Published)
@@ -90,6 +194,7 @@ pub async fn mount(jobs: Arc<dyn TaskJobs>) -> Result<Mounted, Box<dyn std::erro
         authority,
         service,
         plugin: fiber,
+        registry,
         _runtime: runtime,
     })
 }

@@ -15,6 +15,7 @@ use crate::contracts::services::permission_rules::{
     EditPermissionRulesService, RuleManagementService,
 };
 use crate::permission_evaluate::EvaluatePermission;
+use crate::permission_evaluate::ExemptToolRegistry;
 use crate::permission_evaluate::handle_tool_execute_before::handle_tool_execute_before;
 use crate::permission_evaluate::list_available_permission_modes::ListAvailablePermissionModesImpl;
 use crate::permission_evaluate::session_mode_switch::{SessionModeQuerier, SessionModeSwitcher};
@@ -597,13 +598,19 @@ impl Plugin for PermissionEvaluatePlugin {
         // 监听工具运行时的 tool.execute.before：每次工具调用执行前做一次权限判断。
         // 判断为允许或拒绝时直接给出结论；判断为询问时交给工具运行时发起 tool.execute.ask，
         // 由审批插件等待用户回复。
+        let exempt_tools = Arc::new(ExemptToolRegistry::new());
+        ctx.provide(Arc::new(
+            permission_contracts::PermissionExemptToolsService::new(exempt_tools.clone()),
+        ))
+        .map_err(std::io::Error::other)?;
         let engine = Arc::new(EvaluatePermission::new(
             Arc::new(CordisGetPermissionMode(ctx.context().clone())),
             Arc::new(CordisGetPermissionCheckRules(ctx.context().clone())),
             // 权限判断、可用模式查询和对外服务使用同一个会话权限状态对象。
             shared_sessions.clone(),
             config.clone(),
-        ));
+        )
+        .with_exempt_tools(exempt_tools));
         // 额外工作目录由本领域注册系统提示词段注入内容：组装器不再接收目录清单。
         // 段落与权限判断共用同一个编排器，模型看到的目录就是判断时放行的目录。
         crate::prompt_section::register(&ctx, Arc::clone(&engine))?;
@@ -635,6 +642,12 @@ impl Plugin for PermissionEvaluatePlugin {
                     let engine = authority.clone();
                     let call = tool_call_from_policy(request.input().execution());
                     let approved_reasons = request.input().reasons().to_vec();
+                    let exempt = crate::permission_evaluate::handle_tool_execute_before::is_exempt_from_permission(
+                        call.tool_name.as_str(),
+                    ) || engine.is_tool_exempt(
+                        request.input().execution().registration().source(),
+                        call.tool_name.as_str(),
+                    );
                     Box::pin(async move {
                         let resolution = next.run(request).await?;
                         if !matches!(resolution, AskResolution::Allow) {
@@ -643,9 +656,7 @@ impl Plugin for PermissionEvaluatePlugin {
                         // plan 模式工具和问答工具的询问不来自普通权限判断（例如退出 plan 模式
                         // 来自拦截事件），批准后不做权限重校验，否则 plan 模式对写操作的拒绝
                         // 会覆盖用户刚刚给出的批准。
-                        if crate::permission_evaluate::handle_tool_execute_before::is_exempt_from_permission(
-                            call.tool_name.as_str(),
-                        ) {
+                        if exempt {
                             return Ok(resolution);
                         }
                         let Ok(current) = engine.evaluate_permission(call).await else {

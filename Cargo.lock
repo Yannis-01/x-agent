@@ -2852,6 +2852,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "observability-service-contracts",
+ "permission-contracts",
  "serde",
  "serde_json",
  "thiserror",
@@ -3052,6 +3053,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "observability-service-contracts",
+ "permission-contracts",
  "serde",
  "serde_json",
  "task-jobs-contracts",
@@ -6755,6 +6757,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tool-execution-contracts",
 ]
 
 [[package]]
