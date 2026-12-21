@@ -62,5 +62,7 @@ mod skill_command_routes;
 mod startup_without_restart;
 #[path = "integration/storage.rs"]
 mod storage;
+#[path = "integration/subagent_dispatch_blackbox.rs"]
+mod subagent_dispatch_blackbox;
 #[path = "integration/tool_runtime.rs"]
 mod tool_runtime;
