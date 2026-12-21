@@ -1,12 +1,13 @@
 //! compact 自己的 HTTP 入口：`POST /api/v1|v2/session/{session_id}/summarize`。
+//!
+//! 错误统一使用 `ApiError` 信封：参数非法 400、会话不存在 404、压缩冲突 409、其余 500。
 
 use context_management_contracts::session::MessageExt;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_plugin_http::{Json, Method, Path};
-use axum::response::IntoResponse;
+use agent_plugin_http::{ApiError, ApiErrorCode, Json, Method, Path, StatusCode};
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session::service::SessionService;
@@ -15,7 +16,6 @@ use context_management_contracts::session_management::compact::{
 };
 use context_management_contracts::session_management::service::compact::CompactService;
 use core_contracts::{ModelRef, SessionId};
-use core_wire::ErrorResponse;
 use core_wire::requests::session::{SessionSummarizeBody, SessionSummarizeRequestDirection};
 use core_wire::responses::session::{
     SessionSummarizeResponse, SessionSummarizeResponseDirection, SessionSummarizeResponseResult,
@@ -42,9 +42,7 @@ pub(super) fn register(
             async move {
                 // 会话不存在时先失败：v1 只受理，此前对任意合法形状的 ID 都当场回 200 `true`，
                 // 失败只留在日志里，客户端无法得知这个会话根本不存在。
-                let session_id = ensure_session(&sessions, session_id)
-                    .await
-                    .map_err(error_response)?;
+                let session_id = ensure_session(&sessions, session_id).await?;
                 // v1 只受理：压缩在后台跑，结果与失败都经 SSE（session.next.compaction.*）推送，
                 // 请求当场返回 true，不阻塞等模型。
                 let request = summarize_request(body);
@@ -58,7 +56,7 @@ pub(super) fn register(
                         );
                     }
                 });
-                Ok::<_, axum::response::Response>(Json(true))
+                Ok::<_, ApiError>(Json(true))
             }
         }
     })?;
@@ -71,7 +69,6 @@ pub(super) fn register(
                 summarize(compact, sessions, session_id, body)
                     .await
                     .map(Json)
-                    .map_err(error_response)
             }
         }
     })?;
@@ -84,29 +81,18 @@ pub(super) fn register(
 async fn ensure_session(
     sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
     session_id: String,
-) -> Result<SessionId, Box<ErrorResponse>> {
+) -> Result<SessionId, ApiError> {
     let id = SessionId::from(session_id);
     let sid = id.clone();
     let exists = sessions
         .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
         .await
-        .map_err(|error| {
-            Box::new(problem(
-                "internal",
-                &format!("session read failed: {error}"),
-                false,
-            ))
-        })?
-        .map_err(|error| {
-            Box::new(problem(
-                "internal",
-                &format!("session read failed: {error:?}"),
-                false,
-            ))
-        })?;
+        .map_err(|_| internal("session read failed"))?
+        .map_err(|_| internal("session read failed"))?;
     if !exists {
-        return Err(Box::new(
-            problem("not_found", "session not found", false).with_status(404u16),
+        return Err(ApiError::not_found(
+            "session.not_found",
+            "session not found",
         ));
     }
     Ok(id)
@@ -117,7 +103,7 @@ async fn summarize(
     sessions: cordis_plugin_sdk::ServiceRef<SessionService>,
     session_id: String,
     body: SessionSummarizeBody,
-) -> Result<SessionSummarizeResponse, Box<ErrorResponse>> {
+) -> Result<SessionSummarizeResponse, ApiError> {
     let request = summarize_request(body);
     let trigger = request.trigger;
     let direction = request.direction;
@@ -131,20 +117,8 @@ async fn summarize(
     let sid = session_id.clone();
     let view = sessions
         .call(move |service, _| service.api.get_session_messages(&sid, None))
-        .map_err(|error| {
-            Box::new(problem(
-                "internal",
-                &format!("session read failed: {error}"),
-                false,
-            ))
-        })?
-        .map_err(|error| {
-            Box::new(problem(
-                "internal",
-                &format!("session read failed: {error:?}"),
-                false,
-            ))
-        })?;
+        .map_err(|_| internal("session read failed"))?
+        .map_err(|_| internal("session read failed"))?;
     let summary = view
         .messages
         .into_iter()
@@ -164,13 +138,7 @@ async fn summarize(
                 .unwrap_or(text.as_str())
                 .to_owned()
         })
-        .ok_or_else(|| {
-            Box::new(problem(
-                "internal",
-                "compaction summary was not persisted",
-                false,
-            ))
-        })?;
+        .ok_or_else(|| internal("compaction summary was not persisted"))?;
     Ok(SessionSummarizeResponse {
         result: SessionSummarizeResponseResult::Ok,
         reason: None,
@@ -232,43 +200,37 @@ fn response_direction(value: CompactDirection) -> SessionSummarizeResponseDirect
     }
 }
 
-fn problem(code: &str, detail: &str, retryable: bool) -> ErrorResponse {
-    ErrorResponse::new(code, detail, retryable)
+fn invalid_request(detail: impl Into<String>) -> ApiError {
+    ApiError::invalid_request("session.invalid_request", detail)
 }
 
-fn error_response(error: Box<ErrorResponse>) -> axum::response::Response {
-    let status = axum::http::StatusCode::from_u16(error.status)
-        .expect("ErrorResponse carries a valid HTTP status");
-    (status, Json(error)).into_response()
+fn conflict(detail: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, ApiErrorCode::Conflict, detail)
+        .expect("409 allows the conflict category")
+        .with_error_code("session.conflict")
 }
 
-fn compaction_failure(failure: CompactionFailure) -> Box<ErrorResponse> {
+fn internal(detail: impl Into<String>) -> ApiError {
+    ApiError::internal(detail).with_error_code("session.server_error")
+}
+
+fn compaction_failure(failure: CompactionFailure) -> ApiError {
     match failure {
-        CompactionFailure::Aborted { .. } => {
-            Box::new(problem("conflict", "compaction was cancelled", false).with_status(409u16))
-        }
+        CompactionFailure::Aborted { .. } => conflict("compaction was cancelled"),
         // 分类走类型化标识，不再对 `Debug` 全文做子串匹配。
         CompactionFailure::Failed {
             kind: "session_not_found",
             ..
-        } => {
-            Box::new(problem("not_found", "session not found", false).with_status(404u16))
-        }
+        } => ApiError::not_found("session.not_found", "session not found"),
         CompactionFailure::Failed {
             kind: "not_enough_messages" | "validation_failed",
             error,
             ..
-        } => {
-            Box::new(problem("validation", &error, false).with_status(400u16))
-        }
+        } => invalid_request(error),
         CompactionFailure::Failed {
             kind: "revision_conflict",
             ..
-        } => Box::new(
-            problem("conflict", "session changed while compacting", true).with_status(409u16),
-        ),
-        CompactionFailure::Failed { error, .. } => Box::new(
-            problem("internal", &format!("compaction failed: {error}"), false).with_status(500u16),
-        ),
+        } => conflict("session changed while compacting"),
+        CompactionFailure::Failed { error, .. } => internal(format!("compaction failed: {error}")),
     }
 }

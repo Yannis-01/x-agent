@@ -211,13 +211,13 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             registrar.register(&ctx, agent_plugin_http::Method::GET, &path, {
                 let generation = Arc::clone(&generation);
                 move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                      path: axum::extract::Path<String>| {
+                      path: agent_plugin_http::Path<String>| {
                     let generation = Arc::clone(&generation);
                     async move {
                         api::session_children::session_children(
                             generation.active(),
                             principal,
-                            path,
+                            path.0,
                         )
                         .await
                     }
