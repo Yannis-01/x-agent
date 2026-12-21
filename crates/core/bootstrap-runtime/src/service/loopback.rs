@@ -1,83 +1,21 @@
-//! 在实例锁保护下为回环模型装配已签名的可选记忆排序组件。
+//! 回环模型的工具网关与在线调度装配。
 
 use super::{LocalService, ReasonCode, model_credentials::ModelCredentials};
 use crate::mock_runtime::agent_loop::KernelTextGateway;
-use crate::{WasiMemoryBinding, memory_ranker::MemoryRanker, wasi_memory::WasiMemory};
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
 use codeagent_plugin_tool_runtime::{
     TextToolCatalog, TextToolCatalogPlugin, ToolGatewayPlugin, ToolGatewayService,
 };
-use sha2::{Digest, Sha256};
 use std::{future::Future, io, sync::Arc};
 
 impl LocalService {
-    pub fn attach_wasi_memory(&mut self, binding: &WasiMemoryBinding) -> io::Result<()> {
-        if self.maintenance {
-            return Ok(());
-        }
-        if !self.runtime_profile.memory_retrieval_enabled
-            || self.wasi_memory.is_some()
-            || self.wasi_online.is_some()
-            || self.has_online_worker_memory()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WASI memory requires enabled retrieval and a single binding",
-            ));
-        }
-        self.reject_worker_for_wasi_role(binding.plugin_id(), None)?;
-        let policy = self.wasi_policy()?;
-        let inventory = self
-            .plugin_inventory
-            .as_ref()
-            .ok_or_else(|| io::Error::other("WASI memory requires an installation store"))?;
-        let package = inventory
-            .load_verified(binding.plugin_id(), binding.version())
-            .map_err(|_| {
-                io::Error::other("configured WASI memory package could not be verified")
-            })?;
-        let manager = self.plugin_manager_service()?;
-        manager
-            .accept_verified(&package)
-            .map_err(io::Error::other)?;
-        let host = self
-            .wasi_host_service()?
-            .new_host()
-            .map_err(io::Error::other)?;
-        let memory = WasiMemory::load_with_host(
-            &host,
-            &package,
-            inventory.wasi_dispatch_fence(binding.plugin_id(), (&package).into(), manager),
-            policy,
-        )?;
-        inventory
-            .register_runtime_startup(&[(binding.plugin_id().to_owned(), (&package).into())])?;
-        self.wasi_memory = Some(Arc::new(memory));
-        Ok(())
-    }
-
-    pub(super) fn has_wasi_memory_binding(&self) -> bool {
-        // 停用或清理历史版本后，部署配置仍为该排序角色保留绑定。
-        self.wasi_memory.is_some()
-            || self
-                .wasi_online
-                .as_ref()
-                .is_some_and(super::wasi_online::WasiOnline::has_memory_binding)
-    }
-
     pub(super) fn require_no_wasi_routes(&self) -> io::Result<()> {
-        if self.wasi_memory.is_some() || self.wasi_online.is_some() {
+        if self.wasi_online.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "configured WASI routes require a loopback model",
-            ));
-        }
-        if self.has_online_worker_memory() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "configured Worker memory requires a loopback model",
             ));
         }
         Ok(())
@@ -143,7 +81,7 @@ impl LocalService {
         let worker = self
             .plugin_admin
             .clone()
-            .filter(|runtime| runtime.text_tool_operation().is_some() || runtime.is_memory());
+            .filter(|runtime| runtime.text_tool_operation().is_some());
         let online = worker.is_some() || self.wasi_online.is_some();
         let mut operations = self
             .wasi_online
@@ -158,14 +96,7 @@ impl LocalService {
         for &operation in &operations {
             provider = provider.without_text_tool(operation);
         }
-        if !online
-            && let Some(fingerprint) = combined_fingerprint(
-                tool_fingerprint,
-                self.wasi_memory
-                    .as_ref()
-                    .map(|ranker| ranker.package_digest()),
-            )
-        {
+        if !online && let Some(fingerprint) = tool_fingerprint {
             provider = provider.with_tool_fingerprint(fingerprint);
         }
         let catalog = match self
@@ -209,7 +140,6 @@ impl LocalService {
                 wasi: self.wasi_online.clone(),
                 gated_operations: operations,
                 checkpoint_key: self.checkpoint_key.take(),
-                memory_ranker: self.wasi_memory.take().map(MemoryRanker::Wasi),
                 settings: crate::scheduler::SchedulerSettings::from(&self.runtime_profile),
             });
             let admission = dispatch.clone();
@@ -218,7 +148,11 @@ impl LocalService {
                 .serve(
                     stop,
                     Some(Box::new(move |input, signal| {
-                        Box::pin(async move { dispatch.run(input.state, input.maintenance_dispatch, signal).await })
+                        Box::pin(async move {
+                            dispatch
+                                .run(input.state, input.maintenance_dispatch, signal)
+                                .await
+                        })
                     })),
                 )
                 .await;
@@ -239,23 +173,3 @@ impl LocalService {
         .await
     }
 }
-
-pub(crate) fn combined_fingerprint(
-    tool: Option<[u8; 32]>,
-    memory: Option<[u8; 32]>,
-) -> Option<[u8; 32]> {
-    let Some(memory) = memory else {
-        return tool;
-    };
-    let mut digest = Sha256::new();
-    digest.update(b"codeagent.loopback-memory-ranker.v1\0");
-    digest.update(memory);
-    if let Some(tool) = tool {
-        digest.update(tool);
-    }
-    Some(digest.finalize().into())
-}
-
-#[cfg(test)]
-#[path = "../../tests/unit/service/wasi_memory/tests.rs"]
-mod tests;

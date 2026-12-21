@@ -68,8 +68,8 @@
 //!   影响回复与语音听写、注入 system prompt 语言段）；回顾只借用它选择提示词文案，解析优先级为
 //!   调用方 override > 偏好语言 > 缺省中文；详见 `super::config`。
 //! - `TODO(decision: memory 前置块来源，用户暂缓决定)`：离场摘要的 Session memory 前置块依赖
-//!   memory 提供方。仓内 memory 域只有检索端口（`MemoryService`，`codeagent.memory.retrieval`）
-//!   与文档读写端口（`MemoryStoreService`），没有「按会话取记忆内容」的端口；**待用户决定**：
+//!   memory 提供方。旧检索端口已随旧记忆实现移除，仓内当前只有文档读写端口
+//!   （`MemoryStoreService`），没有「按会话取记忆内容」的端口；**待用户决定**：
 //!   用检索结果充当 broader context，还是等记忆域新增会话记忆端口。
 //! - 降级说明（非缺口）：转录服务是可选依赖，缺席时磁盘回退不可用，按「转录文件缺失」返回
 //!   磁盘版 no-turn——这是设计稿三分支之一的正常语义。
@@ -1212,8 +1212,8 @@ fn reply_text(action: ModelAction) -> Result<String, RecapError> {
 /// Session memory 前置块的内容（AR-AWAY-01）。
 ///
 /// `TODO(decision: memory 前置块来源，用户暂缓决定)`：记忆由 memory 提供方维护，本插件尚未接入
-/// 服务句柄，因此当前恒为空、前置块不拼接。仓内没有「按会话取记忆内容」的契约，只有
-/// `MemoryService`（检索）与 `MemoryStoreService`（文档读写）；接入方式待用户决定。
+/// 服务句柄，因此当前恒为空、前置块不拼接。仓内没有「按会话取记忆内容」的契约，当前只有
+/// `MemoryStoreService`（文档读写）；接入方式待用户决定。
 fn session_memory() -> Option<String> {
     None
 }

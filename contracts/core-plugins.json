@@ -15,13 +15,6 @@
       "delivery": "mvp"
     },
     {
-      "plugin_id": "memory_management",
-      "domain": "context-management",
-      "directory": "crates/core/plugins/context-management/memory-management",
-      "package": "codeagent-plugin-memory-management",
-      "delivery": "mvp"
-    },
-    {
       "plugin_id": "context_assembly",
       "domain": "context-management",
       "directory": "crates/core/plugins/context-management/context-assembly",

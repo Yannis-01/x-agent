@@ -892,7 +892,6 @@ dependencies = [
  "codeagent-plugin-extension-management",
  "codeagent-plugin-http-server",
  "codeagent-plugin-identity-and-credentials",
- "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
@@ -1890,20 +1889,6 @@ dependencies = [
  "tool-execution-contracts",
  "tower",
  "tracing",
-]
-
-[[package]]
-name = "codeagent-plugin-memory-management"
-version = "0.1.0"
-dependencies = [
- "codeagent-plugin-session-management",
- "context-management-contracts 0.1.0",
- "cordis-plugin-sdk",
- "core-contracts",
- "core-plugin-catalog",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3327,7 +3312,6 @@ dependencies = [
  "codeagent-plugin-language-service",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-mcp",
- "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-custom",
  "codeagent-plugin-model-providers",
@@ -3598,7 +3582,6 @@ dependencies = [
  "codeagent-plugin-execution-plans",
  "codeagent-plugin-extension-context",
  "codeagent-plugin-extension-management",
- "codeagent-plugin-memory-management",
  "codeagent-plugin-permission",
  "codeagent-plugin-permission-approval",
  "codeagent-plugin-plugin-framework",
@@ -3712,7 +3695,6 @@ dependencies = [
  "codeagent-plugin-lightweight-memory-monitor",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-mcp",
- "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-custom",
  "codeagent-plugin-model-providers",

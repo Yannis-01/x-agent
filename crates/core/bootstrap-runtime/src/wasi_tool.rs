@@ -200,15 +200,39 @@ impl VerifiedWasiTextTool {
             None => tokio::task::spawn_blocking(execute)
                 .await
                 .map_err(|_| WasiCallError::Deferred(ErrorCategory::Unavailable))?,
-            Some(probe) => crate::memory_ranker::blocking_within(&context, execute)
-                .await
-                .ok_or_else(|| {
-                    WasiCallError::probe_wait_ended(&context, &probe, || {
-                        invocation::policy_active(&self.policy)
-                    })
-                })?,
+            Some(probe) => blocking_within(&context, execute).await.ok_or_else(|| {
+                WasiCallError::probe_wait_ended(&context, &probe, || {
+                    invocation::policy_active(&self.policy)
+                })
+            })?,
         }
     }
+}
+
+/// 在调用上下文时限与取消信号内执行一次阻塞 WASI 调用。
+async fn blocking_within<T: Send + 'static>(
+    context: &CallContext,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use std::time::Instant;
+
+    let active =
+        |context: &CallContext| !context.is_cancelled() && Instant::now() < context.deadline;
+    if !active(context) {
+        return None;
+    }
+    let job_context = context.clone();
+    let span = tracing::Span::current();
+    let mut job =
+        tokio::task::spawn_blocking(move || active(&job_context).then(|| span.in_scope(work)));
+    tokio::select! {
+        biased;
+        () = crate::worker_route::cancelled(context) => {},
+        () = tokio::time::sleep_until(context.deadline.into()) => {},
+        result = &mut job => return result.ok().flatten().filter(|_| active(context)),
+    }
+    job.abort();
+    None
 }
 
 /// 已获授权的只读 WASI 路由与已有可信网关组合。

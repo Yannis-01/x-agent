@@ -12,19 +12,15 @@ use tracing::Instrument;
 #[derive(Clone, Copy)]
 pub(crate) enum Component {
     Model,
-    WorkerMemory,
     WorkerTool,
     WasiTool,
-    WasiMemory,
 }
 
 pub(crate) fn component_span(component: Component) -> tracing::Span {
     let component = match component {
         Component::Model => "model",
-        Component::WorkerMemory => "worker_memory",
         Component::WorkerTool => "worker_tool",
         Component::WasiTool => "wasi_tool",
-        Component::WasiMemory => "wasi_memory",
     };
     tracing::info_span!(
         target: TARGET,

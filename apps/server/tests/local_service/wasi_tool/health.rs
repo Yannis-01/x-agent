@@ -9,8 +9,6 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 
 #[path = "health_circuit.rs"]
 mod circuit;
-#[path = "health_memory_circuit.rs"]
-mod memory_circuit;
 
 const MANAGED: &str = "fixture.wasi-budget";
 const FIXED: &str = "fixture.wasi-fixed";
@@ -73,13 +71,10 @@ async fn runtime_get_observes_the_exact_managed_wasi_budget_and_fixed_binding() 
     .await
     .unwrap();
     service
-        .configure_wasi(
-            &[
-                WasiTextBinding::parse(&format!("uppercase={MANAGED}@1.0.0")).unwrap(),
-                WasiTextBinding::parse(&format!("count_characters={FIXED}@1.0.0")).unwrap(),
-            ],
-            None,
-        )
+        .configure_wasi(&[
+            WasiTextBinding::parse(&format!("uppercase={MANAGED}@1.0.0")).unwrap(),
+            WasiTextBinding::parse(&format!("count_characters={FIXED}@1.0.0")).unwrap(),
+        ])
         .await
         .unwrap();
     let calls = Arc::new(ModelCalls::default());

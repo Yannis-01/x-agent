@@ -118,9 +118,6 @@ impl<G: KernelTextGateway> DispatchRuntime for NativeDispatch<G> {
         if let Some(observer) = &observer {
             runner = runner.with_model_observer(observer);
         }
-        if self.settings.memory_retrieval_enabled {
-            runner = runner.with_memory_retrieval();
-        }
         runner
             .run_scheduled(state, turn, context, &shutdown)
             .await

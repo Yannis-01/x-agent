@@ -10,13 +10,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "memory_management",
-        domain: "context-management",
-        directory: "crates/core/plugins/context-management/memory-management",
-        crate_name: Some("codeagent_plugin_memory_management"),
-        delivered: true,
-    },
-    LogicalPluginDescriptor {
         plugin_id: "context_assembly",
         domain: "context-management",
         directory: "crates/core/plugins/context-management/context-assembly",

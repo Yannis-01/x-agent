@@ -3,8 +3,7 @@
 use super::{LocalService, critical_policy::PolicyService};
 use crate::mock_runtime::agent_loop::TextOperation;
 use crate::{
-    InstalledPluginInventory, WasiMemoryBinding, WasiTextBinding, WasiTextCatalog,
-    plugin_inventory::WasiDispatchFence, wasi_memory::WasiMemory,
+    InstalledPluginInventory, WasiTextBinding, WasiTextCatalog, plugin_inventory::WasiDispatchFence,
 };
 use codeagent_plugin_extension_management::{
     ActivationError, InstallationError, PluginManagerService, PluginPackagePin, ReplacePolicy,
@@ -46,13 +45,11 @@ pub(crate) struct WasiOnline {
     host: Arc<WasmHost>,
     admins: Vec<WasiAdminRuntime>,
     operations: Vec<TextOperation>,
-    memory_binding: bool,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct WasiSnapshot {
     pub(crate) tools: WasiTextCatalog,
-    pub(crate) memory: Option<Arc<WasiMemory>>,
     pin: Option<PluginPackagePin>,
     fence: Option<WasiDispatchFence>,
     missing_optional_services: usize,
@@ -67,25 +64,15 @@ struct PublishedRelease {
 #[derive(Clone, Default)]
 struct Roles {
     operations: Vec<TextOperation>,
-    memory: bool,
 }
 
 impl LocalService {
     /// 将所有启用的 WASI 能力放到同一装配快照，由每次 Turn 派发选定版本。
-    pub async fn configure_wasi(
-        &mut self,
-        text: &[WasiTextBinding],
-        memory: Option<&WasiMemoryBinding>,
-    ) -> io::Result<()> {
-        if self.maintenance || (text.is_empty() && memory.is_none()) {
+    pub async fn configure_wasi(&mut self, text: &[WasiTextBinding]) -> io::Result<()> {
+        if self.maintenance || text.is_empty() {
             return Ok(());
         }
-        if self.wasi_online.is_some()
-            || self.wasi_memory.is_some()
-            || (memory.is_some()
-                && (!self.runtime_profile.memory_retrieval_enabled
-                    || self.has_online_worker_memory()))
-        {
+        if self.wasi_online.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid WASI configuration",
@@ -93,9 +80,6 @@ impl LocalService {
         }
         for binding in text {
             self.reject_worker_for_wasi_role(binding.plugin_id(), Some(binding.operation()))?;
-        }
-        if let Some(binding) = memory {
-            self.reject_worker_for_wasi_role(binding.plugin_id(), None)?;
         }
         let policy = self.wasi_policy()?;
         let inventory = self
@@ -107,7 +91,7 @@ impl LocalService {
             .storage
             .clone()
             .ok_or_else(|| io::Error::other("WASI assembly requires storage"))?;
-        let configured = configured_roles(text, memory)?;
+        let configured = configured_roles(text)?;
         let host = self.wasi_host_service()?;
         let manager = self.plugin_manager_service()?;
         let health_policy = supervision::policy(&self.runtime_profile.plugin_health);
@@ -184,10 +168,7 @@ impl LocalService {
                     .lock()
                     .map_or(true, |routes| routes.contains_key(plugin_id))
                 || operation.is_some_and(|operation| wasi.operations.contains(&operation))
-        }) || self
-            .wasi_memory
-            .as_ref()
-            .is_some_and(|memory| provider || memory.plugin_id() == plugin_id);
+        });
         if conflict {
             return Err(conflicting_worker_route());
         }
@@ -204,10 +185,7 @@ fn conflicting_worker_route() -> io::Error {
 
 type Configured = BTreeMap<String, (String, Roles)>;
 
-fn configured_roles(
-    text: &[WasiTextBinding],
-    memory: Option<&WasiMemoryBinding>,
-) -> io::Result<Configured> {
+fn configured_roles(text: &[WasiTextBinding]) -> io::Result<Configured> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "conflicting WASI routes");
     let mut configured = Configured::new();
     let mut operations = Vec::new();
@@ -220,22 +198,6 @@ fn configured_roles(
         }
         operations.push(binding.operation());
         roles.operations.push(binding.operation());
-    }
-    if let Some(memory) = memory
-        && configured
-            .insert(
-                memory.plugin_id().to_owned(),
-                (
-                    memory.version().to_owned(),
-                    Roles {
-                        memory: true,
-                        operations: Vec::new(),
-                    },
-                ),
-            )
-            .is_some()
-    {
-        return Err(invalid());
     }
     Ok(configured)
 }
@@ -263,12 +225,10 @@ impl WasiOnline {
             host: host.clone(),
             admins: Vec::new(),
             operations: Vec::new(),
-            memory_binding: false,
         };
         let mut active_pins = Vec::new();
         for (id, (version, roles)) in configured {
             online.operations.extend(roles.operations.iter().copied());
-            online.memory_binding |= roles.memory;
             let durable = inventory.activation(&id).map_err(io::Error::other)?;
             let (pin, active, managed) = load_release(
                 (&id, &version),
@@ -324,10 +284,6 @@ impl WasiOnline {
 
     pub(crate) fn operations(&self) -> &[TextOperation] {
         &self.operations
-    }
-
-    pub(super) fn has_memory_binding(&self) -> bool {
-        self.memory_binding
     }
 
     pub(crate) fn active(&self) -> WasiSnapshot {
@@ -475,9 +431,6 @@ impl WasiSnapshot {
 
     fn append(&mut self, other: &Self) {
         self.tools.append(&other.tools);
-        if let Some(memory) = &other.memory {
-            self.memory = Some(Arc::clone(memory));
-        }
     }
 }
 
@@ -499,11 +452,6 @@ impl Roles {
         Ok(WasiSnapshot {
             tools: WasiTextCatalog::from_package(host, &self.operations, package, &fence, policy)?,
             fence: Some(fence.clone()),
-            memory: self
-                .memory
-                .then(|| WasiMemory::load_with_host(host, package, fence, policy.clone()))
-                .transpose()?
-                .map(Arc::new),
             pin: Some(pin),
             // 当前 WASI 配置没有业务宿主导入，同名来宾能力也不能满足宿主依赖。
             missing_optional_services: package.plugin().manifest.optional_services.len(),

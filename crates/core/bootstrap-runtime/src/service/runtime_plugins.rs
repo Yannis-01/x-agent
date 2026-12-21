@@ -31,7 +31,6 @@ use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
-use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -45,8 +44,6 @@ use codeagent_plugin_session_management::codeagent::session_worktree::SessionWor
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
-use codeagent_plugin_session_state::SessionStatePlugin;
-use session_state_contracts::SessionStateService;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
@@ -90,6 +87,7 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
+use codeagent_plugin_session_state::SessionStatePlugin;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
@@ -131,6 +129,7 @@ use git_contracts::GitService;
 use lightweight_memory_monitor_contracts::services::MemorySamplingService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
+use session_state_contracts::SessionStateService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
@@ -496,9 +495,6 @@ pub(super) async fn mount(
         .await?;
     runtime
         .mount_service::<_, WasiHostService>(WasiHostPlugin, WasmLimits::default())
-        .await?;
-    runtime
-        .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
         .await?;
     Ok(())
 }
@@ -1729,7 +1725,6 @@ pub(super) async fn retire(
         AgentRuntimeService::NAME,
         CompactService::NAME,
         SessionStateService::NAME,
-        MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,
         WorkerHostService::NAME,

@@ -4,11 +4,9 @@ use super::{
     admin_client::{command, confirm, manage, view},
     *,
 };
-use core_bootstrap::WasiMemoryBinding;
 use std::{io, sync::Mutex};
 
 const TOOL: &str = "fixture.dependencies.tool";
-const MEMORY: &str = "fixture.dependencies.memory";
 const LOG_TEST_CHILD: &str = "CODEAGENT_TEST_WASI_DEPENDENCY_LOG_CHILD";
 const OPTIONAL: &str = r#"
 optional_services:
@@ -85,14 +83,6 @@ async fn wasi_dependency_diagnostics_follow_publication_and_are_redacted() {
             program,
         ));
     }
-    install(
-        data.path(),
-        &trust,
-        (MEMORY, "1.0.0"),
-        ("memory", &["memory.rank"], r#"{"indices":[0]}"#),
-        "fixed",
-        "",
-    );
 
     let log = DependencyLog::default();
     let writer = log.clone();
@@ -101,8 +91,7 @@ async fn wasi_dependency_diagnostics_follow_publication_and_are_redacted() {
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::set_global_default(subscriber).unwrap();
-    let mut profile = Profile::default();
-    profile.runtime.memory_retrieval_enabled = true;
+    let profile = Profile::default();
     let mut service =
         LocalService::open_with_installed_plugins(data.path(), loopback(), TOKEN, &profile, trust)
             .await
@@ -111,19 +100,10 @@ async fn wasi_dependency_diagnostics_follow_publication_and_are_redacted() {
         ["uppercase", "count_characters"]
             .map(|op| WasiTextBinding::parse(&format!("{op}={TOOL}@{version}")).unwrap())
     };
-    let memory = WasiMemoryBinding::parse(&format!("{MEMORY}@1.0.0")).unwrap();
     // 整批启动失败时，即使其他候选先通过探测，也不能报告成功装配。
-    assert!(
-        service
-            .configure_wasi(&text("2.0.0"), Some(&memory))
-            .await
-            .is_err()
-    );
+    assert!(service.configure_wasi(&text("2.0.0")).await.is_err());
     assert!(log.entries().is_empty());
-    service
-        .configure_wasi(&text("1.0.0"), Some(&memory))
-        .await
-        .unwrap();
+    service.configure_wasi(&text("1.0.0")).await.unwrap();
     let expected = |role| {
         json!({
             "message": "wasi_optional_dependencies_degraded",
@@ -135,7 +115,7 @@ async fn wasi_dependency_diagnostics_follow_publication_and_are_redacted() {
             "recovery_condition": "compatible_host_binding_then_reassemble"
         })
     };
-    let initial = vec![expected("memory_ranker"), expected("text_tool")];
+    let initial = vec![expected("text_tool")];
     assert_eq!(log.entries(), initial);
 
     let address = service.local_addr().unwrap();

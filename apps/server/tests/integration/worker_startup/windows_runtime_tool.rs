@@ -25,8 +25,6 @@ mod collision;
 mod crash_recovery;
 #[path = "windows_runtime_tool/emergency_revoke.rs"]
 mod emergency_revoke;
-#[path = "windows_runtime_tool/memory_lifecycle.rs"]
-mod memory_lifecycle;
 #[path = "windows_runtime_tool/process_resources.rs"]
 mod process_resources;
 #[path = "windows_runtime_tool/retry.rs"]
