@@ -345,7 +345,8 @@ impl PendingPermission {
         let agent = details.and_then(|d| d.get("agent"));
         Self {
             id: view.id.clone(),
-            session_id: view.scope.session.clone(),
+            // 与 permission.asked 事件使用同一个归属会话，客户端才能把列表条目和事件对应起来。
+            session_id: super::routing::routing_session(view).map(str::to_owned),
             message_id: None,
             call_id: text("call_id"),
             title: Some(view.presentation.title.clone()),

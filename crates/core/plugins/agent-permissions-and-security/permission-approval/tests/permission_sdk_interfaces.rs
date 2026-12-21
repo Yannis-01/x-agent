@@ -190,7 +190,72 @@ async fn sdv_sdk_pending_list_filters_by_scope() {
         .await
         .unwrap();
     assert!(intersection.permissions.is_empty());
+    owner.dispose().await.unwrap();
+}
 
+/// SDV for the pending list routing subagent requests to the main session.
+/// # Brief
+/// A subagent ask keeps its own session in the store, but the list reports and filters it by the
+/// identity's main session so clients see the same session as the `permission.asked` event.
+#[tokio::test]
+async fn sdv_sdk_pending_list_routes_subagent_asks_to_the_main_session() {
+    let rt = runtime();
+    let (owner, m) = mount_approval(&rt.context()).await;
+    let mut child = tool_ask("child-1");
+    child.scope.session = Some("child".into());
+    child.identity = Some(core_contracts::AgentIdentity {
+        agent_id: "child".into(),
+        main_agent_id: "main".into(),
+        main_session_id: "main".into(),
+        session_id: "child".into(),
+        parent_agent_id: Some("main".into()),
+        parent_session_id: Some("main".into()),
+        ..core_contracts::AgentIdentity::default()
+    });
+    m.create_permission_ask(child).await.unwrap();
+
+    let listed = m
+        .list_pending_permissions(ListPendingPermissionsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.permissions.len(), 1);
+    assert_eq!(
+        listed.permissions[0].session_id.as_deref(),
+        Some("main"),
+        "the list reports the routing session, not the originating child session"
+    );
+
+    let by_main = m
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            session: Some("main".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_main.permissions.len(), 1);
+    let by_child = m
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            session: Some("child".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        by_child.permissions.is_empty(),
+        "the originating session is no longer a list filter once the ask routes to the main session"
+    );
+    assert_eq!(
+        m.count_pending_permission_asks("main".into())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        m.count_pending_permission_asks("child".into())
+            .await
+            .unwrap(),
+        0
+    );
     owner.dispose().await.unwrap();
 }
 
