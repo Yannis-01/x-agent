@@ -257,6 +257,18 @@ impl CommandProvider for FileSystemCommandProvider {
         Ok(self.scan(directory).iter().map(Self::summary).collect())
     }
 
+    /// 一次扫描就得到了每个文件的正文，直接连同摘要一起返回，不再逐条重扫。
+    fn definitions_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        Ok(self
+            .scan(directory)
+            .into_iter()
+            .map(Self::loaded_definition)
+            .collect())
+    }
+
     fn rescan_at(&self, directory: Option<&Path>) -> Result<SourceScan, ExtensionError> {
         let (commands, skipped) = self.scan_reporting(directory);
         Ok(SourceScan {
@@ -515,6 +527,18 @@ impl CommandProvider for CompatCommandProvider {
             .collect())
     }
 
+    /// 一次扫描就得到了每个文件的正文，直接连同摘要一起返回，不再逐条重扫。
+    fn definitions_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        Ok(self
+            .scan(directory)
+            .into_iter()
+            .map(FileSystemCommandProvider::loaded_definition)
+            .collect())
+    }
+
     fn get_at(
         &self,
         name: &str,
@@ -702,6 +726,33 @@ impl CommandCatalog {
         Ok(commands)
     }
 
+    /// 各个来源的命令完整内容合并后的清单，不包含钩子的修改。合并的规则与
+    /// [`Self::merged`] 相同：第一个声明某个名称的来源胜出。
+    fn merged_definitions(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        let providers = self.provider_snapshot()?;
+        let mut merged = BTreeMap::new();
+        for (id, provider) in &providers {
+            match provider.definitions_at(directory) {
+                Ok(commands) => {
+                    for command in commands {
+                        merged
+                            .entry(command.summary.name.clone())
+                            .or_insert(command);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(provider_id = id, error = %error, "command provider skipped");
+                }
+            }
+        }
+        let mut commands: Vec<_> = merged.into_values().collect();
+        commands.sort_by(|left, right| left.summary.name.cmp(&right.summary.name));
+        Ok(commands)
+    }
+
     fn snapshot(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
         let merged = self.merged(directory)?;
         let edits = self.command_edits()?;
@@ -832,6 +883,32 @@ fn apply_edits(mut commands: Vec<CommandSummary>, edits: &CommandEdits) -> Vec<C
     commands
 }
 
+/// 把钩子的修改应用到合并后的完整清单上，规则与 [`apply_edits`] 相同。
+/// 钩子不能改写已有命令的正文，所以这里只涉及描述、删除和新增。
+fn apply_edits_to_definitions(
+    mut commands: Vec<CommandDefinition>,
+    edits: &CommandEdits,
+) -> Vec<CommandDefinition> {
+    commands.retain(|command| !edits.removed.contains(&command.summary.name));
+    for command in &mut commands {
+        if let Some(description) = edits.descriptions.get(&command.summary.name) {
+            command.summary.description = description.clone();
+        }
+    }
+    for added in &edits.added {
+        // 与现有命令同名的新增不生效：现有的命令优先。
+        if commands
+            .iter()
+            .any(|command| command.summary.name == added.name)
+        {
+            continue;
+        }
+        commands.push(added_definition(added));
+    }
+    commands.sort_by(|left, right| left.summary.name.cmp(&right.summary.name));
+    commands
+}
+
 /// 钩子新增的一条命令的摘要。没有给出描述时，与命令文件一样取正文的第一行。
 fn added_summary(command: &HookCommand) -> CommandSummary {
     let mut fields = CommandFields::default();
@@ -872,6 +949,17 @@ impl CommandCatalogBackend for CommandCatalog {
 
     fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
         self.snapshot(directory)
+    }
+
+    /// 与 [`Self::list_at`] 相同的清单和顺序，每一项连同它的正文。各个来源
+    /// 都用自己的 `definitions_at`，文件只扫描一遍。
+    fn definitions_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        let merged = self.merged_definitions(directory)?;
+        let edits = self.command_edits()?;
+        Ok(apply_edits_to_definitions(merged, &edits))
     }
 
     /// 与列出时一样按来源的顺序合并：第一个声明某个名称的来源胜出，名称只

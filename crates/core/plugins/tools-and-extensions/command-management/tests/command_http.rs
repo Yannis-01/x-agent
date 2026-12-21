@@ -231,3 +231,64 @@ async fn command_delete_removes_the_file_and_v2_returns_its_path() {
     assert_eq!(body["error"]["code"], "unauthorized");
     assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 }
+
+/// 问题 #79：清单和详情里的 `template` 是命令的正文，不含文件头。
+#[tokio::test]
+async fn command_list_and_detail_carry_the_body_as_template() {
+    let user = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        user.path().join("probe.md"),
+        "---\ndescription: probe it\nargument-hint: [message]\n---\n\nProbe body: $ARGUMENTS\n",
+    )
+    .unwrap();
+    let (_runtime, router) = start(user.path(), project.path()).await;
+
+    for path in [
+        "/api/v1/command",
+        "/api/v2/command",
+        "/api/v1/commands",
+        "/api/v2/command/all",
+    ] {
+        let (status, body) =
+            call(&router, "GET", path, Some(RequestPrincipal::Launcher), None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let items = if path == "/api/v1/commands" {
+            body["commands"]
+                .as_array()
+                .expect("aggregate lists commands")
+        } else {
+            body.as_array().expect("bare array")
+        };
+        assert_eq!(items.len(), 1, "{path}: {body}");
+        assert_eq!(items[0]["name"], "probe", "{path}");
+        assert_eq!(items[0]["template"], "Probe body: $ARGUMENTS", "{path}");
+        assert_eq!(items[0]["description"], "probe it", "{path}");
+    }
+
+    // The v1 detail returns the list item's contract type (`CommandInfo`), so
+    // it carries the body too. The v2 detail (`CommandDetailData`) has no
+    // `template` field in the contract and is left as it is.
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/command/probe",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["template"], "Probe body: $ARGUMENTS");
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v2/command/probe/detail",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["commandId"], "probe");
+    assert!(body.get("template").is_none(), "{body}");
+}
