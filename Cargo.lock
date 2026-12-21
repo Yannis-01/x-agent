@@ -2555,6 +2555,7 @@ dependencies = [
 name = "codeagent-plugin-session-controller"
 version = "0.1.0"
 dependencies = [
+ "agent-observation",
  "agent-plugin-http",
  "agent-runtime-contracts",
  "axum",
