@@ -123,6 +123,9 @@ path = "../contracts/core-assembly"
 [ "dependencies"."codeagent-plugin-extension-management" ]
 "path" = "../plugins/tools-and-extensions/extension-management"
 
+[ "dependencies"."codeagent-plugin-memory-management" ]
+"path" = "../plugins/context-management/memory-management"
+
 [ "dependencies"."codeagent-plugin-model-providers" ]
 "path" = "../plugins/model-management/model-providers"
 

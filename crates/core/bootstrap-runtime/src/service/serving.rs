@@ -1636,6 +1636,7 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
         routes.extend_from_slice(codeagent_plugin_slash_command::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_mcp::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_task_jobs::HTTP_ROUTES);
+        routes.extend_from_slice(codeagent_plugin_memory_management::memory_workspace::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_sdk_integration::HTTP_ROUTES);
         routes.extend_from_slice(
             codeagent_plugin_sdk_integration::plugin::session_events::HTTP_ROUTES,
