@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const EXPORT_ROUTE: (Method, &str) = (Method::POST, "/api/v2/session/{session_id}/export");
+const EXPORT_ROUTE: (Method, &str) = (Method::POST, "/api/v2/session/{sessionID}/export");
 
 /// 挂载导出插件依赖的真实栈（transcript + JSONL 后端 + session-meta + session）；`http` 为
 /// `Some` 时先挂记录路由的假 HTTP 服务。返回全部 fiber，调用方须持有到测试结束。
@@ -86,7 +86,7 @@ async fn session_export_plugin_registers_the_v2_route_when_http_is_available() {
     );
     assert!(
         routes
-            .router(Method::POST, "/api/v1/session/{session_id}/export")
+            .router(Method::POST, "/api/v1/session/{sessionID}/export")
             .is_none(),
         "导出端点只在 v2 提供"
     );

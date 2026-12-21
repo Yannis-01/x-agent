@@ -13,6 +13,7 @@ use axum::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::requests::prompt::SessionAbortPath;
 use core_wire::responses::prompt::SessionAbortResponse200;
 use session_state_contracts::{SessionStateService, with_session_abort};
 use std::sync::Arc;
@@ -77,7 +78,7 @@ async fn abort_active_run(
 pub async fn abort(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    Path(session_id): Path<String>,
+    Path(SessionAbortPath { session_id }): Path<SessionAbortPath>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。

@@ -1,4 +1,4 @@
-//! `GET /session/{session_id}/message` 的处理：参数解析、会话归属断言、子代理展开、
+//! `GET /session/{sessionID}/message` 的处理：参数解析、会话归属断言、子代理展开、
 //! 角色过滤、消息 ID 游标分页，以及既有的消息投影与合并。
 //!
 //! 契约是 `core-wire` 的 `SessionMessagesQuery` 与 `MessageWithPartsArrayWithCursor`；
@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// `limit` 契约上限（OpenAPI 的 `9007199254740991`）。
 const LIMIT_MAX: i64 = 9_007_199_254_740_991_i64;
 
-/// `GET /session/{session_id}/message` 的 query param；字段名与对外 API 一致。
+/// `GET /session/{sessionID}/message` 的 query param；字段名与对外 API 一致。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct MessagesQuery {

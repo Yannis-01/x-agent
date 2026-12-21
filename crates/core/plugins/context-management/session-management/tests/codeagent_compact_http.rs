@@ -217,7 +217,7 @@ async fn compact_plugin_registers_summarize_routes() {
         .unwrap();
 
     let router = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/summarize")
+        .router(Method::POST, "/api/v2/session/{sessionID}/summarize")
         .expect("v2 summarize route");
     let request = Request::builder()
         .method(axum::http::Method::POST)
@@ -241,7 +241,7 @@ async fn compact_plugin_registers_summarize_routes() {
     );
 
     let router = routes
-        .router(Method::POST, "/api/v1/session/{session_id}/summarize")
+        .router(Method::POST, "/api/v1/session/{sessionID}/summarize")
         .expect("v1 summarize route");
     let request = Request::builder()
         .method(axum::http::Method::POST)
@@ -269,7 +269,7 @@ async fn summarize_errors_use_the_shared_api_error_envelope() {
         let router = routes
             .router(
                 Method::POST,
-                &format!("/api/{version}/session/{{session_id}}/summarize"),
+                &format!("/api/{version}/session/{{sessionID}}/summarize"),
             )
             .expect("summarize route");
         let request = Request::builder()
@@ -306,7 +306,7 @@ async fn summarize_errors_use_the_shared_api_error_envelope() {
     }
 
     let router = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/summarize")
+        .router(Method::POST, "/api/v2/session/{sessionID}/summarize")
         .expect("v2 summarize route");
     let request = Request::builder()
         .method(axum::http::Method::POST)
@@ -537,7 +537,7 @@ async fn summarize_v2(
     use tower::ServiceExt;
 
     let router = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/summarize")
+        .router(Method::POST, "/api/v2/session/{sessionID}/summarize")
         .expect("v2 summarize route");
     let model = support::window_model::model_a();
     let body = format!(
@@ -615,7 +615,7 @@ async fn v1_summarize_accepts_without_waiting_for_the_engine() {
         .unwrap();
 
     let router = routes
-        .router(Method::POST, "/api/v1/session/{session_id}/summarize")
+        .router(Method::POST, "/api/v1/session/{sessionID}/summarize")
         .expect("v1 summarize route");
     let request = Request::builder()
         .method(axum::http::Method::POST)

@@ -661,7 +661,7 @@ fn is_read_only_side_channel(method: &Method, matched_path: &str) -> bool {
     *method == Method::POST
         && matches!(
             matched_path,
-            "/api/v2/session/{session_id}/suggestion" | "/api/v2/session/{session_id}/recap"
+            "/api/v2/session/{sessionID}/suggestion" | "/api/v2/session/{sessionID}/recap"
         )
 }
 

@@ -12,7 +12,7 @@ use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::service::SessionMetaCwdService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
-use core_wire::requests::session::SessionCdBody;
+use core_wire::requests::session::{SessionCdBody, SessionCdPath};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -29,11 +29,12 @@ pub fn register(
     root: Context,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let item = format!("{prefix}/session/{{session_id}}/cd");
+        let item = format!("{prefix}/session/{{sessionID}}/cd");
         http.register(ctx, Method::POST, &item, {
             let cwd = Arc::clone(&cwd);
             let root = root.clone();
-            move |Path(session_id): Path<String>, Json(body): Json<SessionCdBody>| {
+            move |Path(SessionCdPath { session_id }): Path<SessionCdPath>,
+                  Json(body): Json<SessionCdBody>| {
                 let cwd = Arc::clone(&cwd);
                 let root = root.clone();
                 async move { cd(&cwd, &root, &session_id, body).await }

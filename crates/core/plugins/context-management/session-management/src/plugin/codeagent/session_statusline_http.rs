@@ -1,4 +1,4 @@
-//! session-statusline 的 HTTP 端点：`POST /api/v2/session/{session_id}/statusline`（v2-only）。
+//! session-statusline 的 HTTP 端点：`POST /api/v2/session/{sessionID}/statusline`（v2-only）。
 //!
 //! 端点由 `session-statusline` 插件在自己的运行代次里注册，入参与响应取自 `core-openapi` 的
 //! `session.statusline` 定义。本模块只做传输映射：query 的 `directory` 与 `workspace` 接受但
@@ -13,14 +13,14 @@ use std::sync::Arc;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::SessionId;
-use core_wire::requests::session::StatusLineRequest;
+use core_wire::requests::session::{SessionStatuslinePath, StatusLineRequest};
 use core_wire::responses::session::StatusLineResponse;
 
 use super::super::session_view::check_session_id;
 use crate::codeagent::session_statusline::{SessionStatusline, StatuslineError};
 
 /// 状态栏端点的路径；按契约只在 v2 提供。
-const ROUTE: &str = "/api/v2/session/{session_id}/statusline";
+const ROUTE: &str = "/api/v2/session/{sessionID}/statusline";
 
 /// 把状态栏端点注册到当前运行代次的路由表上。
 pub(super) fn register(
@@ -30,7 +30,8 @@ pub(super) fn register(
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, ROUTE, {
         let statusline = Arc::clone(&statusline);
-        move |Path(session_id): Path<String>, Json(body): Json<StatusLineRequest>| {
+        move |Path(SessionStatuslinePath { session_id }): Path<SessionStatuslinePath>,
+              Json(body): Json<StatusLineRequest>| {
             let statusline = Arc::clone(&statusline);
             async move { statusline_route(&statusline, session_id, body).await }
         }

@@ -108,7 +108,7 @@ impl Mounted {
 
     fn router(&self) -> Router {
         self.routes
-            .router(Method::POST, "/api/v2/session/{session_id}/recap")
+            .router(Method::POST, "/api/v2/session/{sessionID}/recap")
             .expect("v2 recap 路由")
     }
 

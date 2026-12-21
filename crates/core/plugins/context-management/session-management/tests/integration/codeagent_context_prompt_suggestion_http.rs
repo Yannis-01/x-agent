@@ -31,7 +31,7 @@ use self::support::{FakeSession, FakeSessionPlugin};
 const SESSION: &str = "11111111-2222-3333-4444-555555555555";
 
 /// 唯一注册的 v2 路径。
-const SUGGESTION_PATH: &str = "/api/v2/session/{session_id}/suggestion";
+const SUGGESTION_PATH: &str = "/api/v2/session/{sessionID}/suggestion";
 
 /// 一条能通过三重门控的对话（两条 assistant 响应、无 API 错误、用量为空）。
 fn passing_conversation() -> Vec<Message> {

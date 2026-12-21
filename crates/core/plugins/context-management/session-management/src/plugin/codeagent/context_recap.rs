@@ -52,7 +52,7 @@
 //!
 //! # 端点
 //!
-//! `POST /api/v2/session/{session_id}/recap` 由 `context_recap_http` 模块注册（v1 不注册：本仓以
+//! `POST /api/v2/session/{sessionID}/recap` 由 `context_recap_http` 模块注册（v1 不注册：本仓以
 //! `core-openapi` 契约为准，`v1` 下没有这条路由，分歧写在那个模块的文档里）。
 
 use std::convert::Infallible;

@@ -2,7 +2,7 @@
 //!
 //! 分叉的业务能力在 `session` 插件里（`SessionApi::fork_session` / `list_children`）：它拥有会话
 //! 注册表与生命周期事件，分叉本质上是「派生出另一个会话」。本插件因此不发布服务、不持有业务状态，
-//! 只把 `POST /api/v1|v2/session/{session_id}/fork` 注册到当前运行代次的路由表，代次退役时随插件
+//! 只把 `POST /api/v1|v2/session/{sessionID}/fork` 注册到当前运行代次的路由表，代次退役时随插件
 //! 一起撤销。
 //!
 //! 依赖：`SessionService`（转调分叉能力）是必需的，`HttpServerService` 可选——没有它时不注册端点。

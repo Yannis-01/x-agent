@@ -865,5 +865,5 @@ fn every_goal_error_maps_to_an_allowed_status_and_category() {
 
 #[test]
 fn the_route_is_the_versioned_session_goal_path() {
-    assert_eq!(GOAL_PATH, "/api/v2/session/{session_id}/goal");
+    assert_eq!(GOAL_PATH, "/api/v2/session/{sessionID}/goal");
 }

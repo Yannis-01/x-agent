@@ -48,8 +48,8 @@ use subprocess_contracts::{
     SubprocessSpec, SubprocessStdin,
 };
 
-const STATUSLINE_V2: (Method, &str) = (Method::POST, "/api/v2/session/{session_id}/statusline");
-const STATUSLINE_V1: (Method, &str) = (Method::POST, "/api/v1/session/{session_id}/statusline");
+const STATUSLINE_V2: (Method, &str) = (Method::POST, "/api/v2/session/{sessionID}/statusline");
+const STATUSLINE_V1: (Method, &str) = (Method::POST, "/api/v1/session/{sessionID}/statusline");
 /// 装配用例里配置的状态栏命令：任何 shell 都能执行，本身不输出任何内容。
 const COMMAND: &str = "printf hi";
 
