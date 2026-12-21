@@ -335,6 +335,37 @@ fn json(text: &str) -> Value {
         .unwrap_or_else(|error| panic!("response is not JSON: {error}: {text}"))
 }
 
+/// diff 与 working-tree-diff 接受但忽略 `directory` / `workspace` 归属参数。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_diff_ignores_directory_and_workspace_bindings() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let stack = boot_stack(home.path(), false).await;
+    let (baseline_status, baseline) =
+        stack.request("GET", &format!("/api/v1/session/{SESSION}/diff"), None);
+    assert_eq!(baseline_status, 200, "{baseline}");
+    let baseline = json(&baseline);
+    for query in [
+        "workspace=unknown",
+        "directory=relative",
+        "workspace=x&directory=y",
+    ] {
+        let (status, body) = stack.request(
+            "GET",
+            &format!("/api/v1/session/{SESSION}/diff?{query}"),
+            None,
+        );
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(json(&body), baseline, "{query}: {body}");
+    }
+    let (status, body) = stack.request(
+        "GET",
+        &format!("/api/v2/session/{SESSION}/working-tree-diff?workspace=x&directory=y"),
+        None,
+    );
+    assert_ne!(status, 400, "{body}");
+    stack.process.shutdown().await;
+}
+
 /// 一次编辑后，真实 HTTP 能查到文件历史、轮次 diff 与轮次摘要。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_endpoints_report_the_recorded_file_history() {
