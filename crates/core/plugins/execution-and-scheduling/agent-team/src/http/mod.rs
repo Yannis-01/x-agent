@@ -35,6 +35,9 @@
 pub mod team;
 
 use agent_plugin_http::Path;
+use core_wire::requests::team::{
+    TeamMemberShutdownPath, TeamMemberTerminatePath, TeamSendMessagePath, TeamSetMemberModesPath,
+};
 use std::sync::Arc;
 
 use agent_team_contracts::AgentTeamError;
@@ -51,17 +54,16 @@ use crate::team::TeamArchive;
 
 /// `GET /api/v2/team` 的 HTTP 路径（`team.list`）。
 pub const TEAM_LIST_PATH: &str = "/api/v2/team";
-/// `PUT /api/v2/team/{team_name}/members/modes` 的 HTTP 路径（`team.set_member_modes`）。
-pub const TEAM_SET_MEMBER_MODES_PATH: &str = "/api/v2/team/{team_name}/members/modes";
-/// `POST /api/v2/team/{team_name}/members/{member_name}/shutdown` 的 HTTP 路径
+/// `PUT /api/v2/team/{teamName}/members/modes` 的 HTTP 路径（`team.set_member_modes`）。
+pub const TEAM_SET_MEMBER_MODES_PATH: &str = "/api/v2/team/{teamName}/members/modes";
+/// `POST /api/v2/team/{teamName}/members/{memberName}/shutdown` 的 HTTP 路径
 /// （`team.member.shutdown`）。
-pub const TEAM_MEMBER_SHUTDOWN_PATH: &str =
-    "/api/v2/team/{team_name}/members/{member_name}/shutdown";
-/// `DELETE /api/v2/team/{team_name}/members/{member_name}` 的 HTTP 路径
+pub const TEAM_MEMBER_SHUTDOWN_PATH: &str = "/api/v2/team/{teamName}/members/{memberName}/shutdown";
+/// `DELETE /api/v2/team/{teamName}/members/{memberName}` 的 HTTP 路径
 /// （`team.member.terminate`）。
-pub const TEAM_MEMBER_TERMINATE_PATH: &str = "/api/v2/team/{team_name}/members/{member_name}";
-/// `POST /api/v2/team/{team_name}/messages` 的 HTTP 路径（`team.sendMessage`）。
-pub const TEAM_SEND_MESSAGE_PATH: &str = "/api/v2/team/{team_name}/messages";
+pub const TEAM_MEMBER_TERMINATE_PATH: &str = "/api/v2/team/{teamName}/members/{memberName}";
+/// `POST /api/v2/team/{teamName}/messages` 的 HTTP 路径（`team.sendMessage`）。
+pub const TEAM_SEND_MESSAGE_PATH: &str = "/api/v2/team/{teamName}/messages";
 
 /// 一次装配请求体读取的字节上限，与既有插件路由的限额一致。
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -136,7 +138,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         {
             let generation = Arc::clone(&generation);
             move |principal: Option<Extension<RequestPrincipal>>,
-                  path: Path<String>,
+                  path: Path<TeamSetMemberModesPath>,
                   body: Body| {
                 let generation = Arc::clone(&generation);
                 async move { team::set_member_modes(generation.active(), principal, path, body).await }
@@ -149,7 +151,8 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_MEMBER_SHUTDOWN_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>, path: Path<team::MemberPath>| {
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  path: Path<TeamMemberShutdownPath>| {
                 let generation = Arc::clone(&generation);
                 async move { team::shutdown_member(generation.active(), principal, path).await }
             }
@@ -161,7 +164,8 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_MEMBER_TERMINATE_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>, path: Path<team::MemberPath>| {
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  path: Path<TeamMemberTerminatePath>| {
                 let generation = Arc::clone(&generation);
                 async move { team::terminate_member(generation.active(), principal, path).await }
             }
@@ -173,7 +177,9 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_SEND_MESSAGE_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>, path: Path<String>, body: Body| {
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  path: Path<TeamSendMessagePath>,
+                  body: Body| {
                 let generation = Arc::clone(&generation);
                 async move { team::send_message(generation.active(), principal, path, body).await }
             }

@@ -20,7 +20,7 @@
 //!
 //! # 端点
 //!
-//! `POST /api/v2/session/{session_id}/side-question` 由 `context_btw_http` 模块注册。只注册 v2：
+//! `POST /api/v2/session/{sessionID}/side-question` 由 `context_btw_http` 模块注册。只注册 v2：
 //! 本仓以 `core-openapi` 契约为准，`src/v1` 下没有这条路由。
 
 use std::convert::Infallible;

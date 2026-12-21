@@ -41,13 +41,13 @@ use task_jobs_contracts::services::TaskJobsService;
 /// 五条团队路由的路径模板；顺序与设计路由表一致。
 const ROUTES: [(&str, &str); 5] = [
     ("GET", "/api/v2/team"),
-    ("PUT", "/api/v2/team/{team_name}/members/modes"),
+    ("PUT", "/api/v2/team/{teamName}/members/modes"),
     (
         "POST",
-        "/api/v2/team/{team_name}/members/{member_name}/shutdown",
+        "/api/v2/team/{teamName}/members/{memberName}/shutdown",
     ),
-    ("DELETE", "/api/v2/team/{team_name}/members/{member_name}"),
-    ("POST", "/api/v2/team/{team_name}/messages"),
+    ("DELETE", "/api/v2/team/{teamName}/members/{memberName}"),
+    ("POST", "/api/v2/team/{teamName}/messages"),
 ];
 
 /// 一次装配：宿主替身、HTTP 服务器替身与被挂载的插件。

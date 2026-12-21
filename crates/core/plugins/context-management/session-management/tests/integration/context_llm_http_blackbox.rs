@@ -33,8 +33,8 @@ use self::support::http::{FakeHttpPlugin, RecordedRoutes, wait_for_routes};
 use self::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
 
 const OPTIMIZE_PATH: &str = "/api/v2/global/optimize-prompt";
-const SUGGESTION_PATH: &str = "/api/v2/session/{session_id}/suggestion";
-const RECAP_PATH: &str = "/api/v2/session/{session_id}/recap";
+const SUGGESTION_PATH: &str = "/api/v2/session/{sessionID}/suggestion";
+const RECAP_PATH: &str = "/api/v2/session/{sessionID}/recap";
 
 /// 路径校验要求 UUID 形状的会话 ID。
 const SESSION: &str = "11111111-2222-3333-4444-555555555555";

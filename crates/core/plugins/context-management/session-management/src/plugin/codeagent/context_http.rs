@@ -15,12 +15,13 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, SessionError};
 use context_management_contracts::validate_session_id;
 use core_contracts::{ModelRef, SessionId};
+use core_wire::requests::session::SessionContextPath;
 use serde::Deserialize;
 use std::{io, sync::Arc};
 
 /// `GET /session/{sessionID}/context` 的 V1 与 V2 路径，处理相同。
-const CONTEXT_V1: &str = "/api/v1/session/{session_id}/context";
-const CONTEXT_V2: &str = "/api/v2/session/{session_id}/context";
+const CONTEXT_V1: &str = "/api/v1/session/{sessionID}/context";
+const CONTEXT_V2: &str = "/api/v2/session/{sessionID}/context";
 
 /// `GET /session/{sessionID}/context` 的 query param；字段名与对外 API 一致，全部可选。
 #[derive(Default, Deserialize)]
@@ -48,7 +49,8 @@ pub(crate) fn register(
             let breakdown = Arc::clone(&breakdown);
             let root = root.clone();
             let session = session.clone();
-            move |Path(session_id): Path<String>, Query(_): Query<ContextQuery>| {
+            move |Path(SessionContextPath { session_id }): Path<SessionContextPath>,
+                  Query(_): Query<ContextQuery>| {
                 let context = Arc::clone(&context);
                 let breakdown = Arc::clone(&breakdown);
                 let root = root.clone();

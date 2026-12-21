@@ -1,7 +1,7 @@
 //! `session-revert` 的 Cordis 适配入口：把 SessionRevert 绑定进 `SessionRevertService`，把
 //! `RevertEventPort` 映射到 `session-management/message/removed` 与 `session-management/session/reverted` 事件总线，并接线三处触发方：
 //! engine Stop hook（`agent-runtime/loop-stage` 的 `TurnEnd`）、compact 开始/结束事件（切换
-//! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{session_id}/revert`。
+//! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{sessionID}/revert`。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明依赖 → `apply` 装配业务实例并发布服务；调用方只依赖
@@ -49,7 +49,9 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
-use core_wire::requests::session::{SessionRevertBody, SessionRevertRequestOperation};
+use core_wire::requests::session::{
+    SessionRevertBody, SessionRevertPath, SessionRevertRequestOperation,
+};
 use model_selection_contracts::services::ModelSelector;
 use subagent_contracts::SubagentService;
 
@@ -193,7 +195,7 @@ impl Plugin for SessionRevertPlugin {
     }
 }
 
-/// 注册 `POST /api/v{1,2}/session/{session_id}/revert`：body 为 `SessionRevertRequest`，
+/// 注册 `POST /api/v{1,2}/session/{sessionID}/revert`：body 为 `SessionRevertRequest`，
 /// 响应为契约的 `Session`（`revert` 嵌套在会话对象内）。
 fn register_http(
     ctx: &PluginRunContext,
@@ -201,13 +203,14 @@ fn register_http(
     revert: Arc<SessionRevert>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let path = format!("{prefix}/session/{{session_id}}/revert");
+        let path = format!("{prefix}/session/{{sessionID}}/revert");
         let revert = Arc::clone(&revert);
         http.register(
             ctx,
             Method::POST,
             &path,
-            move |Path(session_id): Path<String>, Json(body): Json<SessionRevertBody>| {
+            move |Path(SessionRevertPath { session_id }): Path<SessionRevertPath>,
+                  Json(body): Json<SessionRevertBody>| {
                 let revert = Arc::clone(&revert);
                 async move { revert_endpoint(revert, session_id, body).await }
             },

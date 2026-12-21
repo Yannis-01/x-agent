@@ -28,6 +28,9 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
+use core_wire::requests::session::{
+    SessionDeletePath, SessionGetPath, SessionMessagesPath, SessionSetActivePath,
+};
 
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::Context;
@@ -49,7 +52,7 @@ struct SessionQuery {
     workspace: Option<String>,
 }
 
-/// `GET /session/{session_id}` 的 query param：`parentSessionId` 给出时按「该父会话下的子代理会话」
+/// `GET /session/{sessionID}` 的 query param：`parentSessionId` 给出时按「该父会话下的子代理会话」
 /// 精确定位（父子关系由目录结构给出，见 `SubSession` 目标）。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,8 +105,8 @@ pub(crate) fn register(
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let collection = format!("{prefix}/session");
-        let by_id = format!("{prefix}/session/{{session_id}}");
-        let message_path = format!("{prefix}/session/{{session_id}}/message");
+        let by_id = format!("{prefix}/session/{{sessionID}}");
+        let message_path = format!("{prefix}/session/{{sessionID}}/message");
         http.register(ctx, Method::GET, &collection, {
             let sessions = Arc::clone(&sessions);
             let active = Arc::clone(&active);
@@ -116,7 +119,8 @@ pub(crate) fn register(
         http.register(ctx, Method::GET, &by_id, {
             let sessions = Arc::clone(&sessions);
             let root = root.clone();
-            move |Path(session_id): Path<String>, Query(query): Query<GetQuery>| {
+            move |Path(SessionGetPath { session_id }): Path<SessionGetPath>,
+                  Query(query): Query<GetQuery>| {
                 let sessions = Arc::clone(&sessions);
                 let root = root.clone();
                 async move { get(&sessions, &root, session_id, query.parent_session_id).await }
@@ -127,7 +131,8 @@ pub(crate) fn register(
             let local_sessions = local_sessions.clone();
             let transcripts = Arc::clone(&transcripts);
             let settings = settings.clone();
-            move |Path(session_id): Path<String>, Query(query): Query<messages::MessagesQuery>| {
+            move |Path(SessionMessagesPath { session_id }): Path<SessionMessagesPath>,
+                  Query(query): Query<messages::MessagesQuery>| {
                 let sessions = Arc::clone(&sessions);
                 let local_sessions = local_sessions.clone();
                 let transcripts = Arc::clone(&transcripts);
@@ -149,7 +154,7 @@ pub(crate) fn register(
             let sessions = Arc::clone(&sessions);
             let active = Arc::clone(&active);
             let root = root.clone();
-            move |Path(session_id): Path<String>| {
+            move |Path(SessionDeletePath { session_id }): Path<SessionDeletePath>| {
                 let sessions = Arc::clone(&sessions);
                 let active = Arc::clone(&active);
                 let root = root.clone();
@@ -157,12 +162,12 @@ pub(crate) fn register(
             }
         })?;
     }
-    let activate_path = "/api/v2/session/{session_id}/activate";
+    let activate_path = "/api/v2/session/{sessionID}/activate";
     http.register(ctx, Method::POST, activate_path, {
         let sessions = Arc::clone(&sessions);
         let active = Arc::clone(&active);
         let root = root.clone();
-        move |Path(session_id): Path<String>| {
+        move |Path(SessionSetActivePath { session_id }): Path<SessionSetActivePath>| {
             let sessions = Arc::clone(&sessions);
             let active = Arc::clone(&active);
             let root = root.clone();

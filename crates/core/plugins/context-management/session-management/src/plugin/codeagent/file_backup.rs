@@ -37,7 +37,9 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
-use core_wire::requests::session::SessionTurnDiffsQuery;
+use core_wire::requests::session::{
+    SessionFilesPath, SessionTurnDiffSummaryPath, SessionTurnDiffsPath, SessionTurnDiffsQuery,
+};
 use core_wire::responses::session::{
     TurnDiffArray, TurnDiffArrayValueItem, TurnDiffArrayValueItemFilesItem,
     TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
@@ -260,19 +262,20 @@ fn mount_http(
     backup: Arc<FileBackup>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let files = format!("{prefix}/session/{{session_id}}/files");
-        let turn_diffs = format!("{prefix}/session/{{session_id}}/turn-diffs");
-        let turn_diff_summary = format!("{prefix}/session/{{session_id}}/turn-diffs/summary");
+        let files = format!("{prefix}/session/{{sessionID}}/files");
+        let turn_diffs = format!("{prefix}/session/{{sessionID}}/turn-diffs");
+        let turn_diff_summary = format!("{prefix}/session/{{sessionID}}/turn-diffs/summary");
         http.register(ctx, Method::GET, &files, {
             let backup = Arc::clone(&backup);
-            move |Path(session_id): Path<String>| {
+            move |Path(SessionFilesPath { session_id }): Path<SessionFilesPath>| {
                 let backup = Arc::clone(&backup);
                 async move { files_of(&backup, session_id).await }
             }
         })?;
         http.register(ctx, Method::GET, &turn_diffs, {
             let backup = Arc::clone(&backup);
-            move |Path(session_id): Path<String>, Query(query): Query<SessionTurnDiffsQuery>| {
+            move |Path(SessionTurnDiffsPath { session_id }): Path<SessionTurnDiffsPath>,
+                  Query(query): Query<SessionTurnDiffsQuery>| {
                 let backup = Arc::clone(&backup);
                 async move {
                     let SessionTurnDiffsQuery {
@@ -290,7 +293,9 @@ fn mount_http(
         })?;
         http.register(ctx, Method::GET, &turn_diff_summary, {
             let backup = Arc::clone(&backup);
-            move |Path(session_id): Path<String>| {
+            move |Path(SessionTurnDiffSummaryPath { session_id }): Path<
+                SessionTurnDiffSummaryPath,
+            >| {
                 let backup = Arc::clone(&backup);
                 async move { turn_diffs_of(&backup, session_id, true, TurnRange::default()).await }
             }

@@ -23,7 +23,9 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use core_contracts::{AgentId, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::requests::session::SubagentRecoveryRequest;
+use core_wire::requests::session::{
+    SessionResumeSubagentPath, SessionSubagentRecoveryListPath, SubagentRecoveryRequest,
+};
 use core_wire::responses::session as wire;
 use subagent_contracts::subagent::{
     RecoveryCandidate, RecoveryCandidateErrorType, RecoveryCandidateStatus,
@@ -40,7 +42,7 @@ use super::{
 pub async fn list_candidates(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    path: Path<String>,
+    path: Path<SessionSubagentRecoveryListPath>,
 ) -> Response {
     let Some(generation) = generation else {
         return error_response(unavailable());
@@ -48,7 +50,7 @@ pub async fn list_candidates(
     if let Err(error) = scoped_principal(principal) {
         return error_response(error);
     }
-    let parent_session = SessionId::from(path.0);
+    let parent_session = SessionId::from(path.0.session_id);
 
     match generation
         .services()
@@ -77,7 +79,7 @@ pub async fn list_candidates(
 pub async fn resume(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    path: Path<String>,
+    path: Path<SessionResumeSubagentPath>,
     body: Body,
 ) -> Response {
     let Some(generation) = generation else {
@@ -101,7 +103,7 @@ pub async fn resume(
             "agentIds must contain at least one non-empty identifier",
         ));
     }
-    let parent_session = SessionId::from(path.0);
+    let parent_session = SessionId::from(path.0.session_id);
     let agent_ids: Vec<AgentId> = body.agent_ids.into_iter().map(AgentId::from).collect();
 
     match generation

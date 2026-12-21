@@ -17,6 +17,8 @@ use context_management_contracts::session::SessionError;
 use cordis_plugin_sdk::{PluginRunContext, ServiceRef};
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::requests::prompt::SessionPreemptCancelPath;
+use core_wire::requests::session::SessionSummarizePath;
 use core_wire::{
     ErrorResponse,
     requests::{prompt::SessionPreemptCancelBody, session::SessionSummarizeBody},
@@ -30,9 +32,9 @@ use session_state_contracts::{
 };
 use std::{io, sync::Arc};
 
-const PATH: &str = "/api/v2/session/{session_id}/queue";
+const PATH: &str = "/api/v2/session/{sessionID}/queue";
 const ITEM: &str = "/api/v2/session/{session_id}/queue/{id}";
-const PREEMPT_CANCEL: &str = "/api/v2/session/{session_id}/preempt_cancel";
+const PREEMPT_CANCEL: &str = "/api/v2/session/{sessionID}/preempt_cancel";
 
 /// 只接收业务参数，执行者与工作标识由服务端决定。
 #[derive(Deserialize)]
@@ -270,7 +272,9 @@ pub(crate) fn register(
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, PATH, {
         let generation = generation.clone();
-        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>, body: Body| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(SessionSummarizePath { session_id: sid }): Path<SessionSummarizePath>,
+              body: Body| {
             let generation = generation.clone();
             async move {
                 let generation = generation
@@ -288,7 +292,8 @@ pub(crate) fn register(
     })?;
     http.register(ctx, Method::GET, PATH, {
         let generation = generation.clone();
-        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(SessionSummarizePath { session_id: sid }): Path<SessionSummarizePath>| {
             let generation = generation.clone();
             async move {
                 let generation = generation
@@ -318,7 +323,9 @@ pub(crate) fn register(
     })?;
     let preempt_generation = generation.clone();
     http.register(ctx, Method::POST, PREEMPT_CANCEL, {
-        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>, body: Body| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(SessionPreemptCancelPath { session_id: sid }): Path<SessionPreemptCancelPath>,
+              body: Body| {
             let generation = preempt_generation.clone();
             async move {
                 let generation = generation

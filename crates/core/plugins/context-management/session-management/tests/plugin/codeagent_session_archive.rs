@@ -53,9 +53,9 @@ use std::time::{Duration, Instant};
 /// 归档会话的修改时间（epoch 毫秒）：归档时间取它，期望值才能写成字面量。
 const UPDATED_AT_MS: u64 = 1_700_000_000_000_u64;
 
-const DELETE_V1: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
-const DELETE_V2: (Method, &str) = (Method::DELETE, "/api/v2/session/{session_id}");
-const GET_V2: (Method, &str) = (Method::GET, "/api/v2/session/{session_id}");
+const DELETE_V1: (Method, &str) = (Method::DELETE, "/api/v1/session/{sessionID}");
+const DELETE_V2: (Method, &str) = (Method::DELETE, "/api/v2/session/{sessionID}");
+const GET_V2: (Method, &str) = (Method::GET, "/api/v2/session/{sessionID}");
 
 /// 标题服务替身的配置：记录收到的等待调用，并按 `delay` 停顿。
 struct FakeTitleConfig {

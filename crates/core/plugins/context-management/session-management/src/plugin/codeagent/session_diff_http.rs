@@ -1,5 +1,6 @@
 //! 会话文件差异。会话决定工作目录，Git 只接收一次查询的目录快照。
 //! 历史消息由 file-backup 独立比较，不能用当前 Git 状态代替消息快照。
+use core_wire::requests::session::{SessionDiffPath, SessionWorkingTreeDiffPath};
 use std::{io, path::PathBuf, sync::Arc};
 
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, Query};
@@ -40,13 +41,14 @@ pub(super) fn register(
         git,
     });
     for prefix in ["/api/v1", "/api/v2"] {
-        let route = format!("{prefix}/session/{{session_id}}/diff");
+        let route = format!("{prefix}/session/{{sessionID}}/diff");
         let routes = routes.clone();
         http.register(
             ctx,
             Method::GET,
             &route,
-            move |Path(id): Path<String>, Query(query): Query<SessionDiffQuery>| {
+            move |Path(SessionDiffPath { session_id: id }): Path<SessionDiffPath>,
+                  Query(query): Query<SessionDiffQuery>| {
                 let routes = routes.clone();
                 async move { routes.diff(parse_session_id(&id)?, query).await.map(Json) }
             },
@@ -55,8 +57,11 @@ pub(super) fn register(
     http.register(
         ctx,
         Method::GET,
-        "/api/v2/session/{session_id}/working-tree-diff",
-        move |Path(id): Path<String>, Query(_): Query<SessionWorkingTreeDiffQuery>| {
+        "/api/v2/session/{sessionID}/working-tree-diff",
+        move |Path(SessionWorkingTreeDiffPath { session_id: id }): Path<
+            SessionWorkingTreeDiffPath,
+        >,
+              Query(_): Query<SessionWorkingTreeDiffQuery>| {
             let routes = routes.clone();
             async move {
                 let target = routes.target(parse_session_id(&id)?).await?;

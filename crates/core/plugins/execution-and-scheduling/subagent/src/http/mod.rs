@@ -29,6 +29,7 @@
 pub mod recovery;
 
 use agent_plugin_http::Path;
+use core_wire::requests::session::{SessionResumeSubagentPath, SessionSubagentRecoveryListPath};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -41,13 +42,13 @@ use serde::de::DeserializeOwned;
 use subagent_contracts::SubagentError;
 use subagent_contracts::subagent::Subagent;
 
-/// `GET /api/v2/session/{session_id}/subagent-recovery/candidates` 的 HTTP 路径
+/// `GET /api/v2/session/{sessionID}/subagent-recovery/candidates` 的 HTTP 路径
 /// （`session.subagent_recovery_list`）。
 pub const RECOVERY_CANDIDATES_PATH: &str =
-    "/api/v2/session/{session_id}/subagent-recovery/candidates";
-/// `POST /api/v2/session/{session_id}/subagent-recovery` 的 HTTP 路径
+    "/api/v2/session/{sessionID}/subagent-recovery/candidates";
+/// `POST /api/v2/session/{sessionID}/subagent-recovery` 的 HTTP 路径
 /// （`session.resumeSubagent`）。
-pub const RECOVERY_RESUME_PATH: &str = "/api/v2/session/{session_id}/subagent-recovery";
+pub const RECOVERY_RESUME_PATH: &str = "/api/v2/session/{sessionID}/subagent-recovery";
 
 /// 一次装配请求体读取的字节上限，与既有插件路由的限额一致。
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -111,7 +112,8 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         RECOVERY_CANDIDATES_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>, path: Path<String>| {
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  path: Path<SessionSubagentRecoveryListPath>| {
                 let generation = Arc::clone(&generation);
                 async move { recovery::list_candidates(generation.active(), principal, path).await }
             }
@@ -124,7 +126,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         {
             let generation = Arc::clone(&generation);
             move |principal: Option<Extension<RequestPrincipal>>,
-                  path: Path<String>,
+                  path: Path<SessionResumeSubagentPath>,
                   body: Body| {
                 async move { recovery::resume(generation.active(), principal, path, body).await }
             }

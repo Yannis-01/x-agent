@@ -1,4 +1,4 @@
-//! `POST /api/v2/session/{session_id}/prompt_async`：受理一条输入并返回受理回执。
+//! `POST /api/v2/session/{sessionID}/prompt_async`：受理一条输入并返回受理回执。
 //!
 //! 请求里的 `permission_mode` 不经实例配置表达：有值时在受理前经共享契约交给权限插件，
 //! 切换这个会话的权限模式，本次输入的工具调用就按新模式裁决。
@@ -28,7 +28,7 @@ use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
     PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestInputType, PromptAsyncRequestModel,
-    PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
+    PromptAsyncRequestPartsItem, SessionPromptAsyncPath, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use model_selection_contracts::TranscriptModelWriter;
@@ -517,7 +517,7 @@ fn write_system_prompt_request(
 pub async fn prompt_async(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    Path(session_id): Path<String>,
+    Path(SessionPromptAsyncPath { session_id }): Path<SessionPromptAsyncPath>,
     Query(request_query): Query<SessionPromptAsyncQuery>,
     body: Body,
 ) -> Response {
