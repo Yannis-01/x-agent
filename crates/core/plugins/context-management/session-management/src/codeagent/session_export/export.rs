@@ -123,6 +123,18 @@ impl SessionExport {
                 "export output directory is not a directory".to_owned(),
             ));
         }
+        let exists = self
+            .transcript
+            .api
+            .session_exists(&request.session_id)
+            .await
+            .map_err(|error| match error {
+                TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
+                other => ExportError::Transcript(other),
+            })?;
+        if !exists {
+            return Err(ExportError::NotFound);
+        }
         let target = TranscriptTarget::Session(request.session_id.clone());
         let params = read_params(request.revision);
         let read_started = Instant::now();

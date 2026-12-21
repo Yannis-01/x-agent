@@ -305,7 +305,12 @@ async fn metadata_before_first_user_message_stays_in_memory_until_prompt() {
     let metadata_names: Vec<&str> = records
         .iter()
         .filter(|record| {
-            record.entry.get("subtype") == Some(&serde_json::json!("metadata_changed"))
+            record.entry.get("type") == Some(&serde_json::json!("attachment"))
+                && record
+                    .entry
+                    .get("subtype")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|subtype| subtype.starts_with("metadata-change/"))
         })
         .filter_map(|record| record.entry.get("name").and_then(serde_json::Value::as_str))
         .collect();

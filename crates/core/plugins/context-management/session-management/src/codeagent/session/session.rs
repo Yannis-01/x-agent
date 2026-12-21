@@ -695,6 +695,17 @@ pub(crate) fn map_write_error(error: TranscriptError) -> MessageWriteError {
     }
 }
 
+/// 会话操作错误 → 消息写入错误：存在性检查失败按会话不存在或持久化错误传递。
+pub(crate) fn map_session_write_error(error: SessionError) -> MessageWriteError {
+    match error {
+        SessionError::NotFound => MessageWriteError::SessionNotFound,
+        SessionError::Transcript(error) => map_write_error(error),
+        SessionError::PersistenceDisabled => MessageWriteError::PersistenceDisabled,
+        SessionError::PersistenceFenced => MessageWriteError::PersistenceFenced,
+        other => MessageWriteError::Internal(format!("{other:?}")),
+    }
+}
+
 /// 由注册表条目生成会话句柄。
 fn handle_of(entry: Option<&SessionEntry>) -> Option<SessionHandle> {
     entry.map(|entry| SessionHandle {

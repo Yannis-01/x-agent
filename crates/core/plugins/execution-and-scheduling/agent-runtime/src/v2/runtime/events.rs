@@ -8,6 +8,7 @@
 //! 与稳定错误分类留在 Agent Runtime 的滚动日志里，供不接事件总线的运维侧定位。
 
 use super::*;
+use crate::v2::event_envelope::now;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 
@@ -111,7 +112,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
             ),
             RuntimeEvent::StatusChanged(status) => {
                 let emitted = ctx.emit::<ev::AgentStatusChangedEvent>(
-                    ev::EventEnvelope::now(
+                    now(
                         ev::AgentStatusChangedEvent::NAME,
                         ev::AgentStatusChanged {
                             identity: identity.clone(),
@@ -126,7 +127,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 let _ = emitted;
                 if *status == VisibilityStatus::Idle {
                     ctx.emit::<AgentIdleEvent>(
-                        ev::EventEnvelope::now(
+                        now(
                             AgentIdleEvent::NAME,
                             ev::AgentStatusChanged {
                                 identity: identity.clone(),
@@ -144,7 +145,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
             RuntimeEvent::AgentCompleted(payload) => {
                 log_run_failure(payload);
                 let emitted = ctx.emit::<ev::AgentCompletedEvent>(
-                    ev::EventEnvelope::now(ev::AgentCompletedEvent::NAME, payload.clone())
+                    now(ev::AgentCompletedEvent::NAME, payload.clone())
                         .with_source(ev::SOURCE)
                         .with_session_id(identity.session_id.to_string())
                         .with_visibility(ev::AgentCompletedEvent::VISIBILITY),
@@ -153,7 +154,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 let _ = emitted;
                 if payload.outcome != LoopOutcome::Completed {
                     ctx.emit::<AgentFailedEvent>(
-                        ev::EventEnvelope::now(AgentFailedEvent::NAME, payload.clone())
+                        now(AgentFailedEvent::NAME, payload.clone())
                             .with_source(ev::SOURCE)
                             .with_session_id(identity.session_id.to_string())
                             .with_visibility(ev::AgentCompletedEvent::VISIBILITY),
@@ -178,7 +179,7 @@ fn emit_lifecycle(
     macro_rules! emit_lifecycle_event {
         ($event:ty) => {
             ctx.emit::<$event>(
-                ev::EventEnvelope::now(<$event>::NAME, payload.clone())
+                now(<$event>::NAME, payload.clone())
                     .with_source(ev::SOURCE)
                     .with_session_id(session_id.clone())
                     .with_visibility(<$event>::VISIBILITY),

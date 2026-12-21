@@ -81,8 +81,9 @@ fn modern_transcript_matches_full_load() {
             "message": {"role": "user", "content": "duplicate uuid"},
         })),
         encode(json!({
-            "type": "system",
-            "subtype": "metadata_changed",
+            "type": "attachment",
+            "subtype": "metadata-change/n",
+            "isMute": true,
             "uuid": "m-1",
             "timestamp": "2026-01-01T00:00:04.000Z",
             "_codeagentRevision": 7,

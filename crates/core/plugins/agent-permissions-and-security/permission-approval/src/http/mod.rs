@@ -47,8 +47,9 @@ use core_wire::requests::session::{
     SessionRemoveDirectoryQuery,
 };
 use core_wire::responses::permission::{
-    PermissionExplainData, PermissionExplainDataRisk, PermissionExplainResponse, PermissionRequest,
-    PermissionRuleAddResponse, PermissionRuleItem, PermissionRulesListResponse,
+    PermissionExplainData, PermissionExplainDataRisk, PermissionExplainResponse,
+    PermissionReplyResponse200, PermissionRequest, PermissionRuleAddResponse, PermissionRuleItem,
+    PermissionRulesDeleteResponse200, PermissionRulesListResponse,
 };
 use core_wire::responses::session::{WorkingDirectoryList, WorkingDirectoryListDirectoriesItem};
 use std::{io, sync::Arc};
@@ -277,13 +278,15 @@ impl HttpState {
                 .reply(kernel_principal(&principal), request.clone())
                 .await
             {
-                Ok(Some(replied)) => return Json(replied).into_response(),
+                Ok(Some(replied)) => {
+                    return Json::<PermissionReplyResponse200>(replied).into_response();
+                }
                 Ok(None) => {}
                 Err(error) => return request_failed(error.http_status(), &error.to_string()),
             }
         }
         match self.approval.reply_permission(request).await {
-            Ok(replied) => Json(replied).into_response(),
+            Ok(replied) => Json::<PermissionReplyResponse200>(replied).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
     }
@@ -390,7 +393,7 @@ impl HttpState {
                 .await
         });
         match result {
-            Ok(deleted) => Json(deleted).into_response(),
+            Ok(deleted) => Json::<PermissionRulesDeleteResponse200>(deleted).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
     }

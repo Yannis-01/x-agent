@@ -1,9 +1,12 @@
-use crate::v2::loop_runtime::{
-    LoopContext, LoopEngine,
-    model::reply_events::now_ms,
-    recovery::approval,
-    session::settlement::{SESSION_SERVICE_REQUIRED, append_tool_results, session_service},
-    tools::batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
+use crate::v2::{
+    event_envelope::now,
+    loop_runtime::{
+        LoopContext, LoopEngine,
+        model::reply_events::now_ms,
+        recovery::approval,
+        session::settlement::{SESSION_SERVICE_REQUIRED, append_tool_results, session_service},
+        tools::batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
+    },
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, ToolEvidence, ToolFailureKind, ToolResult,
@@ -110,7 +113,7 @@ impl LoopEngine {
             return;
         };
         let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(
-            ev::EventEnvelope::now(
+            now(
                 ev::ToolCallStartedEvent::NAME,
                 ev::ToolCallStarted {
                     session_id: ctx.input.session_id.clone(),
@@ -158,7 +161,7 @@ impl LoopEngine {
             ended_at_ms: now_ms(),
         };
         // 工具完成事件由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-        let event = ev::EventEnvelope::now(ev::ToolCallCompletedEvent::NAME, payload)
+        let event = now(ev::ToolCallCompletedEvent::NAME, payload)
             .with_source(ev::SOURCE)
             .with_session_id(ctx.input.session_id.to_string())
             .with_visibility(ev::ToolCallCompletedEvent::VISIBILITY);

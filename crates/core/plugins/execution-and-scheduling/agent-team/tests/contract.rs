@@ -113,6 +113,8 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.permission.session_mode.query", false),
             // 高危操作的审批桥接。
             ("codeagent.approval.pending_asks", false),
+            // 建成员时把团队允许路径写成会话级规则。
+            ("codeagent.permission.rule-editing", false),
             // 团队工具开关。
             ("codeagent.feature-flags", false),
             // 建队时读一次 `teammateDefaultModel`。

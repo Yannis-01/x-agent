@@ -16,7 +16,10 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cordis_plugin_sdk::PluginRunContext;
-use core_wire::requests::workflow::WorkflowRunBody;
+use core_wire::requests::workflow::{
+    WorkflowAbortPath, WorkflowGetInstancePath, WorkflowRetryAgentPath, WorkflowRunBody,
+    WorkflowRunPath, WorkflowSkipAgentPath,
+};
 use core_wire::responses::workflow::{
     WorkflowAbortResponse, WorkflowInfo, WorkflowPhase, WorkflowRetryAgentResponse,
     WorkflowRunArtifact, WorkflowRunDetail, WorkflowRunResponse, WorkflowRunResponseStatus,
@@ -334,7 +337,8 @@ pub fn register(
         ctx,
         Method::POST,
         "/workflow/{workflowName}/run",
-        move |ApiPath(workflow_name): ApiPath<String>, ApiJson(body): ApiJson<WorkflowRunBody>| {
+        move |ApiPath(WorkflowRunPath { workflow_name }): ApiPath<WorkflowRunPath>,
+              ApiJson(body): ApiJson<WorkflowRunBody>| {
             let service = Arc::clone(&run);
             async move {
                 if body.session_id.is_empty() {
@@ -369,7 +373,7 @@ pub fn register(
         ctx,
         Method::GET,
         "/workflow/{runId}",
-        move |ApiPath(run_id): ApiPath<String>| {
+        move |ApiPath(WorkflowGetInstancePath { run_id }): ApiPath<WorkflowGetInstancePath>| {
             let service = Arc::clone(&detail);
             async move {
                 detail_response(&service, &run_id)
@@ -384,7 +388,7 @@ pub fn register(
         ctx,
         Method::POST,
         "/workflow/{runId}/abort",
-        move |ApiPath(run_id): ApiPath<String>| {
+        move |ApiPath(WorkflowAbortPath { run_id }): ApiPath<WorkflowAbortPath>| {
             let service = Arc::clone(&abort);
             async move { abort_result(&service, run_id) }
         },
@@ -395,9 +399,9 @@ pub fn register(
         ctx,
         Method::POST,
         "/workflow/{runId}/agents/{agentId}/skip",
-        move |ApiPath((run_id, agent_id)): ApiPath<(String, String)>| {
+        move |ApiPath(path): ApiPath<WorkflowSkipAgentPath>| {
             let service = Arc::clone(&skip);
-            async move { skip_result(&service, run_id, agent_id) }
+            async move { skip_result(&service, path.run_id, path.agent_id) }
         },
     )?;
 
@@ -405,9 +409,9 @@ pub fn register(
         ctx,
         Method::POST,
         "/workflow/{runId}/agents/{agentId}/retry",
-        move |ApiPath((run_id, agent_id)): ApiPath<(String, String)>| {
+        move |ApiPath(path): ApiPath<WorkflowRetryAgentPath>| {
             let service = Arc::clone(&service);
-            async move { retry_result(&service, run_id, agent_id) }
+            async move { retry_result(&service, path.run_id, path.agent_id) }
         },
     )
 }

@@ -71,7 +71,7 @@ use core_runtime_services::lifecycle::LaunchContextService;
 use core_runtime_services::public_events::PublicEventMappingService;
 use fs_contracts::FileSystemService;
 use permission_contracts::{
-    PendingPermissionAsksService, SessionPermissionModeQueryService,
+    EditPermissionRulesService, PendingPermissionAsksService, SessionPermissionModeQueryService,
     SessionPermissionModeSwitchService,
 };
 use storage_contracts::StorageService;
@@ -148,6 +148,7 @@ impl Plugin for AgentTeamPlugin {
             .optional::<SessionPermissionModeSwitchService>()
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
+            .optional::<EditPermissionRulesService>()
             .optional::<FeatureFlagSdk>()
             .optional::<SettingsProvider>()
             // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
@@ -178,6 +179,7 @@ impl Plugin for AgentTeamPlugin {
         let _permission_switch = optional::<SessionPermissionModeSwitchService>(&context);
         let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
+        let permission_rules = optional::<EditPermissionRulesService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
         let settings = optional::<SettingsProvider>(&context);
 
@@ -282,6 +284,7 @@ impl Plugin for AgentTeamPlugin {
                 runtime: agent_runtime,
                 session,
                 settings,
+                permission_rules,
                 paths,
             },
             cache.clone(),

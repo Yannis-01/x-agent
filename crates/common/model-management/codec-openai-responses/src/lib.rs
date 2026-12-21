@@ -711,6 +711,7 @@ impl Assembly {
             .collect();
         let mut blocks = Vec::new();
         let mut call_ids = HashSet::new();
+        let mut has_function = !self.calls.is_empty();
         let mut has_text = false;
         for (output_index, item) in response.output.into_iter().enumerate() {
             match item {
@@ -808,6 +809,7 @@ impl Assembly {
                     status,
                 } => {
                     let key = output_index as u32;
+                    has_function = true;
                     let block = self
                         .calls
                         .entry(key)
@@ -862,20 +864,21 @@ impl Assembly {
         {
             return Err(failure(ErrorCategory::Validation));
         }
-        let finish = if !call_ids.is_empty() {
+        let finish = if incomplete {
+            // 固定工具接口必须返回正文或动作，结构化调用可单独交付停止原因和用量。
+            if !has_text && matches!(enabled_tools, ToolSet::Fixed(_)) {
+                return Err(failure(ErrorCategory::ResourceExhausted));
+            }
+            if has_function && matches!(enabled_tools, ToolSet::Declared(_)) {
+                chunks.push(agent_model_inference_support::tools::truncated_tool_call());
+            }
+            StopReason::MaxTokens
+        } else if !call_ids.is_empty() {
             StopReason::ToolUse
         } else if has_text {
-            if incomplete {
-                StopReason::MaxTokens
-            } else {
-                StopReason::EndTurn
-            }
+            StopReason::EndTurn
         } else {
-            return Err(failure(if incomplete {
-                ErrorCategory::ResourceExhausted
-            } else {
-                ErrorCategory::Validation
-            }));
+            return Err(failure(ErrorCategory::Validation));
         };
         chunks.push(Chunk::Usage(usage));
         Ok((

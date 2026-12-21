@@ -7,16 +7,23 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
+
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilityStatus};
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{
-    AgentTeam, CompletionStatus, CreateTeamRequest, Identity, IdleReason, MemberModeChange,
-    MemberModel, MemberStatus, RuntimeLocation, SetMemberModesRequest, StructuredMessage,
-    TeamBackend, TeamRole,
+    AgentTeam, AllowedPath, CompletionStatus, CreateTeamRequest, Identity, IdleReason,
+    MemberModeChange, MemberModel, MemberStatus, PathCapability, RuntimeLocation,
+    SetMemberModesRequest, StructuredMessage, TeamBackend, TeamRole,
 };
 use codeagent_plugin_agent_team::team::MemberLifecycle;
 use core_contracts::{AgentId, SessionId};
 use fs_contracts::FsErrorCode;
+use permission_contracts::{
+    AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
+    EditPermissionRules, ListPermissionRulesQuery, PermissionError, PermissionFuture,
+    PermissionRuleItem, RuleBehavior,
+};
 use subagent_contracts::CallerContext;
 use subagent_contracts::ports::TaskId;
 use support::coordinator::{CoordinatorHarness, LEADER_AGENT, LEADER_SESSION, OTHER_SESSION, TEAM};
@@ -27,6 +34,79 @@ use support::member::{MEMBER, MemberHarness};
 const FIRST_COLOR: &str = "#ef4444";
 /// 第二个成员的识别色。
 const SECOND_COLOR: &str = "#f97316";
+
+/// 记录团队写入了哪些会话规则。
+struct RecordingRules {
+    /// 已写入的新增请求，按调用顺序保存。
+    rules: Arc<Mutex<Vec<AddPermissionRuleRequest>>>,
+}
+
+impl EditPermissionRules for RecordingRules {
+    fn add_permission_rule(
+        &self,
+        request: AddPermissionRuleRequest,
+    ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
+        let rule = PermissionRuleItem {
+            source: "session".to_owned(),
+            rule_behavior: RuleBehavior::Allow,
+            rule_value: request.rule_value.clone(),
+            raw_rule_string: request.rule_value.raw_rule(),
+            editable: true,
+        };
+        self.rules.lock().unwrap().push(request);
+        Box::pin(async move {
+            Ok(AddPermissionRuleReceipt {
+                success: true,
+                rule,
+            })
+        })
+    }
+
+    fn delete_permission_rule(
+        &self,
+        _request: DeletePermissionRuleRequest,
+    ) -> PermissionFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn list_permission_rules(
+        &self,
+        _query: ListPermissionRulesQuery,
+    ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// 拒绝所有会话规则写入的替身。
+struct RejectingRules;
+
+impl EditPermissionRules for RejectingRules {
+    fn add_permission_rule(
+        &self,
+        _request: AddPermissionRuleRequest,
+    ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
+        Box::pin(async { Err(PermissionError::InvalidRequest("rejected".to_owned())) })
+    }
+
+    fn delete_permission_rule(
+        &self,
+        _request: DeletePermissionRuleRequest,
+    ) -> PermissionFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn list_permission_rules(
+        &self,
+        _query: ListPermissionRulesQuery,
+    ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// 一条绝对目录在规则里的模式。
+fn glob(path: &std::path::Path) -> String {
+    format!("{}/**", path.to_string_lossy().replace('\\', "/"))
+}
 
 #[tokio::test]
 async fn creating_a_team_writes_an_archive_and_refuses_a_second_team() {
@@ -128,6 +208,98 @@ async fn a_member_without_force_plan_keeps_the_requested_mode() {
     assert!(!member.force_plan);
     assert_eq!(member.permission_mode.as_deref(), Some("acceptEdits"));
     assert_eq!(member.pre_plan_mode, None);
+}
+
+/// 建队时保存允许路径，派生成员时按能力写成该成员会话的 allow 规则。
+#[tokio::test]
+async fn allowed_paths_are_applied_as_member_session_rules() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let harness = CoordinatorHarness::with_session_rules(Arc::new(RecordingRules {
+        rules: Arc::clone(&written),
+    }));
+    harness.session.script_cwd(std::env::temp_dir());
+    let docs = std::env::temp_dir().join("team-allowed-docs");
+    let src = std::env::temp_dir().join("team-allowed-src");
+    let mut request = harness.request(TEAM, None);
+    request.allowed_paths = vec![
+        AllowedPath {
+            path: docs.to_string_lossy().into_owned(),
+            capabilities: vec![PathCapability::Read],
+            added_by: "client".to_owned(),
+            added_at: None,
+        },
+        AllowedPath {
+            path: src.to_string_lossy().into_owned(),
+            capabilities: vec![PathCapability::Edit],
+            added_by: "client".to_owned(),
+            added_at: None,
+        },
+    ];
+    harness
+        .bound()
+        .create_team(request)
+        .await
+        .expect("a team with allowed paths");
+
+    let manifest = harness.manifest(TEAM).await;
+    assert_eq!(manifest.allowed_paths.len(), 2);
+    assert_eq!(manifest.allowed_paths[0].added_by, "lead");
+    assert!(manifest.allowed_paths[0].added_at.is_some());
+
+    harness
+        .create_member("explorer", "map the allowed paths")
+        .await
+        .expect("a member is spawned");
+    let member = harness.member("explorer").await;
+    let rules = written.lock().unwrap();
+    assert_eq!(rules.len(), 3, "Read + Edit + Write");
+    assert!(
+        rules
+            .iter()
+            .all(|rule| rule.session_id.as_deref() == Some(member.member_agent_id.as_str()))
+    );
+    let pairs: Vec<(&str, &str)> = rules
+        .iter()
+        .filter_map(|rule| {
+            Some((
+                rule.rule_value.tool_name.as_str(),
+                rule.rule_value.rule_content.as_deref()?,
+            ))
+        })
+        .collect();
+    let docs_rule = glob(&docs);
+    let src_rule = glob(&src);
+    assert!(pairs.contains(&("Read", docs_rule.as_str())));
+    assert!(pairs.contains(&("Edit", src_rule.as_str())));
+    assert!(pairs.contains(&("Write", src_rule.as_str())));
+}
+
+/// 单条规则写入失败只记 WARN，成员照常派生。
+#[tokio::test]
+async fn a_failed_allowed_path_rule_does_not_block_member_creation() {
+    let harness = CoordinatorHarness::with_session_rules(Arc::new(RejectingRules));
+    harness.session.script_cwd(std::env::temp_dir());
+    let mut request = harness.request(TEAM, None);
+    request.allowed_paths = vec![AllowedPath {
+        path: std::env::temp_dir()
+            .join("team-rejected-docs")
+            .to_string_lossy()
+            .into_owned(),
+        capabilities: vec![PathCapability::Read],
+        added_by: "client".to_owned(),
+        added_at: None,
+    }];
+    harness
+        .bound()
+        .create_team(request)
+        .await
+        .expect("a team with allowed paths");
+
+    harness
+        .create_member("explorer", "map the crate anyway")
+        .await
+        .expect("a refused rule does not block the member");
+    assert_eq!(harness.member("explorer").await.name, "explorer");
 }
 
 /// 派生模型优先级：调用参数覆盖团队快照，两者都没有时为 `None`。

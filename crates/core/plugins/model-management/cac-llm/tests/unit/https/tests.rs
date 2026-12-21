@@ -1833,6 +1833,12 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                         assert!(request.get("tools").is_none());
                         (json!({"role":"assistant","content":"working","reasoning":{"kind":"metadata"},"reasoning_content":"check input"}), "stop")
                     }
+                    [user] if user["content"] == "truncated tool" => {
+                        (json!({"role":"assistant","content":"partial","tool_calls":[{
+                            "index":0,"id":"call-3","type":"function",
+                            "function":{"name":builtin_tool,"arguments":"{\"text\":"}
+                        }]}), "length")
+                    }
                     [user] if user["content"] == "run built-in" => {
                         assert_eq!(request["tools"][0]["function"]["name"], builtin_tool);
                         (json!({"role":"assistant","tool_calls":[{
@@ -2073,6 +2079,23 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         Chunk::Finish(Ok(_)),
     ] if delta.name.as_deref() == Some(builtin_tool)
         && name == builtin_tool && *input == json!({"text":"hello"})));
+
+    call.messages[0].content = MessageContent::Text("truncated tool".into());
+    let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+    let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        Chunk::BlockCompleted {
+            block: ContentBlock::ToolUse { .. },
+            ..
+        }
+    )));
+    assert!(
+        matches!(&chunks[..], [.., Chunk::Usage(usage), Chunk::Finish(Ok(reply))]
+        if reply.finish == model_access_contracts::inference::StopReason::MaxTokens
+            && reply.usage == *usage && usage.input_tokens == 15 && usage.output_tokens == 3
+            && matches!(reply.content.as_slice(), [ContentBlock::Text { text, .. }] if text == "partial"))
+    );
 
     call.tools.clear();
     call.messages[0].content = MessageContent::Text("plain stream".into());

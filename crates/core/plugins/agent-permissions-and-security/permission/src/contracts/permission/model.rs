@@ -1,69 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{future::Future, pin::Pin};
 
-/// An object-safe asynchronous permission operation.
-pub type PermissionFuture<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, PermissionError>> + Send + 'a>>;
-
-/// Business errors never imply permission to execute.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum PermissionError {
-    /// An input or descriptor is invalid.
-    #[error("invalid permission request: {0}")]
-    InvalidRequest(String),
-    /// A selected mode cannot currently be called.
-    #[error("permission mode is unavailable: {0}")]
-    ModeUnavailable(String),
-    /// Stored state cannot be interpreted by this mode.
-    #[error("permission mode state is incompatible")]
-    ModeStateIncompatible,
-    /// A concurrent business transaction committed first.
-    #[error("permission session state conflict")]
-    StateConflict,
-    /// A command key was reused for another operation.
-    #[error("permission command idempotency conflict")]
-    IdempotencyConflict,
-    /// A configured policy cannot be called.
-    #[error("permission policy is unavailable: {0}")]
-    PolicyUnavailable(String),
-    /// A required session was not opened.
-    #[error("permission session not found")]
-    SessionNotFound,
-    /// 要删除或修改的规则在配置里不存在。
-    #[error("permission rule not found: {0}")]
-    RuleNotFound(String),
-    /// 要删除的额外工作目录不存在。
-    #[error("additional working directory not found: {0}")]
-    DirectoryNotFound(String),
-    /// 额外工作目录来自只能手工编辑的配置来源，不能通过接口删除。
-    #[error("additional working directory {1} comes from {0} settings and must be removed there")]
-    DirectoryNotRemovable(String, String),
-    /// 要添加的额外工作目录路径为空。
-    #[error("additional working directory path is empty")]
-    EmptyDirectoryPath,
-    /// 要添加的额外工作目录不存在或不可访问。
-    #[error("Path {0} was not found.")]
-    DirectoryPathNotFound(String),
-    /// 要添加的额外工作目录不是目录。
-    #[error("{0} is not a directory.")]
-    NotADirectory(String),
-    /// 要添加的目录已经包含在会话现有的某个工作目录之内。
-    #[error("{0} is already accessible within the existing working directory {1}.")]
-    DirectoryAlreadyInWorkingDirectory(String, String),
-    /// A matcher cannot be called.
-    #[error("rule matcher is unavailable: {0}")]
-    MatcherUnavailable(String),
-    /// Compiled data has an unsupported format.
-    #[error("rule matcher compiled format is incompatible")]
-    MatcherIncompatible,
-    /// Two writers used the same rule version.
-    #[error("rule revision conflict")]
-    RevisionConflict,
-    /// Backend or allocation failed.
-    #[error("permission storage failure: {0}")]
-    StoreFailure(String),
-}
+pub use permission_contracts::{DecisionVote, PermissionError, PermissionFuture};
 
 /// 本次权限判断所属的范围：主体、工作区和会话标识。
 /// 由宿主/调用入口传入，scope.session 对应 sessionId。
@@ -99,19 +37,6 @@ pub struct FrozenToolCall {
     pub tool_version: String,
     /// 原始工具参数（JSON 对象）。权限模块从中读取 command、file_path、isReadOnly、resolvedFilePath。
     pub input: Value,
-}
-
-/// 模式和策略内部使用的四种判断意见，最终会被合并成对外的三态结果。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum DecisionVote {
-    /// 认为可以允许本次操作。
-    Allow,
-    /// 认为应当拒绝本次操作。
-    Deny,
-    /// 认为本次操作需要用户确认。
-    Ask,
-    /// 没有意见，交由其他参与者补充；最终仍无人决定时转换为 Ask。
-    Abstain,
 }
 
 /// 某个模式或策略给出的判断意见，以及给出该意见的原因。
@@ -187,30 +112,5 @@ impl std::fmt::Debug for Evaluation {
             .field("session", &self.session)
             .field("rule_outcome", &self.rule_outcome)
             .finish()
-    }
-}
-
-/// SDK HTTP 接口返回的状态码：参数错误 400，找不到 404，其余按 500 处理。
-impl PermissionError {
-    /// 这个错误对应的 HTTP 状态码。
-    pub fn http_status(&self) -> u16 {
-        match self {
-            Self::InvalidRequest(_)
-            | Self::DirectoryNotRemovable(..)
-            | Self::EmptyDirectoryPath
-            | Self::DirectoryPathNotFound(_)
-            | Self::NotADirectory(_)
-            | Self::DirectoryAlreadyInWorkingDirectory(..) => 400,
-            Self::RuleNotFound(_) | Self::SessionNotFound | Self::DirectoryNotFound(_) => 404,
-            Self::ModeUnavailable(_)
-            | Self::ModeStateIncompatible
-            | Self::StateConflict
-            | Self::IdempotencyConflict
-            | Self::PolicyUnavailable(_)
-            | Self::MatcherUnavailable(_)
-            | Self::MatcherIncompatible
-            | Self::RevisionConflict
-            | Self::StoreFailure(_) => 500,
-        }
     }
 }

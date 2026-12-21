@@ -69,7 +69,7 @@ use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue,
     OperationId, ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision,
     SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    TranscriptStoreBackend, TranscriptStoreEnvironment, TranscriptSummary, TranscriptTarget,
 };
 use context_management_contracts::transcript::{empty_entry_stream, error_entry_stream};
 use core_contracts::SessionId;
@@ -696,6 +696,13 @@ fn shared_receipts(config_home: &Path) -> ReceiptTable {
 impl TranscriptStoreBackend for JsonlStore {
     fn kind(&self) -> &'static str {
         JSONL_BACKEND_KIND
+    }
+
+    fn translation_store_environment(&self) -> Option<TranscriptStoreEnvironment> {
+        Some(TranscriptStoreEnvironment {
+            config_home: self.cfg.config_home.clone(),
+            session_data_dir: self.layout.projects_root().to_path_buf(),
+        })
     }
 
     /// 以目标会话身份派生新转录：clone / branch 的落盘语义只在这里实现一次。

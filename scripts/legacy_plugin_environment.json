@@ -19,9 +19,6 @@
     "std::env::var_os(\"PATH\")",
     "std::env::var_os(name)"
   ],
-  "execution-and-scheduling/agent-runtime/src/v2/loop_runtime/support/log.rs": [
-    "std::env::var(MODEL_CHUNKS_SWITCH)"
-  ],
   "infrastructure/configuration-and-feature-flags/src/feature_flags/process.rs": [
     "env::var(name)"
   ],

@@ -276,44 +276,50 @@ fn decode_with_tags(
             Some(Err(error)) => Err(error),
             None => Err(missing_body()),
         };
-        if let Ok(reply) = &result {
+        if let Ok((reply, truncated_tool)) = &result {
             yield Ok(Chunk::Start(header));
+            if *truncated_tool {
+                yield Ok(agent_model_inference_support::tools::truncated_tool_call());
+            }
             for (index, block) in reply.content.iter().enumerate() {
                 yield Ok(Chunk::BlockCompleted { block_index: index as u32, block: block.clone() });
             }
         }
-        yield Ok(Chunk::Finish(result.map_err(CallFailure::from)));
+        yield Ok(Chunk::Finish(result.map(|(reply, _)| reply).map_err(CallFailure::from)));
     })
 }
 
-fn decode_reply(
-    body: &[u8],
-    reasoning_tags: bool,
-) -> Result<ModelReply, core_contracts::ModelFailure> {
+fn decode_reply(body: &[u8], reasoning_tags: bool) -> Result<(ModelReply, bool), ModelFailure> {
     let ChatResponse {
         choices: [choice],
         usage,
     } = parse_reply(body)?;
     let message = choice.message;
-    let parse_tags =
-        reasoning_tags && matches!(choice.finish_reason.as_str(), "stop" | "tool_calls");
+    let calls = message.tool_calls.unwrap_or_default();
+    let truncated_tool = choice.finish_reason == "length" && !calls.is_empty();
+    let parse_tags = reasoning_tags
+        && matches!(
+            choice.finish_reason.as_str(),
+            "stop" | "tool_calls" | "length"
+        );
     let (text, tagged) = Tags::new(parse_tags)
-        .split(message.content, true)
+        .split(message.content, choice.finish_reason != "length")
         .map_err(protocol_failure)?;
-    finish_reply(
+    let reply = finish_reply(
         text,
         message.reasoning.text().or(tagged),
-        message.tool_calls.unwrap_or_default(),
+        calls,
         &choice.finish_reason,
         Some(usage),
-    )
+    )?;
+    Ok((reply, truncated_tool))
 }
 
 /// Validate the final tool arguments and assemble the reply for either HTTP format.
 fn finish_reply(
     text: Option<String>,
     reasoning: Option<String>,
-    calls: Vec<WireCall>,
+    mut calls: Vec<WireCall>,
     finish_reason: &str,
     usage: Option<Usage>,
 ) -> Result<ModelReply, ModelFailure> {
@@ -323,13 +329,14 @@ fn finish_reply(
     let finish = match finish_reason {
         "stop" if calls.is_empty() && text.is_some() => StopReason::EndTurn,
         "stop" | "tool_calls" if !calls.is_empty() => StopReason::ToolUse,
-        reason @ ("length" | "content_filter") => {
-            let category = if reason == "length" {
-                ErrorCategory::ResourceExhausted
-            } else {
-                ErrorCategory::PermissionDenied
-            };
-            return Err(ModelFailure::from(category)
+        "length" if usage.is_none() => return Err(ErrorCategory::ResourceExhausted.into()),
+        "length" => {
+            // Chat 没有逐个工具的完成标志。只有 tool_calls 终态才能交付可执行块。
+            calls.clear();
+            StopReason::MaxTokens
+        }
+        "content_filter" => {
+            return Err(ModelFailure::from(ErrorCategory::PermissionDenied)
                 .with_usage(usage.as_ref().and_then(|usage| usage.receipt().ok())));
         }
         _ => return Err(invalid()),
@@ -453,6 +460,8 @@ fn finish_stream(fragments: ReplyFragments) -> Result<(ModelReply, Vec<u32>), Mo
             .ok_or_else(|| Truncation::MissingFinishReason.failure())?,
         fragments.usage,
     )?;
+    // 工具索引位于末尾，长度截断时对应的调用没有完成块。
+    indices.truncate(reply.content.len());
     // The shared assembler emits text before reasoning, then tools in provider order.
     if matches!((text_index, fragments.reasoning_index), (Some(text), Some(reasoning)) if reasoning < text)
     {

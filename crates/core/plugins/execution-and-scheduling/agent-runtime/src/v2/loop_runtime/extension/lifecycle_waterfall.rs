@@ -1,8 +1,11 @@
 //! Loop 生命周期扩展点和阶段通知的执行适配。
 
-use crate::v2::loop_runtime::{
-    LOG_TARGET, LoopContext, LoopEngine, LoopLifecycleHook, LoopLifecycleStage,
-    LoopLifecycleWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+use crate::v2::{
+    event_envelope::now,
+    loop_runtime::{
+        LOG_TARGET, LoopContext, LoopEngine, LoopLifecycleHook, LoopLifecycleStage,
+        LoopLifecycleWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+    },
 };
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
@@ -21,7 +24,7 @@ impl LoopEngine {
                 .map(|turn| turn.summary.turn_id.clone()),
         };
         let _ = plugin_ctx.emit::<LoopStageEvent>(
-            ev::EventEnvelope::now(
+            now(
                 LoopStageEvent::NAME,
                 LoopStageNotification {
                     session_id: ctx.input.session_id.clone(),

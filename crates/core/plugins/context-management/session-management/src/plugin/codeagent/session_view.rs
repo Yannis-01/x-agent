@@ -6,6 +6,7 @@
 
 use agent_plugin_http::ApiError;
 use context_management_contracts::session::service::SessionInfoGetEvent;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::{session_slug, validate_session_id};
@@ -49,6 +50,35 @@ pub(super) fn session_error(error: SessionError) -> ApiError {
         }
         other => ApiError::internal(format!("{other:?}")),
     }
+}
+
+/// 会话相关操作的前置存在性检查：不存在返回 404，查询失败返回内部错误。
+pub(super) async fn ensure_session_exists(
+    sessions: &SessionService,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    match sessions.api.session_exists(session_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError::not_found(
+            "session.not_found",
+            "session not found",
+        )),
+        Err(error) => Err(session_error(error)),
+    }
+}
+
+/// 会话相关操作的前置检查：先确认存在，再确保持久化会话已打开并恢复登记。
+pub(super) async fn ensure_session_open(
+    sessions: &SessionService,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    ensure_session_exists(sessions, session_id).await?;
+    sessions
+        .api
+        .open_session(session_id, None, None)
+        .await
+        .map_err(session_error)?;
+    Ok(())
 }
 
 /// 会话当前生效的权限模式，取自会话元数据。

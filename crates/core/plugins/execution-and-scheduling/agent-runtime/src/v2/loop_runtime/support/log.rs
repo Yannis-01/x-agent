@@ -10,5 +10,8 @@ const MODEL_CHUNKS_SWITCH: &str = "CODEAGENT_DEBUG_MODEL_CHUNKS";
 ///
 /// 每次模型请求读取一次环境变量，因此进程启动后修改变量会在下一次请求时生效。
 pub(in crate::v2::loop_runtime) fn model_chunk_logging_enabled() -> bool {
-    std::env::var(MODEL_CHUNKS_SWITCH).as_deref() != Ok("0")
+    crate::env_access::ENVIRONMENT
+        .var(MODEL_CHUNKS_SWITCH)
+        .as_deref()
+        != Ok("0")
 }

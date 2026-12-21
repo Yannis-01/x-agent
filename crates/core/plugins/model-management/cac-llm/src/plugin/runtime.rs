@@ -184,6 +184,7 @@ fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
 /// 两种目录入口共用同一套监听逻辑。每个插件代次独立持有配置，监听器不改写用户输入。
 fn listen_for_agent_models(context: &PluginRunContext) -> io::Result<Arc<AgentModelConfigs>> {
     let configs = Arc::new(AgentModelConfigs::default());
+    listen_for_output_recovery(context, &configs)?;
     let pending = configs.clone();
     context
         .on(Listener::<ev::AgentLoopStartEvent>::sync(move |_, event| {
@@ -226,6 +227,60 @@ fn listen_for_agent_models(context: &PluginRunContext) -> io::Result<Arc<AgentMo
         })
         .map_err(io::Error::other)?;
     Ok(configs)
+}
+
+fn listen_for_output_recovery(
+    context: &PluginRunContext,
+    configs: &Arc<AgentModelConfigs>,
+) -> io::Result<()> {
+    let requests = configs.clone();
+    context
+        .on(
+            Listener::<ev::LoopLlmRequestPreWaterfall>::around(move |_, args, next| {
+                let recovery = requests
+                    .active(&args.session_id, &args.run_id)
+                    .and_then(|c| c.recovery);
+                let turn = args.turn_id.clone();
+                Box::pin(async move {
+                    let mut output = next.run(args).await?;
+                    if !output.abort
+                        && output.error.is_none()
+                        && let (Some(recovery), Some(request)) = (recovery, &mut output.request)
+                    {
+                        recovery.begin(turn, request);
+                    }
+                    Ok(output)
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    let continuations = configs.clone();
+    context
+        .on(
+            Listener::<ev::LoopContinuationWaterfall>::around(move |_, input, next| {
+                let continuations = continuations.clone();
+                Box::pin(async move {
+                    let downstream = next.run(input.clone()).await?;
+                    if !downstream.is_continue
+                        && input.turn.succeeded
+                        && input.error.is_none()
+                        && input.tool_call_count == 0
+                        && input.turn.tools_submitted == 0
+                        && let Some(recovery) = continuations
+                            .active(&input.session_id, &input.run_id)
+                            .and_then(|c| c.recovery)
+                        && let Some(decision) = recovery.continuation(&input.turn.turn_id)
+                    {
+                        return Ok(decision);
+                    }
+                    Ok(downstream)
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    Ok(())
 }
 
 struct CatalogBinder {
