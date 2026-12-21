@@ -218,7 +218,7 @@ impl PluginHttpRoutes {
         let Some(route) = route else {
             return self.declared_response(request.method(), request.uri().path());
         };
-        crate::middleware::record_owner(&route.plugin, route.operation);
+        crate::middleware::record_owner(&request, &route.plugin, route.operation, &route.path);
         if !matches_operation(&mut request, &route.path, route.operation) {
             return Some(operation_changed());
         }

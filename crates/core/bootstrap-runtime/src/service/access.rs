@@ -14,7 +14,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use core_runtime_services::http_server::{DeviceIdentity, NativeResidentClient, RequestPrincipal};
+use core_runtime_services::http_server::{
+    DeviceIdentity, NativeResidentClient, RequestPrincipal, TrustedTraceClient,
+};
 use std::{
     fs::File,
     net::SocketAddr,
@@ -958,6 +960,11 @@ async fn authorize_bearer(
     }
     if is_launcher {
         parts.extensions.insert(TrustedLauncher);
+        // An unauthenticated service also reports Launcher. Only mark a verified
+        // native bearer here; transport still checks the accepted socket and proxy headers.
+        if native_request {
+            parts.extensions.insert(TrustedTraceClient);
+        }
         if let Some(marker) = maintenance_write {
             parts.extensions.insert(marker);
         }

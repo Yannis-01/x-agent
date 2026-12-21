@@ -25,10 +25,35 @@ pub(crate) type CommitObserver = Box<dyn FnOnce() + Send>;
 /// 写入队列中的一条请求。
 pub(crate) struct WriteEntry {
     pub(crate) request: BatchAppend,
+    pub(crate) traceparent: Option<String>,
     pub(crate) reply: Option<ReplySink>,
     pub(crate) on_commit: Option<CommitObserver>,
     /// 批次字节封顶用的粗略估算。
     pub(crate) approx_bytes: usize,
+}
+
+impl WriteEntry {
+    pub(crate) fn new(
+        request: BatchAppend,
+        reply: Option<ReplySink>,
+        on_commit: Option<CommitObserver>,
+    ) -> Self {
+        // Snapshot before queueing, never at replay. Do not persist or broadcast
+        // vendor state, journey IDs, request headers or unrelated session IDs.
+        let session = request.input.session_id.as_deref();
+        let traceparent = agent_observation::current_context()
+            .filter(|ctx| ctx.session_id().is_none() || ctx.session_id() == session)
+            .map(|ctx| ctx.traceparent().to_owned());
+        let approx_bytes =
+            approx_request_bytes(&request) + traceparent.as_ref().map_or(0, String::len);
+        Self {
+            request,
+            traceparent,
+            reply,
+            on_commit,
+            approx_bytes,
+        }
+    }
 }
 
 #[derive(Default)]

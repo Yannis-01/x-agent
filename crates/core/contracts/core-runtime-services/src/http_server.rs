@@ -43,6 +43,16 @@ pub struct DeviceIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeResidentClient;
 
+/// 宿主已通过凭据验证、允许传播追踪上下文的原生客户端。不能仅凭
+/// RequestPrincipal::Launcher 设置：关闭鉴权时也会得到该身份。
+#[derive(Clone, Copy, Debug)]
+pub struct TrustedTraceClient;
+
+tokio::task_local! {
+    /// 协商仅对当前 HTTP 调用有效。订阅创建时取值，不能在异步读帧时重新判断。
+    pub static SSE_TRACE_NEGOTIATED: bool;
+}
+
 /// Active plugin registration observed in one HTTP server generation.
 #[derive(Clone, Debug)]
 pub struct RegisteredRoute {

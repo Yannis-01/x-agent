@@ -13,6 +13,7 @@
 "source_components" = ["agent-edge", "agent-notifications", "agent-events", "agent-sse-event-bus"]
 
 [ "dependencies" ]
+agent-observation = { path = "../../../../common/observability/sdk", features = ["runtime"] }
 
 [dependencies.agent-event-journal]
 path = "../../../../common/event-journal"
