@@ -6,17 +6,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct QueueItemPath {
+pub struct QueueItemPath {
     // 会话标识。
     #[serde(rename = "sessionID")]
-    session_id: String,
+    pub session_id: String,
     // 被撤销的排队项。
-    id: String,
+    pub id: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-enum QueueRequest {
+pub enum QueueRequest {
     /// 手动命令，不接受运行标识或内部输入。
     Command {
         /// 命令名称。
@@ -28,46 +28,46 @@ enum QueueRequest {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum QueueCommand {
+pub enum QueueCommand {
     /// 手动压缩。
     Compact,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct QueueReceipt {
+pub struct QueueReceipt {
     /// 服务端生成的命令标识。
-    command_uuid: String,
+    pub command_uuid: String,
     /// 当前主体可见的排位。
-    position: Option<usize>,
+    pub position: Option<usize>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct QueueItem {
+pub struct QueueItem {
     /// 客户端可见的工作标识。
-    command_uuid: String,
+    pub command_uuid: String,
     /// 输入或命令。
-    kind: String,
+    pub kind: String,
     /// 命令名称，输入时为空。
-    name: Option<String>,
+    pub name: Option<String>,
     /// 当前排队状态。
-    status: String,
+    pub status: String,
     /// 可公开的展示文本。
-    text: Option<String>,
+    pub text: Option<String>,
     /// 入队时间（Unix 毫秒）。
-    queued_at_ms: u64,
+    pub queued_at_ms: u64,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct QueueResponse {
+pub struct QueueResponse {
     /// 当前主体可见的排队项。
-    items: Vec<QueueItem>,
+    pub items: Vec<QueueItem>,
     /// 等待客户端执行的命令标识。
-    ready_command: Option<String>,
+    pub ready_command: Option<String>,
     /// 会话队列版本。
-    revision: u64,
+    pub revision: u64,
 }
 
 pub const SESSION_QUEUE_LIST: SdkContract = SdkContract::v2("session.queue.list")

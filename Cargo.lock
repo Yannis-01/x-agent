@@ -2539,6 +2539,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-domain-events",
+ "core-openapi",
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",

@@ -1319,17 +1319,33 @@ async fn command_queue_checks_identity_and_command_allowlist() {
     host.mount().await;
     let path = format!("/api/v2/session/{KNOWN}/queue");
     let body = r#"{"kind":"command","name":"compact","arguments":{"providerID":"provider","modelID":"model"}}"#;
-    for invalid in [
-        body.replace("compact", "other"),
-        body.replace("command", "prompt"),
-        body.replace("provider\"", "\""),
-        body.replace("\"model\"", "\"model\",\"direction\":\"from\""),
-        body.replace("\"model\"", "\"model\",\"messageID\":\"m1\""),
-        body.replace("\"kind\"", "\"owner\":\"compact\",\"kind\""),
+    for (invalid, message) in [
+        (body.replace("compact", "other"), "invalid command"),
+        (body.replace("command", "prompt"), "invalid command"),
+        (body.replace("provider\"", "\""), "invalid command"),
+        (
+            body.replace("\"model\"", "\"model\",\"direction\":\"from\""),
+            "invalid command",
+        ),
+        (
+            body.replace("\"model\"", "\"model\",\"messageID\":\"m1\""),
+            "invalid command",
+        ),
+        (
+            body.replace("\"kind\"", "\"owner\":\"compact\",\"kind\""),
+            "invalid JSON request body",
+        ),
+        (
+            body.replace("\"compact\"", "42"),
+            "invalid JSON request body",
+        ),
     ] {
+        let response = host.send(Method::POST, &path, &invalid).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            host.send(Method::POST, &path, &invalid).await.status(),
-            StatusCode::BAD_REQUEST
+            body_json(response).await["error"]["message"],
+            message,
+            "{invalid}"
         );
     }
     let accepted = body_json(host.send(Method::POST, &path, body).await).await;
@@ -1371,18 +1387,37 @@ async fn command_queue_recovers_and_removes_ready_command() {
     let accepted = host.send(Method::POST, &path, body).await;
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     let receipt = body_json(accepted).await;
+    assert_eq!(receipt.as_object().unwrap().len(), 2);
+    assert!(receipt.get("position").is_some());
     let id = receipt["commandUuid"].as_str().unwrap();
     assert_eq!(
         host.send(Method::POST, &path, body).await.status(),
         StatusCode::CONFLICT
     );
-    let view = body_json(host.send(Method::GET, &path, "").await).await;
+    let response = host.send(Method::GET, &path, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let view = body_json(response).await;
+    assert!(view["revision"].is_u64());
     assert_eq!(view["readyCommand"], id);
     assert_eq!(view["items"], serde_json::json!([]));
     let removed = host.send(Method::DELETE, &format!("{path}/{id}"), "").await;
     assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(body_json(removed).await, true);
+    // 首条 Prompt 可立即执行，第二条才进入公开等待区。
+    enqueue_pending_prompt(&host, "prompt-running");
+    enqueue_pending_prompt(&host, "prompt-1");
     let view = body_json(host.send(Method::GET, &path, "").await).await;
-    assert!(view["readyCommand"].is_null());
+    assert_eq!(view.get("readyCommand"), Some(&serde_json::Value::Null));
+    let item = &view["items"][0];
+    assert!(item["queuedAtMs"].is_u64(), "{view}");
+    assert_eq!(
+        item,
+        &serde_json::json!({
+            "commandUuid": "prompt-1", "kind": "prompt", "name": null,
+            "status": "pending", "text": "prompt-1", "queuedAtMs": item["queuedAtMs"]
+        })
+    );
 }
 
 /// 插队撤销接口按输入顺序逐条删除仍在等待区的 Prompt。
