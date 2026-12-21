@@ -16,6 +16,9 @@ use tracing_subscriber::{
 };
 
 pub(crate) mod component;
+mod context_log;
+mod startup;
+pub use startup::Startup;
 mod config;
 pub(crate) mod event_connections;
 mod model_log;
@@ -114,6 +117,7 @@ impl Observability {
             };
         }
         if let Some(providers) = &providers {
+            let _ = agent_observation::install(providers.trace.clone());
             opentelemetry::global::set_meter_provider(providers.metrics.clone());
             let meter = providers.metrics.meter("codeagent");
             publish_export_meter(&meter);
@@ -133,7 +137,6 @@ impl Observability {
         if rejected {
             tracing::warn!(target: TARGET, "otlp_configuration_rejected");
         }
-        tracing::info!(target: TARGET, export_enabled = providers.is_some(), "service_starting");
         Self {
             providers,
             _file_log_guards: Some([
@@ -190,6 +193,7 @@ where
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
+                .event_format(context_log::ContextJson)
                 .with_writer(local_writer)
                 .with_filter(local_diagnostic_level())
                 .with_filter(filter_fn(is_local_diagnostic)),
@@ -270,6 +274,7 @@ fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
     matches!(
         metadata.target(),
         TARGET
+            | "agent_observation"
             | codeagent_plugin_http_server::LOG_TARGET
             | LOCAL_PLUGIN_TARGET
             | LOCAL_SECURITY_TARGET

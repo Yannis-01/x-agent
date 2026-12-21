@@ -125,6 +125,11 @@ pub fn current_context() -> Option<Context> {
     ACTIVE.try_with(Clone::clone).ok().flatten()
 }
 
+/// Check for a scoped operation without cloning its identifiers or OpenTelemetry state.
+pub fn has_active_context() -> bool {
+    ACTIVE.try_with(Option::is_some).unwrap_or(false)
+}
+
 /// Enrich normal tracing events with execution identity without overwriting explicit fields.
 pub fn enrich(fields: &mut serde_json::Map<String, Value>) {
     let _ = ACTIVE.try_with(|active| {
@@ -132,6 +137,9 @@ pub fn enrich(fields: &mut serde_json::Map<String, Value>) {
         let ids = &ctx.ids;
         if fields.contains_key("trace_id")
             || [
+                ("span_id", Some(ctx.span_id.as_str())),
+                ("parent_span_id", ctx.parent_span_id.as_deref()),
+                ("journey_id", ids.journey_id.as_deref()),
                 ("session_id", ids.session_id.as_deref()),
                 ("operation_id", ids.operation_id.as_deref()),
                 ("turn_id", ids.turn_id.as_deref()),
@@ -361,6 +369,21 @@ impl Context {
     }
     pub fn root(component: &'static str, name: &'static str) -> Self {
         Self::start(component, name, None, None, Identity::default())
+    }
+    /// Process entry is internal work, not an HTTP server span. Only the startup
+    /// operation should be parented to the launching process.
+    pub fn process_start(
+        component: &'static str,
+        name: &'static str,
+        parent: Option<&TraceParent>,
+    ) -> Self {
+        Self::start(
+            component,
+            name,
+            parent.map(TraceParent::remote_context),
+            None,
+            Identity::default(),
+        )
     }
     pub fn root_with_kind(
         component: &'static str,

@@ -3884,6 +3884,7 @@ version = "0.1.0"
 dependencies = [
  "agent-event-journal",
  "agent-local-credentials",
+ "agent-observation",
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
