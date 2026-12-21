@@ -335,6 +335,22 @@ async fn small_result_is_not_persisted() {
     assert!(persist.snapshot_state(SID).seen_ids.is_empty());
 }
 
+#[test]
+fn forget_session_drops_replacement_state() {
+    let persist = ContextPersist::new(None);
+    persist.with_state(SID, |state| {
+        state.freeze(tool_use_id("tool-1"));
+    });
+    assert!(!persist.snapshot_state(SID).seen_ids.is_empty());
+
+    persist.forget_session(SID);
+
+    assert!(
+        persist.snapshot_state(SID).seen_ids.is_empty(),
+        "关闭或删除后该会话状态应回到新会话默认值"
+    );
+}
+
 #[tokio::test]
 async fn image_block_and_exempt_results_are_skipped() {
     let home = tempfile::tempdir().expect("temp home");

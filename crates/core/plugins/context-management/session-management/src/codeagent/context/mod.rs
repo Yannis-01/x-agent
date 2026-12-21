@@ -254,6 +254,9 @@ impl Context {
     pub fn unregister_session(&self, session_id: &SessionId) {
         self.inner.registered().remove(session_id);
         self.inner.public_facts.remove(session_id);
+        // 系统提示词替换链与工具阶段同样属于会话上下文：关闭或删除时一并清除，避免重开沿用旧值。
+        self.inner.clear_system_prompt_override(session_id);
+        self.inner.tool_phase.end(session_id);
     }
 
     /// 当前代次的上下文访问句柄：`Context` 的无状态克隆。
@@ -533,6 +536,7 @@ impl ContextApi for Context {
             self.inner.registered().remove(session_id);
             // 系统提示词替换链属于会话上下文：释放上下文时一并清除，避免重新登记时沿用旧提示词。
             self.inner.clear_system_prompt_override(session_id);
+            self.inner.tool_phase.end(session_id);
             // 上下文已释放：提示词分段缓存同样失效，失败只记日志、不回滚删除。
             if let Err(error) = self.inner.prompt.api.invalidate_sections(session_id) {
                 tracing::warn!(

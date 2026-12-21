@@ -114,6 +114,18 @@ fn unregistered_sessions_have_no_tags() {
     assert!(index.tags(&SessionId::from("unknown")).is_empty());
 }
 
+#[test]
+fn remove_clears_session_facts() {
+    let index = SessionFactsIndex::default();
+    let session = SessionId::from("closed");
+    index.record_created(&created_envelope("closed", Some("parent")));
+    assert!(!index.tags(&session).is_empty());
+
+    index.remove(&session);
+
+    assert!(index.tags(&session).is_empty());
+}
+
 /// 目录切换只更新已登记会话的目录标签，创建时刻与父子事实保持不变。
 #[test]
 fn directory_changes_update_registered_sessions_only() {

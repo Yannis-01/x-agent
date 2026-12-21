@@ -42,18 +42,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codeagent_plugin_workspace_management::WorkspaceService;
-use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::{
     SessionCwdChangeEvent, SessionCwdChangeSyncEvent,
 };
 use context_management_contracts::session::service::{
-    MessageCreatedEvent, SessionDeletedEvent, SessionMetaCwdService, SessionMetaService,
-    SessionService,
+    MessageCreatedEvent, SessionClosedEvent, SessionDeletedEvent, SessionMetaCwdService,
+    SessionMetaService, SessionService,
 };
 use context_management_contracts::session::session::MessageCreatedPayload;
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::{SessionClosedPayload, SessionDeletedPayload};
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::{BoxFuture, EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
@@ -173,6 +173,17 @@ impl Plugin for SessionMetaCwdPlugin {
                 let reclaim = reclaim.clone();
                 async move {
                     reclaim.forget_session(&envelope.session_id());
+                    Ok(())
+                }
+            },
+        ))?;
+        // 会话正常关闭同样回收锁槽位；对未打开的会话删除仍由上面的 deleted 监听兜底。
+        let closed = cwd.clone();
+        ctx.on(Listener::<SessionClosedEvent>::new(
+            move |_ctx, envelope: EventEnvelope<SessionClosedPayload>| {
+                let closed = closed.clone();
+                async move {
+                    closed.forget_session(&envelope.session_id());
                     Ok(())
                 }
             },

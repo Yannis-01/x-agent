@@ -194,6 +194,36 @@ async fn relocation_moves_the_transcript_and_following_writes_use_the_new_direct
     assert_eq!(file_lines(&new_agent), 2);
 }
 
+#[tokio::test]
+async fn forget_session_releases_in_memory_session_state_and_allows_rewrite() {
+    let home = tempfile::tempdir().unwrap();
+    let store = store(home.path());
+    let session = session();
+    store
+        .create_transcripts(&session, from_directory(), None)
+        .await
+        .unwrap();
+    store
+        .append_entry(&session, message_entry("first"), None, None)
+        .await
+        .unwrap();
+    assert!(store.sessions.lock().unwrap().contains_key(&session));
+    assert!(store.path_cache.lock().unwrap().contains_key(&session));
+
+    store.forget_session(&session).await;
+
+    assert!(!store.sessions.lock().unwrap().contains_key(&session));
+    assert!(!store.path_cache.lock().unwrap().contains_key(&session));
+    assert!(!store.relocate_locks.lock().unwrap().contains_key(&session));
+
+    store
+        .append_entry(&session, message_entry("second"), None, None)
+        .await
+        .unwrap();
+    let file = session_file(home.path(), from_directory(), &session);
+    assert_eq!(file_lines(&file), 2_usize);
+}
+
 /// 目标项目目录与当前相同：幂等成功，文件原地不动。
 #[tokio::test]
 async fn relocation_to_the_same_project_directory_is_a_noop() {

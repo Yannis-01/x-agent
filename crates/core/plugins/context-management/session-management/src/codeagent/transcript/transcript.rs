@@ -67,6 +67,20 @@ impl Transcript {
         self.pending.clone()
     }
 
+    /// 会话关闭或删除：丢弃该会话的选型、串行锁槽位与待落盘登记。
+    ///
+    /// 重启或重开同一会话时按磁盘内容重新选型与导入，不依赖这些进程内缓存。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        self.pending.forget(session_id);
+        self.forget_selection(session_id);
+        if let Ok(mut locks) = self.init_locks.lock() {
+            locks.remove(session_id);
+        }
+        if let Ok(mut locks) = self.import_locks.lock() {
+            locks.remove(session_id);
+        }
+    }
+
     fn candidates(&self) -> Result<Vec<Arc<dyn TranscriptStoreBackend>>, TranscriptError> {
         self.candidates
             .read()
@@ -997,3 +1011,7 @@ fn metadata_change_value(message: &MetadataChangedEntry) -> EntryValue {
     }
     value
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/transcript/forget.rs"]
+mod tests;

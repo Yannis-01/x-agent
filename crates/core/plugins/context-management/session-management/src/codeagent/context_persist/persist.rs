@@ -431,6 +431,11 @@ impl ContextPersist {
             .unwrap_or_else(|| ContentReplacementState::new(session_id))
     }
 
+    /// 会话关闭或删除：丢弃该会话的内存替换状态。
+    pub fn forget_session(&self, session_id: &str) {
+        self.lock_states().remove(session_id);
+    }
+
     /// 单结果落盘处理链。
     pub async fn on_tool_result(&self, request: ToolResultPersistRequest) -> PersistenceOutcome {
         let operation = self.next_operation_id();

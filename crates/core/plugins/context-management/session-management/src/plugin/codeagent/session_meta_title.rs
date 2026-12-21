@@ -41,7 +41,9 @@ use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent,
 };
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
+};
 use context_management_contracts::session::session_meta::{
     MetaChangeDecision, MetaChangePayload, MetaCreatePayload,
 };
@@ -129,11 +131,44 @@ impl Plugin for SessionMetaTitlePlugin {
         mount_create_title(&ctx, &title)?;
         mount_turn_start_generation(&ctx, title.clone(), session)?;
         mount_pre_write_gate(&ctx, &title)?;
+        mount_session_cleanup(&ctx, &title)?;
         ctx.provide(Arc::new(SessionMetaTitleService {
             api: Box::new(title),
         }))?;
         Ok(())
     }
+}
+
+/// 会话关闭或删除后丢弃标题生成的失败退避记录。
+fn mount_session_cleanup(
+    ctx: &PluginRunContext,
+    title: &SessionMetaTitle,
+) -> Result<(), ResourceError> {
+    let closed = title.clone();
+    ctx.on(
+        Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let title = closed.clone();
+            async move {
+                title.forget_session(&session_id);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    let deleted = title.clone();
+    ctx.on(
+        Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let title = deleted.clone();
+            async move {
+                title.forget_session(&session_id);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
 }
 
 /// 用 `ctx.get` 取当前发布的模型目录，目录缺席时返回 `None`。
