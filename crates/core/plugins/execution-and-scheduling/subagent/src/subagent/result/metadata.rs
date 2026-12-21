@@ -320,7 +320,9 @@ fn meta_error(error: &FsError) -> SubagentError {
 /// 把会话服务的失败压成一句**路径无关**的诊断：只保留变体的稳定名字。
 ///
 /// 会话服务的若干变体带着本机路径或转录错误的原文，而错误对象可能进入工具载荷与日志；这里只
-/// 保留"哪一类失败"，不转发原文。派发台账存储层回答会话目录时用同一份映射。
+/// 保留"哪一类失败"，不转发原文。派发台账存储层回答会话目录时用同一份映射，但先把
+/// `SessionError::NotFound` 单独映射为 [`SubagentError::SessionNotFound`]（恢复路由要据此回
+/// 404，见 `subagent::result::ledger` 的模块文档）。
 pub(crate) fn session_error(error: &SessionError) -> SubagentError {
     let code = match error {
         SessionError::InvalidInput(_) => "invalid_input",

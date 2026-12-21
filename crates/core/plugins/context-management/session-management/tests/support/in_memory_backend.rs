@@ -26,12 +26,12 @@ use std::sync::{Arc, Mutex};
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use codeagent_plugin_session_management::codeagent::session::replay::{ReplayOptions, replay};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::transcript::chunked_entries_stream;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
     ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision, SubSessionSummary,
     TranscriptError, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
+use context_management_contracts::transcript::{chunked_entries_stream, error_entry_stream};
 use core_contracts::SessionId;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -397,14 +397,26 @@ impl TranscriptStoreBackend for InMemoryBackend {
         params: ReadStreamParams,
         chunk: ReadChunk,
     ) -> BoxEntryStream<'a> {
-        let records = self.with(|state| {
-            state
+        let session_id = session_of(target);
+        let (records, unavailable_error) = self.with(|state| {
+            if let TranscriptTarget::SubSession {
+                parent_session_id, ..
+            } = target
+                && state.sub_parents.get(session_id) != Some(parent_session_id)
+            {
+                return (Vec::new(), Some(unavailable(session_id)));
+            }
+            let records = state
                 .sessions
-                .get(session_of(target))
+                .get(session_id)
                 .map(records_of)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (records, None)
         });
-        chunked_entries_stream(records, params.direction, chunk)
+        match unavailable_error {
+            Some(error) => error_entry_stream(error),
+            None => chunked_entries_stream(records, params.direction, chunk),
+        }
     }
 
     fn flush<'a>(

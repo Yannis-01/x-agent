@@ -14,6 +14,7 @@ mod fake_services;
 use agent_runtime_contracts::execution_and_scheduling::AgentPresenter;
 use core_contracts::CancellationToken;
 use subagent_contracts::DisabledWorkspace;
+use subagent_contracts::SubagentError;
 use subagent_contracts::ports::{TaskId, TaskTerminalStatus};
 use subagent_contracts::subagent::{
     CallerContext, DispatchInput, RecoveryCandidateErrorType, RecoveryCandidateStatus,
@@ -689,6 +690,47 @@ async fn a_missing_child_session_is_reported_as_a_missing_record() {
     let settled = rig.layer.gate.record(&agent_id).expect("a record");
     assert_eq!(settled.status, SubagentStatus::Failed);
     assert_eq!(settled.error_type.as_deref(), Some("start_failed"));
+}
+
+#[tokio::test]
+async fn a_missing_parent_session_is_not_found_instead_of_a_metadata_failure() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    // 台账与恢复层共用同一个会话替身：数据目录由它回答，脚本化后父会话“不存在”。
+    let session = FakeSession::with_data_root(dir.path().to_path_buf());
+    let ledger = Arc::new(LedgerStoreLayer::new(
+        Arc::new(fs_contracts::FileSystemService::new(DiskFileStore::new())),
+        Arc::new(session_service(session.clone())),
+        core_contracts::CancellationToken::new(),
+    ));
+    let layer = RecoveryLayer::with_ledger(
+        Arc::new(DispatchGate::new(GateSettings::from_pairs(&[]))),
+        ledger,
+        Arc::new(agent_runtime_service(FakeAgentRuntime::new())),
+        Arc::new(session_service(session.clone())),
+        Arc::new(FakeMetadataStore::new()),
+        None,
+    );
+    session.script_data_dir_not_found();
+    let parent = SessionId::from("ghost");
+
+    // 父会话不存在是目标缺失：候选查询必须报 `SessionNotFound`，而不是把会话错误压成 `Meta`
+    // ——后者在 HTTP 层是 500，调用方分不清“会话没了”和“台账坏了”。
+    let error = layer
+        .candidates(&parent)
+        .await
+        .expect_err("an unknown parent session cannot list candidates");
+    assert_eq!(
+        error,
+        SubagentError::SessionNotFound {
+            session_id: "ghost".to_owned()
+        }
+    );
+
+    let error = layer
+        .batch_recover(&parent, &[AgentId::from("ghost-agent")])
+        .await
+        .expect_err("an unknown parent session cannot resume");
+    assert_eq!(error.code(), "session_not_found");
 }
 
 #[tokio::test]

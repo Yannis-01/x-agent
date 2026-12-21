@@ -5,7 +5,7 @@
 //! 发送者分开存，否则一个成员的已读位置会顶掉另一个成员的。
 
 use agent_team_contracts::team::{
-    CompletionStatus, IdleReason, MailboxCursor, Member, MemberPhase, MemberStatus,
+    CompletionStatus, IdleReason, MailboxCursor, Member, MemberModel, MemberPhase, MemberStatus,
     MembershipPointer, SenderCursor, StructuredMessage, TeamBackend, TeamManifest, TeamRole,
 };
 use chrono::{TimeZone, Utc};
@@ -103,6 +103,7 @@ fn a_team_manifest_round_trips_with_its_members() {
         joined_at: created_at,
         updated_at: created_at,
         task_id: Some(TaskId::new("task-1")),
+        pre_plan_mode: Some("accept_edits".into()),
     };
     let manifest = TeamManifest {
         team_id: "team-1".into(),
@@ -114,6 +115,12 @@ fn a_team_manifest_round_trips_with_its_members() {
         leader_session: Some(SessionId::from("session-leader")),
         allowed_paths: vec!["crates/core/contracts".into()],
         hidden_terminal_pages: Vec::new(),
+        teammate_default_model: Some(MemberModel::Specific {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            reasoning_effort: Some("high".into()),
+        }),
+        teammate_backend: TeamBackend::InProcess,
         revision: 1,
         members: vec![member],
     };
@@ -126,6 +133,46 @@ fn a_team_manifest_round_trips_with_its_members() {
 
     let restored: TeamManifest = serde_json::from_value(json).unwrap();
     assert_eq!(restored, manifest);
+}
+
+/// 旧档案没有新增字段：按未配置与进程内兼容读取，不能拒绝整份档案。
+#[test]
+fn a_legacy_manifest_without_snapshot_fields_still_loads() {
+    let created_at = Utc.with_ymd_and_hms(2026, 12, 7, 9, 0, 0).unwrap();
+    let value = serde_json::json!({
+        "team_id": "team-1",
+        "name": "refactor",
+        "description": null,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "leader_id": "lead",
+        "leader_session": "session-leader",
+        "allowed_paths": [],
+        "hidden_terminal_pages": [],
+        "revision": 1,
+        "members": [{
+            "member_id": "member-1",
+            "name": "explorer",
+            "member_agent_id": "agent-1",
+            "agent_type": null,
+            "backend": "in_process",
+            "cwd": "workspace",
+            "initial_task": null,
+            "model": null,
+            "color": null,
+            "force_plan": false,
+            "status": "idle",
+            "permission_mode": null,
+            "joined_at": created_at,
+            "updated_at": created_at,
+            "task_id": null
+        }]
+    });
+
+    let manifest: TeamManifest = serde_json::from_value(value).unwrap();
+    assert_eq!(manifest.teammate_default_model, None);
+    assert_eq!(manifest.teammate_backend, TeamBackend::InProcess);
+    assert_eq!(manifest.members[0].pre_plan_mode, None);
 }
 
 #[test]

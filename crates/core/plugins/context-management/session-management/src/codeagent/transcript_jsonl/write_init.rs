@@ -1,0 +1,387 @@
+//! 写侧初始化扫描：为首次追加重建修订号与已落盘 uuid 索引。
+//!
+//! 旧实现直接复用 [`super::load::LoadCache::load`]，把整份转录解析成 `Vec<EntryRecord>` 并留在
+//! 缓存里；写侧初始化只需要「格式版本、分支指针、最大修订号、uuid → 首个修订号」这几项，
+//! 大转录下完整记录树是纯浪费（1 GB 转录约多占数 GB 内存和多花数十秒）。这里分块流式扫描，
+//! 现代行只读行首的 `type` / `uuid` / `_codeagentRevision`，不再为每行构造并保留整棵 `Value`。
+
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+use std::time::SystemTime;
+
+use context_management_contracts::transcript::EntryTypeExt;
+use context_management_contracts::transcript::transcript::{EntryRecord, EntryType, Revision};
+use serde_json::Value;
+
+use super::format::{
+    BranchHead, RecordKind, UUID, branch_head, format_version, parse_record, record_kind,
+};
+use super::identity::IdentityState;
+use super::load::{READ_CHUNK_BYTES, STREAMING_THRESHOLD_BYTES};
+use super::raw_scan::{parse_u64, plain_string, skip_json_value, skip_ws};
+
+const LOG_TARGET: &str = "codeagent_transcript_jsonl";
+
+/// 写侧初始化需要从盘上重建的状态。
+pub(super) struct WriteInit {
+    pub(super) format: Option<u64>,
+    pub(super) branch: Option<BranchHead>,
+    pub(super) read_failed: bool,
+    pub(super) has_records: bool,
+    /// 下一条待分配的修订号（与 `LoadedTranscript::revision` 同义）。
+    pub(super) revision: Revision,
+    pub(super) identity: IdentityState,
+    /// 是否已经建立完整 uuid 去重索引（仅首次需要按显式 uuid 去重时加载）。
+    pub(super) identity_loaded: bool,
+}
+
+/// 文件身份快照：只有大小与 mtime 都没变，复用读路径算出的写侧初始化状态才安全。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct WriteStamp {
+    size: u64,
+    mtime: Option<SystemTime>,
+}
+
+impl WriteStamp {
+    pub(super) fn of(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|metadata| Self {
+            size: metadata.len(),
+            mtime: metadata.modified().ok(),
+        })
+    }
+
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        Self::of(path).as_ref() == Some(self)
+    }
+}
+
+impl WriteInit {
+    fn empty(read_failed: bool) -> Self {
+        Self {
+            format: None,
+            branch: None,
+            read_failed,
+            has_records: false,
+            revision: 0,
+            identity: IdentityState::default(),
+            identity_loaded: false,
+        }
+    }
+}
+
+/// 从一次完整的正向读得到的记录重建写侧初始化状态：无需再读一遍文件。
+///
+/// 只适用于现代、非分支转录（行内修订号与文件顺序的修订号一致，且不含分支指针）。
+pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> WriteInit {
+    let mut max_revision: Option<Revision> = None;
+    for record in records {
+        max_revision = Some(max_revision.map_or(record.revision, |max| max.max(record.revision)));
+    }
+    WriteInit {
+        format,
+        branch: None,
+        read_failed: false,
+        has_records: !records.is_empty(),
+        revision: max_revision.map_or(0, |revision| revision.saturating_add(1)),
+        identity: IdentityState::default(),
+        identity_loaded: false,
+    }
+}
+
+/// 在阻塞线程池外调用：读取并扫描整份转录，返回写侧初始化状态。结果不缓存，也不保留记录。
+pub(super) async fn scan(path: std::path::PathBuf) -> WriteInit {
+    match tokio::task::spawn_blocking(move || scan_blocking(&path)).await {
+        Ok(init) => init,
+        Err(_) => WriteInit::empty(true),
+    }
+}
+
+/// 按显式 uuid 追加前补建完整去重索引（仅在历史里确有需要时执行）。
+pub(super) async fn scan_identity(path: std::path::PathBuf) -> IdentityState {
+    match tokio::task::spawn_blocking(move || scan_blocking_impl(&path, true)).await {
+        Ok(init) => init.identity,
+        Err(_) => IdentityState::default(),
+    }
+}
+
+fn scan_blocking(path: &Path) -> WriteInit {
+    scan_blocking_impl(path, false)
+}
+
+fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
+    let size = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return WriteInit::empty(false),
+        Err(error) => {
+            tracing::warn!(
+                target: LOG_TARGET,
+                path = %path.display(),
+                error = %error,
+                "transcript stat failed before write init; refusing to initialize write state"
+            );
+            return WriteInit::empty(true);
+        }
+    };
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return WriteInit::empty(false),
+        Err(error) => {
+            tracing::warn!(
+                target: LOG_TARGET,
+                path = %path.display(),
+                error = %error,
+                "transcript open failed before write init; refusing to initialize write state"
+            );
+            return WriteInit::empty(true);
+        }
+    };
+    let mut state = ScanState {
+        collect_identity,
+        ..ScanState::default()
+    };
+    let read_failed = if size > STREAMING_THRESHOLD_BYTES {
+        scan_streaming(&mut file, &mut state)
+    } else {
+        scan_whole(&mut file, &mut state)
+    };
+    WriteInit {
+        format: state.format,
+        branch: state.branch,
+        read_failed,
+        has_records: state.records > 0,
+        revision: state
+            .max_revision
+            .map_or(0, |revision| revision.saturating_add(1)),
+        identity: state.identity,
+        identity_loaded: collect_identity,
+    }
+}
+
+fn scan_whole(file: &mut File, state: &mut ScanState) -> bool {
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        tracing::warn!(
+            target: LOG_TARGET,
+            error = %error,
+            "transcript read failed before write init; keeping records parsed so far"
+        );
+        return true;
+    }
+    let complete = complete_len(&bytes);
+    for line in bytes[..complete].split(|byte| *byte == b'\n') {
+        process_line(strip_cr(line), state);
+    }
+    false
+}
+
+fn scan_streaming(file: &mut File, state: &mut ScanState) -> bool {
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = %error,
+                    "transcript read failed before write init; keeping records parsed so far"
+                );
+                return true;
+            }
+        };
+        if carry.is_empty() {
+            let complete = complete_len(&chunk[..read]);
+            process_lines(&chunk[..complete], state);
+            carry.extend_from_slice(&chunk[complete..read]);
+        } else {
+            carry.extend_from_slice(&chunk[..read]);
+            let complete = complete_len(&carry);
+            process_lines(&carry[..complete], state);
+            carry.drain(..complete);
+        }
+    }
+    false
+}
+
+fn complete_len(buf: &[u8]) -> usize {
+    buf.iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+fn process_lines(body: &[u8], state: &mut ScanState) {
+    if body.is_empty() {
+        return;
+    }
+    for line in body.split(|byte| *byte == b'\n') {
+        process_line(strip_cr(line), state);
+    }
+}
+
+fn strip_cr(line: &[u8]) -> &[u8] {
+    match line.last() {
+        Some(b'\r') => &line[..line.len() - 1],
+        _ => line,
+    }
+}
+
+#[derive(Default)]
+struct ScanState {
+    collect_identity: bool,
+    records: u64,
+    first_is_branch: bool,
+    format: Option<u64>,
+    branch: Option<BranchHead>,
+    max_revision: Option<Revision>,
+    identity: IdentityState,
+}
+
+fn process_line(line: &[u8], state: &mut ScanState) {
+    // 首条可解析记录必须完整解析（格式版本与分支指针只在第一条上），之后的现代行走行首快扫。
+    if state.records > 0 {
+        if let Some(scanned) = scan_modern_line(line) {
+            let revision = if state.first_is_branch {
+                scanned.revision.saturating_sub(1)
+            } else {
+                scanned.revision
+            };
+            state.records += 1;
+            state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
+            if state.collect_identity
+                && let Some(uuid) = scanned.uuid
+            {
+                state.identity.insert_first(&uuid, revision);
+            }
+            return;
+        }
+    }
+    let fallback = state.records as Revision;
+    let Some(record) = parse_record(line, fallback) else {
+        return;
+    };
+    let kind = record_kind(&record.entry);
+    let is_branch = kind == Some(RecordKind::Branch);
+    let mut revision = record.revision;
+    if state.records == 0 {
+        state.first_is_branch = is_branch;
+        state.format = format_version(&record.entry);
+        if is_branch {
+            revision = 0;
+        }
+    } else if state.first_is_branch {
+        // 与 `load::normalize_branch_pointer` 一致：分支指针不占号，后续记录前移一位。
+        revision = revision.saturating_sub(1);
+    }
+    if state.branch.is_none() {
+        state.branch = branch_head(&record.entry);
+    }
+    state.records += 1;
+    if !is_branch {
+        state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
+    }
+    if state.collect_identity
+        && let Some(uuid) = record
+            .entry
+            .get(UUID)
+            .and_then(Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+    {
+        state.identity.insert_first(uuid, revision);
+    }
+}
+
+struct ScannedLine {
+    revision: Revision,
+    uuid: Option<String>,
+}
+
+/// 现代行的行首快扫：`type` 在最前，`uuid` 紧随其后，`_codeagentRevision` 在排序键的最前。
+///
+/// 只有确认 `type` 属于已知的非分支条目、`uuid` 与 `_codeagentRevision` 都以写入端形状出现时才
+/// 返回 `Some`；其余行（旧格式、分支指针、未知类别、转义键、缺失修订号）返回 `None` 交回完整解析。
+fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
+    if line.last() != Some(&b'}') {
+        return None;
+    }
+    let mut at = skip_ws(line, 0);
+    if line.get(at) != Some(&b'{') {
+        return None;
+    }
+    at = skip_ws(line, at + 1);
+    let (key, next) = plain_string(line, at)?;
+    if key != b"type" {
+        return None;
+    }
+    at = skip_ws(line, next);
+    if line.get(at) != Some(&b':') {
+        return None;
+    }
+    at = skip_ws(line, at + 1);
+    let (disk_type, next) = plain_string(line, at)?;
+    if !known_non_branch_type(disk_type) {
+        return None;
+    }
+    let mut at = skip_ws(line, next);
+    let mut uuid: Option<String> = None;
+    let mut uuid_seen = false;
+    let mut revision: Option<Revision> = None;
+    loop {
+        if line.get(at) != Some(&b',') {
+            return None;
+        }
+        at = skip_ws(line, at + 1);
+        let (key, next) = plain_string(line, at)?;
+        at = skip_ws(line, next);
+        if line.get(at) != Some(&b':') {
+            return None;
+        }
+        at = skip_ws(line, at + 1);
+        match key {
+            b"uuid" => {
+                let (value, next) = plain_string(line, at)?;
+                uuid = std::str::from_utf8(value)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                uuid_seen = true;
+                at = skip_ws(line, next);
+            }
+            b"_codeagentRevision" => {
+                let (value, next) = parse_u64(line, at)?;
+                revision = Some(value);
+                at = skip_ws(line, next);
+            }
+            b"message" | b"content" => return None,
+            _ => {
+                at = skip_json_value(line, at)?;
+                at = skip_ws(line, at);
+            }
+        }
+        if uuid_seen && revision.is_some() {
+            return Some(ScannedLine {
+                revision: revision?,
+                uuid,
+            });
+        }
+    }
+}
+
+fn known_non_branch_type(disk_type: &[u8]) -> bool {
+    let Ok(disk_type) = std::str::from_utf8(disk_type) else {
+        return false;
+    };
+    if matches!(
+        disk_type,
+        "branch" | "user" | "assistant" | "system" | "attachment" | "extension"
+    ) {
+        return disk_type != "branch";
+    }
+    EntryType::from_disk(disk_type, None).is_some() || matches!(disk_type, "operation" | "op")
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/transcript_jsonl/write_init/tests.rs"]
+mod tests;

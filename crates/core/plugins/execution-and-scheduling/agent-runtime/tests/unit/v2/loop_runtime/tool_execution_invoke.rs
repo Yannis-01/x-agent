@@ -14,7 +14,7 @@ use tool_execution_contracts::{
     ToolName, ToolRegistrationOwner,
 };
 
-use super::super::tool_batch::CallEffect;
+use crate::v2::loop_runtime::tools::batch::{CallEffect, ToolBatch};
 
 /// 三个槽位，依次放入“第一个、第二个、第三个”的结果。
 fn filled_slots() -> ResultSlots<ToolResult> {
@@ -320,7 +320,7 @@ fn context_with_three_calls() -> LoopContext {
             cache_control: None,
         })
         .to_vec();
-    ctx.turn_mut().tools = super::super::tool_batch::ToolBatch::from_content(&content);
+    ctx.turn_mut().tools = ToolBatch::from_content(&content);
     ctx
 }
 

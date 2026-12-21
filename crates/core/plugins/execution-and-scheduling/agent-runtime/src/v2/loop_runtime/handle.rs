@@ -2,7 +2,7 @@
 //!
 //! 句柄只维护自己的瞬时状态，不发布事件：Agent 和 Loop 的状态变化由实例状态机通知。
 
-use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState};
+use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, context::stop::StopState};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortResult, CleanupReport, ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopOutcome,
     LoopReport, LoopSnapshot, LoopStatus, RunId,
@@ -74,6 +74,7 @@ impl DefaultLoopHandle {
 }
 
 impl LoopHandle for DefaultLoopHandle {
+    /// 受理首次运行并生成报告，拒绝重复执行。
     async fn run(&self) -> LoopReport {
         {
             let mut control = self.control.lock().unwrap();
@@ -107,12 +108,15 @@ impl LoopHandle for DefaultLoopHandle {
         );
         report
     }
+    /// 读取句柄绑定的运行标识。
     fn run_id(&self) -> &RunId {
         &self.input.run_id
     }
+    /// 在控制锁内读取当前执行状态。
     fn status(&self) -> LoopStatus {
         self.control.lock().unwrap().status
     }
+    /// 在同一临界区读取状态与已开启轮数。
     fn snapshot(&self) -> LoopSnapshot {
         let c = self.control.lock().unwrap();
         LoopSnapshot {
@@ -121,6 +125,7 @@ impl LoopHandle for DefaultLoopHandle {
             turn_count: c.turn_count,
         }
     }
+    /// 登记中断并通知正在执行的模型和工具。
     fn abort(&self) -> AbortResult {
         let mut c = self.control.lock().unwrap();
         match c.status {
@@ -141,6 +146,7 @@ impl LoopHandle for DefaultLoopHandle {
 }
 
 impl DefaultLoopHandle {
+    /// 驱动轮次，处理运行结束扩展并封口句柄。
     async fn execute(&self, ctx: &mut LoopContext) {
         let agent = &ctx.input.agent_context;
         let subagent_id = agent

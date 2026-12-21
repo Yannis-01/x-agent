@@ -17,6 +17,7 @@ mod messages;
 use super::super::session_view::{
     check_session_id, dispatch_info_get_waterfall, session_error, session_json,
 };
+use crate::codeagent::session::Session;
 use crate::codeagent::session_archive::DELETE_TIMEOUT;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
@@ -27,6 +28,7 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
+
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
@@ -86,10 +88,12 @@ struct ListQuery {
 /// 各注册一次，处理相同；activate 只存在于 v2 契约，因此只注册 v2。
 ///
 /// `root` 是根访问视图：删除时用它解析 `session-archive` 是否在场。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
+    local_sessions: Session,
     active: Arc<ActiveSessionService>,
     transcripts: Arc<TranscriptService>,
     settings: Option<SettingsProvider>,
@@ -119,15 +123,18 @@ pub(crate) fn register(
         })?;
         http.register(ctx, Method::GET, &message_path, {
             let sessions = Arc::clone(&sessions);
+            let local_sessions = local_sessions.clone();
             let transcripts = Arc::clone(&transcripts);
             let settings = settings.clone();
             move |Path(session_id): Path<String>, Query(query): Query<messages::MessagesQuery>| {
                 let sessions = Arc::clone(&sessions);
+                let local_sessions = local_sessions.clone();
                 let transcripts = Arc::clone(&transcripts);
                 let settings = settings.clone();
                 async move {
-                    messages::messages(
+                    messages::handle_messages(
                         &sessions,
+                        &local_sessions,
                         &transcripts,
                         settings.as_ref(),
                         session_id,

@@ -237,9 +237,9 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 | 位置 | 改动 |
 |---|---|
-| `agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs` | 等待工具时同时等待运行令牌取消；中止后补结果 |
-| `agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs` | 已取消结果的文字 |
-| `agent-runtime/src/v2/loop_runtime/session_append_invoke.rs` | 终止说明的构造；结算写入的时限 |
+| `agent-runtime/src/v2/loop_runtime/phases/tool_execution.rs` | 等待工具时同时等待运行令牌取消；中止后补结果 |
+| `agent-runtime/src/v2/loop_runtime/phases/model_request.rs` | 已取消结果的文字 |
+| `agent-runtime/src/v2/loop_runtime/session/settlement.rs` | 终止说明的构造；结算写入的时限 |
 | `agent-runtime/src/v2/loop_runtime/engine.rs` | 轮次结算开始时写入终止说明 |
 | `agent-runtime/src/v2/loop_runtime/handle.rs` | 状态改写与中断登记；状态变化由实例状态机发出事件 |
 | `bootstrap/src/service/runtime_plugins/tools.rs` | 执行器宽限期改为 1 秒 |

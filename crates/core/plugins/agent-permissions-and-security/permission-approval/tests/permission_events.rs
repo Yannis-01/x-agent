@@ -416,7 +416,7 @@ async fn sdv_permission_asked_keeps_the_identity_internal() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
     let (asked_log, asked_sink) = log::<EventEnvelope<PermissionRequestAskedProperties>>();
-    listen::<_, PermissionRequestAsked>(&root, "log-asked-tree", asked_sink).await;
+    listen::<_, PermissionRequestAsked>(&root, "log-asked-identity", asked_sink).await;
     let (_owner, m) = mount(&root, ApprovalLimits::default()).await;
     let mut r = request("identity");
     r.identity = Some(AgentIdentity {
@@ -446,18 +446,16 @@ async fn sdv_permission_asked_keeps_the_identity_internal() {
     assert_eq!(identity.main_session_id.as_str(), "s");
     assert_eq!(identity.session_id.as_str(), "worker");
     let payload = serde_json::to_value(&asked[0].properties).unwrap();
-    for key in ["identity", "inheritance_tree", "inheritanceTree"] {
-        assert!(
-            payload.get(key).is_none(),
-            "the identity stays internal: {payload}"
-        );
-    }
+    assert!(
+        payload.get("identity").is_none(),
+        "the identity stays internal: {payload}"
+    );
 }
 
 /// SDV for root-owned asks.
 /// # Brief
-/// An ask the root agent itself makes keeps its own session even when a single-node tree is
-/// present: the root is the current node, so routing stays with the originating session.
+/// An ask the root agent itself makes keeps its own session: its identity is rooted at the asking
+/// session, so the routed session is the originating one.
 #[tokio::test]
 async fn sdv_root_owned_ask_keeps_its_session() {
     use core_contracts::AgentIdentity;

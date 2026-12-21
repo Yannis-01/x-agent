@@ -684,24 +684,19 @@ async fn global_config_projects_settings_without_rewriting_them() {
             (response.status(), body_json(response).await)
         };
         assert_eq!(status, StatusCode::OK, "{config}");
-        assert_eq!(
-            config["mcpServers"],
-            json!({
-                "local": {
-                    "type": "stdio", "command": "example", "args": ["-I", "a", "-I", "b"],
-                    "env": {"PORT": "8080", "DEBUG": "true", "MODE": "01"}
-                },
-                "remote": {
-                    "type": "http", "url": "https://example.test/mcp",
-                    "headers": {"X-Trace": "false", "X-Version": "2"}
-                }
-            })
-        );
+        let mut expected = stored["mcpServers"].clone();
+        expected["local"]["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove("OLD");
+        assert_eq!(config["mcpServers"], expected);
         assert_eq!(config["permissions"]["defaultMode"], "bypassPermissions");
-        for key in ["allowedMcpServers", "blockedMarketplaces"] {
-            assert!(config.get(key).is_none(), "{key} must not be truncated");
-        }
-        for key in ["deniedMcpServers", "strictKnownMarketplaces"] {
+        assert!(config.get("blockedMarketplaces").is_none());
+        for key in [
+            "allowedMcpServers",
+            "deniedMcpServers",
+            "strictKnownMarketplaces",
+        ] {
             assert_eq!(config[key], settings[key], "{key}");
         }
         assert!(config.get("theme").is_none());
@@ -787,6 +782,92 @@ impl EventFixture {
         assert_eq!(status, StatusCode::OK, "{path}: {receipt}");
         receipt
     }
+}
+
+#[tokio::test]
+async fn mcp_extension_edits_round_trip_across_versions_storage_and_events() {
+    let mut fixture = EventFixture::start().await;
+    fixture
+        .runtime
+        .context()
+        .get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "mcp",
+                [
+                    FieldSpec::object("mcpServers")
+                        .open()
+                        .in_cac_json()
+                        .only_in([WritableSource::User]),
+                    FieldSpec::array("allowedMcpServers"),
+                    FieldSpec::array("deniedMcpServers"),
+                ],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    let mut servers = json!({
+        "BaizeMemory": {
+            "type": "streamableHttp", "url": "https://example.test/memory",
+            "createBy": "fixture", "marketName": "memory", "marketMcpId": "memory-11",
+            "source": "market", "custom": {"keep": [true, 42, "x"]}
+        },
+        "Codehub-Mcp-Server": {
+            "type": "http", "url": "https://example.test/code",
+            "disabled": false, "headers": {"X-Count": 2}, "timeout": 15000, "oauth": {}
+        }
+    });
+    let first = fixture
+        .write(
+            V1_PATH,
+            json!({
+                "mcpServers": servers, "allowedMcpServers": ["local", {"serverName": "other"}],
+                "deniedMcpServers": ["test.*"]
+            }),
+        )
+        .await;
+    assert_eq!(first["mcpServers"], servers);
+    assert_eq!(
+        first["allowedMcpServers"],
+        json!(["local", {"serverName": "other"}])
+    );
+    assert_eq!(first["deniedMcpServers"], json!(["test.*"]));
+    assert_eq!(fixture.notifications.next().await["info"], first);
+    let read = get(&fixture.router, Some(RequestPrincipal::Launcher), false).await;
+    assert_eq!(body_json(read).await, first);
+
+    let receipt = fixture
+        .write(
+            PATH,
+            json!({"mcpServers": {
+                "BaizeMemory": {"custom": {"extra": "new"}, "source": null},
+                "Codehub-Mcp-Server": {"timeout": 30000}
+            }}),
+        )
+        .await;
+    servers["BaizeMemory"]["custom"]["extra"] = json!("new");
+    servers["BaizeMemory"]
+        .as_object_mut()
+        .unwrap()
+        .remove("source");
+    servers["Codehub-Mcp-Server"]["timeout"] = json!(30000);
+    assert_eq!(receipt["mcpServers"], servers);
+    let event = fixture.notifications.next().await;
+    assert_eq!(event["info"], receipt);
+    assert_eq!(event["patch"], json!({"mcpServers": servers}));
+    let read = request(
+        &fixture.router,
+        V1_PATH,
+        Some(RequestPrincipal::Launcher),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(body_json(read).await, receipt);
+    let bytes = std::fs::read(fixture._home.path().join(".cac.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["mcpServers"], servers);
 }
 
 #[tokio::test]

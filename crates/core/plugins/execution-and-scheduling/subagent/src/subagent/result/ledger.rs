@@ -36,9 +36,14 @@
 //!
 //! # 写失败
 //!
-//! 取不到会话目录、目录建不出来、序列化失败、解析失败与文件读写失败一律映射为
-//! [`SubagentError::Meta`]，`detail` 只保留稳定错误码，不带本机路径与文件内容。是否把失败
-//! 升级为派发/终止失败由调用方决定（结果层只记 WARN）。
+//! 目录建不出来、序列化失败、解析失败与文件读写失败一律映射为 [`SubagentError::Meta`]，
+//! `detail` 只保留稳定错误码，不带本机路径与文件内容。是否把失败升级为派发/终止失败由调用方
+//! 决定（结果层只记 WARN）。
+//!
+//! 会话服务回答不出数据目录时也有一个例外：原因是 `SessionError::NotFound`（父会话不存在或
+//! 未登记）就映射为 [`SubagentError::SessionNotFound`]，而不是 `Meta`。恢复路由把父会话标识
+//! 暴露给调用方，目标不存在必须能回 404；压进 `Meta` 会让调用方看到 500，分不清“会话没了”
+//! 和“台账坏了”。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -49,6 +54,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
+use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, ModelRef, SessionId};
 use fs_contracts::{FileSystemService, FsError, FsMutationGuard, FsWriteIntent};
@@ -121,8 +127,12 @@ impl LedgerStoreLayer {
     /// 台账所在目录：`{session_data_dir(父会话)}/subagents`。
     ///
     /// 父会话标识来自调用方，先确认它是单段路径名再交给会话服务：`..` 与路径分隔符都不该混进
-    /// 数据目录的拼接。父会话不存在时保留 SessionNotFound，其他目录查询错误按 [`SubagentError::Meta`] 报出，`detail`
+    /// 数据目录的拼接。会话服务回答不了目录时按 [`SubagentError::Meta`] 报出，`detail`
     /// 只带稳定错误码（见模块文档）。
+    ///
+    /// `SessionError::NotFound` 是那个规则里唯一的例外：它表示父会话不存在（或未登记），是
+    /// 调用方可以修正的目标缺失，不是台账内部故障；压进 `Meta` 会让恢复路由对不存在的会话回
+    /// 500（见模块文档“写失败”）。
     fn subagents_dir(&self, parent: &SessionId) -> Result<PathBuf, SubagentError> {
         if !is_single_segment(parent.as_str()) {
             return Err(invalid_segment("session id"));
@@ -132,11 +142,9 @@ impl LedgerStoreLayer {
                 .api
                 .get_session_data_dir(parent)
                 .map_err(|error| match error {
-                    context_management_contracts::session::SessionError::NotFound => {
-                        SubagentError::SessionNotFound {
-                            session_id: parent.to_string(),
-                        }
-                    }
+                    SessionError::NotFound => SubagentError::SessionNotFound {
+                        session_id: parent.as_str().to_owned(),
+                    },
                     other => session_error(&other),
                 })?;
         Ok(directory.join(SUBAGENTS_DIR))

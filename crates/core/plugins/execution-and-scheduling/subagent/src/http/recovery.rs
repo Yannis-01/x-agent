@@ -140,6 +140,11 @@ fn recovery_failure(error: subagent_contracts::SubagentError) -> Response {
     match error {
         subagent_contracts::SubagentError::SessionNotFound { .. } => {
             ApiError::not_found("session.subagent_recovery.not_found", "Session not found")
+                .with_details(
+                    [("cause".into(), error.code().into())]
+                        .into_iter()
+                        .collect(),
+                )
                 .into_response()
         }
         other => error_response(coordination_error(other)),

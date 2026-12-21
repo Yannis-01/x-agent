@@ -552,6 +552,20 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
         let _ = directory;
         self.list()
     }
+    /// 列出在给定工作目录下可见的全部命令的完整内容，即 [`Self::list_at`]
+    /// 的每一项连同它的正文。
+    ///
+    /// 默认实现在 [`Self::list_at`] 的结果上逐条调用 [`Self::get_at`]，每条命令
+    /// 读取两次文件；持有文件内容的来源应该改写它，只扫描一遍。
+    fn definitions_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        self.list_at(directory)?
+            .into_iter()
+            .map(|summary| self.get_at(&summary.name, directory))
+            .collect()
+    }
     /// 重新扫描所在作用域包含在 `scopes` 里的全部来源，返回发现的命令名称
     /// 和没能加载的候选文件。
     ///
@@ -669,6 +683,15 @@ impl CommandCatalogService {
     /// 在给定工作目录下列出全部命令。
     pub fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
         self.0.list_at(directory)
+    }
+
+    /// 在给定工作目录下列出全部命令的完整内容，每一项都带有正文。
+    /// 见 [`CommandCatalogBackend::definitions_at`]。
+    pub fn definitions_at(
+        &self,
+        directory: Option<&Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        self.0.definitions_at(directory)
     }
 
     /// 重新扫描指定作用域里的来源。见 [`CommandCatalogBackend::rescan_at`]。

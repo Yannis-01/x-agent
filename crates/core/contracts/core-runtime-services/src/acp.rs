@@ -157,6 +157,14 @@ pub type AcpEventStream<'a> = BoxStream<'a, io::Result<Value>>;
 /// Host bindings use v2 operation IDs and SDK parameter names. The host supplies the
 /// credentials and project scope; the IDE never supplies an operation name or a bearer token.
 pub trait AcpKernel: Send + Sync + 'static {
+    /// Whether mixed text and image prompts can reach the model.
+    fn supports_image_prompts(&self) -> bool {
+        false
+    }
+    /// Whether the host can connect to legacy SSE MCP servers.
+    fn supports_mcp_sse(&self) -> bool {
+        false
+    }
     /// Reserve an editable session until it closes. Isolated kernels need no lease.
     fn claim_session(&self, _id: &str) -> io::Result<Option<Box<dyn Send + Sync>>> {
         Ok(None)

@@ -1,5 +1,5 @@
-use super::super::llm::LlmOutcome;
 use super::*;
+use crate::v2::loop_runtime::model::types::LlmOutcome;
 use core_contracts::CancellationToken;
 use core_contracts::structured_model::ContentBlock;
 

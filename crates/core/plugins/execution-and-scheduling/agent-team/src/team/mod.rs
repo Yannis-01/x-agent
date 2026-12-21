@@ -50,17 +50,24 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{
     AgentTeam, CreateMemberRequest, CreateTeamRequest, HeartbeatThresholds, Identity,
-    LivenessReport, Member, MemberDetail, MemberInfo, MemberModeChange, MemberOperationResult,
-    MemberOperationStatus, MemberStatus, ModeChangeResult, RuntimeBackend, RuntimeLocation,
-    SendMessageRequest, SendMessageResult, SetMemberModesRequest, TeamBackend, TeamInfo,
-    TeamManifest, TeamRole, TeamSummary,
+    LivenessReport, Member, MemberDetail, MemberInfo, MemberModeChange, MemberModel,
+    MemberOperationResult, MemberOperationStatus, MemberStatus, ModeChangeResult, RuntimeBackend,
+    RuntimeLocation, SendMessageRequest, SendMessageResult, SetMemberModesRequest, TeamBackend,
+    TeamInfo, TeamManifest, TeamRole, TeamSummary,
 };
 use chrono::Utc;
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::parse_permission_mode;
+use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, SessionId};
 use subagent_contracts::{BoxFuture, CallerContext};
 use uuid::Uuid;
+
+use crate::config::{
+    TEAMMATE_DEFAULT_MODEL_FIELD, TeammateDefaultModelParse, parse_teammate_default_model,
+};
 
 use self::lifecycle::{LEADER_MAILBOX, leader_options, remove_member};
 use self::state::{MemberTrigger, transition};
@@ -205,6 +212,10 @@ pub struct TeamPorts {
     pub team_context: Arc<dyn TeamContextSource>,
     /// 代理运行时服务：成员状态查询与存活巡检。
     pub runtime: Arc<AgentRuntimeService>,
+    /// 会话服务：读 leader 会话的工作目录，用来绑定团队配置的工作区。
+    pub session: Arc<SessionService>,
+    /// 配置服务（可选）：建队时读一次 `teammateDefaultModel` 并快照进档案。
+    pub settings: Option<Arc<SettingsProvider>>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
 }
@@ -257,15 +268,6 @@ pub struct TeamCoordinator {
     cache: Arc<TeamContextCache>,
     /// 团队名 → 下一个识别色下标；取色时在同一把锁里推进，解散时移除该团队的条目。
     color_index: Mutex<BTreeMap<String, u32>>,
-    /// 团队名 → 本团队的成员运行模式（建队时定稿，派生复用）。
-    modes: Mutex<BTreeMap<String, RuntimeLocation>>,
-    /// 团队名 → 运行位置层看到的会话级状态（当前只有"是否已降级"）。
-    ///
-    /// 降级标记必须**跨调用保留**：派生一次成员就丢一次，会让同一会话反复探测、反复通知。状态由
-    /// 协调器写（运行位置层只读），解散团队时与识别色计数一起移除。识别色轮转的位置仍是
-    /// [`TeamSessionState::color_index`]，那份计数单独存放（[`TeamCoordinator::color_index`]），
-    /// 因为它按团队整体推进而不是按成员读回。
-    location_state: Mutex<BTreeMap<String, TeamSessionState>>,
 }
 
 impl TeamCoordinator {
@@ -286,8 +288,6 @@ impl TeamCoordinator {
             ports,
             cache,
             color_index: Mutex::new(BTreeMap::new()),
-            modes: Mutex::new(BTreeMap::new()),
-            location_state: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -311,6 +311,44 @@ impl TeamCoordinator {
                 session_id,
                 agent_id,
             },
+        }
+    }
+
+    /// 读一次 `teammateDefaultModel` 并解析成团队快照。
+    ///
+    /// 工作区由 leader 会话的当前工作目录决定：根与目录都取它，配置源与 Flag 文档用配置服务的
+    /// 默认解析。配置服务缺席、工作区绑定失败或读不到工作区视图时按未配置处理，不阻断建队；
+    /// 非法值按未配置处理并记一条 WARN（日志里只有配置项名与取值类别，不含路径）。
+    async fn read_teammate_default_model(&self, session_id: &SessionId) -> Option<MemberModel> {
+        let settings = self.ports.settings.as_ref()?;
+        let cwd = self.ports.session.api.get_cwd(session_id).ok()?;
+        let workspace = settings
+            .bind_workspace(WorkspaceBinding {
+                root: cwd.clone(),
+                directory: cwd,
+                enabled_sources: None,
+                flag_document: None,
+            })
+            .await
+            .ok()?;
+        let ConfigRead::Workspace(view) = settings.read_config(&workspace, None).await.ok()? else {
+            return None;
+        };
+        let raw = view
+            .effective
+            .get(TEAMMATE_DEFAULT_MODEL_FIELD)
+            .and_then(|value| value.as_str());
+        match parse_teammate_default_model(raw) {
+            TeammateDefaultModelParse::Unset => None,
+            TeammateDefaultModelParse::Parsed(model) => Some(model),
+            TeammateDefaultModelParse::Invalid => {
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    field = TEAMMATE_DEFAULT_MODEL_FIELD,
+                    "the teammate default model is invalid and was ignored"
+                );
+                None
+            }
         }
     }
 
@@ -358,6 +396,27 @@ impl TeamCoordinator {
             candidate = format!("{name}-{suffix}");
             suffix = suffix.saturating_add(1);
         }
+        // 运行后端在建队时解析一次并快照进档案：派生只读档案，不再重新探测，环境变化不会让同一
+        // 支团队前后两次派生落到不同后端。缺省值就是设计默认的 `auto`。
+        let requested = teammate_mode.unwrap_or(DEFAULT_TEAMMATE_MODE);
+        let selection = self
+            .ports
+            .location
+            .resolve_location(requested, &TeamSessionState::default())?;
+        if let Some(reason) = selection.degraded {
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                backend = probe::backend_name(selection.backend),
+                reason = reason.as_str(),
+                "the teammate mode was degraded to in-process"
+            );
+        }
+        let teammate_backend = match selection.backend {
+            RuntimeBackend::InProcess => TeamBackend::InProcess,
+            RuntimeBackend::Tmux => TeamBackend::Tmux,
+            RuntimeBackend::Iterm2 => TeamBackend::Iterm2,
+        };
+        let teammate_default_model = self.read_teammate_default_model(&caller.session_id).await;
         let now = Utc::now();
         let manifest = TeamManifest {
             team_id: Uuid::new_v4().to_string(),
@@ -369,18 +428,12 @@ impl TeamCoordinator {
             leader_session: Some(caller.session_id.clone()),
             allowed_paths: Vec::new(),
             hidden_terminal_pages: Vec::new(),
+            teammate_default_model,
+            teammate_backend,
             revision: 0,
             members: Vec::new(),
         };
         let stored = self.ports.archive.save(manifest, 0).await?;
-        // 成员运行模式在建队时定稿：派生只读这里，不再重新读配置，会话内因此不会出现前后两次
-        // 派生落到不同后端。缺省值就是设计默认的 `auto`。
-        lock(&self.modes).insert(
-            stored.name.clone(),
-            teammate_mode.unwrap_or(DEFAULT_TEAMMATE_MODE),
-        );
-        // 会话级运行位置状态从建队这一刻开始存在：降级标记跨派生保留，解散时随团队一起丢弃。
-        lock(&self.location_state).insert(stored.name.clone(), TeamSessionState::default());
         // 5. leader 的冻结选项：成员轮次结算后唤醒 leader 的唯一来路（裁决 95）。
         self.supply_leader_options(&stored);
         self.refresh_cache(&caller.session_id).await;
@@ -470,9 +523,7 @@ impl TeamCoordinator {
         self.cache.forget_leader_identity(session_id);
         // 团队已经不在了：识别色计数也没有意义，留着会让同名重建的团队接着上一支的颜色继续轮转。
         lock(&self.color_index).remove(team_name);
-        // 运行位置状态与模式同理：同名重建的团队要重新探测、重新允许一次降级通知。
-        lock(&self.location_state).remove(team_name);
-        lock(&self.modes).remove(team_name);
+
         // 目录与会话指针都删除之后才发 `team.deleted`：DTO 的 `sessionID` 可选，但删除之后不再
         // 依赖 leader 会话，这里保持缺省，事件按进程级全局流映射。
         self.ports.events.team_deleted(Some(team_name));
@@ -534,52 +585,33 @@ impl TeamCoordinator {
         if manifest.members.iter().any(|member| member.name == name) {
             return Err(AgentTeamError::MemberExists { member_name: name });
         }
-        // 运行位置：按会话级状态（降级标记）与装配期探测快照解析。请求字段还没接入建队入口，
-        // 因此这里按默认模式 `auto` 解析；解析结果与降级原因在此定稿并写回会话状态。
-        let state = lock(&self.location_state)
-            .get(&team_name)
-            .copied()
-            .unwrap_or_default();
-        // 模式在建队时定稿；团队目录由旧版本或恢复路径带出时按默认 `auto` 处理。
-        let requested = lock(&self.modes)
-            .get(&team_name)
-            .copied()
-            .unwrap_or(DEFAULT_TEAMMATE_MODE);
-        let selection = self.ports.location.resolve_location(requested, &state)?;
-        if let Some(reason) = selection.degraded
-            && !state.location_degraded
-        {
-            lock(&self.location_state).insert(
-                team_name.clone(),
-                TeamSessionState {
-                    location_degraded: true,
-                    ..state
-                },
-            );
-            tracing::warn!(
-                target: crate::LOG_TARGET,
-                team_name = %team_name,
-                backend = probe::backend_name(selection.backend),
-                reason = reason.as_str(),
-                "the teammate mode was degraded to in-process"
-            );
+        // 运行后端在建队时已经快照进档案：派生只读它，不再按当前环境重新探测。
+        let backend = manifest.teammate_backend;
+        // 成员宿主（独立进程 + 控制通道 + 租约）尚未接通：宁可拒绝派生，也不能在档案里写
+        // `tmux` 而让进程内生命周期去跑这个成员——那会让名册与真实形态不一致。
+        if backend != TeamBackend::InProcess {
+            return Err(AgentTeamError::UnsupportedRuntime {
+                location: match backend {
+                    TeamBackend::InProcess => unreachable!(),
+                    TeamBackend::Tmux => "tmux",
+                    TeamBackend::Iterm2 => "iterm2",
+                }
+                .to_owned(),
+                hint: Some(
+                    "this build has no split-pane member host; use in-process teammates".to_owned(),
+                ),
+            });
         }
-        let backend = match selection.backend {
-            RuntimeBackend::InProcess => TeamBackend::InProcess,
-            // 成员宿主（独立进程 + 控制通道 + 租约）尚未接通：宁可拒绝派生，也不能在档案里
-            // 写 `tmux` 而让进程内生命周期去跑这个成员——那会让名册与真实形态不一致。
-            RuntimeBackend::Tmux | RuntimeBackend::Iterm2 => {
-                return Err(AgentTeamError::UnsupportedRuntime {
-                    location: probe::backend_name(selection.backend).to_owned(),
-                    hint: Some(
-                        "this build has no split-pane member host; use in-process teammates"
-                            .to_owned(),
-                    ),
-                });
-            }
-        };
         let color = self.take_color(&team_name);
         let now = Utc::now();
+        // 强制计划：成员会话直接进 `plan`，请求的权限模式先存进 `pre_plan_mode`；leader 批准后
+        // 才可以切回它执行。非强制计划不占这个字段。
+        let pre_plan_mode = request.force_plan.then(|| {
+            request
+                .permission_mode
+                .clone()
+                .unwrap_or_else(|| "auto".to_owned())
+        });
         let member = Member {
             member_id: Uuid::new_v4().to_string(),
             name: name.clone(),
@@ -588,16 +620,24 @@ impl TeamCoordinator {
             backend,
             cwd: request.cwd.clone().unwrap_or_default(),
             initial_task: Some(request.task_prompt.clone()),
-            model: request.model.clone(),
+            model: request
+                .model
+                .clone()
+                .or_else(|| manifest.teammate_default_model.clone()),
             color: Some(color),
             force_plan: request.force_plan,
             status: transition(None, MemberTrigger::Spawned)
                 .next
                 .unwrap_or(MemberStatus::Running),
-            permission_mode: request.permission_mode.clone(),
+            permission_mode: if request.force_plan {
+                Some("plan".to_owned())
+            } else {
+                request.permission_mode.clone()
+            },
             joined_at: now,
             updated_at: now,
             task_id: None,
+            pre_plan_mode,
         };
         self.append_member(&team_name, member.clone()).await?;
         let spawned = self

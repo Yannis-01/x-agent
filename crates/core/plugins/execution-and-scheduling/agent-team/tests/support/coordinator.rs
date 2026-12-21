@@ -112,7 +112,7 @@ impl CoordinatorHarness {
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             runtime_service.clone(),
-            session_service,
+            session_service.clone(),
             archive.clone(),
             mailbox.clone(),
             identity.clone(),
@@ -140,6 +140,8 @@ impl CoordinatorHarness {
             attachments: None,
             team_context: Arc::new(context.clone()),
             runtime: runtime_service,
+            session: session_service,
+            settings: None,
             paths: team.paths().clone(),
         }));
         Self {

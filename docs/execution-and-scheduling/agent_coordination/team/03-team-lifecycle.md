@@ -144,7 +144,7 @@ sequenceDiagram
 
 ### 2. 核心时序图——成员高危操作委托 leader 审批
 
-> **实现状态**：✅ 判定链与审批代理均已落地（`permission` 插件四层判定 + `permission-approval` 的 `PermissionApprovalService` + `permission.asked/replied` SSE + `POST /api/v{1,2}/permission/{requestID}/reply`）。成员询问的路由已经接通：Agent Runtime 在准备成员的工具调用时把继承树写进 `CallContext.inheritance_tree`，工具运行时复制到 `ToolCallOrigin`，审批插件读取并冻结进请求；bootstrap 的 `permission_event_mappings` 在父标识非空时把 `permission.asked` 路由到根节点（leader）会话，leader 界面因此能收到成员的审批卡片；没有带入继承树时保持成员自己的会话路由。🟡 **剩余缺口**是成员身份的展示接线——`permission-approval` 侧 ask 处理器（`handle_tool_execute_ask`）的 `tool_request()` 目前写死 `agent: None`（见关键点 4），`agent_id/agent_name/agent_color` 仍为空。
+> **实现状态**：✅ 判定链与审批代理均已落地（`permission` 插件四层判定 + `permission-approval` 的 `PermissionApprovalService` + `permission.asked/replied` SSE + `POST /api/v{1,2}/permission/{requestID}/reply`）。成员询问的路由已经接通：Agent Runtime 在准备成员的工具调用时把成员的身份（`AgentIdentity`，含主会话标识）写进 `CallContext.identity`，工具运行时复制到 `ToolCallOrigin`，审批插件读取并冻结进请求，信封的会话直接取身份里的主会话，因此成员的 `permission.asked` 落在 leader（根）会话的事件流里，leader 界面能收到审批卡片；没有身份时保持成员自己的会话路由。🟡 **剩余缺口**是成员身份的展示接线——`permission-approval` 侧 ask 处理器（`handle_tool_execute_ask`）的 `tool_request()` 目前写死 `agent: None`（见关键点 4），`agent_id/agent_name/agent_color` 仍为空。
 >
 > **判定链归属**：team 模块**不编排判定链、不自建审批通道、不轮询消息箱**。成员的工具调用和在主会话里完全一样走 `tool.execute.before` waterfall（系统白名单 → 规则 → 权限模式 → 路径安全，输出 `PreToolDecision::{Allow, Deny, Ask}`）；只有 `Ask` 才进 `tool.execute.ask` single-claim waterfall，由 `permission-approval` 插件把它转成一次审批请求。团队在这一层的贡献只有两件事：**身份标注**（哪个成员在问）与**工具策略**（`AgentOptions.tool_policy` → `ToolAccessPolicy`）。
 
