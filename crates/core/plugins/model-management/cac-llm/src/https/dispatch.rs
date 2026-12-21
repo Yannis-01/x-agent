@@ -237,6 +237,16 @@ impl HttpsModelProvider {
                         &call,
                     ),
                 )
+            } else if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat)
+                && self.defaults.reasoning_tags == Some(true)
+            {
+                Arc::new(
+                    agent_codec_openai_chat::OpenAiChatCodec::new(
+                        self.codec.codec.profile().clone(),
+                        self.usage_mode,
+                    )
+                    .with_reasoning_tags(),
+                )
             } else {
                 self.codec.codec.clone()
             };

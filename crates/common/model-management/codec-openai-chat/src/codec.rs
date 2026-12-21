@@ -26,11 +26,22 @@ pub enum ChatThinking<'a> {
 pub struct OpenAiChatCodec {
     profile: ProtocolProfile,
     mode: UsageMode,
+    reasoning_tags: bool,
 }
 
 impl OpenAiChatCodec {
     pub fn new(profile: ProtocolProfile, mode: UsageMode) -> Self {
-        Self { profile, mode }
+        Self {
+            profile,
+            mode,
+            reasoning_tags: false,
+        }
+    }
+
+    /// Interpret leading reasoning tags only for models declaring this response format.
+    pub fn with_reasoning_tags(mut self) -> Self {
+        self.reasoning_tags = true;
+        self
     }
 
     pub fn has_model_content(frame: &Frame) -> bool {
@@ -119,7 +130,7 @@ impl ProtocolCodec for OpenAiChatCodec {
         frames: FrameStream,
         context: &DecodeContext,
     ) -> AdapterChunkStream {
-        super::structured::decode(frames, context, self.mode)
+        super::structured::decode(frames, context, self.mode, self.reasoning_tags)
     }
 
     fn normalize_error(&self, raw: RawUpstreamError) -> AttemptFailure {

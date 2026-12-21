@@ -1,5 +1,6 @@
 use crate::{
-    ChatResponse, ChatThinking, PATH, Usage, parse_reply, reasoning_text,
+    ChatResponse, ChatThinking, PATH, Usage, parse_reply,
+    reasoning::Tags,
     streaming::{ReplyFragments, SseEvent, UsageMode, read_sse},
 };
 use agent_model_inference_support::observation::Truncation;
@@ -207,30 +208,43 @@ pub(super) fn decode(
     frames: FrameStream,
     context: &DecodeContext,
     usage_mode: UsageMode,
+    reasoning_tags: bool,
 ) -> AdapterChunkStream {
-    decode_structured_frames(
+    decode_with_tags(
         wire_frames(frames),
         context.header.clone(),
         context.signal.clone(),
         context.streaming,
         usage_mode,
+        reasoning_tags,
     )
 }
 
 /// Decode frames from a transport that already enforces its own endpoint and deadlines.
 pub fn decode_structured_frames(
-    mut source: agent_model_inference_support::WireFrames<'static>,
+    source: agent_model_inference_support::WireFrames<'static>,
     header: BlockHeader,
     signal: CancellationToken,
     streaming: bool,
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
+    decode_with_tags(source, header, signal, streaming, usage_mode, false)
+}
+
+fn decode_with_tags(
+    mut source: agent_model_inference_support::WireFrames<'static>,
+    header: BlockHeader,
+    signal: CancellationToken,
+    streaming: bool,
+    usage_mode: UsageMode,
+    reasoning_tags: bool,
+) -> AdapterChunkStream {
     if streaming {
-        return decode_stream(source, header, signal, usage_mode);
+        return decode_stream(source, header, signal, usage_mode, reasoning_tags);
     }
     Box::pin(async_stream::stream! {
         let result = match source.next().await {
-            Some(Ok(frame)) => decode_reply(&frame.data),
+            Some(Ok(frame)) => decode_reply(&frame.data, reasoning_tags),
             Some(Err(error)) => Err(error),
             None => Err(missing_body()),
         };
@@ -244,15 +258,23 @@ pub fn decode_structured_frames(
     })
 }
 
-fn decode_reply(body: &[u8]) -> Result<ModelReply, core_contracts::ModelFailure> {
+fn decode_reply(
+    body: &[u8],
+    reasoning_tags: bool,
+) -> Result<ModelReply, core_contracts::ModelFailure> {
     let ChatResponse {
         choices: [choice],
         usage,
     } = parse_reply(body)?;
     let message = choice.message;
+    let parse_tags =
+        reasoning_tags && matches!(choice.finish_reason.as_str(), "stop" | "tool_calls");
+    let (text, tagged) = Tags::new(parse_tags)
+        .split(message.content, true)
+        .map_err(protocol_failure)?;
     finish_reply(
-        message.content,
-        reasoning_text(message.reasoning_content, message.reasoning),
+        text,
+        message.reasoning.text().or(tagged),
         message.tool_calls.unwrap_or_default(),
         &choice.finish_reason,
         Some(usage),
@@ -272,7 +294,7 @@ fn finish_reply(
     let mut content = Vec::new();
     let finish = match finish_reason {
         "stop" if calls.is_empty() && text.is_some() => StopReason::EndTurn,
-        "tool_calls" if !calls.is_empty() => StopReason::ToolUse,
+        "stop" | "tool_calls" if !calls.is_empty() => StopReason::ToolUse,
         reason @ ("length" | "content_filter") => {
             let category = if reason == "length" {
                 ErrorCategory::ResourceExhausted
@@ -329,14 +351,20 @@ fn decode_stream(
     mut header: BlockHeader,
     signal: CancellationToken,
     usage_mode: UsageMode,
+    reasoning_tags: bool,
 ) -> AdapterChunkStream {
-    let mut events = read_sse(frames, usage_mode, false, move || {
-        if signal.is_cancelled() {
-            Err(ErrorCategory::Cancelled)
-        } else {
-            Ok(())
-        }
-    });
+    let mut events = read_sse(
+        frames,
+        usage_mode,
+        Some(Tags::new(reasoning_tags)),
+        move || {
+            if signal.is_cancelled() {
+                Err(ErrorCategory::Cancelled)
+            } else {
+                Ok(())
+            }
+        },
+    );
     Box::pin(async_stream::stream! {
         while let Some(event) = events.next().await {
             let result = match event {

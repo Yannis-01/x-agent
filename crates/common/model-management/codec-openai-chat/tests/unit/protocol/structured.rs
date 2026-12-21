@@ -18,7 +18,7 @@ fn decodes_tool_call_with_provider_index() {
         }],
         "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
     });
-    let reply = decode_reply(&serde_json::to_vec(&response).unwrap()).unwrap();
+    let reply = decode_reply(&serde_json::to_vec(&response).unwrap(), false).unwrap();
 
     assert_eq!(reply.finish, StopReason::ToolUse);
     assert!(reply.content.iter().any(|block| matches!(
@@ -158,6 +158,10 @@ async fn preserves_first_seen_block_order_in_deltas_and_reply() {
 }
 
 fn reply_stream<const N: usize>(data: [&str; N]) -> AdapterChunkStream {
+    stream_with_tags(data, false)
+}
+
+fn stream_with_tags<const N: usize>(data: [&str; N], tags: bool) -> AdapterChunkStream {
     use model_access_contracts::inference::Frame;
 
     let frames = FrameStream {
@@ -185,6 +189,7 @@ fn reply_stream<const N: usize>(data: [&str; N]) -> AdapterChunkStream {
         header,
         CancellationToken::new(),
         UsageMode::Strict,
+        tags,
     )
 }
 
@@ -294,4 +299,251 @@ fn decodes_deepseek_style_cache_hit_tokens() {
         64,
         "网关把 details 填 0 时仍用顶层命中字段"
     );
+}
+
+#[tokio::test]
+async fn stop_preserves_parallel_calls_and_deduplicates_snapshot_fields() {
+    let mut stream = reply_stream([
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","type":"function","function":{"name":"Read","arguments":"{\"x\":"}},{"index":0,"id":"call-","type":"function","function":{"name":"Re","arguments":"{"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"42","function":{"name":"ad","arguments":"}"}},{"index":1,"id":"b","type":"function","function":{"name":"Read","arguments":"1"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"","function":{"name":"","arguments":"}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        "[DONE]",
+    ]);
+    let mut deltas = Vec::new();
+    let mut completed = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            Chunk::ToolCallDelta { block_index, delta } => deltas.push((block_index, delta)),
+            Chunk::BlockCompleted {
+                block:
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    },
+                ..
+            } => completed.push((id, name, input)),
+            Chunk::Finish(result) => assert_eq!(result.ok().unwrap().finish, StopReason::ToolUse),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        completed,
+        [
+            ("call-42".into(), "Read".into(), json!({})),
+            ("b".into(), "Read".into(), json!({"x":1}))
+        ]
+    );
+    for (index, (id, name, input)) in completed.iter().enumerate() {
+        let parts = deltas
+            .iter()
+            .filter(|(i, _)| *i == index as u32 + 2)
+            .map(|(_, d)| d);
+        assert_eq!(
+            &parts
+                .clone()
+                .filter_map(|d| d.id.as_deref())
+                .collect::<String>(),
+            id
+        );
+        assert_eq!(
+            &parts
+                .clone()
+                .filter_map(|d| d.name.as_deref())
+                .collect::<String>(),
+            name
+        );
+        assert_eq!(
+            parts.map(|d| d.partial_json.as_str()).collect::<String>(),
+            input.to_string()
+        );
+    }
+}
+
+#[test]
+fn stop_validates_tool_arguments_and_respects_filtered_terminals() {
+    let mut reply = json!({
+        "choices":[{"message":{"role":"assistant","content":"checking","tool_calls":[
+            {"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}
+        ]},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":3,"completion_tokens":2}
+    });
+    let decode = |reply: &Value| decode_reply(&serde_json::to_vec(reply).unwrap(), false);
+    assert_eq!(decode(&reply).unwrap().finish, StopReason::ToolUse);
+    for reason in ["length", "content_filter"] {
+        reply["choices"][0]["finish_reason"] = json!(reason);
+        assert!(decode(&reply).is_err());
+    }
+    reply["choices"][0]["finish_reason"] = json!("stop");
+    for arguments in ["{", "[]", "null"] {
+        reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json!(arguments);
+        assert!(decode(&reply).is_err());
+    }
+}
+
+#[tokio::test]
+async fn structured_reasoning_ignores_opaque_details_and_prefers_native_text() {
+    let mut stream = reply_stream([
+        r#"{"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"one"},{"type":"reasoning.encrypted","data":"opaque"},{"type":"reasoning.text","text":" two"}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"reasoning":" three","reasoning_details":[{"type":"reasoning.text","text":" three"}],"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        "[DONE]",
+    ]);
+    let mut thinking = String::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            Chunk::ReasoningDelta {
+                delta:
+                    model_access_contracts::inference::ReasoningDelta::Thinking { text: part, .. },
+                ..
+            } => thinking.push_str(&part),
+            Chunk::Finish(result) => assert!(
+                matches!(result.ok().unwrap().content.as_slice(),[ContentBlock::Thinking{thinking,..},ContentBlock::Text{text,..}] if thinking=="one two three" && text=="answer")
+            ),
+            _ => {}
+        }
+    }
+    assert_eq!(thinking, "one two three");
+}
+
+#[tokio::test]
+async fn tagged_reasoning_is_opt_in_and_handles_partial_delimiters() {
+    const DATA: [&str; 5] = [
+        r#"{"choices":[{"index":0,"delta":{"content":"<thi"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"nking>plan</th"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"inking>show <think>code</think>"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        "[DONE]",
+    ];
+    for enabled in [true, false] {
+        let mut stream = stream_with_tags(DATA, enabled);
+        let mut visible = String::new();
+        let mut reasoning = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk.unwrap() {
+                Chunk::TextDelta { text, .. } => visible.push_str(&text),
+                Chunk::ReasoningDelta {
+                    delta: model_access_contracts::inference::ReasoningDelta::Thinking { text, .. },
+                    ..
+                } => reasoning.push_str(&text),
+                Chunk::Finish(result) => {
+                    assert_eq!(result.ok().unwrap().finish, StopReason::EndTurn)
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, if enabled { "plan" } else { "" });
+        assert_eq!(
+            visible,
+            if enabled {
+                "show <think>code</think>"
+            } else {
+                "<thinking>plan</thinking>show <think>code</think>"
+            }
+        );
+    }
+    let json = br#"{"choices":[{"message":{"role":"assistant","reasoning":"plan","content":"<think>plan</think>answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    let reply = decode_reply(json, true).unwrap();
+    assert!(
+        matches!(reply.content.as_slice(),[ContentBlock::Text{text,..},ContentBlock::Thinking{thinking,..}] if text=="answer" && thinking=="plan")
+    );
+}
+
+#[tokio::test]
+async fn repeated_arguments_survive_cumulative_or_initially_empty_identifiers() {
+    let mut stream = reply_stream([
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"{\"v\":\""}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_","function":{"name":"Re","arguments":"x"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"x"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        "[DONE]",
+    ]);
+    let mut count = 0;
+    while let Some(chunk) = stream.next().await {
+        if let Chunk::BlockCompleted {
+            block: ContentBlock::ToolUse {
+                id, name, input, ..
+            },
+            ..
+        } = chunk.unwrap()
+        {
+            assert_eq!(
+                (id.as_str(), name.as_str(), input),
+                ("call_1", "Read", json!({"v":"xx"}))
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn broken_tool_streams_never_complete_an_action() {
+    let start = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"Read","arguments":"{}"}}]}}]}"#;
+    let stop = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    for (frame, end) in [
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"Read"}}]}}]}"#,
+            "[DONE]",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"Write"}}]}}]}"#,
+            "[DONE]",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_a","type":"function","function":{"name":"Read","arguments":"{}"}}]}}]}"#,
+            "[DONE]",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"content":"<think>unclosed"}}]}"#,
+            "[DONE]",
+        ),
+        (r#"{"choices":[{"index":0,"delta":{}}]}"#, ""),
+    ] {
+        let mut stream = stream_with_tags([start, frame, stop, end], true);
+        let mut failed = false;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(Chunk::BlockCompleted { .. } | Chunk::Finish(Ok(_))) => {
+                    panic!("invalid tool completed")
+                }
+                Ok(Chunk::Finish(Err(_))) | Err(_) => failed = true,
+                _ => {}
+            }
+        }
+        assert!(failed);
+    }
+}
+
+#[tokio::test]
+async fn five_interleaved_calls_keep_their_original_indices() {
+    let frame = |order: [u32; 5], first: bool| {
+        let calls = order.map(|i| json!({
+            "index": i, "type":"function", "id":format!("call_{i}"),
+            "function":{"name":"Read","arguments":if first {r#"{"n":"#.to_string()} else {format!("{i}}}")}}
+        }));
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls}}]}).to_string()
+    };
+    let start = frame([2, 4, 0, 3, 1], true);
+    let end = frame([3, 0, 1, 4, 2], false);
+    let mut stream = reply_stream([
+        &start,
+        &end,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        "[DONE]",
+    ]);
+    let mut indices = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        if let Chunk::BlockCompleted {
+            block_index,
+            block: ContentBlock::ToolUse {
+                id, name, input, ..
+            },
+        } = chunk.unwrap()
+        {
+            let i = block_index - 2;
+            assert_eq!(id, format!("call_{i}"));
+            assert_eq!(name, "Read");
+            assert_eq!(input, json!({"n":i}));
+            indices.push(i);
+        }
+    }
+    assert_eq!(indices, [0, 1, 2, 3, 4]);
 }

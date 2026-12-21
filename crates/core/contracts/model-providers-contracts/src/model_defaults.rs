@@ -60,6 +60,9 @@ pub struct ModelDefaults {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(rename = "thinkingFormat", skip_serializing_if = "Option::is_none")]
     pub thinking_format: Option<ThinkingFormat>,
+    /// Parse a leading `<think>` or `<thinking>` block in structured Chat responses.
+    #[serde(rename = "reasoningTags", skip_serializing_if = "Option::is_none")]
+    pub reasoning_tags: Option<bool>,
     #[serde(
         rename = "reasoningEffortNone",
         skip_serializing_if = "Option::is_none"
