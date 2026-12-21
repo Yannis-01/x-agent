@@ -3,7 +3,7 @@
 //! 该链路在用户输入写入会话前发布，监听器可以完整替换本次 Run 的 `Prompt`，
 //! 或在输入落库前拒绝本次输入。运行身份、限额、取消令牌和 AgentContext 不参与改写。
 
-use super::{LOG_TARGET, LoopContext, LoopEngine};
+use crate::v2::loop_runtime::{LOG_TARGET, LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, StopReason};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
@@ -16,7 +16,11 @@ use std::time::Instant;
 /// 返回 `true` 表示继续执行；返回 `false` 表示输入被拒绝或处理失败，
 /// 调用方必须停止本次 Run，且不能再写入用户输入。
 impl LoopEngine {
-    pub(super) async fn run_prompt_waterfall(&self, ctx: &mut LoopContext) -> bool {
+    /// 写入会话前允许监听器替换输入，返回 false 时停止运行并跳过写入。
+    pub(in crate::v2::loop_runtime) async fn run_prompt_waterfall(
+        &self,
+        ctx: &mut LoopContext,
+    ) -> bool {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
             return true;
         };

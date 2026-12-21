@@ -1,12 +1,14 @@
-use super::{
-    LoopContext, LoopEngine,
-    llm::{ContentSlot, LlmOutcome, LlmRequest, LlmRequestState, LlmRequestSummary},
-    reply_events_invoke::{ReplyEventEmitter, ReplyModel},
-    session_append_invoke::{SESSION_SERVICE_REQUIRED, append_completed_block, session_service},
+use crate::v2::loop_runtime::{
+    LOG_TARGET, LoopContext, LoopEngine,
+    model::reply_events::{ReplyEventEmitter, ReplyModel},
+    model::types::{
+        ContentSlot, LlmOptions, LlmOutcome, LlmRequest, LlmRequestState, LlmRequestSummary,
+    },
+    policy::allow_background,
+    session::settlement::{SESSION_SERVICE_REQUIRED, append_completed_block, session_service},
+    support::log,
 };
-use agent_runtime_contracts::execution_and_scheduling::{
-    LoopErrorReason, LoopInput, ToolResult, UsageSummary,
-};
+use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, LoopInput, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Event as _, ServiceLookupError, ServiceRef};
@@ -30,7 +32,8 @@ use std::{
 const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl LoopEngine {
-    pub(super) async fn llm_request(
+    /// 解析调用依赖并执行本轮已准备好的模型请求。
+    pub(in crate::v2::loop_runtime) async fn llm_request(
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
@@ -45,7 +48,7 @@ impl LoopEngine {
             Ok(service) => service,
             Err(error) => {
                 tracing::warn!(
-                    target: super::LOG_TARGET,
+                    target: LOG_TARGET,
                     error = ?error,
                     "llm_runtime_service_lookup_failed"
                 );
@@ -113,7 +116,10 @@ impl LoopEngine {
 }
 
 /// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
-pub(super) fn call_context(input: &LoopInput, request_id: Option<RequestId>) -> CallContext {
+pub(in crate::v2::loop_runtime) fn call_context(
+    input: &LoopInput,
+    request_id: Option<RequestId>,
+) -> CallContext {
     let run_id = input.run_id.to_string();
     let mut context = CallContext::new(
         request_id.unwrap_or_else(|| RequestId::new(run_id.clone())),
@@ -124,7 +130,7 @@ pub(super) fn call_context(input: &LoopInput, request_id: Option<RequestId>) -> 
     context.session_id = Some(input.session_id.clone());
     context.cancellation_token = input.cancellation.clone();
     // 与工具调用同一口径：工具策略关闭后台能力时（后台与 fork 子代理），调用不得转后台。
-    context.allow_background = super::allow_background(input);
+    context.allow_background = allow_background(input);
     context
 }
 
@@ -145,7 +151,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
 }
 
 /// Convert a specified instance model into the catalog's model reference.
-pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
+pub(in crate::v2::loop_runtime) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
     let selected = input.agent_context.presenter.model.as_ref()?;
     if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {
         return None;
@@ -156,6 +162,7 @@ pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
     })
 }
 
+/// 提交请求、消费模型流并归集本轮结果。
 async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
@@ -221,7 +228,7 @@ async fn request_model(
     // 记住消息标识是因为重试会让下一次尝试换一个标识，缓冲的块仍属于上一次尝试。
     let mut pending: Option<(String, ContentBlock)> = None;
     let mut attempt = None;
-    let print_chunks = super::log::model_chunk_logging_enabled();
+    let print_chunks = log::model_chunk_logging_enabled();
     let mut chunk_sequence = 0i32;
     while let Some(chunk) = chunks.next().await {
         if print_chunks {
@@ -245,7 +252,7 @@ async fn request_model(
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             // 公开回复事件用明确的 abort 收尾；内部诊断仍保留精确的取消位置。
             tracing::debug!(
-                target: super::LOG_TARGET,
+                target: LOG_TARGET,
                 session_id = %ctx.input.session_id,
                 run_id = %ctx.run_id(),
                 "model stream cancelled before publication completed"
@@ -415,14 +422,14 @@ async fn write_block(
 fn log_model_chunk(sequence: i32, chunk: &Chunk) {
     match chunk {
         Chunk::Start(header) => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "block_start",
             attempt_id = header.attempt_id,
             "model_chunk"
         ),
         Chunk::TextDelta { block_index, text } => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "text_delta",
             block_index,
@@ -430,7 +437,7 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
             "model_chunk"
         ),
         Chunk::ReasoningDelta { block_index, delta } => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "reasoning_delta",
             block_index,
@@ -440,7 +447,7 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
             "model_chunk"
         ),
         Chunk::ToolCallDelta { block_index, delta } => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "tool_call_delta",
             block_index,
@@ -448,14 +455,14 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
             "model_chunk"
         ),
         Chunk::BlockCompleted { block_index, .. } => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "block_completed",
             block_index,
             "model_chunk"
         ),
         Chunk::Usage(usage) => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "usage",
             input_tokens = usage.input_tokens,
@@ -464,7 +471,7 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
             "model_chunk"
         ),
         Chunk::Finish(Ok(reply)) => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "finish",
             status = "ok",
@@ -474,7 +481,7 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
             "model_chunk"
         ),
         Chunk::Finish(Err(failure)) => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "finish",
             status = "error",
@@ -484,7 +491,7 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
         Chunk::Extension {
             block_index, kind, ..
         } => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "extension",
             block_index = ?block_index,
@@ -492,7 +499,7 @@ fn log_model_chunk(sequence: i32, chunk: &Chunk) {
             "model_chunk"
         ),
         _ => tracing::debug!(
-            target: super::LOG_TARGET,
+            target: LOG_TARGET,
             sequence,
             chunk_type = "unknown",
             "model_chunk"
@@ -506,6 +513,7 @@ struct ToolCalls(BTreeMap<String, (String, serde_json::Value)>);
 impl ToolCalls {
     // Streaming text remains authoritative. Count occurrences by kind rather
     // than content so identical paragraphs still occupy distinct slots.
+    /// 找出最终回复中流式阶段尚未交付的内容块。
     fn missing<'a>(
         &mut self,
         stream: &[ContentBlock],
@@ -535,6 +543,7 @@ impl ToolCalls {
         Ok(tail)
     }
 
+    /// 按调用标识去重工具块，拒绝参数冲突的重复调用。
     fn record(&mut self, block: &ContentBlock) -> Result<bool, (LoopErrorReason, String)> {
         let ContentBlock::ToolUse {
             id, name, input, ..
@@ -579,24 +588,7 @@ fn complete_llm_call(
     turn.llm.outcome = Some(outcome);
 }
 
-/// 已取消的工具调用写入会话、交给模型的固定说明。
-///
-/// 后半句提示模型：工具可能已经做了一部分（例如文件写了一半），结果未知。
-pub(super) const CANCELLED_RESULT_TEXT: &str =
-    "The tool call was cancelled by the user before it completed. Any partial effects are unknown.";
-
-/// 把工具结果转成可以交给模型、也可以写入会话的文字。
-/// 结果带文字时原样返回；取消按 [`CANCELLED_RESULT_TEXT`] 返回，跳过和结果未知按固定说明返回。
-pub(super) fn result_text(result: &ToolResult) -> &str {
-    match result {
-        ToolResult::Completed(data) => &data.content,
-        ToolResult::Failed { detail, .. } | ToolResult::Rejected { reason: detail, .. } => detail,
-        ToolResult::Cancelled => CANCELLED_RESULT_TEXT,
-        ToolResult::Skipped => "tool call skipped",
-        ToolResult::OutcomeUnknown => "tool outcome unknown",
-    }
-}
-
+/// 将模型返回的输入输出用量换算为轮次用量。
 fn loop_usage(usage: ModelUsage) -> UsageSummary {
     UsageSummary {
         prompt_tokens: usage.input_tokens,
@@ -605,6 +597,7 @@ fn loop_usage(usage: ModelUsage) -> UsageSummary {
     }
 }
 
+/// 把请求准备错误转换为 Loop 的错误原因和说明。
 fn prepare_error(error: CoreError) -> (LoopErrorReason, String) {
     let reason = match error {
         CoreError::Cancelled => LoopErrorReason::Cancelled,
@@ -615,6 +608,7 @@ fn prepare_error(error: CoreError) -> (LoopErrorReason, String) {
     (reason, error.to_string())
 }
 
+/// 根据模型的失败细节和本轮记录归类失败原因。
 fn finish_reason(
     ctx: &LoopContext,
     failure: &core_contracts::ModelFailure,
@@ -661,7 +655,7 @@ async fn apply_llm_request_pre_waterfall(
     };
     let started = Instant::now();
     tracing::debug!(
-        target: super::LOG_TARGET,
+        target: LOG_TARGET,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
         run_id = %ctx.run_id(),
         turn_id = %ctx.turn().summary.turn_id,
@@ -678,7 +672,7 @@ async fn apply_llm_request_pre_waterfall(
         .await
         .map_err(|error| {
             tracing::debug!(
-                target: super::LOG_TARGET,
+                target: LOG_TARGET,
                 waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
                 run_id = %ctx.run_id(),
                 turn_id = %ctx.turn().summary.turn_id,
@@ -688,7 +682,7 @@ async fn apply_llm_request_pre_waterfall(
             (LoopErrorReason::BeforeHook, error.to_string())
         })?;
     tracing::debug!(
-        target: super::LOG_TARGET,
+        target: LOG_TARGET,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
         run_id = %ctx.run_id(),
         turn_id = %ctx.turn().summary.turn_id,
@@ -715,13 +709,14 @@ async fn apply_llm_request_pre_waterfall(
         request.system_prompt = modified.system_prompt;
         request.messages = modified.messages;
         request.tools = modified.tools;
-        request.options = super::llm::LlmOptions {
+        request.options = LlmOptions {
             max_output_tokens: modified.options.max_output_tokens,
         };
     }
     Ok(request)
 }
 
+/// 取出待提交的请求，保留其他请求状态。
 fn take_prepared_llm_request(ctx: &mut LoopContext) -> Option<LlmRequest> {
     let request = std::mem::replace(&mut ctx.turn_mut().llm.request, LlmRequestState::Unprepared);
     match request {
@@ -751,5 +746,5 @@ fn record_cancelled_llm_call(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/loop_runtime/llm_request_invoke.rs"]
+#[path = "../../../../tests/unit/v2/loop_runtime/llm_request_invoke.rs"]
 mod tests;

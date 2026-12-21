@@ -1,9 +1,9 @@
-//! An approval can move only between Before and Execute. The new host
-//! reconstructs the single unresolved invocation from the saved transcript.
-use super::{
+//! 审批只能在工具前置扩展完成后、执行前移交。新宿主从会话记录恢复唯一待处理调用。
+
+use crate::v2::loop_runtime::{
     LoopContext, LoopEngine,
-    session_append_invoke::{session_service, transcript_digest, turn_receipt},
-    tool_batch::ToolCall,
+    session::settlement::{session_service, transcript_digest, turn_receipt},
+    tools::batch::ToolCall,
 };
 use crate::v2::runtime::recovery;
 use agent_runtime_contracts::execution_and_scheduling::{RecoveryKey, RecoveryPhase};
@@ -15,14 +15,22 @@ use core_runtime_services::recovery::{
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 
-pub(super) struct PendingCall {
+pub(in crate::v2::loop_runtime) struct PendingCall {
+    /// 等待恢复的唯一工具调用。
     call: ToolCall,
+    /// 包含该调用的助手消息标识。
     message_id: String,
+    /// 用于校验恢复边界的会话摘要。
     digest: String,
+    /// 已成功完成的工具调用标识。
     completed: Vec<String>,
 }
 
-pub(super) fn pending_call(messages: &[Message], first: &str) -> Option<PendingCall> {
+/// 核对已有会话记录并提取唯一待审批的工具调用。
+pub(in crate::v2::loop_runtime) fn pending_call(
+    messages: &[Message],
+    first: &str,
+) -> Option<PendingCall> {
     // Streaming providers can frame explanatory text before or after ToolUse.
     // All blocks of the saved assistant response must share one message ID.
     let Message::Assistant(last) = messages.last()? else {
@@ -79,7 +87,8 @@ pub(super) fn pending_call(messages: &[Message], first: &str) -> Option<PendingC
 }
 
 impl LoopEngine {
-    pub(super) fn has_saved_approval(&self, ctx: &LoopContext) -> bool {
+    /// 检查本次输入是否对应一条可恢复的审批记录。
+    pub(in crate::v2::loop_runtime) fn has_saved_approval(&self, ctx: &LoopContext) -> bool {
         let Some(plugin) = self.plugin_ctx.as_ref() else {
             return false;
         };
@@ -100,7 +109,11 @@ impl LoopEngine {
             .is_some_and(|m| pending_call(&view.messages, &m.head().uuid).is_some())
     }
 
-    pub(super) fn stage_approval(&self, ctx: &LoopContext) -> Option<ApprovalBridge> {
+    /// 为可移交的单项调用准备审批状态。
+    pub(in crate::v2::loop_runtime) fn stage_approval(
+        &self,
+        ctx: &LoopContext,
+    ) -> Option<ApprovalBridge> {
         let [call] = ctx.turn().tools.calls.as_slice() else {
             return None;
         };
@@ -128,7 +141,8 @@ impl LoopEngine {
         self.approval_bridge(ctx, &pending, location, None)
     }
 
-    pub(super) fn restore_approval(
+    /// 核实审批记录并恢复待执行的调用。
+    pub(in crate::v2::loop_runtime) fn restore_approval(
         &self,
         ctx: &mut LoopContext,
         mut pending: PendingCall,
@@ -166,6 +180,7 @@ impl LoopEngine {
         Ok(())
     }
 
+    /// 关联审批状态、工具位置和可选的恢复数据。
     fn approval_bridge(
         &self,
         ctx: &LoopContext,
@@ -204,7 +219,8 @@ impl LoopEngine {
         }))
     }
 
-    pub(super) fn settle_approval(&self, ctx: &mut LoopContext) -> bool {
+    /// 结算审批状态，返回当前宿主能否继续处理。
+    pub(in crate::v2::loop_runtime) fn settle_approval(&self, ctx: &mut LoopContext) -> bool {
         let Some(bridge) = ctx.internal.approval.take() else {
             return true;
         };
@@ -231,7 +247,8 @@ impl LoopEngine {
         }
     }
 
-    pub(super) fn invalidate_approval(&self, ctx: &mut LoopContext) {
+    /// 将无法确认的审批恢复标为失效。
+    pub(in crate::v2::loop_runtime) fn invalidate_approval(&self, ctx: &mut LoopContext) {
         ctx.request_stop("approval_recovery_invalid");
         if let Some(plugin) = self.plugin_ctx.as_ref() {
             let _ = recovery::checkpoint(
@@ -245,7 +262,8 @@ impl LoopEngine {
     }
 }
 
-pub(super) fn cancelled_before_grant(ctx: &LoopContext) -> bool {
+/// 判断取消是否早于审批授权。
+pub(in crate::v2::loop_runtime) fn cancelled_before_grant(ctx: &LoopContext) -> bool {
     let Some(bridge) = ctx
         .internal
         .approval
@@ -260,7 +278,8 @@ pub(super) fn cancelled_before_grant(ctx: &LoopContext) -> bool {
     bridge.status() == ApprovalStatus::Resolved && !bridge.admitted()
 }
 
-pub(super) fn skip_completion(ctx: &LoopContext) -> bool {
+/// 判断审批状态是否要求跳过本地完成通知。
+pub(in crate::v2::loop_runtime) fn skip_completion(ctx: &LoopContext) -> bool {
     ctx.internal
         .approval
         .as_ref()

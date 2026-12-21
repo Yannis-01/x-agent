@@ -1,4 +1,5 @@
 use super::*;
+use crate::v2::loop_runtime::tools::batch::ToolBatch;
 use model_access_contracts::inference::ContentBlock;
 
 /// 构造一个已结算的轮次，附带已完成的工具调用和错误。
@@ -18,7 +19,7 @@ fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopCo
     });
     ctx.open_turn();
     ctx.turn_mut().summary.errors = errors;
-    ctx.turn_mut().tools = super::super::tool_batch::ToolBatch::from_content(&tool_calls);
+    ctx.turn_mut().tools = ToolBatch::from_content(&tool_calls);
     ctx
 }
 

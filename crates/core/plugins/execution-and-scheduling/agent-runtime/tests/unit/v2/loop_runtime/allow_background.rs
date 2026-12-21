@@ -4,9 +4,9 @@
 //! `src/v2/loop_runtime/mod.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标；
 //! 端到端的工具行为在 `tests/plugin.rs`。
 
-use super::*;
+use super::{LoopContext, LoopEngine, phases::model_request, policy::allow_background};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentPresenter, Prompt, ToolPolicy,
+    AgentContext, AgentPresenter, LoopInput, Prompt, ToolPolicy,
 };
 use core_contracts::CancellationToken;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ fn an_undeclared_background_capability_allows_background_work() {
         let run = input(tool_policy);
         assert!(allow_background(&run), "{label}");
         assert!(
-            llm_request_invoke::call_context(&run, None).allow_background,
+            model_request::call_context(&run, None).allow_background,
             "the model call context of {label}"
         );
         let ctx = LoopContext::for_test(run);
@@ -68,7 +68,7 @@ fn an_undeclared_background_capability_allows_background_work() {
 fn a_disabled_background_capability_forbids_background_work() {
     let run = input(policy(Some(false)));
     assert!(!allow_background(&run));
-    assert!(!llm_request_invoke::call_context(&run, None).allow_background);
+    assert!(!model_request::call_context(&run, None).allow_background);
     let ctx = LoopContext::for_test(run);
     assert!(
         !LoopEngine::new()

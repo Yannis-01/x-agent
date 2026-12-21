@@ -547,7 +547,7 @@ goal 自身需要的契约改动（`ThreadGoal.revision` 等）见 第 5 章。
 | `src/v2/runtime/instance.rs` | `RunStage::Continuing`；`request_abort` 增加该分支；`begin_run` 接受带来源的输入 | E2、E3 |
 | `src/v2/runtime/worker.rs` | `settle_run` 改为三段；构造 `LoopInput` 时带上来源和限额 | E1、E2、E3、E4 |
 | `src/v2/loop_runtime/engine.rs` | `lifecycle_waterfall` 填入两个用量字段；`turn_end` 之后处理 `loop.notice` | E5、E6 |
-| `src/v2/loop_runtime/session_append_invoke.rs` | 按 `InputOrigin` 写入用户输入；新增通知消息的写入 | E3、E6 |
+| `src/v2/loop_runtime/session/settlement.rs` | 按 `InputOrigin` 写入用户输入；新增通知消息的写入 | E3、E6 |
 | `src/v2/loop_runtime/handle.rs` | 创建上下文时使用 `LoopInput.limits`；同时去掉引擎级的限额（`LoopEngine::with_limits`），Loop 只读取输入里的限额（见 2.5.2 节） | E4 |
 
 #### 2.8.3 需要补字段的其他位置
@@ -1940,7 +1940,7 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 
 #### 8.2.5 判断是哪一种会话
 
-`PreContextPayload` 里没有实例信息。可用的字段是 `query_source`：上下文组装时，`query_source` 的值是 `subagent` 或 `main`（`agent-runtime/src/v2/loop_runtime/context_assembly_invoke.rs:24-28`）。
+`PreContextPayload` 里没有实例信息。可用的字段是 `query_source`：上下文组装时，`query_source` 的值是 `subagent` 或 `main`（`agent-runtime/src/v2/loop_runtime/phases/context_assembly.rs:24-28`）。
 
 | `query_source` | 结论 |
 |---|---|

@@ -2,8 +2,10 @@
 //!
 //! 追加输入写入会话，下一轮装配请求时从会话读到。
 
-use super::session_append_invoke::{SESSION_SERVICE_REQUIRED, append_message, session_service};
-use super::{LoopContext, LoopEngine};
+use crate::v2::loop_runtime::session::settlement::{
+    SESSION_SERVICE_REQUIRED, append_message, session_service,
+};
+use crate::v2::loop_runtime::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::Continuation;
 use context_management_contracts::session::{
     ConversationMessage, ConversationMessageExt, Message, MessageBlock,
@@ -14,7 +16,7 @@ use serde_json::Value;
 const CONTINUATION_SOURCE_KEY: &str = "agentContinuation";
 
 /// 返回扩展是否附带了追加输入：没有设置，或者只有空白时为假。
-pub(super) fn has_continuation_input(input: Option<&str>) -> bool {
+pub(in crate::v2::loop_runtime) fn has_continuation_input(input: Option<&str>) -> bool {
     input.is_some_and(|text| !text.trim().is_empty())
 }
 
@@ -23,7 +25,7 @@ pub(super) fn has_continuation_input(input: Option<&str>) -> bool {
 /// 静音表示会话服务不发布这条消息的事件，客户端不会实时收到它；消息照常落盘，
 /// 下一轮装配请求时模型仍能读到。`source` 不为空时写入 `meta` 的 `agentContinuation`，
 /// 标明它由哪个来源的续推产生。
-pub(super) fn continuation_message(text: &str, source: &str) -> Message {
+pub(in crate::v2::loop_runtime) fn continuation_message(text: &str, source: &str) -> Message {
     let mut body = ConversationMessage::new(vec![MessageBlock::Text {
         text: text.to_owned(),
     }]);
@@ -45,7 +47,7 @@ impl LoopEngine {
     /// 都返回错误说明。
     ///
     /// 返回的错误说明只来自会话服务，不包含追加输入的正文。
-    pub(super) async fn append_continuation_input(
+    pub(in crate::v2::loop_runtime) async fn append_continuation_input(
         &self,
         ctx: &mut LoopContext,
         decision: &Continuation,
@@ -74,5 +76,5 @@ impl LoopEngine {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/loop_runtime/continuation_input.rs"]
+#[path = "../../../../tests/unit/v2/loop_runtime/continuation_input.rs"]
 mod tests;
