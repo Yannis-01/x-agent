@@ -38,7 +38,7 @@
 - `MemoryIndexService`（`codeagent.memory.index`）提供 `MemoryIndexApi`：注册/注销实现、分发给实现；无实现或取消时返回空数组。
 - `MemoryStatsService`（`codeagent.memory.stats`）提供 `MemoryStatsApi`：`degrade_memory_stat`、`read_memory_stats`、`remove_memory_stat`、`cleanup_orphaned_stats`、`merge_archived_stats`、`flush_all_buffers`。
 - `MemoryWorkspaceService`（`codeagent.memory.workspace`）提供 `MemoryWorkspaceApi`：`list_memory_files`、`get_memory_file`、`delete_memory_file`、`is_memory_file`、`build_memory_prompt`、`scan_memory_files` 以及配置/检测辅助方法。
-- 事件定义为本地 Cordis `Event`：`memory.write`、`memory.delete`、`memory.recall`、`memory.search.first_recall`，payload 字段严格按设计。
+- 事件定义为本地 Cordis `Event`：`memory-management/memory.write`、`memory-management/memory.delete`、`memory-management/memory.recall`、`memory-management/memory.search.first_recall`，payload 字段严格按设计。
 
 ### D2 memory-index 零业务依赖
 
@@ -57,7 +57,7 @@
 - 检索混合 BM25（FTS5 `bm25()` 取反）与加权覆盖分；最多返回 5 条；`already_surfaced` 在代码侧过滤；`exclude_types` 支持 `persistent`（排除 `layer=persistent` 与无 layer 的 user/feedback）及具体 type；查询 token 全量参数绑定并安全转义，防注入。
 - 增量对账：目录变化后扫描 `.md`（排除 MEMORY.md、`.archive`、隐藏、非 md、type=experience），按文件 mtime 旁表跳过未变文件，只读取新增/变更文件并增删改条目；扫描预算 2000ms，超时返回 `ScanTimeout` 且不做破坏性删除。Unix 上目录 mtime 未变时直接返回；Windows NTFS 的目录 mtime 在新增/删除文件后不保证同步更新，因此仍列出目录项但由文件 mtime 旁表避免文件读取与重索引。
 - 自愈：索引缺失/损坏/旧 schema 时重建，当轮返回空（`Ok(vec![])`）；重建用进行中集合防循环。`force_rebuild` 关闭连接、删整库文件、失效目录 mtime 后重建；普通 `rebuild` 仅 DROP 表保留库文件。
-- 事件：订阅 `memory.write` 做即时 insert（跳过 experience）；订阅 `memory.delete` 即时 delete 并删旁表；事件失败只记 warn，不阻断发射方。
+- 事件：订阅 `memory-management/memory.write` 做即时 insert（跳过 experience）；订阅 `memory-management/memory.delete` 即时 delete 并删旁表；事件失败只记 warn，不阻断发射方。
 
 ### D4 memory-stats 缓冲与文件锁
 
@@ -66,7 +66,7 @@
 - flush 读写文件：文件不存在时先以 `create_new(true)` 写 `{}`（EEXIST 静默），再合并缓冲并按目录锁/原子临时文件替换写回；坏 JSON 的 flush 按空统计重写。退出时 defer 调 `flush_all_buffers`。
 - `degrade_memory_stat`、`remove_memory_stat`、`cleanup_orphaned_stats`、`merge_archived_stats` 在目录级文件锁（重试 3 次）内读改写并直接落盘；`degrade` 不进缓冲。
 - `read_memory_stats` 读盘；不存在/坏 JSON 返回 `StatsUnavailable`，调用方按空映射。`remove_memory_stat` 先清缓冲再清盘。`cleanup` 无变更不写盘。`merge_archived_stats` 将 `.archived/<category>/` 路径键的统计归并到主题文件名并合并计数/时间。
-- 订阅 `memory.recall` 自计数（排除 MEMORY.md 与非 md）；订阅 `memory.delete` 清统计；订阅 `memory.write` 清理孤儿与归档归并。`log_memory_recall_shape` 计算 `RecallShape`。
+- 订阅 `memory-management/memory.recall` 自计数（排除 MEMORY.md 与非 md）；订阅 `memory-management/memory.delete` 清统计；订阅 `memory-management/memory.write` 清理孤儿与归档归并。`log_memory_recall_shape` 计算 `RecallShape`。
 
 ### D5 memory-workspace 路径与发现
 
@@ -91,14 +91,14 @@
 - 门控：自动记忆开关 + layer filter → 输入长度（CJK 字符 ≥2 或 ASCII 连续字符 ≥3）→ 会话累计 <61440 字节 → 非阻塞 spawn 预取。取消令牌传入检索或在结果取消时丢弃。
 - 预取任务调用 `MemoryIndexService.find_relevant`，传入 `already_surfaced`、`query_chain_id`、`exclude_types`（layer filter 为 true 时含 `persistent`），过滤 experience 与 persistent 兜底，最多 5 条。
 - desc-only 行格式 `- [description](filePath)`，无描述退化 `- filePath`；字符预算 6400 按相关性累加，超预算即停止；构造异常时记录路径并生成空占位。
-- 消费时按当前 surfaced/readFileState（消息中 ToolUse 的 file_path/path）二次过滤，累计会话字节不超过 61440；命中发射 `memory.recall`。首次召回且存在 `contextfs/memories/` 无 `.migrated-to-legacy` 标记时发射一次 `memory.search.first_recall`。
+- 消费时按当前 surfaced/readFileState（消息中 ToolUse 的 file_path/path）二次过滤，累计会话字节不超过 61440；命中发射 `memory-management/memory.recall`。首次召回且存在 `contextfs/memories/` 无 `.migrated-to-legacy` 标记时发射一次 `memory-management/memory.search.first_recall`。
 - 生成 `nested_memory` 收集项：读取已选文件引用的相对/绝对 `.md`（markdown 链接或 `@include`），未 surfaced 且未超预算时追加附件。
 - 经 `ContextAttachmentsService` 注册 `relevant_memories` 与 `nested_memory` 序列化器；`AttachmentCollectEvent` mapper 在 TurnStart/TurnEnd 追加就绪结果。
 
 ### D8 HTTP 端点
 
 - `GET /api/v2/memory/files`：校验 principal 存在（无则 401）；`directory` 缺失/空/非法或不存在返回 400/404；`limit>500` 或 `<=0`、`offset<0` 返回 400；调用 workspace 分页并映射为 `core_wire::responses::memory::MemoryFileArray`（7 值 type、mtimeMs、recallCount）；`limit` 缺省响应为 null。
-- `DELETE /api/v2/memory/files`：校验 principal；body `MemoryFileDelete.path`；白名单外返回 403，目标不存在 404，成功返回 `{ok:true,path}`；删除后发 `memory.delete` 事件并同步调用 stats 清理。
+- `DELETE /api/v2/memory/files`：校验 principal；body `MemoryFileDelete.path`；白名单外返回 403，目标不存在 404，成功返回 `{ok:true,path}`；删除后发 `memory-management/memory.delete` 事件并同步调用 stats 清理。
 - 导出 `HTTP_ROUTES` 两个 `DeclaredRoute`；OpenAPI 复用 `core-openapi::v2::memory` 已有操作，避免重复声明。
 
 ### D9 装配与旧链路处理
@@ -112,8 +112,8 @@
 - 设置按请求目录隔离：移除插件挂载时的进程 `current_dir` 解析；HTTP handler 与预取监听起点等异步边界按请求/会话目录调用 `MemoryWorkspace::resolve_directory_settings`，以规范化目录为键缓存该目录的 settings/additionalDirectories 快照。每次请求边界覆盖对应目录条目（不跨目录串用），同步 API 按目录读取缓存快照并在缺失时回退基础配置；提供 `invalidate_directory_settings`/`clear_directory_settings_cache` 显式失效。
 - 服务槽完整转发：`MemoryWorkspaceService` 完整转发 `MemoryWorkspaceApi` 的 8 个公开方法（补齐 `scan_memory_files`/`resolve_memory_dir`/`can_use_tool`）；`MemoryStatsService` 补齐 `cleanup_orphaned_stats`/`merge_archived_stats`/`log_memory_recall_shape`；`MemoryIndexService` 原有 3 个方法已完整，均补转发测试。
 - 外部阻塞 TODO（需在后续跨域/外部契约阶段解除，当前均 fail-soft）：
-  - `TODO(memory-phase1-external: ...)`（`memory-management/src/memory_workspace/detect.rs`）：工具域 `tool-fs`/`tool-fs-search`/`tool-shell` 尚未接入 `is_memory_file`/memory_detection 消费点（AR-MEM-MD01..AR-MEM-MD05）；当前由 `memory-workspace` 暴露检测 API，解除需工具域插件接线。
-  - `TODO(memory-phase1-external: ...)`（`memory-management/src/memory_workspace/discover.rs`）：AR-WS-FP05 要求按请求目录 `getCurrentProjectConfig(directory)` 查询 `@include external` 审批，当前契约无该审批字段；当前使用 fail-closed 的 `include_external` 布尔（默认 false，User 层恒允许），解除需配置/权限契约提供按请求目录的审批查询。
+  - `TODO(memory-external: ...)`（`memory-management/src/memory_workspace/detect.rs`）：工具域 `tool-fs`/`tool-fs-search`/`tool-shell` 尚未接入 `is_memory_file`/memory_detection 消费点（AR-MEM-MD01..AR-MEM-MD05）；当前由 `memory-workspace` 暴露检测 API，解除需工具域插件接线。
+  - `TODO(memory-external: ...)`（`memory-management/src/memory_workspace/discover.rs`）：AR-WS-FP05 要求按请求目录 `getCurrentProjectConfig(directory)` 查询 `@include external` 审批，当前契约无该审批字段；当前使用 fail-closed 的 `include_external` 布尔（默认 false，User 层恒允许），解除需配置/权限契约提供按请求目录的审批查询。
 
 ## 文件结构
 
@@ -131,7 +131,7 @@
 
 | 用例 | 期望值（字面量锁定） | 来源 |
 |---|---|---|
-| 事件名与 payload serde | `"memory.write"` / `"memory.delete"` / `"memory.recall"` / `"memory.search.first_recall"`，字段齐全 | 主设计 3.1.6.9 |
+| 事件名与 payload serde | `"memory-management/memory.write"` / `"memory-management/memory.delete"` / `"memory-management/memory.recall"` / `"memory-management/memory.search.first_recall"`，字段齐全 | 主设计 3.1.6.9 |
 | 无实现/取消时 find_relevant | `Ok(vec![])` | 主设计 memory-index 契约 |
 | 分词 | `"Rust内存"` → 索引含 `rust`、`内存`、`存内`? 以相邻 bigram `内存` 为准；查询停用词移除后只剩实词 | AR-FTS-R05 |
 | P1/P0/P2 | 疑问词/高频词/低覆盖候选被过滤，MIN_HIT_WEIGHT=2.0，scoreRatio<0.1 丢弃 | AR-FTS-R02–R04 |

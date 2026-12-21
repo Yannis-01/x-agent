@@ -1,6 +1,6 @@
 //! Production experience extractor backed by `SubagentService`.
 //!
-//! TODO(memory-phase3-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
+//! TODO(memory-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
 //! 工具 schema defer_loading 字段与 refreshTools 回调、运行时 canUseTool 权限回调)：
 //! AR-EXP-C01/C02/T01..T03。当前优先 SilentFork（max_turns=5、ToolPolicy 白名单、cwd、system_prompt），
 //! 父会话非交互或 fork 不可用时降级 Sync；输出路径经 `sanitize_written_paths` 过滤。解除需

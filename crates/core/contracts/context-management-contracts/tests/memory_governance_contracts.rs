@@ -1,4 +1,4 @@
-//! Contract tests for memory phase 3 types, constants and service slots.
+//! Contract tests for memory governance types, constants and service slots.
 
 use context_management_contracts::memory::{
     CircuitBreakerState, CoveredRange, DEFAULT_GATE_CONFIG, DreamActivity, DreamScheduleConfig,
@@ -9,7 +9,7 @@ use context_management_contracts::memory::{
 use cordis_rs::Service;
 
 #[test]
-fn phase3_service_slots_match_design_names() {
+fn memory_governance_service_slots_match_design_names() {
     assert_eq!(
         context_management_contracts::memory::MemoryEliminateService::NAME,
         "codeagent.memory.eliminate"
@@ -124,4 +124,28 @@ fn refine_instructions_contains_required_constraints() {
     );
     assert!(REFINE_INSTRUCTIONS.contains("SKILL invariant"));
     assert!(REFINE_INSTRUCTIONS.contains("without hard deletion"));
+}
+
+/// SDV for memory governance events: notification events remain enveloped.
+#[test]
+fn memory_governance_memory_events_keep_envelopes() {
+    use context_management_contracts::memory::{
+        MemoryDeleteEvent, MemoryDeletePayload, MemoryExperienceFeedbackAppliedEvent,
+        MemoryExperienceFeedbackAppliedPayload, MemoryExperienceInjectCompletedEvent,
+        MemoryExperienceInjectCompletedPayload, MemoryFirstRecallEvent, MemoryFirstRecallPayload,
+        MemoryRecallEvent, MemoryRecallPayload, MemoryWriteEvent, MemoryWritePayload,
+    };
+    fn assert_envelope<E, P>()
+    where
+        E: cordis_rs::Event<Args = context_management_contracts::EventEnvelope<P>, Output = ()>,
+    {
+    }
+    assert_envelope::<MemoryWriteEvent, MemoryWritePayload>();
+    assert_envelope::<MemoryDeleteEvent, MemoryDeletePayload>();
+    assert_envelope::<MemoryRecallEvent, MemoryRecallPayload>();
+    assert_envelope::<MemoryFirstRecallEvent, MemoryFirstRecallPayload>();
+    assert_envelope::<MemoryExperienceInjectCompletedEvent, MemoryExperienceInjectCompletedPayload>(
+    );
+    assert_envelope::<MemoryExperienceFeedbackAppliedEvent, MemoryExperienceFeedbackAppliedPayload>(
+    );
 }

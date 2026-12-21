@@ -2,7 +2,7 @@
 
 ### Requirement: memory-index 契约与实现注册
 
-`context-management-contracts::memory` SHALL 定义 `MemoryIndex::find_relevant(query, memory_dir, opts) -> Result<Vec<RelevantMemory>, MemoryError>`、`RelevantMemory`、`FindRelevantMemoriesOptions`（取消信号、`already_surfaced`、`query_chain_id`、`exclude_types`）、统一 `MemoryError` fail-soft 语义，以及 `memory.write`/`memory.delete` 事件语义。`memory_management` crate 的 `memory_index` 子模块 SHALL 发布 `codeagent.memory.index` 服务并允许实现通过 `register_index` 注册；没有实现或取消时 SHALL 返回空数组，重复注册不同实现 SHALL 返回 `Internal`。
+`context-management-contracts::memory` SHALL 定义 `MemoryIndex::find_relevant(query, memory_dir, opts) -> Result<Vec<RelevantMemory>, MemoryError>`、`RelevantMemory`、`FindRelevantMemoriesOptions`（取消信号、`already_surfaced`、`query_chain_id`、`exclude_types`）、统一 `MemoryError` fail-soft 语义，以及 `memory-management/memory.write`/`memory-management/memory.delete` 事件语义。`memory_management` crate 的 `memory_index` 子模块 SHALL 发布 `codeagent.memory.index` 服务并允许实现通过 `register_index` 注册；没有实现或取消时 SHALL 返回空数组，重复注册不同实现 SHALL 返回 `Internal`。
 
 #### Scenario: 无实现时降级为空
 - **WHEN** 调用 `find_relevant` 且尚未注册任何实现
@@ -38,7 +38,7 @@
 
 ### Requirement: FTS5 对账、重建、自愈与事件同步
 
-`memory-index-fts5` SHALL 在每次 `find_relevant` 前执行增量对账：目录 mtime 可靠且未变时零开销；否则按 `memory_file_mtime` 旁表跳过未变文件，仅读取并处理新增/删除/变更条目（Windows 目录 mtime 不保证同步更新时仍列目录以发现变化）；扫描受 2000ms 预算约束，超时 SHALL 返回 `ScanTimeout`/空结果且不得执行破坏性删除。索引缺失/损坏/旧 schema SHALL 触发重建并在当轮返回空；重建进行中 SHALL 防循环；`force_rebuild` 额外删除整个库文件并失效目录 mtime 缓存。插件 SHALL 订阅 `memory.write` 即时 insert（跳过 experience）与 `memory.delete` 即时 delete 并清理旁表。
+`memory-index-fts5` SHALL 在每次 `find_relevant` 前执行增量对账：目录 mtime 可靠且未变时零开销；否则按 `memory_file_mtime` 旁表跳过未变文件，仅读取并处理新增/删除/变更条目（Windows 目录 mtime 不保证同步更新时仍列目录以发现变化）；扫描受 2000ms 预算约束，超时 SHALL 返回 `ScanTimeout`/空结果且不得执行破坏性删除。索引缺失/损坏/旧 schema SHALL 触发重建并在当轮返回空；重建进行中 SHALL 防循环；`force_rebuild` 额外删除整个库文件并失效目录 mtime 缓存。插件 SHALL 订阅 `memory-management/memory.write` 即时 insert（跳过 experience）与 `memory-management/memory.delete` 即时 delete 并清理旁表。
 
 #### Scenario: 首次查询自愈
 - **WHEN** 索引文件不存在且目录有可索引文件，第一次调用 `find_relevant`
@@ -49,7 +49,7 @@
 - **THEN** 不重新读取记忆文件内容，直接查询现有索引
 
 #### Scenario: 删除事件联动清理
-- **WHEN** 发送 `memory.delete {memory_dir, filename, reason}`
+- **WHEN** 发送 `memory-management/memory.delete {memory_dir, filename, reason}`
 - **THEN** 索引条目与 `memory_file_mtime` 旁表条目均被删除
 
 #### Scenario: 重建进行中防循环
@@ -58,10 +58,10 @@
 
 ### Requirement: memory-stats 公共使用记录
 
-`memory-stats` SHALL 读写 `<memoryDir>/_recallStats.json` 的 `MemoryStatEntry` 映射，订阅 `memory.recall` 自计数并缓冲，默认 30s 刷写；刷写期间新写置 `pendingFlush` 后立即补刷；文件不存在时以 `create_new` 写 `{}` 并忽略 EEXIST；退出前调用清理回调刷写全部缓冲。降级、删除清理、孤儿清理、归档归并 SHALL 在文件锁（重试 3 次）内读改写直接落盘；`read_memory_stats` 在文件不存在或 JSON 无效时返回 `Err`，调用方按空映射继续。
+`memory-stats` SHALL 读写 `<memoryDir>/_recallStats.json` 的 `MemoryStatEntry` 映射，订阅 `memory-management/memory.recall` 自计数并缓冲，默认 30s 刷写；刷写期间新写置 `pendingFlush` 后立即补刷；文件不存在时以 `create_new` 写 `{}` 并忽略 EEXIST；退出前调用清理回调刷写全部缓冲。降级、删除清理、孤儿清理、归档归并 SHALL 在文件锁（重试 3 次）内读改写直接落盘；`read_memory_stats` 在文件不存在或 JSON 无效时返回 `Err`，调用方按空映射继续。
 
 #### Scenario: 召回计数缓冲后落盘
-- **WHEN** 订阅收到 `memory.recall` 并触发 flush
+- **WHEN** 订阅收到 `memory-management/memory.recall` 并触发 flush
 - **THEN** `_recallStats.json` 中该文件 `recall_count` 增加 1 且 `last_accessed_at_ms` 更新
 
 #### Scenario: 负面反馈降级
@@ -118,7 +118,7 @@
 
 ### Requirement: 每轮召回预取、desc-only 注入与附件
 
-`memory-workspace` SHALL 通过 `MemoryIndexService` 契约执行召回，在 `LoopPromptWaterfall` 输入提交时启动非阻塞预取，并在 `AttachmentCollectEvent` 的 TurnStart/TurnEnd 收集点只消费已就绪结果，未就绪跳过。预取 SHALL 检查自动记忆开关与 layer filter、输入长度（CJK>=2 或 ASCII>=3）、会话累计 61440 字节；结果最多 5 条，desc-only 行格式 `- [description](filePath)`（无描述 `- filePath`）且字符预算 6400 超即停；过滤已 surfaced/readFileState/experience/persistent；生成 `nested_memory` 附件；注册 `relevant_memories` 与 `nested_memory` 序列化器；命中发 `memory.recall`，首次召回发一次 `memory.search.first_recall`；取消令牌传递并丢弃取消结果。
+`memory-workspace` SHALL 通过 `MemoryIndexService` 契约执行召回，在 `LoopPromptWaterfall` 输入提交时启动非阻塞预取，并在 `AttachmentCollectEvent` 的 TurnStart/TurnEnd 收集点只消费已就绪结果，未就绪跳过。预取 SHALL 检查自动记忆开关与 layer filter、输入长度（CJK>=2 或 ASCII>=3）、会话累计 61440 字节；结果最多 5 条，desc-only 行格式 `- [description](filePath)`（无描述 `- filePath`）且字符预算 6400 超即停；过滤已 surfaced/readFileState/experience/persistent；生成 `nested_memory` 附件；注册 `relevant_memories` 与 `nested_memory` 序列化器；命中发 `memory-management/memory.recall`，首次召回发一次 `memory-management/memory.search.first_recall`；取消令牌传递并丢弃取消结果。
 
 #### Scenario: 未就绪不阻塞
 - **WHEN** 预取尚未完成时触发 TurnStart 收集
@@ -126,7 +126,7 @@
 
 #### Scenario: 就绪后消费并去重
 - **WHEN** 预取完成并在后续收集点消费
-- **THEN** 追加 desc-only 附件、累计会话字节、标记已表面路径并发 `memory.recall`；同一路径下一轮不再注入
+- **THEN** 追加 desc-only 附件、累计会话字节、标记已表面路径并发 `memory-management/memory.recall`；同一路径下一轮不再注入
 
 #### Scenario: 每轮与字符预算
 - **WHEN** 检索命中超过 5 条或描述行累计超过 6400 字符
@@ -134,11 +134,11 @@
 
 #### Scenario: 首次召回事件一次
 - **WHEN** 存在 `contextfs/memories/` 且无 `.migrated-to-legacy` 时首次召回
-- **THEN** 发射一次 `memory.search.first_recall`，后续召回不再发射
+- **THEN** 发射一次 `memory-management/memory.search.first_recall`，后续召回不再发射
 
 ### Requirement: 记忆文件管理 HTTP 端点
 
-`memory-workspace` SHALL 注册 `GET /api/v2/memory/files` 与 `DELETE /api/v2/memory/files`，导出对应 `HTTP_ROUTES` 503 声明；两个端点 SHALL 要求认证 principal。GET SHALL 按 OpenAPI `memory.files` 返回 `MemoryFileArray`（7 值 type、mtimeMs、recallCount），非法/缺失参数返回 400、不存在目录返回 404、limit>500 或 <=0、offset<0 返回 400。DELETE SHALL 解析 `MemoryFileDelete.path`，白名单外或 Managed 返回 403，文件不存在返回 404，成功返回 `{ok:true,path}`，删除后发射 `memory.delete` 并清理统计。
+`memory-workspace` SHALL 注册 `GET /api/v2/memory/files` 与 `DELETE /api/v2/memory/files`，导出对应 `HTTP_ROUTES` 503 声明；两个端点 SHALL 要求认证 principal。GET SHALL 按 OpenAPI `memory.files` 返回 `MemoryFileArray`（7 值 type、mtimeMs、recallCount），非法/缺失参数返回 400、不存在目录返回 404、limit>500 或 <=0、offset<0 返回 400。DELETE SHALL 解析 `MemoryFileDelete.path`，白名单外或 Managed 返回 403，文件不存在返回 404，成功返回 `{ok:true,path}`，删除后发射 `memory-management/memory.delete` 并清理统计。
 
 #### Scenario: 列表分页与响应形状
 - **WHEN** 请求 `GET /api/v2/memory/files?directory=<dir>&limit=1&offset=0`
@@ -154,7 +154,7 @@
 
 #### Scenario: 删除成功联动
 - **WHEN** DELETE 删除 AutoMem 或 AgentMemory project/user 文件
-- **THEN** 返回 200 `{ok:true,path}`，文件被删除，发射 `memory.delete` 且统计条目被清理
+- **THEN** 返回 200 `{ok:true,path}`，文件被删除，发射 `memory-management/memory.delete` 且统计条目被清理
 
 ### Requirement: 插件装配、清单与旧挂载处理
 

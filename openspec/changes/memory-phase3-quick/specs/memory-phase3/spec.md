@@ -14,11 +14,11 @@
 
 ### Requirement: memory-eliminate 三级分层淘汰与提取前限额
 
-`memory-eliminate` SHALL 读取 `autoMemoryEviction` 配置（默认 maxAgeDays=15、minRecallCount=3、protectionDays=3、maxFiles=150，非法值回退默认）；SHALL 在会话启动/目录访问时机单遍统计记忆目录 `.md` 文件数，超 `maxFiles` 时后台 fire-and-forget 执行淘汰不阻塞调用方，目录不可读静默跳过；SHALL 实现三级分层淘汰（Tier1 超龄且低召回、Tier2 放宽阈值、Tier3 保护窗口外按 lastAccessedAtMs 最旧），任何层不淘汰保护窗口内文件；SHALL 淘汰完成后对每个删除文件发 `memory.delete{memory_dir, filename, reason}` 并输出 `memory.eviction.*`/`memory.dir_counts` 遥测；SHALL 提供同步 `enforce_memory_limit(memory_dir, signal) -> Result<EnforceLimitResult, MemoryError>`：未超限/不可读返回 `{0,[]}` 无事件，超限时按层重扫直至 ≤maxFiles 或层耗尽或 signal 取消，unlink 失败继续，扫描失败 completed 事件 remaining_count=-1，输出 `memory.enforce_limit.*` 遥测。
+`memory-eliminate` SHALL 读取 `autoMemoryEviction` 配置（默认 maxAgeDays=15、minRecallCount=3、protectionDays=3、maxFiles=150，非法值回退默认）；SHALL 在会话启动/目录访问时机单遍统计记忆目录 `.md` 文件数，超 `maxFiles` 时后台 fire-and-forget 执行淘汰不阻塞调用方，目录不可读静默跳过；SHALL 实现三级分层淘汰（Tier1 超龄且低召回、Tier2 放宽阈值、Tier3 保护窗口外按 lastAccessedAtMs 最旧），任何层不淘汰保护窗口内文件；SHALL 淘汰完成后对每个删除文件发 `memory-management/memory.delete{memory_dir, filename, reason}` 并输出 `memory.eviction.*`/`memory.dir_counts` 遥测；SHALL 提供同步 `enforce_memory_limit(memory_dir, signal) -> Result<EnforceLimitResult, MemoryError>`：未超限/不可读返回 `{0,[]}` 无事件，超限时按层重扫直至 ≤maxFiles 或层耗尽或 signal 取消，unlink 失败继续，扫描失败 completed 事件 remaining_count=-1，输出 `memory.enforce_limit.*` 遥测。
 
 #### Scenario: 目录超阈值后台淘汰
 - **WHEN** 记忆目录 160 个记忆文件超过 maxFiles=150
-- **THEN** 触发后台分层淘汰并删除最低价值文件，每次删除发 `memory.delete`
+- **THEN** 触发后台分层淘汰并删除最低价值文件，每次删除发 `memory-management/memory.delete`
 
 #### Scenario: 未超阈值或不可读
 - **WHEN** 文件数 ≤150 或目录不可读
@@ -54,11 +54,11 @@
 
 ### Requirement: memory-auto-workspace 提取、熔断、工具投影与生命周期
 
-`memory-auto-workspace` SHALL 实现入口守卫链（子 agent、memoryExtractEnabled=false、isAutoMemoryEnabled=false、远程模式、inProgress 早返回且不暂存不计数）；SHALL 在独立订阅的当前 turn end 等价事件（`LoopLifecycleWaterfall` AfterTurnEnd）触发门控+提取；SHALL 提取前同步调用 `MemoryEliminateService::enforce_memory_limit`，fail-soft 继续；SHALL 以 2000ms 预算扫描目录清单（排除规则、mtime 降序、150 截断、经 memory-stats 补 recallCount），超时跳过本轮且游标不推进；SHALL 通过可注入 fork 端口以 maxTurns=5、idle timeout 120s、工具白名单 `EXTRACTOR_ALLOWED_TOOL_NAMES` 执行提取，白名单投影覆盖 Read/Grep/Glob/Bash/Edit/Write/ToolSearch，ToolSearch 保留 defer_loading，refresh 后不泄漏全量工具，canUseTool 语义拦截越权；SHALL 成功后写 `memory_saved` 系统消息（排除 MEMORY.md）、校验 MEMORY.md 悬空指针、对主题文件发 `memory.write{memory_dir, filename, memory_type}`、推进游标；失败游标不推进并累计熔断，连续 3 次非 abort 失败熔断 10 分钟，冷却后允许 1 次重试（清 breakerTrippedAt 不重置 failures），成功归零，abort 不计数；SHALL 订阅 `session.closed` 并 60s 超时排空挂起提取，多会话状态隔离。
+`memory-auto-workspace` SHALL 实现入口守卫链（子 agent、memoryExtractEnabled=false、isAutoMemoryEnabled=false、远程模式、inProgress 早返回且不暂存不计数）；SHALL 在独立订阅的当前 turn end 等价事件（`LoopLifecycleWaterfall` AfterTurnEnd）触发门控+提取；SHALL 提取前同步调用 `MemoryEliminateService::enforce_memory_limit`，fail-soft 继续；SHALL 以 2000ms 预算扫描目录清单（排除规则、mtime 降序、150 截断、经 memory-stats 补 recallCount），超时跳过本轮且游标不推进；SHALL 通过可注入 fork 端口以 maxTurns=5、idle timeout 120s、工具白名单 `EXTRACTOR_ALLOWED_TOOL_NAMES` 执行提取，白名单投影覆盖 Read/Grep/Glob/Bash/Edit/Write/ToolSearch，ToolSearch 保留 defer_loading，refresh 后不泄漏全量工具，canUseTool 语义拦截越权；SHALL 成功后写 `memory_saved` 系统消息（排除 MEMORY.md）、校验 MEMORY.md 悬空指针、对主题文件发 `memory-management/memory.write{memory_dir, filename, memory_type}`、推进游标；失败游标不推进并累计熔断，连续 3 次非 abort 失败熔断 10 分钟，冷却后允许 1 次重试（清 breakerTrippedAt 不重置 failures），成功归零，abort 不计数；SHALL 订阅 `session.closed` 并 60s 超时排空挂起提取，多会话状态隔离。
 
 #### Scenario: 提取成功链路
 - **WHEN** 门控通过、目录扫描未超时、fork 产出主题文件
-- **THEN** 依次执行 enforce_limit、扫描、fork、写 memory_saved、校验索引、发 memory.write 并推进游标
+- **THEN** 依次执行 enforce_limit、扫描、fork、写 memory_saved、校验索引、发 memory-management/memory.write 并推进游标
 
 #### Scenario: 失败与熔断
 - **WHEN** fork 连续失败 3 次（非 abort）
@@ -94,7 +94,7 @@
 
 ### Requirement: memory-auto-experience 独立触发与三步提取
 
-`memory-auto-experience` SHALL 独立订阅与 auto-workspace 同一 turn end 事件点，在 isAutoMemoryEnabled 与 isExperienceEnabled 门控通过后触发经验提取，与 auto-workspace 无直调边且异常仅 warn/结构化 `cac_experience_extract_error`，不影响记忆提取成果与熔断计数；SHALL 用 per-session 状态机实现 inProgress 时 coalescing 暂存 pendingContext、完成后按 MAX_TRAILING_RUNS=2 继续或丢弃；SHALL 构建三步提取提示词（强触发 9 项任一/弱触发 ≥2、无强触发且弱触发不足 3 停止；证据锚定+7 段模板+四步泛化+6 维评分 <50 放弃+Tier 映射+7 类 category；写 experience_<category>_<slug>.md 单会话上限 1 与 MEMORY.md 指针行）；SHALL 通过可注入 fork 端口（max_turns=5、工具白名单、idle timeout 120s、skip/clear 语义降级）执行提取，发现写入路径非空时发 `memory.write`、经契约可选服务或维护端口重建索引、清理 MEMORY.md 悬空指针、追加 `experience_saved` 系统消息并打点 `cac_experience_extract_complete`；SHALL 订阅 `session.closed` 并 60s 超时排空挂起经验提取。
+`memory-auto-experience` SHALL 独立订阅与 auto-workspace 同一 turn end 事件点，在 isAutoMemoryEnabled 与 isExperienceEnabled 门控通过后触发经验提取，与 auto-workspace 无直调边且异常仅 warn/结构化 `cac_experience_extract_error`，不影响记忆提取成果与熔断计数；SHALL 用 per-session 状态机实现 inProgress 时 coalescing 暂存 pendingContext、完成后按 MAX_TRAILING_RUNS=2 继续或丢弃；SHALL 构建三步提取提示词（强触发 9 项任一/弱触发 ≥2、无强触发且弱触发不足 3 停止；证据锚定+7 段模板+四步泛化+6 维评分 <50 放弃+Tier 映射+7 类 category；写 experience_<category>_<slug>.md 单会话上限 1 与 MEMORY.md 指针行）；SHALL 通过可注入 fork 端口（max_turns=5、工具白名单、idle timeout 120s、skip/clear 语义降级）执行提取，发现写入路径非空时发 `memory-management/memory.write`、经契约可选服务或维护端口重建索引、清理 MEMORY.md 悬空指针、追加 `experience_saved` 系统消息并打点 `cac_experience_extract_complete`；SHALL 订阅 `session.closed` 并 60s 超时排空挂起经验提取。
 
 #### Scenario: 独立触发失败隔离
 - **WHEN** 经验提取执行器失败而记忆提取正常运行
@@ -106,7 +106,7 @@
 
 #### Scenario: 写入后同步
 - **WHEN** 提取写出 experience 文件与 MEMORY.md 指针
-- **THEN** 发 memory.write、重建索引、清理悬空指针并记录完成遥测与系统消息
+- **THEN** 发 memory-management/memory.write、重建索引、清理悬空指针并记录完成遥测与系统消息
 
 #### Scenario: 会话关闭排空
 - **WHEN** 会话关闭时存在挂起经验提取
@@ -114,7 +114,7 @@
 
 ### Requirement: memory-dream 调度门控、整理锁与 5 阶段整理
 
-`memory-dream` SHALL 实现总门控 `!remote && isAutoMemoryEnabled && autoDreamEnabled`（autoDreamEnabled 默认 false）与调用方守卫（子 agent、非交互 scripted -p/bare 不触发）；SHALL 以 cheapest-first 顺序执行时间（一次 stat `.consolidate-lock` mtime，min_hours=24）→ 会话（mtime > since 的会话数 ≥5，扫描节流 10 分钟）→ 跨进程锁；SHALL 实现整理锁：mtime 距今 <1h 且 PID 存活返回被占用；mtime 距今 ≥1h 即使 PID 存活可回收；原子写入 PID 并回读验证后写者胜；rollback 清空 PID 体、回退 priorMtime，priorMtime=0 删除锁文件；SHALL 构建 5 阶段整理提示词（Orient→Gather→Consolidate→Prune→Experience Refinement），Phase 5 编译期嵌入 `REFINE_INSTRUCTIONS` 且无运行时依赖 memory-experience，约束不硬删、归档、保留 type/layer、禁止整读 JSONL、反编造、SKILL 不可变；SHALL 在 turn end 调度通过后后台创建 DreamTask（MAX_TURNS=30 窗口、5 分钟超时、operationId 幂等标识、任务结束注销）并发出 `dream.started/progress/completed/failed/aborted` 事件与 `auto_dream.*` 遥测（失败错误脱敏）；SHALL 解析前后经验索引快照与 `.archived/` 归档注释、经 memory-stats 读取反馈与低质量统计，生成并同日追加落盘 `dream-reports/YYYY-MM-DD.md`；整理落盘后本地重建经验索引与校验 MEMORY.md、清理/归并统计并发 `memory.write`。
+`memory-dream` SHALL 实现总门控 `!remote && isAutoMemoryEnabled && autoDreamEnabled`（autoDreamEnabled 默认 false）与调用方守卫（子 agent、非交互 scripted -p/bare 不触发）；SHALL 以 cheapest-first 顺序执行时间（一次 stat `.consolidate-lock` mtime，min_hours=24）→ 会话（mtime > since 的会话数 ≥5，扫描节流 10 分钟）→ 跨进程锁；SHALL 实现整理锁：mtime 距今 <1h 且 PID 存活返回被占用；mtime 距今 ≥1h 即使 PID 存活可回收；原子写入 PID 并回读验证后写者胜；rollback 清空 PID 体、回退 priorMtime，priorMtime=0 删除锁文件；SHALL 构建 5 阶段整理提示词（Orient→Gather→Consolidate→Prune→Experience Refinement），Phase 5 编译期嵌入 `REFINE_INSTRUCTIONS` 且无运行时依赖 memory-experience，约束不硬删、归档、保留 type/layer、禁止整读 JSONL、反编造、SKILL 不可变；SHALL 在 turn end 调度通过后后台创建 DreamTask（MAX_TURNS=30 窗口、5 分钟超时、operationId 幂等标识、任务结束注销）并发出 `dream.started/progress/completed/failed/aborted` 事件与 `auto_dream.*` 遥测（失败错误脱敏）；SHALL 解析前后经验索引快照与 `.archived/` 归档注释、经 memory-stats 读取反馈与低质量统计，生成并同日追加落盘 `dream-reports/YYYY-MM-DD.md`；整理落盘后本地重建经验索引与校验 MEMORY.md、清理/归并统计并发 `memory-management/memory.write`。
 
 #### Scenario: 门控短路与 cheapest-first
 - **WHEN** autoDreamEnabled=false / 远程 / autoMemory 关闭 / 子 agent / 非交互模式
@@ -134,11 +134,11 @@
 
 #### Scenario: 整理落盘后同步
 - **WHEN** 整理任务成功完成
-- **THEN** 重建 `_experienceIndex.json`/`lexical-v1.json`、校验 MEMORY.md、清理/归并统计并对变更文件发 memory.write，同时记录 dream.completed 与 auto_dream.completed
+- **THEN** 重建 `_experienceIndex.json`/`lexical-v1.json`、校验 MEMORY.md、清理/归并统计并对变更文件发 memory-management/memory.write，同时记录 dream.completed 与 auto_dream.completed
 
 ### Requirement: 清单、装配与静态门禁
 
-单一 `memory_management` 逻辑插件 SHALL 只保留 `contracts/core-plugins.json` 一个条目（不登记四个/13 个 plugin_id）并更新生成目录；Cargo workspace 保持单一 `memory-management` member，bootstrap 从 `codeagent_plugin_memory_management` 接入四组件；默认装配 SHALL 按 `memory-eliminate → memory-auto-workspace → memory-auto-experience → memory-dream` 在 phase2 之后挂载且声明顺序为合法拓扑序、无晚发布重启，退役逆序先于 phase2 记忆服务；测试 SHALL 全部位于 `tests/`；环境变量 SHALL 经 `env_access.rs` 声明；外部能力缺口 SHALL 以 `TODO(memory-phase3-external: <原因>)` 记录原因、AR/设计依据、降级与解除条件。
+单一 `memory_management` 逻辑插件 SHALL 只保留 `contracts/core-plugins.json` 一个条目（不登记四个/13 个 plugin_id）并更新生成目录；Cargo workspace 保持单一 `memory-management` member，bootstrap 从 `codeagent_plugin_memory_management` 接入四组件；默认装配 SHALL 按 `memory-eliminate → memory-auto-workspace → memory-auto-experience → memory-dream` 在 phase2 之后挂载且声明顺序为合法拓扑序、无晚发布重启，退役逆序先于 phase2 记忆服务；测试 SHALL 全部位于 `tests/`；环境变量 SHALL 经 `env_access.rs` 声明；外部能力缺口 SHALL 以 `TODO(memory-external: <原因>)` 记录原因、AR/设计依据、降级与解除条件。
 
 #### Scenario: 默认装配顺序
 - **WHEN** 运行默认装配顺序与无重启测试

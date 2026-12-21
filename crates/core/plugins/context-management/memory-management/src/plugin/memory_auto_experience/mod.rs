@@ -39,12 +39,24 @@ struct ContextEmitter {
 
 impl MemoryWriteEmitter for ContextEmitter {
     fn emit_write(&self, payload: MemoryWritePayload) {
-        if self.context.emit::<MemoryWriteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryWriteEvent>(crate::event_envelope::envelope_for::<MemoryWriteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_auto_experience_write_event_dispatch_failed");
         }
     }
     fn emit_delete(&self, payload: MemoryDeletePayload) {
-        if self.context.emit::<MemoryDeleteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryDeleteEvent>(crate::event_envelope::envelope_for::<MemoryDeleteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_auto_experience_delete_event_dispatch_failed");
         }
     }

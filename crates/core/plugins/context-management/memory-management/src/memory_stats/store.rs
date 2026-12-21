@@ -534,7 +534,7 @@ impl MemoryStatsStore {
         merge_archived_stats(memory_dir)
     }
 
-    /// Handle a `memory.write` event: merge archives, then clean orphan entries.
+    /// Handle a `memory-management/memory.write` event: merge archives, then clean orphan entries.
     pub fn sync_after_write(&self, memory_dir: &str) {
         if let Err(error) = self.merge_archived_stats(memory_dir) {
             warn!(error = %error.kind(), "memory_stats_archive_merge_failed");
