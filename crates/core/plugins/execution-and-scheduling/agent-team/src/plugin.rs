@@ -512,14 +512,14 @@ fn optional<S: Service>(context: &PluginRunContext) -> Option<Arc<S>> {
 ///   默认能力；静默关闭会让"没配开关"变成"功能消失"）。
 fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
     match flags {
-        Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, true),
+        Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, false),
         None => {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 feature = TEAM_FEATURE,
-                "the feature flag service is absent; the team tools are registered as if the feature were on"
+                "the feature flag service is absent; the team tools stay off"
             );
-            true
+            false
         }
     }
 }
