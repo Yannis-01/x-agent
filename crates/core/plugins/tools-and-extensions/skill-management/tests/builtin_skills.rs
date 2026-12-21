@@ -198,7 +198,7 @@ fn a_skill_that_needs_an_mcp_server_is_available_once_it_is_connected() {
     disconnected.register_startup(&NEEDS_DOCS);
     assert!(names(&disconnected).is_empty());
 
-    let connected = BuiltinRegistry::new(probes(|_| true, false, vec!["docs"]));
+    let connected = BuiltinRegistry::new(probes(|_| true, false, vec!["Docs"]));
     connected.register_startup(&NEEDS_DOCS);
     assert_eq!(names(&connected), ["needs-docs"]);
 }

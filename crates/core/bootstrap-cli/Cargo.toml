@@ -84,6 +84,7 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+unicode-normalization = "0.1"
 zeroize = "1"
 
 [dev-dependencies]

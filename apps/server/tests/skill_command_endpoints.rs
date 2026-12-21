@@ -4,10 +4,8 @@
 //! HTTP 组帧和真实的 JSON 编解码。本套件以客户端的方式驱动真实的
 //! `LocalService`，从而证明端点已接入生产组合根并能正确讲线协议。
 //!
-//! 服务只接收数据目录，用户级的技能和命令目录仍从 `USERPROFILE` / `HOME`
-//! 推导。本套件会发送删除请求并提交 Turn，因此启动前把这两个变量指向
-//! 测试自己的临时目录，绝不触碰开发者机器上真实的 `~/.cac`。
-//! 环境变量是进程级的，所以四个测试用同一把锁串行执行。
+//! 原生用户资产在显式数据目录；同时隔离 HOME，避免读取真实的兼容资产。
+//! 环境变量及当前目录是进程级状态，测试用同一把锁串行执行。
 
 use core_bootstrap::LocalService;
 use std::{future::pending, net::SocketAddr, time::Duration};
@@ -25,7 +23,9 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 服务运行期间 `USERPROFILE` / `HOME` 指向的临时目录。它必须比服务活得久，
 /// 所以由调用方持有，直到服务停止。
-struct IsolatedHome(tempfile::TempDir);
+struct IsolatedHome {
+    _directory: tempfile::TempDir,
+}
 
 impl IsolatedHome {
     fn new() -> Self {
@@ -36,7 +36,9 @@ impl IsolatedHome {
             std::env::set_var("USERPROFILE", directory.path());
             std::env::set_var("HOME", directory.path());
         }
-        Self(directory)
+        Self {
+            _directory: directory,
+        }
     }
 }
 
@@ -105,22 +107,22 @@ struct Running {
     /// 项目级目录来自 `std::env::current_dir()`。服务从当前目录推导
     /// `<cwd>/.cac/commands`，所以启动期间把当前目录切到临时目录，drop 时恢复。
     _project: ProjectDir,
-    /// 用户级技能和命令目录的根，代替真实的 `~/.cac`。
+    /// 隔离兼容目录候选使用的 HOME。
     _home: IsolatedHome,
     /// 持有到测试结束，保证同一时刻只有一个测试在改环境变量。
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Running {
-    /// 隔离的用户级技能目录（`<home>/.cac/skills`）。测试在这里写入夹具，
+    /// 隔离的用户级技能目录（`<data>/skills`）。测试在这里写入夹具，
     /// 服务每次查询都会重新扫描，所以启动后写入也能被看到。
     fn user_skills_dir(&self) -> std::path::PathBuf {
-        self._home.0.path().join(".cac").join("skills")
+        self.data.path().join("skills")
     }
 
-    /// 隔离的用户级命令目录（`<home>/.cac/commands`）。
+    /// 隔离的用户级命令目录（`<data>/commands`）。
     fn user_commands_dir(&self) -> std::path::PathBuf {
-        self._home.0.path().join(".cac").join("commands")
+        self.data.path().join("commands")
     }
 }
 
@@ -189,7 +191,20 @@ async fn start_with(
     serial: tokio::sync::MutexGuard<'static, ()>,
     setup: impl FnOnce(&std::path::Path),
 ) -> Running {
+    start_with_user_settings(serial, None, setup).await
+}
+
+async fn start_with_user_settings(
+    serial: tokio::sync::MutexGuard<'static, ()>,
+    user_settings: Option<&str>,
+    setup: impl FnOnce(&std::path::Path),
+) -> Running {
     let home = IsolatedHome::new();
+    if let Some(settings) = user_settings {
+        let directory = home._directory.path().join(".cac");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("settings.json"), settings).unwrap();
+    }
     let project = ProjectDir::enter();
     setup(project.path());
     let data = tempfile::tempdir().unwrap();
@@ -1496,10 +1511,10 @@ async fn command_status(
     .await
 }
 
-/// 会话命令在 v1 和 v2 的契约里都有登记，v1 路径的行为与 v2 路径一致：请求里
-/// 没有 `command` 时两个版本都拒绝，`parts` 不能代替 `command`。
+/// v2 会话命令在缺少 `command` 时稳定拒绝：请求里没有命令或只有 `parts` 都
+/// 返回 400，`parts` 不能代替 `command`，也不产生受理回执。
 #[tokio::test]
-async fn the_session_command_is_served_on_the_v1_path_as_on_the_v2_path() {
+async fn the_session_command_requires_a_command() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
     let (status, created) = request(
@@ -1520,15 +1535,7 @@ async fn the_session_command_is_served_on_the_v1_path_as_on_the_v2_path() {
         }),
     ];
     for body in bodies {
-        let (status_v1, answer_v1) = request(
-            address,
-            "POST",
-            &format!("/api/v1/session/{session_id}/command"),
-            Some(LAUNCHER),
-            Some(&body),
-        )
-        .await;
-        let (status_v2, answer_v2) = request(
+        let (status, answer) = request(
             address,
             "POST",
             &format!("/api/v2/session/{session_id}/command"),
@@ -1536,11 +1543,9 @@ async fn the_session_command_is_served_on_the_v1_path_as_on_the_v2_path() {
             Some(&body),
         )
         .await;
-        assert_eq!(status_v1, 400, "{body}: {answer_v1}");
-        assert_eq!(status_v2, status_v1, "{body}: {answer_v2}");
-        assert_eq!(answer_v1, answer_v2, "{body}");
-        let answer = answer_v1.to_string();
-        assert!(answer.contains("Command is required"), "{body}: {answer}");
+        assert_eq!(status, 400, "{body}: {answer}");
+        let answer = answer.to_string();
+        assert!(answer.contains("command is required"), "{body}: {answer}");
         assert!(!answer.contains("commandUuid"), "{body}: {answer}");
     }
     server.serve.abort();
@@ -2081,5 +2086,82 @@ async fn the_search_switch_is_read_from_the_settings_file() {
     );
     assert!(listing.contains("`/release`: Cut a release"), "{listing}");
     assert!(!listing.contains("skill_search"), "{listing}");
+    server.serve.abort();
+}
+
+/// One hosted workspace observes all four asset catalogs with the same user flags.
+/// A `.claude/.mcp.json` is not a source; Claude-format native MCP lives at the Git root.
+#[tokio::test]
+async fn sdv_enabled_compat_catalogs_share_one_host_and_preserve_native_mcp_priority() {
+    let server = start_with_user_settings(
+        SERIAL.lock().await,
+        Some(r#"{"opencodeCompat":true,"claudeCompat":true,"agentsCompat":true}"#),
+        |directory| {
+            let write = |path: std::path::PathBuf, text: &str| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            std::fs::create_dir_all(directory.join(".git")).unwrap();
+            for (root, tag, skill_dir, command_dir, agent_dir) in [
+                (".opencode", "oc", "skill", "command", "agent"),
+                (".claude", "claude", "skills", "commands", "agents"),
+                (".agents", "agents", "skills", "commands", "agents"),
+            ] {
+                let root = directory.join(root);
+                let skill = format!("{tag}-skill");
+                write(
+                    root.join(skill_dir).join(&skill).join("SKILL.md"),
+                    &format!("---\nname: {skill}\ndescription: Compat skill\n---\nRun the skill.\n"),
+                );
+                write(
+                    root.join(command_dir).join(format!("{tag}-command.md")),
+                    "---\ndescription: Compat command\n---\nRun the command.\n",
+                );
+                write(
+                    root.join(agent_dir).join(format!("{tag}-agent.md")),
+                    &format!("---\nname: {tag}-agent\ndescription: Compat agent\n---\nRun the agent.\n"),
+                );
+            }
+            // No network I/O: this test exercises transport classification and source precedence.
+            write(
+                directory.join(".mcp.json"),
+                r#"{"mcpServers":{"shared-mcp":{"type":"ws","url":"wss://native.invalid/mcp"}}}"#,
+            );
+            write(
+                directory.join(".claude/.mcp.json"),
+                r#"{"mcpServers":{"not-a-source":{"type":"ws","url":"wss://ignored.invalid/mcp"}}}"#,
+            );
+            write(
+                directory.join("opencode.jsonc"),
+                r#"{/* compat */ "mcp":{
+                    "shared-mcp":{"type":"remote","url":"https://shadowed.invalid/sse"},
+                    "oc-mcp":{"type":"remote","url":"https://source.invalid/sse"}
+                }}"#,
+            );
+        },
+    )
+    .await;
+    let address = server.address;
+    for (path, kind) in [
+        ("/api/v2/skill", "skill"),
+        ("/api/v2/command/all", "command"),
+        ("/api/v2/agent", "agent"),
+    ] {
+        let (status, items) = request(address, "GET", path, Some(LAUNCHER), None).await;
+        assert_eq!(status, 200, "{path}: {items}");
+        let names = names_of(&items);
+        for tag in ["oc", "claude", "agents"] {
+            assert!(
+                names.contains(&format!("{tag}-{kind}")),
+                "{path}: {names:?}"
+            );
+        }
+    }
+    let (status, mcp) = request(address, "GET", "/api/v2/mcp", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{mcp}");
+    assert_eq!(mcp["shared-mcp"]["transport"], "ws");
+    assert_eq!(mcp["oc-mcp"]["transport"], "sse");
+    assert_eq!(mcp["oc-mcp"]["source"], "opencode");
+    assert!(mcp.get("not-a-source").is_none());
     server.serve.abort();
 }

@@ -15,6 +15,6 @@ pub mod agent_definition;
 pub mod subagents;
 pub mod subagents_services;
 
-pub use agent_definition::parse_agent_definition;
+pub use agent_definition::{parse_agent_definition, parse_compat_agent_definition};
 pub use subagents::*;
 pub use subagents_services::*;

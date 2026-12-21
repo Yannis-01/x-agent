@@ -92,6 +92,8 @@ pub struct McpServerStatus {
     pub error: Option<String>,
     /// 生效配置所在的作用域。
     pub scope: McpScope,
+    /// Compatibility origin, independent of scope.
+    pub origin: Option<crate::McpConfigOrigin>,
     /// 传输方式；配置无法解析时为空。
     pub transport: Option<McpTransport>,
     /// 配置文件的展示路径；运行时登记的服务器没有。

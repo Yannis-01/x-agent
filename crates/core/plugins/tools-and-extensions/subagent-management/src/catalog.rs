@@ -12,7 +12,8 @@
 
 use crate::builtin::{BuiltinAgentProvider, BuiltinConfig};
 use codeagent_extension_assets::{
-    DEFAULT_MAX_FILE_BYTES, display_path, read_frontmatter_file, read_text_file, split_frontmatter,
+    CompatFlags, CompatKind, DEFAULT_MAX_FILE_BYTES, Frontmatter, display_path,
+    read_frontmatter_file, read_text_file, split_frontmatter,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +36,8 @@ pub struct SubagentConfig {
     pub user_root: PathBuf,
     /// 服务启动时的工作目录下的项目级目录，通常是 `<工作目录>/.cac/agents`。
     pub project_root: PathBuf,
+    /// 附加资产目录下的只读 agent 来源。
+    pub additional_root: Option<PathBuf>,
     /// 内置定义的开关。
     pub builtins: BuiltinConfig,
     /// 单份定义文件的大小上限。
@@ -42,13 +45,29 @@ pub struct SubagentConfig {
 }
 
 impl SubagentConfig {
+    /// 按宿主数据目录和工作目录装配用户、项目与附加来源。
+    pub fn for_data_dir(data_dir: &Path, cwd: &Path) -> Self {
+        Self {
+            user_root: data_dir.join("agents"),
+            project_root: cwd.join(".cac").join("agents"),
+            additional_root: additional_root(data_dir),
+            builtins: BuiltinConfig::default(),
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        }
+    }
+
     /// 本地服务的默认目录：用户级 `~/.cac/agents`，以及给定工作目录下的
     /// 项目级 `.cac/agents`。
     pub fn for_cwd(cwd: &Path) -> Self {
-        Self::new(
-            home_dir().join(".cac").join("agents"),
-            cwd.join(".cac").join("agents"),
-        )
+        Self::for_data_dir(&home_dir().join(".cac"), cwd)
+    }
+
+    /// 工作目录不可用时保留宿主数据目录并停用项目级来源。
+    pub fn without_project_root_for_data_dir(data_dir: &Path) -> Self {
+        Self {
+            additional_root: additional_root(data_dir),
+            ..Self::new(data_dir.join("agents"), "")
+        }
     }
 
     /// 工作目录无法解析时的配置：保留用户级目录，停用项目级来源。
@@ -56,7 +75,7 @@ impl SubagentConfig {
     /// 项目级目录指向一个不存在的路径，扫描时得到空列表而不是错误，因此
     /// 用户级定义照常可用，其余服务也不会因为一个目录而无法启动。
     pub fn without_project_root() -> Self {
-        Self::new(home_dir().join(".cac").join("agents"), "")
+        Self::without_project_root_for_data_dir(&home_dir().join(".cac"))
     }
 
     /// 用给定的两个目录装配配置，其余取默认值。`project_root` 指向项目级的
@@ -65,10 +84,21 @@ impl SubagentConfig {
         Self {
             user_root: user_root.into(),
             project_root: project_root.into(),
+            additional_root: None,
             builtins: BuiltinConfig::default(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
     }
+}
+
+fn additional_root(data_dir: &Path) -> Option<PathBuf> {
+    crate::env_access::ENVIRONMENT
+        .var_os("CODEAGENT3_ADDITIONAL_ASSETS_DIR")
+        .map(PathBuf::from)
+        .and_then(|directory| {
+            codeagent_extension_assets::distinct_additional_assets_dir(&directory, data_dir)
+        })
+        .map(|directory| directory.join("agents"))
 }
 
 fn home_dir() -> PathBuf {
@@ -298,6 +328,378 @@ impl AgentProvider for FileSystemAgentProvider {
     }
 }
 
+struct ReadOnlyFileSystemAgentProvider(FileSystemAgentProvider);
+
+impl ReadOnlyFileSystemAgentProvider {
+    fn new(root: impl Into<PathBuf>, source: AgentSource, max_file_bytes: usize) -> Self {
+        Self(FileSystemAgentProvider::new(root, source, max_file_bytes))
+    }
+}
+
+impl AgentProvider for ReadOnlyFileSystemAgentProvider {
+    fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        self.0.list()
+    }
+
+    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        self.0.get(name)
+    }
+
+    fn source(&self) -> AgentSource {
+        self.0.source()
+    }
+
+    fn rescan(&self) -> Result<AgentScan, AgentCatalogError> {
+        self.0.rescan()
+    }
+}
+
+struct CompatAgentProvider {
+    default_directory: PathBuf,
+    kind: CompatKind,
+    source: AgentSource,
+    user_level: bool,
+    flags: Arc<CompatFlags>,
+    max_file_bytes: usize,
+}
+
+impl CompatAgentProvider {
+    fn scan(&self, directory: Option<&Path>) -> Vec<AgentDefinition> {
+        // The flag check intentionally precedes every compatibility filesystem access.
+        if !self.flags.enabled(self.kind) {
+            return Vec::new();
+        }
+        let cwd = directory.unwrap_or(&self.default_directory);
+        let config_dir = match self.kind {
+            CompatKind::OpenCode => ".opencode",
+            CompatKind::Claude => ".claude",
+            CompatKind::Agents => ".agents",
+        };
+        let roots = if self.user_level {
+            let opencode_config_dir = (self.kind == CompatKind::OpenCode)
+                .then(|| crate::env_access::ENVIRONMENT.var_os("OPENCODE_CONFIG_DIR"))
+                .flatten()
+                .map(PathBuf::from);
+            codeagent_extension_assets::discover_user_compat_dirs(
+                self.kind,
+                "agents",
+                opencode_config_dir.as_deref(),
+            )
+        } else {
+            codeagent_extension_assets::discover_compat_dirs(
+                cwd,
+                Some(&self.default_directory),
+                config_dir,
+                "agents",
+            )
+        };
+
+        let mut definitions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for root in roots {
+            let mut paths = Vec::new();
+            collect_compat_markdown_files(&root, MAX_SCAN_DEPTH, &mut paths);
+            paths.sort();
+            for path in paths {
+                let Some(definition) = self.load_markdown(&path) else {
+                    continue;
+                };
+                if seen.insert(definition.name.clone()) {
+                    definitions.push(definition);
+                }
+            }
+        }
+        if self.kind == CompatKind::OpenCode {
+            definitions.extend(self.inline_agents(cwd, &mut seen));
+        }
+        definitions
+    }
+
+    fn load_markdown(&self, path: &Path) -> Option<AgentDefinition> {
+        let mut frontmatter = read_frontmatter_file(path, self.max_file_bytes).ok()?;
+        if self.kind == CompatKind::OpenCode && !convert_opencode_agent(&mut frontmatter) {
+            return None;
+        }
+        let label = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("unnamed");
+        subagent_management_contracts::parse_compat_agent_definition(
+            &frontmatter,
+            self.source,
+            &display_path(path),
+            label,
+        )
+        .ok()?
+    }
+
+    fn inline_agents(&self, cwd: &Path, seen: &mut BTreeSet<String>) -> Vec<AgentDefinition> {
+        let mut definitions = Vec::new();
+        for (config_path, user_level) in codeagent_extension_assets::discover_opencode_config_files(
+            cwd,
+            Some(&self.default_directory),
+            crate::env_access::ENVIRONMENT
+                .var_os("OPENCODE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .as_deref(),
+        ) {
+            if user_level != self.user_level {
+                continue;
+            }
+            let Ok(text) = read_text_file(&config_path, self.max_file_bytes) else {
+                continue;
+            };
+            let Ok(root) = codeagent_extension_assets::parse_jsonc(&text) else {
+                continue;
+            };
+            let mut file_budget = self.max_file_bytes.min(DEFAULT_MAX_FILE_BYTES);
+            for (name, value) in codeagent_extension_assets::object_record(&root, "agent") {
+                if seen.contains(&name) {
+                    continue;
+                }
+                let Some(object) = value.as_object() else {
+                    continue;
+                };
+                if object
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|description| description.trim().is_empty())
+                {
+                    continue;
+                }
+                let mut frontmatter = Frontmatter::default();
+                for (key, value) in object {
+                    if key != "prompt" {
+                        if let Ok(value) = serde_yaml::to_value(value) {
+                            frontmatter.values.insert(key.clone(), value);
+                        }
+                    }
+                }
+                frontmatter
+                    .values
+                    .insert("name".to_owned(), serde_yaml::Value::String(name.clone()));
+                if !convert_opencode_agent(&mut frontmatter) {
+                    continue;
+                }
+                // Only a definition that can win reads its prompt file. All
+                // prompt files referenced by this document share a byte budget.
+                frontmatter.body = object
+                    .get("prompt")
+                    .and_then(|value| {
+                        inline_agent_text(value, config_path.parent(), &mut file_budget)
+                    })
+                    .unwrap_or_default();
+                let path = format!("{}#agent.{name}", display_path(&config_path));
+                if let Ok(Some(definition)) =
+                    subagent_management_contracts::parse_compat_agent_definition(
+                        &frontmatter,
+                        self.source,
+                        &path,
+                        &name,
+                    )
+                {
+                    seen.insert(name);
+                    definitions.push(definition);
+                }
+            }
+        }
+        definitions
+    }
+}
+
+impl AgentProvider for CompatAgentProvider {
+    fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        Ok(self.scan(None))
+    }
+
+    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        self.get_at(name, None)
+    }
+
+    fn list_at(&self, directory: Option<&Path>) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        Ok(self.scan(directory))
+    }
+
+    fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        self.scan(directory)
+            .into_iter()
+            .find(|definition| definition.name == name)
+            .ok_or_else(|| AgentCatalogError::NotFound(name.to_owned()))
+    }
+
+    fn source(&self) -> AgentSource {
+        self.source
+    }
+}
+
+fn collect_compat_markdown_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            out.push(path);
+        } else if metadata.file_type().is_dir() && depth > 0 {
+            let name = entry.file_name();
+            if name != ".git" && name != "node_modules" {
+                collect_compat_markdown_files(&path, depth - 1, out);
+            }
+        }
+    }
+}
+
+fn convert_opencode_agent(frontmatter: &mut Frontmatter) -> bool {
+    use serde_yaml::Value;
+    if matches!(frontmatter.values.get("mode"), Some(Value::String(mode)) if mode == "primary")
+        || matches!(frontmatter.values.get("disable"), Some(Value::Bool(true)))
+    {
+        return false;
+    }
+    if let Some(Value::String(model)) = frontmatter.values.get_mut("model") {
+        if let Some((_, suffix)) = model.split_once('/') {
+            *model = suffix.to_owned();
+        }
+    }
+    let turns = match frontmatter.values.remove("steps") {
+        Some(serde_yaml::Value::Null) | None => frontmatter.values.remove("maxSteps"),
+        value => value,
+    };
+    if let Some(turns) = turns {
+        frontmatter.values.insert("maxTurns".to_owned(), turns);
+    }
+    if let Some(Value::String(variant)) = frontmatter.values.remove("variant") {
+        if let Some(effort) = codeagent_extension_assets::map_effort(&variant) {
+            frontmatter
+                .values
+                .insert("effort".to_owned(), Value::String(effort.to_owned()));
+        }
+    }
+    if let Some(Value::String(color)) = frontmatter.values.get_mut("color") {
+        *color = codeagent_extension_assets::map_color(color);
+    }
+    if let Some(Value::Bool(hidden)) = frontmatter.values.remove("hidden") {
+        frontmatter
+            .values
+            .insert("userInvocable".to_owned(), Value::Bool(!hidden));
+    }
+    match frontmatter.values.remove("tools") {
+        Some(Value::Mapping(tools)) => {
+            let mut allowed = Vec::new();
+            let mut denied = Vec::new();
+            for (name, enabled) in tools {
+                let Value::String(name) = name else { continue };
+                let mapped = Value::String(codeagent_extension_assets::map_tool_name(&name));
+                if matches!(enabled, Value::Bool(false)) {
+                    denied.push(mapped);
+                } else {
+                    allowed.push(mapped);
+                }
+            }
+            if !allowed.is_empty() {
+                frontmatter
+                    .values
+                    .insert("tools".to_owned(), Value::Sequence(allowed));
+            }
+            append_yaml_sequence(&mut frontmatter.values, "disallowedTools", denied);
+        }
+        Some(tools) => {
+            frontmatter.values.insert("tools".to_owned(), tools);
+        }
+        None => {}
+    }
+    if let Some(Value::Mapping(permission)) = frontmatter.values.remove("permission") {
+        let mut all_allow = true;
+        let mut denied = Vec::new();
+        for (name, decision) in permission {
+            let Value::String(name) = name else {
+                all_allow = false;
+                continue;
+            };
+            let decision = match decision {
+                Value::String(value) => value,
+                _ => {
+                    all_allow = false;
+                    continue;
+                }
+            };
+            if decision != "allow" {
+                all_allow = false;
+            }
+            if decision == "deny" {
+                denied.push(Value::String(
+                    codeagent_extension_assets::map_opencode_tool_rule(&name),
+                ));
+            }
+        }
+        if all_allow {
+            frontmatter.values.insert(
+                "permissionMode".to_owned(),
+                Value::String("bypassPermissions".to_owned()),
+            );
+        }
+        append_yaml_sequence(&mut frontmatter.values, "disallowedTools", denied);
+    }
+    for key in ["temperature", "top_p", "options", "disable"] {
+        frontmatter.values.remove(key);
+    }
+    true
+}
+
+fn append_yaml_sequence(
+    values: &mut BTreeMap<String, serde_yaml::Value>,
+    key: &str,
+    mut appended: Vec<serde_yaml::Value>,
+) {
+    if appended.is_empty() {
+        return;
+    }
+    match values
+        .entry(key.to_owned())
+        .or_insert_with(|| serde_yaml::Value::Sequence(Vec::new()))
+    {
+        serde_yaml::Value::Sequence(existing) => existing.append(&mut appended),
+        _ => {}
+    }
+}
+
+fn inline_agent_text(
+    value: &serde_json::Value,
+    base: Option<&Path>,
+    file_budget: &mut usize,
+) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Object(object) => {
+            let file = object.get("file")?.as_str()?;
+            let path = Path::new(file);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.unwrap_or_else(|| Path::new("")).join(path)
+            };
+            if *file_budget == 0 {
+                return None;
+            }
+            let prompt = read_text_file(&path, *file_budget).ok()?;
+            *file_budget -= prompt.len();
+            Some(prompt)
+        }
+        _ => None,
+    }
+}
+
 /// 扫描定义文件时最多向下进入的子目录层数。
 const MAX_SCAN_DEPTH: usize = 8;
 
@@ -390,6 +792,7 @@ pub struct AgentCatalog {
     /// 串行化对定义文件的写入。“检查是否已存在”和“写入”之间不能被另一个
     /// 写入插进来，否则两次同名的新建都会成功，后写的覆盖先写的。
     writing: Mutex<()>,
+    native_directory: Option<PathBuf>,
     next_provider_id: AtomicU64,
     /// 读取和写入定义文件时的大小上限；`0` 表示还没有按配置装配来源。
     max_file_bytes: AtomicUsize,
@@ -403,7 +806,15 @@ impl AgentCatalog {
 
     /// 按配置装配来源：内置定义、项目级目录和用户级目录。
     pub fn load(config: &SubagentConfig) -> Self {
-        let catalog = Self::new();
+        let catalog = Self {
+            native_directory: config
+                .project_root
+                .parent()
+                .and_then(Path::parent)
+                .filter(|_| config.project_root.ends_with(".cac/agents"))
+                .map(Path::to_path_buf),
+            ..Self::new()
+        };
         catalog
             .max_file_bytes
             .store(config.max_file_bytes, Ordering::Relaxed);
@@ -415,11 +826,59 @@ impl AgentCatalog {
             AgentSource::Project,
             config.max_file_bytes,
         )));
+        if let Some(additional_root) = &config.additional_root {
+            catalog.register_provider(Arc::new(ReadOnlyFileSystemAgentProvider::new(
+                additional_root,
+                AgentSource::Additional,
+                config.max_file_bytes,
+            )));
+        }
         catalog.register_provider(Arc::new(FileSystemAgentProvider::new(
             &config.user_root,
             AgentSource::User,
             config.max_file_bytes,
         )));
+        catalog
+    }
+
+    /// Load native and dynamically gated compatibility sources.
+    pub fn load_with_compat(config: &SubagentConfig, flags: Arc<CompatFlags>) -> Self {
+        let catalog = Self::load(config);
+        let default_directory = config
+            .project_root
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        for (kind, project_source, user_source) in [
+            (
+                CompatKind::OpenCode,
+                AgentSource::OpenCodeProject,
+                AgentSource::OpenCodeUser,
+            ),
+            (
+                CompatKind::Claude,
+                AgentSource::ClaudeProject,
+                AgentSource::ClaudeUser,
+            ),
+            (
+                CompatKind::Agents,
+                AgentSource::AgentsProject,
+                AgentSource::AgentsUser,
+            ),
+        ] {
+            for (source, user_level) in [(project_source, false), (user_source, true)] {
+                catalog.register_provider(Arc::new(CompatAgentProvider {
+                    default_directory: default_directory.clone(),
+                    kind,
+                    source,
+                    user_level,
+                    flags: flags.clone(),
+                    max_file_bytes: config.max_file_bytes,
+                }));
+            }
+        }
         catalog
     }
 
@@ -512,27 +971,57 @@ impl AgentCatalog {
         ))
     }
 
-    /// 有序的来源引用，与 [`Self::provider_snapshot`] 相同；给出 `directory`
-    /// 时，项目级来源换成 [`Self::project_provider_at`]。
+    /// Resolve read-only inherited directories separately from the write target.
     fn providers_at(
         &self,
         directory: Option<&Path>,
     ) -> Result<Vec<Arc<dyn AgentProvider>>, AgentCatalogError> {
-        let Some(directory) = directory else {
-            return self.provider_snapshot();
+        let mut providers = self.provider_snapshot()?;
+        let Some(cwd) = directory.or(self.native_directory.as_deref()) else {
+            return Ok(providers);
         };
-        let project = self.project_provider_at(directory);
-        Ok(self
-            .provider_snapshot()?
-            .into_iter()
-            .map(|provider| {
-                if provider.source() == AgentSource::Project {
-                    Arc::clone(&project)
-                } else {
-                    provider
-                }
-            })
-            .collect())
+        let project_root = cwd.join(".cac/agents");
+        let mut limit = self.max_file_bytes.load(Ordering::Relaxed);
+        if limit == 0 {
+            limit = DEFAULT_MAX_FILE_BYTES;
+        }
+        for provider in &mut providers {
+            if directory.is_some() && provider.source() == AgentSource::Project {
+                *provider = self.project_provider_at(cwd);
+            }
+        }
+        let inherited = codeagent_extension_assets::discover_native_project_dirs(
+            cwd,
+            self.native_directory.as_deref(),
+            "agents",
+        );
+        let project_end =
+            providers.partition_point(|provider| provider.source() <= AgentSource::Project);
+        providers.splice(
+            project_end..project_end,
+            inherited
+                .into_iter()
+                .filter(|path| !codeagent_extension_assets::same_path(path, &project_root))
+                .map(|path| -> Arc<dyn AgentProvider> {
+                    Arc::new(ReadOnlyFileSystemAgentProvider::new(
+                        path,
+                        AgentSource::Project,
+                        limit,
+                    ))
+                }),
+        );
+        let local = cwd.join(".cac/local/agents");
+        let local_index =
+            providers.partition_point(|provider| provider.source() <= AgentSource::Local);
+        providers.insert(
+            local_index,
+            Arc::new(ReadOnlyFileSystemAgentProvider::new(
+                local,
+                AgentSource::Local,
+                limit,
+            )),
+        );
+        Ok(providers)
     }
 
     /// 与 [`Self::provider_for`] 相同；给出 `directory` 时，项目级来源换成
@@ -575,7 +1064,7 @@ impl SubagentCatalogBackend for AgentCatalog {
         let providers = self.providers_at(directory)?;
         let mut merged = BTreeMap::new();
         for provider in &providers {
-            match provider.list() {
+            match provider.list_at(directory) {
                 Ok(agents) => {
                     for agent in agents {
                         // 来源按最优优先排序；第一个声明者胜出。
@@ -599,7 +1088,7 @@ impl SubagentCatalogBackend for AgentCatalog {
     ) -> Result<AgentDefinition, AgentCatalogError> {
         let providers = self.providers_at(directory)?;
         for provider in &providers {
-            match provider.get(name) {
+            match provider.get_at(name, directory) {
                 Ok(agent) => return Ok(agent),
                 Err(AgentCatalogError::NotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -685,7 +1174,7 @@ impl SubagentCatalogBackend for AgentCatalog {
     /// 与列出时一样按来源的顺序合并：第一个声明某个名称的来源胜出，名称只
     /// 计一次。某个来源读不出来时记为一条失败，其余来源照常统计。
     fn rescan(&self, sources: &[AgentSource]) -> Result<AgentScan, AgentCatalogError> {
-        let providers = self.provider_snapshot()?;
+        let providers = self.providers_at(None)?;
         let mut merged = BTreeSet::new();
         let mut skipped = Vec::new();
         for provider in &providers {

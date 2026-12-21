@@ -1,7 +1,15 @@
 //! 文件型命令目录的 Cordis 适配器。
 
 use crate::{CommandCatalog, CommandConfig};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use configuration_and_feature_flags_contracts::services::{
+    ConfigChanged, ConfigSchemaRegistry, SettingsChange, SettingsProvider,
+};
+use configuration_and_feature_flags_contracts::settings::{
+    ConfigRead, FieldSpec, Registration, WorkspaceBinding, WritableSource,
+};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+};
 use core_runtime_services::http_server::HttpServerService;
 use skill_command_contracts::ExtensionError;
 use skill_command_contracts::lookup_hook_service;
@@ -32,6 +40,8 @@ impl Plugin for CommandPlugin {
         InjectSpec::none()
             .optional::<HttpServerService>()
             .optional::<skill_command_contracts::SlashCommandRegistryService>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
     }
 
     async fn apply(
@@ -39,7 +49,21 @@ impl Plugin for CommandPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let catalogue = Arc::new(CommandCatalog::load(config)?);
+        if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>() {
+            register_compatibility_fields(&registry);
+        }
+        let compat_flags = Arc::new(codeagent_extension_assets::CompatFlags::default());
+        let settings = context
+            .service_snapshot::<SettingsProvider>()
+            .ok()
+            .map(|provider| (*provider).clone());
+        if let Some(provider) = &settings {
+            refresh_compat(provider, &compat_flags).await;
+        }
+        let catalogue = Arc::new(CommandCatalog::load_with_compat(
+            config,
+            compat_flags.clone(),
+        )?);
         // 文件头里的钩子在命令被加载时登记。钩子插件晚于本插件挂载，所以这里
         // 只留下查找钩子服务的方式，登记时再查找。
         catalogue
@@ -51,6 +75,21 @@ impl Plugin for CommandPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        if let Some(provider) = settings {
+            context
+                .on::<ConfigChanged>(
+                    Listener::observer(move |_, _change: SettingsChange| {
+                        let provider = provider.clone();
+                        let compat_flags = compat_flags.clone();
+                        async move {
+                            refresh_compat(&provider, &compat_flags).await;
+                            Ok::<(), CallbackError>(())
+                        }
+                    })
+                    .options(ListenerOptions::global()),
+                )
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        }
         // 命令的 HTTP 边界随本代次登记：目录与路由由同一个插件拥有，
         // 登记失败即激活失败。
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
@@ -135,6 +174,57 @@ impl Plugin for CommandPlugin {
     }
 }
 
+fn register_compatibility_fields(registry: &ConfigSchemaRegistry) {
+    if registry
+        .register_fields(compatibility_field_registration())
+        .is_err()
+    {
+        tracing::warn!("compatibility asset settings could not be registered");
+    }
+}
+
+fn compatibility_field_registration() -> Registration {
+    Registration::new(
+        "compatibility_assets",
+        [
+            FieldSpec::boolean("opencodeCompat").only_in([WritableSource::User]),
+            FieldSpec::boolean("claudeCompat").only_in([WritableSource::User]),
+            FieldSpec::boolean("agentsCompat").only_in([WritableSource::User]),
+        ],
+    )
+}
+
+async fn refresh_compat(
+    provider: &SettingsProvider,
+    flags: &Arc<codeagent_extension_assets::CompatFlags>,
+) {
+    let directory = std::env::current_dir().unwrap_or_default();
+    let result = async {
+        let workspace = provider
+            .bind_workspace(WorkspaceBinding {
+                root: directory.clone(),
+                directory,
+                enabled_sources: None,
+                flag_document: None,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let read = provider
+            .read_config(&workspace, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let ConfigRead::Workspace(view) = read else {
+            return Ok::<serde_json::Value, String>(serde_json::json!({}));
+        };
+        serde_json::to_value(&view.effective).map_err(|error| error.to_string())
+    }
+    .await;
+    match result {
+        Ok(effective) => flags.apply(&effective),
+        Err(_) => tracing::warn!("compatibility asset settings could not be read"),
+    }
+}
+
 /// 执行正文里的内联命令的组件。命令执行服务可能晚于本插件挂载，所以只在
 /// 这里留下查找它的方式，执行时再查找。
 fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineShell {
@@ -145,3 +235,7 @@ fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineSh
 
 mod factory;
 pub use factory::{Activation, Factory};
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin/tests.rs"]
+mod tests;

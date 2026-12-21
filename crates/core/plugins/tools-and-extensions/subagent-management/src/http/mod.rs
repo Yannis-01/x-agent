@@ -549,7 +549,15 @@ fn source_of(source: AgentSource) -> AgentInfoSource {
         AgentSource::Builtin => AgentInfoSource::BuiltIn,
         AgentSource::Plugin => AgentInfoSource::Plugin,
         AgentSource::Project => AgentInfoSource::ProjectSettings,
+        AgentSource::Additional => AgentInfoSource::AdditionalSettings,
         AgentSource::User => AgentInfoSource::UserSettings,
+        AgentSource::Local => AgentInfoSource::LocalSettings,
+        AgentSource::OpenCodeProject | AgentSource::ClaudeProject | AgentSource::AgentsProject => {
+            AgentInfoSource::ProjectSettings
+        }
+        AgentSource::OpenCodeUser | AgentSource::ClaudeUser | AgentSource::AgentsUser => {
+            AgentInfoSource::UserSettings
+        }
     }
 }
 
@@ -558,7 +566,15 @@ fn detail_source_of(source: AgentSource) -> AgentDetailDataSource {
         AgentSource::Builtin => AgentDetailDataSource::BuiltIn,
         AgentSource::Plugin => AgentDetailDataSource::Plugin,
         AgentSource::Project => AgentDetailDataSource::ProjectSettings,
+        AgentSource::Additional => AgentDetailDataSource::AdditionalSettings,
         AgentSource::User => AgentDetailDataSource::UserSettings,
+        AgentSource::Local => AgentDetailDataSource::LocalSettings,
+        AgentSource::OpenCodeProject | AgentSource::ClaudeProject | AgentSource::AgentsProject => {
+            AgentDetailDataSource::ProjectSettings
+        }
+        AgentSource::OpenCodeUser | AgentSource::ClaudeUser | AgentSource::AgentsUser => {
+            AgentDetailDataSource::UserSettings
+        }
     }
 }
 

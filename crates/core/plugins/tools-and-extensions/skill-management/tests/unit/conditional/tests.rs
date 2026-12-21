@@ -14,6 +14,10 @@ fn only_the_file_tools_report_a_path() {
             "{tool} reads or writes a file"
         );
     }
+    assert_eq!(
+        file_path("read", None, &arguments).as_deref(),
+        Some(Path::new("C:/work/src/main.rs"))
+    );
     for tool in ["Bash", "Grep", "Skill", "AskUserQuestion"] {
         assert_eq!(
             file_path(tool, None, &arguments),

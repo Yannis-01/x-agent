@@ -79,6 +79,7 @@ pub type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStartup + Se
 pub(crate) struct TrustedStartupPlugins {
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
+    pub(super) mcp_startup: codeagent_plugin_mcp::McpStartup,
     /// Shared ACP transcript root when window-specific runtime databases are in use.
     pub(super) session_root: Option<std::path::PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
@@ -103,6 +104,7 @@ impl Default for TrustedStartupPlugins {
         Self {
             settings: StartupSettings::default(),
             flag_settings_path: None,
+            mcp_startup: Default::default(),
             session_root: None,
             package_trust: None,
             feature_flags: None,
@@ -127,6 +129,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         let HostAssemblyParts {
             settings,
             flag_settings_path,
+            mcp_startup,
             session_root,
             package_trust,
             feature_flags,
@@ -139,6 +142,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         Self {
             settings,
             flag_settings_path,
+            mcp_startup,
             session_root,
             package_trust,
             feature_flags,
@@ -381,6 +385,7 @@ impl LocalService {
             session_root,
             settings,
             flag_settings_path,
+            mcp_startup,
             package_trust,
             feature_flags,
             policy_rules,
@@ -708,6 +713,7 @@ impl LocalService {
                             deletion_fence.clone(),
                             session_root.as_deref(),
                             flag_settings_path.as_deref(),
+                            mcp_startup.clone(),
                             feature_flags.take(),
                             flag_replacement.take(),
                             skill_replacement.take(),

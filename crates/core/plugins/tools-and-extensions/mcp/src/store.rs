@@ -16,7 +16,7 @@ use configuration_and_feature_flags_contracts::settings::{
     Registration, SettingsEdit, SettingsError, SettingsValue, WorkspaceBinding, WritableSource,
     WriteFields,
 };
-use mcp_contracts::{McpError, McpFuture, McpScope};
+use mcp_contracts::{McpConfigOrigin, McpError, McpFuture, McpScope};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ const LOCAL_SETTINGS_FILE: &str = ".cac/settings.local.json";
 #[derive(Clone, Debug)]
 pub(crate) struct DynamicEntry {
     /// 原始配置对象。
-    pub raw: Value,
+    pub raw: Option<Value>,
 }
 
 /// 一次读取得到的全部配置。
@@ -50,6 +50,9 @@ pub(crate) struct DynamicEntry {
 pub(crate) struct LoadedConfig {
     /// 各个来源，从低优先级到高优先级排列。
     pub sources: Vec<SourceServers>,
+    /// OpenCode sources in high-to-low precedence order. They only fill names
+    /// that are absent from every native source.
+    pub compat_sources: Vec<SourceServers>,
     /// 启停与策略列表。
     pub policy: Policy,
 }
@@ -123,13 +126,12 @@ pub(crate) trait ConfigStore: Send + Sync + 'static {
     /// 把项目级配置的来源目录换成 `directory`：此后读取 `.mcp.json` 和项目本地的设置、
     /// 写入项目级的配置，都以这个目录为准。会话切换工作目录时由登记表调用。
     /// 只提供固定配置的实现可以不改变来源目录。
-    fn set_directory(&self, directory: PathBuf) {
-        let _ = directory;
-    }
+    fn set_directory(&self, _directory: PathBuf) {}
     /// 登记一台只在内存里的服务器。
     fn add_dynamic(&self, name: &str, raw: Value);
     /// 移除一台只在内存里的服务器。
     fn remove_dynamic(&self, name: &str);
+    fn remove_plugin_registration(&self, name: &str) -> bool;
 }
 
 /// 某个设置来源里的 MCP 字段。
@@ -152,6 +154,8 @@ pub(crate) struct SettingsRead {
     pub layers: Vec<SettingsLayer>,
     /// 项目本地的服务器，保存在全局状态文件里当前工作目录的条目下。
     pub local_servers: BTreeMap<String, Value>,
+    /// Whether OpenCode compatibility discovery is enabled for this workspace.
+    pub opencode_compat: bool,
 }
 
 /// 经配置插件读写设置文件和全局状态文件。
@@ -231,7 +235,9 @@ impl ProviderSettings {
                 FieldSpec::array("deniedMcpServers"),
                 FieldSpec::boolean("enableAllProjectMcpServers").default_value(true),
             ],
-        ))
+        ))?;
+        registry.register_fields(compatibility_field_registration())?;
+        Ok(())
     }
 
     /// 全局状态文件的展示路径：分隔符统一成正斜杠。
@@ -283,6 +289,12 @@ impl ProviderSettings {
         };
         let mut layers = Vec::new();
         let mut local_servers = BTreeMap::new();
+        let effective = serde_json::to_value(&view.effective)
+            .map_err(|error| McpError::Unavailable(format!("settings cannot be read: {error}")))?;
+        let opencode_compat = effective
+            .get("opencodeCompat")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         for source in [
             ConfigSource::User,
             ConfigSource::Additional,
@@ -326,6 +338,7 @@ impl ProviderSettings {
         Ok(SettingsRead {
             layers,
             local_servers,
+            opencode_compat,
         })
     }
 
@@ -524,9 +537,25 @@ impl ProviderSettings {
     }
 }
 
+fn compatibility_field_registration() -> Registration {
+    Registration::new(
+        "compatibility_assets",
+        [
+            FieldSpec::boolean("opencodeCompat").only_in([WritableSource::User]),
+            FieldSpec::boolean("claudeCompat").only_in([WritableSource::User]),
+            FieldSpec::boolean("agentsCompat").only_in([WritableSource::User]),
+        ],
+    )
+}
+
 /// 使用配置插件、项目文件和内存登记的存取实现。
 pub(crate) struct LocalConfigStore {
     pub(super) locked_servers: std::collections::BTreeSet<String>,
+    pub(super) managed_mcp_file: Option<PathBuf>,
+    pub(super) additional_mcp_file: Option<PathBuf>,
+    pub(super) strict: bool,
+    project_root: PathBuf,
+    pub(super) startup_dynamic: Option<Result<BTreeMap<String, Value>, String>>,
     /// 项目级配置的来源目录；有配置插件时与项目级设置共用同一个值。
     directory: Directory,
     /// 配置插件的读写入口。为空时没有用户级和项目本地的服务器，启停列表也保存不了。
@@ -537,12 +566,18 @@ pub(crate) struct LocalConfigStore {
 impl LocalConfigStore {
     /// `directory` 是服务工作目录。
     pub fn new(directory: impl AsRef<Path>, settings: Option<ProviderSettings>) -> Self {
+        let project_root = directory.as_ref().to_path_buf();
         let directory = settings
             .as_ref()
             .map(ProviderSettings::directory)
             .unwrap_or_else(|| Arc::new(RwLock::new(directory.as_ref().to_path_buf())));
         Self {
             locked_servers: Default::default(),
+            managed_mcp_file: None,
+            additional_mcp_file: None,
+            strict: false,
+            project_root,
+            startup_dynamic: None,
             directory,
             settings,
             dynamic: Mutex::new(BTreeMap::new()),
@@ -587,7 +622,7 @@ fn omit_masked_fields(value: &mut Value) {
 }
 
 /// 用户主目录，与配置模块定位全局状态文件的方式一致。
-fn home_dir() -> PathBuf {
+pub(super) fn home_dir() -> PathBuf {
     std::env::home_dir()
         .or_else(|| {
             std::env::var_os("USERPROFILE")
@@ -598,22 +633,92 @@ fn home_dir() -> PathBuf {
 }
 
 fn read_project_file(directory: PathBuf) -> Result<SourceServers, McpError> {
-    let path = directory.join(".mcp.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(McpError::Io(error)),
+    let path = codeagent_extension_assets::canonical_git_root_or_self(&directory).join(".mcp.json");
+    Ok(
+        read_server_file(&path, McpScope::Project)?.unwrap_or_else(|| SourceServers {
+            origin: None,
+            scope: McpScope::Project,
+            config_path: Some(display_path(&path)),
+            servers: BTreeMap::new(),
+        }),
+    )
+}
+
+fn read_server_file(path: &Path, scope: McpScope) -> Result<Option<SourceServers>, McpError> {
+    let text = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => std::fs::read_to_string(path)?,
+        Ok(_) => {
+            return Err(McpError::Invalid(
+                "the MCP configuration is not a regular file".to_owned(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
-    let servers = match &text {
-        Some(text) => crate::config::parse_project_file(text)
-            .map_err(|reason| McpError::Invalid(format!("{}: {reason}", display_path(&path))))?,
-        None => BTreeMap::new(),
-    };
-    Ok(SourceServers {
-        scope: McpScope::Project,
-        config_path: Some(display_path(&path)),
+    let servers = crate::config::parse_project_file(&text).map_err(|reason| {
+        McpError::Invalid(format!("{} MCP configuration: {reason}", scope.as_str()))
+    })?;
+    Ok(Some(SourceServers {
+        origin: None,
+        scope,
+        config_path: Some(display_path(path)),
         servers,
+    }))
+}
+
+fn opencode_scope(user: bool) -> McpScope {
+    if user {
+        McpScope::User
+    } else {
+        McpScope::Project
+    }
+}
+
+fn read_opencode_sources(
+    directory: &Path,
+    project_root: &Path,
+) -> Result<Vec<SourceServers>, McpError> {
+    let opencode_config_dir = crate::env_access::ENVIRONMENT
+        .var_os("OPENCODE_CONFIG_DIR")
+        .map(PathBuf::from);
+    let sources = codeagent_extension_assets::discover_opencode_config_files(
+        directory,
+        Some(project_root),
+        opencode_config_dir.as_deref(),
+    )
+    .into_iter()
+    .filter_map(|(path, user)| {
+        let source = (|| {
+            let text = codeagent_extension_assets::read_text_file(
+                &path,
+                codeagent_extension_assets::DEFAULT_MAX_FILE_BYTES,
+            )
+            .ok()?;
+            let root = codeagent_extension_assets::parse_jsonc(&text).ok()?;
+            if !root.is_object() {
+                return None;
+            }
+            let servers = codeagent_extension_assets::object_record(&root, "mcp")
+                .into_iter()
+                .filter(|(_, value)| value.get("enabled").and_then(Value::as_bool) != Some(false))
+                .collect();
+            Some(SourceServers {
+                origin: None,
+                scope: opencode_scope(user),
+                config_path: Some(display_path(&path)),
+                servers,
+            })
+        })();
+        if source.is_none() {
+            tracing::warn!(
+                entry = ?path.file_name().and_then(|name| name.to_str()),
+                "OpenCode MCP configuration skipped"
+            );
+        }
+        source
     })
+    .collect();
+    Ok(sources)
 }
 
 fn write_project_file(
@@ -621,7 +726,16 @@ fn write_project_file(
     name: String,
     raw: Option<Value>,
 ) -> Result<(), McpError> {
-    let path = directory.join(".mcp.json");
+    let path = codeagent_extension_assets::canonical_git_root_or_self(&directory).join(".mcp.json");
+    // Serialize read/modify/rename under a stable sibling lock. An unchanged
+    // write needs no replacement and cannot race a concurrent reader.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(".mcp.json.lock"))?;
+    lock.lock()?;
     let original = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -629,6 +743,9 @@ fn write_project_file(
     };
     let text = crate::config::write_project_file(original.as_deref(), &name, raw.as_ref())
         .map_err(|reason| McpError::Invalid(format!("{}: {reason}", display_path(&path))))?;
+    if original.as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
     write_atomically(&path, text.as_bytes())
 }
 
@@ -642,6 +759,13 @@ fn blocking<T: Send + 'static>(
     })
 }
 
+/// Plugin Management owns the existing `plugin:<plugin>:<server>` namespace.
+pub(crate) fn plugin_registration(name: &str) -> bool {
+    name.strip_prefix("plugin:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(plugin, server)| !plugin.is_empty() && !server.is_empty())
+}
+
 impl ConfigStore for LocalConfigStore {
     fn set_directory(&self, directory: PathBuf) {
         replace(&self.directory, directory);
@@ -649,38 +773,82 @@ impl ConfigStore for LocalConfigStore {
 
     fn load(&self) -> McpFuture<'_, LoadedConfig> {
         Box::pin(async move {
-            let (layers, local_servers) = match &self.settings {
-                Some(settings) => {
-                    let read = settings.read().await?;
-                    (read.layers, read.local_servers)
-                }
-                None => (Vec::new(), BTreeMap::new()),
-            };
-            let directory = current(&self.directory);
-            let project = blocking(move || read_project_file(directory)).await?;
             let mut policy = Policy {
                 locked: self.locked_servers.clone(),
                 ..Default::default()
             };
+            let (layers, local_servers, opencode_compat) = match &self.settings {
+                Some(settings) => {
+                    let read = settings.read().await?;
+                    (read.layers, read.local_servers, read.opencode_compat)
+                }
+                None => (Vec::new(), BTreeMap::new(), false),
+            };
             for layer in &layers {
                 policy.apply(&layer.document);
             }
-            let dynamic: Vec<(String, Value)> = match self.dynamic.lock() {
-                Ok(entries) => entries
-                    .iter()
-                    .map(|(name, entry)| (name.clone(), entry.raw.clone()))
-                    .collect(),
-                Err(poisoned) => poisoned
-                    .into_inner()
-                    .iter()
-                    .map(|(name, entry)| (name.clone(), entry.raw.clone()))
-                    .collect(),
+            if let Some(path) = self.managed_mcp_file.clone()
+                && let Some(managed) =
+                    blocking(move || read_server_file(&path, McpScope::Enterprise)).await?
+            {
+                return Ok(LoadedConfig {
+                    sources: vec![managed],
+                    compat_sources: Vec::new(),
+                    policy,
+                });
+            }
+            let mut dynamic = match &self.startup_dynamic {
+                Some(Ok(servers)) => servers.clone(),
+                Some(Err(message)) => return Err(McpError::Invalid(message.clone())),
+                None => BTreeMap::new(),
+            };
+            let mut plugins = BTreeMap::new();
+            {
+                let entries = self
+                    .dynamic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (name, entry) in entries.iter() {
+                    if let Some(value) = &entry.raw {
+                        let group = if plugin_registration(name) {
+                            &mut plugins
+                        } else {
+                            &mut dynamic
+                        };
+                        group.insert(name.clone(), value.clone());
+                    } else {
+                        dynamic.remove(name);
+                    }
+                }
+            }
+            let dynamic = SourceServers {
+                origin: None,
+                scope: McpScope::Dynamic,
+                config_path: None,
+                servers: dynamic,
+            };
+            if self.strict {
+                return Ok(LoadedConfig {
+                    sources: vec![dynamic],
+                    compat_sources: Vec::new(),
+                    policy,
+                });
+            }
+            let directory = current(&self.directory);
+            let project_directory = directory.clone();
+            let project = blocking(move || read_project_file(project_directory)).await?;
+            let compat_sources = if opencode_compat {
+                let project_root = self.project_root.clone();
+                blocking(move || read_opencode_sources(&directory, &project_root)).await?
+            } else {
+                Vec::new()
             };
             let by_scope = |scope: McpScope| -> Vec<SourceServers> {
                 layers
                     .iter()
                     .filter(|layer| layer.scope == scope)
                     .map(|layer| SourceServers {
+                        origin: None,
                         scope: layer.scope,
                         config_path: layer.config_path.clone(),
                         servers: layer.servers.clone(),
@@ -688,24 +856,40 @@ impl ConfigStore for LocalConfigStore {
                     .collect()
             };
             let mut sources = Vec::new();
+            if !plugins.is_empty() {
+                // Keep the legacy wire scope, but precedence uses its own source tier.
+                sources.push(SourceServers {
+                    origin: Some(McpConfigOrigin::Plugin),
+                    scope: McpScope::Dynamic,
+                    config_path: None,
+                    servers: plugins,
+                });
+            }
             sources.extend(by_scope(McpScope::User));
             sources.extend(by_scope(McpScope::Additional));
+            if let Some(path) = self.additional_mcp_file.clone()
+                && let Some(additional) =
+                    blocking(move || read_server_file(&path, McpScope::Additional)).await?
+            {
+                sources.push(additional);
+            }
             sources.push(project);
             // 项目本地的服务器由配置插件保存在全局状态文件里，优先级高于用户级
             // 和项目级的条目。
             if let Some(settings) = &self.settings {
                 sources.push(SourceServers {
+                    origin: None,
                     scope: McpScope::Local,
                     config_path: Some(settings.global_store_path()),
                     servers: local_servers,
                 });
             }
-            sources.push(SourceServers {
-                scope: McpScope::Dynamic,
-                config_path: None,
-                servers: dynamic.into_iter().collect(),
-            });
-            Ok(LoadedConfig { sources, policy })
+            sources.push(dynamic);
+            Ok(LoadedConfig {
+                sources,
+                compat_sources,
+                policy,
+            })
         })
     }
 
@@ -720,6 +904,19 @@ impl ConfigStore for LocalConfigStore {
         let name = name.to_owned();
         let raw = raw.cloned();
         Box::pin(async move {
+            if self.strict
+                || self
+                    .managed_mcp_file
+                    .as_ref()
+                    .map(|path| path.try_exists())
+                    .transpose()?
+                    .unwrap_or(false)
+            {
+                return Err(McpError::Unsupported(
+                    "the selected MCP configuration mode does not allow persistent server edits"
+                        .to_owned(),
+                ));
+            }
             match scope {
                 WritableScope::Project => {
                     blocking(move || write_project_file(directory, name, raw)).await
@@ -760,7 +957,7 @@ impl ConfigStore for LocalConfigStore {
     }
 
     fn add_dynamic(&self, name: &str, raw: Value) {
-        let entry = DynamicEntry { raw };
+        let entry = DynamicEntry { raw: Some(raw) };
         match self.dynamic.lock() {
             Ok(mut entries) => {
                 entries.insert(name.to_owned(), entry);
@@ -774,10 +971,31 @@ impl ConfigStore for LocalConfigStore {
         }
     }
 
+    fn remove_plugin_registration(&self, name: &str) -> bool {
+        if !plugin_registration(name) {
+            return false;
+        }
+        let mut entries = self
+            .dynamic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.get(name).is_some_and(|entry| entry.raw.is_some()) {
+            entries.remove(name);
+            true
+        } else {
+            false
+        }
+    }
+
     fn remove_dynamic(&self, name: &str) {
         match self.dynamic.lock() {
             Ok(mut entries) => {
-                entries.remove(name);
+                if matches!(&self.startup_dynamic, Some(Ok(servers)) if servers.contains_key(name))
+                {
+                    entries.insert(name.to_owned(), DynamicEntry { raw: None });
+                } else {
+                    entries.remove(name);
+                }
             }
             Err(poisoned) => {
                 tracing::warn!(
@@ -812,25 +1030,45 @@ pub(crate) fn display_path(path: &Path) -> String {
 
 /// 先写入同目录下的临时文件，再替换目标文件，读取方不会看到写了一半的内容。
 /// 临时文件名由时间和序号组成，不同进程同时写入时也不会互相覆盖。
+fn replace_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    // std::fs::rename replaces the destination on Windows through MoveFileEx.
+    // A concurrent reader can still make replacement fail; the caller reports
+    // that error and the next serialized write can safely retry.
+    std::fs::rename(temporary, path)
+}
+
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let unique = TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed);
+    use std::io::{ErrorKind, Write as _};
     let moment = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = path.with_extension(format!("json.tmp-{moment}-{unique}"));
-    std::fs::write(&temporary, bytes)?;
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            if let Err(cleanup) = std::fs::remove_file(&temporary) {
-                tracing::warn!(error = %cleanup, "the temporary configuration file cannot be removed");
-            }
-            Err(McpError::Io(error))
+    let (temporary, mut file) = loop {
+        let unique = TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_extension(format!("json.tmp-{moment}-{unique}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
         }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    // Never leave a completed temporary file behind when replacement fails.
+    let replaced = written.and_then(|()| replace_file(&temporary, path));
+    if let Err(error) = replaced {
+        if let Err(cleanup) = std::fs::remove_file(&temporary) {
+            tracing::warn!(kind = ?cleanup.kind(), "the temporary configuration file cannot be removed");
+        }
+        return Err(error.into());
     }
+    Ok(())
 }
 
 #[cfg(test)]

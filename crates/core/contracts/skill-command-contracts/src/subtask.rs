@@ -38,6 +38,8 @@ pub struct Subtask {
     pub prompt: String,
     /// 子代理的类型；`None` 表示通用子代理。
     pub agent_type: Option<String>,
+    /// Explicit model override from the skill or command frontmatter.
+    pub model: Option<String>,
 }
 
 /// 正文交出去之后的情况。
@@ -97,6 +99,8 @@ pub struct ForkCall<'a> {
     pub description: &'a str,
     /// 文件头的 `agent`；没有写时为 `None`，表示通用子代理。
     pub agent_type: Option<&'a str>,
+    /// 文件头的 `model`；没有写时沿用 agent 定义或父会话选择。
+    pub model: Option<&'a str>,
 }
 
 /// 按文件头的 `context` 字段决定正文 `content` 怎样执行。
@@ -123,6 +127,7 @@ pub async fn execute(
         description: call.description.to_owned(),
         prompt: content,
         agent_type: call.agent_type.map(str::to_owned),
+        model: call.model.map(str::to_owned),
     };
     match runner.run(session_id, task).await {
         Ok(Handover::Started { .. }) => Execution::HandedOver(format!(
@@ -178,6 +183,7 @@ impl SubtaskRunner for BackgroundSubtasks {
                 description: task.description.clone(),
                 task_prompt: task.prompt,
                 agent_type: task.agent_type,
+                model: task.model,
                 run_mode: Some(RunMode::Background),
                 ..Default::default()
             };

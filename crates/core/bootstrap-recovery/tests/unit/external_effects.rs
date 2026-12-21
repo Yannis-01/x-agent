@@ -29,6 +29,7 @@ fn setup() -> (tempfile::TempDir, Journal, Pending) {
     let entry = McpServerEntry {
         name: "ledger".into(),
         scope: McpScope::Local,
+        origin: None,
         transport: McpTransportConfig::Stdio {
             command: "ledger".into(),
             args: vec![],

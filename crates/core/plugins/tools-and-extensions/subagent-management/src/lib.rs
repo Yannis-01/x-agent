@@ -13,6 +13,7 @@ mod builtin;
 mod catalog;
 mod definition;
 mod edit;
+mod env_access;
 mod http;
 mod plugin;
 mod reload;

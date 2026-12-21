@@ -131,6 +131,7 @@ impl SlashCommandHandler for SkillInvocation {
                     name: &self.name,
                     description: &definition.summary.description,
                     agent_type: policy.agent.as_deref(),
+                    model: policy.model.as_deref(),
                 },
                 content,
             )

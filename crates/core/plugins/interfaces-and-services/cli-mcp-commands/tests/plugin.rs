@@ -13,9 +13,9 @@ use codeagent_plugin_cli_mcp_commands::{
 };
 use cordis_plugin_sdk::{Context, Runtime};
 use mcp_contracts::{
-    McpAddOutcome, McpAddRequest, McpBackend as CatalogBackend, McpError, McpFuture,
-    McpRemovedServer, McpScope, McpServerState, McpServerStatus, McpServerSummary, McpService as CatalogService,
-    McpToolInfo, McpTransport, ElicitationAction, McpElicitation,
+    ElicitationAction, McpAddOutcome, McpAddRequest, McpBackend as CatalogBackend, McpElicitation,
+    McpError, McpFuture, McpRemovedServer, McpScope, McpServerState, McpServerStatus,
+    McpServerSummary, McpService as CatalogService, McpToolInfo, McpTransport,
 };
 use serde_json::Value;
 
@@ -31,6 +31,7 @@ fn status(name: &str) -> McpServerStatus {
         state: McpServerState::Connected,
         error: None,
         scope: McpScope::User,
+        origin: None,
         transport: Some(McpTransport::Stdio),
         config_path: None,
         tools: Vec::new(),
@@ -48,7 +49,10 @@ impl CatalogBackend for FakeMcp {
         Box::pin(async { Ok(vec![status("sample")]) })
     }
     fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome> {
-        self.calls.lock().unwrap().push(format!("add:{}", request.name));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("add:{}", request.name));
         let name = request.name.clone();
         Box::pin(async move {
             Ok(McpAddOutcome {
@@ -58,7 +62,10 @@ impl CatalogBackend for FakeMcp {
         })
     }
     fn remove(&self, name: &str, scope: Option<McpScope>) -> McpFuture<'_, McpRemovedServer> {
-        self.calls.lock().unwrap().push(format!("remove:{name}:{scope:?}"));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("remove:{name}:{scope:?}"));
         let name = name.to_owned();
         let scope = scope.unwrap_or(McpScope::User);
         Box::pin(async move {
@@ -85,7 +92,10 @@ impl CatalogBackend for FakeMcp {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn refresh_tools(&self, server: &str) -> McpFuture<'_, Vec<McpToolInfo>> {
-        self.calls.lock().unwrap().push(format!("refresh_tools:{server}"));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("refresh_tools:{server}"));
         Box::pin(async { Ok(Vec::new()) })
     }
     fn call_tool(
@@ -143,18 +153,22 @@ impl Write for Captured {
 async fn fixture(
     args: &[&str],
     with_host: bool,
-) -> (Context, cordis_plugin_sdk::ServiceRef<CommandRegistry>, Captured, tokio::sync::oneshot::Receiver<u8>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<bool>>>) {
+) -> (
+    Context,
+    cordis_plugin_sdk::ServiceRef<CommandRegistry>,
+    Captured,
+    tokio::sync::oneshot::Receiver<u8>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<bool>>>,
+) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (exit, requests) = AppExit::channel();
     let (controller, ready) = ReadyController::channel();
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    root.plugin(
-        CmdlineHostPlugin,
-        CmdlineHostConfig::new(args, exit, ready),
-    )
-    .await
-    .unwrap();
+    root.plugin(CmdlineHostPlugin, CmdlineHostConfig::new(args, exit, ready))
+        .await
+        .unwrap();
     let stdout = Captured::default();
     root.plugin(
         CliPlugin,
@@ -166,10 +180,14 @@ async fn fixture(
     let closed = Arc::new(Mutex::new(Vec::new()));
     if with_host {
         let host = Arc::new(FakeHost {
-            mcp: FakeMcp { calls: Arc::clone(&calls) },
+            mcp: FakeMcp {
+                calls: Arc::clone(&calls),
+            },
             closed: Arc::clone(&closed),
         });
-        root.plugin(McpHostPlugin, host as Arc<dyn McpBackend>).await.unwrap();
+        root.plugin(McpHostPlugin, host as Arc<dyn McpBackend>)
+            .await
+            .unwrap();
     }
     Factory
         .activate(&root, McpCommandGroupPlugin, ())
@@ -180,10 +198,7 @@ async fn fixture(
     (root, registry, stdout, requests, calls, closed)
 }
 
-async fn run(
-    stdout: Captured,
-    exit: tokio::sync::oneshot::Receiver<u8>,
-) -> (u8, String) {
+async fn run(stdout: Captured, exit: tokio::sync::oneshot::Receiver<u8>) -> (u8, String) {
     let code = tokio::time::timeout(std::time::Duration::from_secs(5), exit)
         .await
         .unwrap()
@@ -204,13 +219,20 @@ async fn sdv_mcp_group_registers_every_command() {
                 .collect::<Vec<_>>()
         })
         .unwrap();
-    for id in ["mcp.list", "mcp.get", "mcp.remove", "mcp.add_json", "mcp.refresh"] {
+    for id in [
+        "mcp.list",
+        "mcp.get",
+        "mcp.remove",
+        "mcp.add_json",
+        "mcp.refresh",
+    ] {
         assert!(ids.contains(&id.to_owned()), "{id}");
     }
     // The AI Market is not integrated, so `mcp add` is not registered.
-    assert!(!ids
-        .iter()
-        .any(|id| id == "mcp.serve" || id == "mcp.add" || id == "mcp.reset_project_choices"));
+    assert!(
+        !ids.iter()
+            .any(|id| id == "mcp.serve" || id == "mcp.add" || id == "mcp.reset_project_choices")
+    );
 }
 
 #[tokio::test]
@@ -226,7 +248,14 @@ async fn sdv_mcp_list_calls_the_service_and_retires_the_mount() {
 #[tokio::test]
 async fn sdv_mcp_add_json_passes_the_transport_and_scope() {
     let (_, _, stdout, exit, calls, _) = fixture(
-        &["mcp", "add-json", "sample", r#"{"type":"stdio","command":"run"}"#, "--scope", "project"],
+        &[
+            "mcp",
+            "add-json",
+            "sample",
+            r#"{"type":"stdio","command":"run"}"#,
+            "--scope",
+            "project",
+        ],
         true,
     )
     .await;
@@ -238,10 +267,14 @@ async fn sdv_mcp_add_json_passes_the_transport_and_scope() {
 
 #[tokio::test]
 async fn sdv_mcp_remove_passes_the_scope() {
-    let (_, _, _, exit, calls, _) = fixture(&["mcp", "remove", "sample", "--scope", "local"], true).await;
+    let (_, _, _, exit, calls, _) =
+        fixture(&["mcp", "remove", "sample", "--scope", "local"], true).await;
     let (code, _) = run(Captured::default(), exit).await;
     assert_eq!(code, 0);
-    assert_eq!(*calls.lock().unwrap(), vec!["remove:sample:Some(Local)".to_owned()]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["remove:sample:Some(Local)".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -251,7 +284,11 @@ async fn sdv_mcp_refresh_reconnects_and_refreshes_each_server() {
     assert_eq!(code, 0);
     assert_eq!(
         *calls.lock().unwrap(),
-        vec!["servers".to_owned(), "connect:sample".to_owned(), "refresh_tools:sample".to_owned()]
+        vec![
+            "servers".to_owned(),
+            "connect:sample".to_owned(),
+            "refresh_tools:sample".to_owned()
+        ]
     );
 }
 
@@ -262,7 +299,10 @@ async fn sdv_mcp_rejects_an_invalid_scope_or_json() {
     // The parser rejects a missing required positional before the backend runs.
     for invalid in [vec!["mcp", "get"]] {
         let args: Vec<OsString> = invalid.iter().map(OsString::from).collect();
-        assert!(InvocationParser::parse(&args, &specs, OutputFormat::Text).is_err(), "{invalid:?}");
+        assert!(
+            InvocationParser::parse(&args, &specs, OutputFormat::Text).is_err(),
+            "{invalid:?}"
+        );
     }
     // The backend rejects an unknown scope and a malformed transport definition.
     for invalid in [
