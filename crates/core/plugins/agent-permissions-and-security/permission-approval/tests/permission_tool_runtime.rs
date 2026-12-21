@@ -2,6 +2,9 @@
 pub mod support;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_permission::PermissionConfig;
+use codeagent_plugin_permission::permission_evaluate::plan_mode_tools::{
+    ENTER_PLAN_MODE, EXIT_PLAN_MODE,
+};
 use codeagent_plugin_permission_approval::contracts::permission_approval::{
     ListPendingPermissionsQuery, ManagePermissionApproval, ReplyChoice, ReplyPermission,
 };
@@ -111,6 +114,21 @@ fn call_context(authority: &ToolAuthority) -> ToolCallContext {
     request.session_id = Some(SessionId::from("s".to_owned()));
     request.workspace_id = Some("w".into());
     ToolCallContext::new(request, access).unwrap()
+}
+
+async fn mode(root: &cordis_plugin_sdk::Context) -> String {
+    use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
+
+    root.get::<
+        codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService,
+    >()
+    .unwrap()
+    .call_async(|s, _| async move { s.get_session_permission_mode("s".into()).await })
+    .await
+    .unwrap()
+    .unwrap()
+    .binding
+    .mode_id
 }
 
 fn call(tool: &str, id: &str) -> ToolCall {

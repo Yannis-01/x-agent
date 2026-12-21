@@ -54,12 +54,14 @@
       ],
       "optional": [
         "ContextAttachmentsService",
+        "EditPermissionRulesService",
         "FeatureFlagSdk",
         "LaunchContextService",
         "PendingPermissionAsksService",
         "PublicEventMappingService",
         "SessionPermissionModeQueryService",
-        "SessionPermissionModeSwitchService"
+        "SessionPermissionModeSwitchService",
+        "SettingsProvider"
       ]
     },
     {
@@ -79,10 +81,14 @@
         "SessionService"
       ],
       "optional": [
+        "ConfigSchemaRegistry",
+        "LaunchContextService",
         "ModelCallDefaults",
         "ModelSelector",
+        "PublicEventMappingService",
         "RequestLog",
         "SessionProfiles",
+        "SettingsProvider",
         "TranscriptModelSelector"
       ]
     },
@@ -181,14 +187,6 @@
       "optional": []
     },
     {
-      "plugin": "command_management",
-      "require": [],
-      "optional": [
-        "HttpServerService",
-        "SlashCommandRegistryService"
-      ]
-    },
-    {
       "plugin": "configuration_and_feature_flags",
       "require": [],
       "optional": [
@@ -211,7 +209,8 @@
       ],
       "optional": [
         "ActiveSessionService",
-        "PluginManagementService"
+        "PluginManagementService",
+        "SubprocessExecutorService"
       ]
     },
     {
@@ -319,9 +318,29 @@
     {
       "plugin": "memory_management",
       "require": [
-        "MemoryStoreService"
+        "FileSystemService",
+        "MemoryIndexService",
+        "MemoryStatsService"
       ],
-      "optional": []
+      "optional": [
+        "ConfigSchemaRegistry",
+        "ContextAttachmentsService",
+        "ContextPromptService",
+        "FeatureFlagSdk",
+        "FeatureRegistry",
+        "HttpServerService",
+        "LaunchContextService",
+        "MemoryEliminateService",
+        "MemoryExperienceService",
+        "MemoryRulesService",
+        "MemoryStatsService",
+        "MemoryWorkspaceService",
+        "PublicEventMappingService",
+        "SessionService",
+        "SettingsProvider",
+        "SubagentService",
+        "TranscriptService"
+      ]
     },
     {
       "plugin": "model_custom",
@@ -454,7 +473,6 @@
         "InspectorConfigService",
         "ModelSelector",
         "PublicEventMappingService",
-        "RuntimeQueueService",
         "SessionArchiveService",
         "SessionMetaService",
         "SessionMetaTagService",
@@ -535,19 +553,9 @@
         "HttpServerService",
         "SettingsProvider",
         "SettingsWriter",
-        "SlashCommandRegistryService"
-      ]
-    },
-    {
-      "plugin": "skill_tool",
-      "require": [
+        "SlashCommandRegistryService",
         "ToolRuntimeService",
         "ToolSessionDiscoveryService"
-      ],
-      "optional": [
-        "CommandCatalogService",
-        "SkillCatalogService",
-        "SlashCommandRegistryService"
       ]
     },
     {
@@ -578,8 +586,10 @@
       "plugin": "subagent_management",
       "require": [],
       "optional": [
+        "ConfigSchemaRegistry",
         "ContextTokenMeterService",
-        "HttpServerService"
+        "HttpServerService",
+        "SettingsProvider"
       ]
     },
     {

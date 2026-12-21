@@ -207,9 +207,9 @@
       "hits": 2
     },
     {
-      "key": "layer-edge:crates/core/plugins/tools-and-extensions/skill-tool->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/skill-management->crates/core/plugins/tools-and-extensions/tool-runtime",
       "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
-      "gap": "crates\\core\\plugins\\tools-and-extensions\\skill-tool (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\skill-management (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
     },
     {
       "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-ask-user->crates/core/plugins/tools-and-extensions/tool-runtime",
