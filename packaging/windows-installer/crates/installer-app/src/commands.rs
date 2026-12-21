@@ -1,6 +1,6 @@
 //! Tauri IPC command handlers bridging the WebView frontend to `installer-core`.
 
-use installer_core::integration::relaunch_elevated;
+use installer_core::integration::{relaunch_elevated, spawn_elevated_process};
 use installer_core::InstallerEngine;
 use installer_plugin_api::{
     ComponentSpec, DiskSpaceInfo, EnvCheckItem, InstallOptions, InstallProgressEvent, InstallScope,
@@ -217,31 +217,54 @@ pub async fn request_uninstall_elevation(
 
 #[tauri::command]
 pub async fn request_elevation(
+    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: InstallOptions,
 ) -> std::result::Result<(), String> {
     let payload_dir = state.engine.payload_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let resume_file = std::env::temp_dir().join(format!(
-            "codeagent-elevate-{}.json",
-            std::process::id()
-        ));
-        let payload = serde_json::to_vec_pretty(&options).map_err(|e| e.to_string())?;
-        std::fs::write(&resume_file, payload).map_err(|e| e.to_string())?;
+    let resume_file = std::env::temp_dir().join(format!(
+        "codeagent-elevate-{}.json",
+        std::process::id()
+    ));
+    let payload = serde_json::to_vec_pretty(&options).map_err(|e| e.to_string())?;
+    std::fs::write(&resume_file, payload).map_err(|e| e.to_string())?;
 
-        let args = vec![
-            "--payload-dir".to_string(),
-            payload_dir.to_string_lossy().to_string(),
-            "--elevated-options-file".to_string(),
-            resume_file.to_string_lossy().to_string(),
-        ];
-        relaunch_elevated(&args).map_err(|e| {
-            let _ = std::fs::remove_file(&resume_file);
+    let args = vec![
+        "--payload-dir".to_string(),
+        payload_dir.to_string_lossy().to_string(),
+        "--elevated-options-file".to_string(),
+        resume_file.to_string_lossy().to_string(),
+    ];
+
+    let resume_for_spawn = resume_file.clone();
+    let child = tauri::async_runtime::spawn_blocking(move || {
+        spawn_elevated_process(&args).map_err(|e| {
+            let _ = std::fs::remove_file(&resume_for_spawn);
             e.to_string()
         })
     })
     .await
-    .map_err(|e| format!("elevation task panicked: {e}"))?
+    .map_err(|e| {
+        let _ = std::fs::remove_file(&resume_file);
+        format!("elevation task panicked: {e}")
+    })??;
+
+    // Hide the non-elevated window immediately so only the elevated installer window is visible,
+    // while keeping this parent process alive until the elevated child exits so NSIS `ExecWait`
+    // does not delete `$PLUGINSDIR\payload` mid-installation.
+    let _ = window.hide();
+
+    let exit_code = tauri::async_runtime::spawn_blocking(move || {
+        let code = child.wait();
+        let _ = std::fs::remove_file(&resume_file);
+        code
+    })
+    .await
+    .unwrap_or(1);
+
+    app.exit(exit_code);
+    Ok(())
 }
 
 #[tauri::command]
