@@ -812,6 +812,7 @@ async fn run_service(
     } else {
         core_bootstrap_runtime::observability::Observability::initialize()
     };
+    let startup = observability.startup();
     #[cfg(not(windows))]
     if windows_client_credentials {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -1036,7 +1037,9 @@ async fn run_service(
     let request = AssemblyRequest::new(&data_dir, bind, bearer.as_str())
         .with_profile(profile.clone())
         .with_assembly(assembly);
-    let mut service = Box::pin(request.open(prepare_runtime, prepare)).await?;
+    let mut service = startup
+        .open(Box::pin(request.open(prepare_runtime, prepare)))
+        .await?;
     if let Some(key) = checkpoint_key {
         service = service.with_checkpoint_key(key);
     }
@@ -1159,7 +1162,7 @@ async fn run_service(
         // Close the client SSE connection before waiting for HTTP graceful shutdown.
         drop(notify_terminal);
     };
-    observability.ready();
+    startup.ready(|| observability.ready());
     let mut serve = Box::pin(service.drive_cli(custom_models, provider, stop, acp));
     if let Some(publication) = publication {
         tokio::select! {
