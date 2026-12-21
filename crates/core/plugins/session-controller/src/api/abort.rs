@@ -13,6 +13,7 @@ use axum::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::responses::prompt::SessionAbortResponse200;
 use session_state_contracts::{SessionStateService, with_session_abort};
 use std::sync::Arc;
 
@@ -105,7 +106,7 @@ pub async fn abort(
         }
     };
     match abort_active_run(&generation, &session_id, expected, &principal).await {
-        Ok(accepted) => (StatusCode::OK, Json(accepted)).into_response(),
+        Ok(accepted) => (StatusCode::OK, Json::<SessionAbortResponse200>(accepted)).into_response(),
         Err(error) => error_response(error),
     }
 }

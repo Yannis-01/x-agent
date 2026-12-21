@@ -18,8 +18,8 @@ use context_management_contracts::session_management::service::compact::CompactS
 use core_contracts::{ModelRef, SessionId};
 use core_wire::requests::session::{SessionSummarizeBody, SessionSummarizeRequestDirection};
 use core_wire::responses::session::{
-    SessionSummarizeResponse, SessionSummarizeResponseDirection, SessionSummarizeResponseResult,
-    SessionSummarizeResponseTrigger,
+    SessionSummarizeResponse, SessionSummarizeResponse200V1, SessionSummarizeResponseDirection,
+    SessionSummarizeResponseResult, SessionSummarizeResponseTrigger,
 };
 
 const SUMMARIZE_V1_PATH: &str = "/api/v1/session/{session_id}/summarize";
@@ -56,7 +56,7 @@ pub(super) fn register(
                         );
                     }
                 });
-                Ok::<_, ApiError>(Json(true))
+                Ok::<_, ApiError>(Json::<SessionSummarizeResponse200V1>(true))
             }
         }
     })?;

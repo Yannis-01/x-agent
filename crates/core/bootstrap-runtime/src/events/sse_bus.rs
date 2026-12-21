@@ -16,19 +16,12 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventRouting, SseStreamOptions, create_global_sse_stream, create_instance_sse_stream,
 };
 use core_runtime_services::{edge::EdgeCancellation, event_scopes::normalize_workspace};
+use core_wire::requests::event::{EventSubscribeQuery, GlobalEventQuery};
 use futures_util::StreamExt;
-use serde::Deserialize;
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EventStreamQuery {
-    pub workspace: Option<String>,
-    pub cursor: Option<String>,
-}
 
 pub(crate) async fn stream_instance_events(
     State(state): State<ServerState>,
-    Query(query): Query<core_wire::requests::event::EventSubscribeQuery>,
+    Query(query): Query<EventSubscribeQuery>,
     headers: HeaderMap,
     (stop, edge): (
         Option<Extension<ShutdownSignal>>,
@@ -36,7 +29,7 @@ pub(crate) async fn stream_instance_events(
     ),
 ) -> Response {
     // directory 只在 HTTP 边界作为别名接受，进入订阅读取后统一使用 workspace。
-    let query = EventStreamQuery {
+    let query = GlobalEventQuery {
         workspace: query.workspace.or(query.directory),
         cursor: query.cursor,
     };
@@ -45,7 +38,7 @@ pub(crate) async fn stream_instance_events(
 
 pub(crate) async fn stream_global_events(
     State(state): State<ServerState>,
-    Query(query): Query<EventStreamQuery>,
+    Query(query): Query<GlobalEventQuery>,
     headers: HeaderMap,
     (stop, edge): (
         Option<Extension<ShutdownSignal>>,
@@ -57,7 +50,7 @@ pub(crate) async fn stream_global_events(
 
 async fn open(
     state: ServerState,
-    query: EventStreamQuery,
+    query: GlobalEventQuery,
     headers: HeaderMap,
     stop: Option<Extension<ShutdownSignal>>,
     edge: Option<Extension<EdgeCancellation>>,

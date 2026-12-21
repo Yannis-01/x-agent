@@ -43,10 +43,11 @@ use core_wire::requests::marketplace::{
     MarketplaceRemovePath,
 };
 use core_wire::responses::marketplace::{
-    MarketplaceAddResponse, MarketplaceDetail, MarketplaceDetailResponse, MarketplaceListResponse,
-    MarketplaceOwner, MarketplacePluginDetail, MarketplacePluginDetailAuthor,
-    MarketplacePluginDetailResponse, MarketplacePluginSummary, MarketplaceRefreshResponse,
-    MarketplaceRemoveResponse, MarketplaceSourceSummary, MarketplaceSummary, PluginSourceSummary,
+    MarketplaceAddResponse, MarketplaceAutoUpdateResponse, MarketplaceDetail,
+    MarketplaceDetailResponse, MarketplaceListResponse, MarketplaceOwner, MarketplacePluginDetail,
+    MarketplacePluginDetailAuthor, MarketplacePluginDetailResponse, MarketplacePluginSummary,
+    MarketplaceRefreshResponse, MarketplaceRemoveResponse, MarketplaceSourceSummary,
+    MarketplaceSummary, PluginSourceSummary,
 };
 use extension_management_contracts::requests::plugin::{
     PluginAddBody, PluginAddRequestScope, PluginDetailPath, PluginDetailQuery,
@@ -888,7 +889,7 @@ impl HttpState {
                 } else {
                     "disabled"
                 };
-                Json(MarketplaceRefreshResponse {
+                Json(MarketplaceAutoUpdateResponse {
                     success: true,
                     message: format!(
                         "automatic updates {state} for marketplace {}",

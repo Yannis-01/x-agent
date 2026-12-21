@@ -1,6 +1,6 @@
 //! 问答 HTTP 协议层的内部回归。
 
-use super::{QuestionQuery, QuestionRoutes};
+use super::{QuestionListQuery, QuestionRoutes};
 use agent_plugin_http::Query;
 use axum::{extract::Extension, http::StatusCode};
 use cordis_plugin_sdk::Runtime;
@@ -18,7 +18,10 @@ async fn a_missing_question_service_answers_unavailable() {
     let response = routes
         .list(
             Some(Extension(RequestPrincipal::Launcher)),
-            Query(QuestionQuery::default()),
+            Query(QuestionListQuery {
+                directory: None,
+                workspace: None,
+            }),
         )
         .await;
 
