@@ -1255,6 +1255,7 @@ name = "codeagent-plugin-agent-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-event-journal",
+ "agent-observation",
  "agent-runtime-contracts",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-sdk-integration",

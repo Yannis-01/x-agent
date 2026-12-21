@@ -374,6 +374,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ) {
         self.permission_wait_epoch.fetch_add(1, Ordering::SeqCst);
         state.active_run = Some(ActiveRun {
+            pending_observation: crate::v2::observation::Observation::run(
+                self.session_id.as_str(),
+                run_id.as_str(),
+                input.incoming.clone(),
+            ),
             run_id,
             cancellation_token,
             compatibility,

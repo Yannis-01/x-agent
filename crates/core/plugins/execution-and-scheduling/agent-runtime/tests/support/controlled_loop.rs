@@ -21,6 +21,8 @@ use super::ContextTestContext;
 pub struct Driver {
     /// 这次 Run 交给 Loop 的输入。
     pub input: LoopInput,
+    /// 在 worker 的 Loop 子任务中读到的作用域。
+    pub observation: Option<agent_observation::Context>,
     /// 这次 Run 的 Loop 句柄上 `abort` 被调用的次数。
     pub aborts: Arc<AtomicUsize>,
     /// 测试把它置为真后，句柄对外报告 `Interrupting`，用于检验只读采样。
@@ -124,6 +126,7 @@ impl LoopHandle for Controlled {
         self.tx
             .send(Driver {
                 input: self.input.clone(),
+                observation: agent_observation::current_context(),
                 aborts: self.aborts.clone(),
                 interrupting: self.interrupting.clone(),
                 idle: self.idle.clone(),
@@ -146,10 +149,21 @@ pub fn controlled(
     AgentRuntimeController<ControlledFactory>,
     mpsc::UnboundedReceiver<Driver>,
 ) {
+    controlled_with_context(test_context.ctx.clone(), config)
+}
+
+/// 允许阻塞会话准备，以确定共享创建 future 的实际轮询者。
+pub fn controlled_with_context(
+    ctx: cordis_plugin_sdk::PluginRunContext,
+    config: RuntimeConfig,
+) -> (
+    AgentRuntimeController<ControlledFactory>,
+    mpsc::UnboundedReceiver<Driver>,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
         AgentRuntimeController::with_delegates(
-            test_context.ctx.clone(),
+            ctx,
             config,
             ControlledFactory { tx, observer: None },
         )

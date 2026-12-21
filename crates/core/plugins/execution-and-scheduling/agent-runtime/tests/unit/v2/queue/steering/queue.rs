@@ -12,6 +12,7 @@ fn queued(sequence: u64, text: &str) -> AcceptedInput {
         data: std::sync::Arc::new(crate::v2::queue::PromptData {
             options: Default::default(),
             source: session_state_contracts::WorkSource::Client,
+            incoming: None,
             principal: None,
             submission_id: SubmissionId::new(format!("instance-s{sequence}")),
             kind: QueueKind::Steer,

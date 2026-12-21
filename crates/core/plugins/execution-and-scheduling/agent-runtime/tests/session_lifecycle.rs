@@ -145,3 +145,68 @@ async fn dispose_during_live_session_query_returns_closed_not_stale() {
         "expected a closed-state error, got {error:?}"
     );
 }
+
+/// 让加入者或后台任务完成创建，随后依次执行两个不同来源的排队输入。
+#[tokio::test]
+async fn shared_creation_and_fifo_keep_each_submissions_parent() {
+    use agent_observation::{Context, current, current_context, with_incoming_context};
+    use support::controlled_loop::controlled_with_context;
+
+    const SESSION: &str = "obs-shared-creation";
+    let (context, _started) = BlockingContext::new(1);
+    let (ctx, _host) = support::blocking_context_test_context(context.clone()).await;
+    let (runtime, mut calls) = controlled_with_context(ctx, RuntimeConfig::default());
+    let input = || {
+        let mut input = request();
+        input.session_id = SESSION.into();
+        input.steer = Some(false);
+        input
+    };
+    let first = Context::root("test", "first");
+    let second = Context::root("test", "second");
+    let mut creator = Box::pin(with_incoming_context(
+        Some(first.as_incoming()),
+        runtime.run_agent(input()),
+    ));
+    let mut joiner = Box::pin(with_incoming_context(
+        Some(second.as_incoming()),
+        runtime.run_agent(input()),
+    ));
+    assert!(poll!(&mut creator).is_pending());
+    assert!(poll!(&mut joiner).is_pending());
+    assert!(current(SESSION).is_none());
+    context.release();
+    let queued = promptly(joiner).await.unwrap();
+    let started = promptly(creator).await.unwrap();
+    let unparented = runtime.run_agent(input()).await.unwrap();
+    assert!(matches!(queued.disposition, RunDisposition::Queued { .. }));
+    let handle = runtime.get(&SESSION.into()).unwrap();
+    for (submission, parent) in [
+        (started, Some(&first)),
+        (queued, Some(&second)),
+        (unparented, None),
+    ] {
+        let driver = promptly(calls.recv()).await.unwrap();
+        assert_eq!(driver.input.submission_id, submission.submission_id);
+        let root = driver.observation.as_ref().unwrap();
+        assert_eq!(root.operation_id(), Some(driver.input.run_id.as_str()));
+        assert_eq!(root.turn_id(), None);
+        assert_eq!(root.parent_span_id(), parent.map(Context::span_id));
+        assert_eq!(current(SESSION).unwrap().span_id(), root.span_id());
+        assert!(current_context().is_none());
+        if parent.is_none() {
+            // Loop panic 使实例隔离，即使保留活动槽也必须结束观测。
+            drop(driver.reply);
+        } else {
+            handle.abort().await.unwrap();
+            let mut report = driver.report();
+            report.outcome = LoopOutcome::Interrupted;
+            driver.reply.send(report).unwrap();
+        }
+        promptly(handle.wait(submission.submission_id))
+            .await
+            .unwrap();
+    }
+    assert!(current(SESSION).is_none());
+    handle.dispose().await.unwrap();
+}
