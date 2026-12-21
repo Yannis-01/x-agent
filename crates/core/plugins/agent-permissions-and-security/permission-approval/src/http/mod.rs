@@ -17,7 +17,7 @@ use agent_plugin_http::{ApiError, DeclaredRoute, HttpRegistrar, Json, Method, Pa
 use axum::{
     extract::Extension,
     handler::Handler,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_permission::contracts::permission::{
@@ -195,7 +195,6 @@ impl HttpState {
     async fn list(
         &self,
         principal: Option<RequestPrincipal>,
-        headers: HeaderMap,
         query: Result<Query<PermissionListQuery>, Response>,
     ) -> Response {
         let Some(principal) = principal else {
@@ -205,17 +204,9 @@ impl HttpState {
             Ok(value) => value,
             Err(response) => return response,
         };
-        let Ok(session) = headers
-            .get("x-codeagent-run-session")
-            .map(|h| h.to_str())
-            .transpose()
-        else {
-            return validation("invalid permission session");
-        };
-        let session = query
-            .session_id
-            .clone()
-            .or_else(|| session.map(str::to_owned));
+        // 只按显式的 sessionID 过滤：x-codeagent-run-session 只是会话状态接口用来定位活动
+        // Run 的请求头，客户端会在多个请求上复用它，不能让它悄悄缩小审批列表的范围。
+        let session = query.session_id.clone();
         let directory = match query.directory.as_deref() {
             Some(value) => match normalize_directory(value) {
                 Ok(path) => Some(path),
@@ -750,16 +741,11 @@ pub(crate) fn register(
         Method::GET,
         "/api/v1/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
-              headers: HeaderMap,
               query: Result<Query<PermissionListQuery>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
-                    .list(
-                        principal.map(|Extension(principal)| principal),
-                        headers,
-                        query,
-                    )
+                    .list(principal.map(|Extension(principal)| principal), query)
                     .await
             }
         },
@@ -771,16 +757,11 @@ pub(crate) fn register(
         Method::GET,
         "/api/v2/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
-              headers: HeaderMap,
               query: Result<Query<PermissionListQuery>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
-                    .list(
-                        principal.map(|Extension(principal)| principal),
-                        headers,
-                        query,
-                    )
+                    .list(principal.map(|Extension(principal)| principal), query)
                     .await
             }
         },
