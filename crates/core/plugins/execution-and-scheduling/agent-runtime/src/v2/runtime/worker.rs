@@ -3,7 +3,6 @@
 use super::instance::{InstanceLifecycle, InstanceState, RunStage};
 use super::state::{Action, AgentAction, LoopAction};
 use super::*;
-use crate::v2::envelope::envelope;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use session_state_contracts::SessionStatus;
@@ -188,11 +187,12 @@ where
     };
     let _ = agent_instance
         .ctx
-        .parallel::<ev::AgentLoopStartEvent>(envelope(
-            ev::AgentLoopStartEvent::NAME,
-            agent_instance.session_id.to_string(),
-            loop_start,
-        ))
+        .parallel::<ev::AgentLoopStartEvent>(
+            ev::EventEnvelope::now(ev::AgentLoopStartEvent::NAME, loop_start)
+                .with_source(ev::SOURCE)
+                .with_session_id(agent_instance.session_id.to_string())
+                .with_visibility(ev::AgentLoopStartEvent::VISIBILITY),
+        )
         .await;
     Ok(Some(loop_handle.run().await))
 }

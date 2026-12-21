@@ -1,4 +1,3 @@
-use crate::v2::envelope::envelope;
 use crate::v2::loop_runtime::{
     LoopContext, LoopEngine,
     model::reply_events::now_ms,
@@ -110,19 +109,23 @@ impl LoopEngine {
         let Some((call, block)) = self.tool_call_site(ctx, index) else {
             return;
         };
-        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(envelope(
-            ev::ToolCallStartedEvent::NAME,
-            ctx.input.session_id.to_string(),
-            ev::ToolCallStarted {
-                session_id: ctx.input.session_id.clone(),
-                run_id: ctx.input.run_id.clone(),
-                turn_id: ctx.turn().summary.turn_id.clone(),
-                call_id: call.id.to_owned(),
-                tool: call.name.to_owned(),
-                input: call.input.clone(),
-                block: block.clone(),
-            },
-        ));
+        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(
+            ev::EventEnvelope::now(
+                ev::ToolCallStartedEvent::NAME,
+                ev::ToolCallStarted {
+                    session_id: ctx.input.session_id.clone(),
+                    run_id: ctx.input.run_id.clone(),
+                    turn_id: ctx.turn().summary.turn_id.clone(),
+                    call_id: call.id.to_owned(),
+                    tool: call.name.to_owned(),
+                    input: call.input.clone(),
+                    block: block.clone(),
+                },
+            )
+            .with_source(ev::SOURCE)
+            .with_session_id(ctx.input.session_id.to_string())
+            .with_visibility(ev::ToolCallStartedEvent::VISIBILITY),
+        );
         Self::report_emit_failure("loop.tool_call_started", emitted);
     }
 
@@ -155,12 +158,10 @@ impl LoopEngine {
             ended_at_ms: now_ms(),
         };
         // 工具完成事件由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-        let event = envelope(
-            ev::ToolCallCompletedEvent::NAME,
-            ctx.input.session_id.to_string(),
-            payload,
-        )
-        .with_visibility(ev::ToolCallCompletedEvent::VISIBILITY);
+        let event = ev::EventEnvelope::now(ev::ToolCallCompletedEvent::NAME, payload)
+            .with_source(ev::SOURCE)
+            .with_session_id(ctx.input.session_id.to_string())
+            .with_visibility(ev::ToolCallCompletedEvent::VISIBILITY);
         let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(event);
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
