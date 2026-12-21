@@ -153,7 +153,7 @@
     },
     {
       "crate": "crates/core/contracts/context-management-contracts",
-      "lines": 9915,
+      "lines": 9918,
       "islands": 4
     },
     {
@@ -300,7 +300,7 @@
     },
     {
       "crate": "crates/core/plugins/agent-permissions-and-security/permission",
-      "lines": 9658,
+      "lines": 9702,
       "islands": 3
     },
     {
@@ -325,7 +325,7 @@
     },
     {
       "crate": "crates/core/plugins/context-management/session-management",
-      "lines": 96311,
+      "lines": 96787,
       "islands": 3,
       "migration": "开发视图 §14.4：存储引擎归 storage、产品特性外移、非会话表迁出",
       "baseline_review": "!762 preempt-cancel 会话 HTTP 契约对齐；2026-12-20 随 !705 同步 master 核准"
@@ -337,12 +337,12 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/agent-runtime",
-      "lines": 13053,
+      "lines": 13009,
       "islands": 4
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/agent-team",
-      "lines": 12900,
+      "lines": 12904,
       "islands": 4
     },
     {
@@ -357,7 +357,7 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/subagent",
-      "lines": 11573,
+      "lines": 11583,
       "islands": 3
     },
     {
@@ -565,7 +565,7 @@
     },
     {
       "crate": "crates/core/plugins/session-controller",
-      "lines": 6191,
+      "lines": 6192,
       "islands": 3
     },
     {
