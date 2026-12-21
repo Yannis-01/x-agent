@@ -30,8 +30,8 @@
     },
     {
       "crate": "crates/common/extension-assets",
-      "lines": 1709,
-      "islands": 4
+      "lines": 2449,
+      "islands": 5
     },
     {
       "crate": "crates/common/local-credentials",
@@ -111,7 +111,7 @@
     },
     {
       "crate": "crates/core/bootstrap-cli",
-      "lines": 6982,
+      "lines": 7071,
       "islands": 1
     },
     {
@@ -126,7 +126,7 @@
     },
     {
       "crate": "crates/core/bootstrap-runtime",
-      "lines": 43768,
+      "lines": 43789,
       "islands": 3,
       "lines_target": 10000,
       "design_ref": "开发视图 §13/§14.1"
@@ -138,7 +138,7 @@
     },
     {
       "crate": "crates/core/contracts/agent-team-contracts",
-      "lines": 1523,
+      "lines": 1623,
       "islands": 3
     },
     {
@@ -184,7 +184,7 @@
     },
     {
       "crate": "crates/core/contracts/extension-management-contracts",
-      "lines": 2598,
+      "lines": 2602,
       "islands": 4
     },
     {
@@ -210,7 +210,7 @@
     },
     {
       "crate": "crates/core/contracts/mcp-contracts",
-      "lines": 1393,
+      "lines": 1432,
       "islands": 2
     },
     {
@@ -250,7 +250,7 @@
     },
     {
       "crate": "crates/core/contracts/skill-command-contracts",
-      "lines": 3287,
+      "lines": 3293,
       "islands": 7
     },
     {
@@ -260,7 +260,7 @@
     },
     {
       "crate": "crates/core/contracts/subagent-management-contracts",
-      "lines": 991,
+      "lines": 1101,
       "islands": 1
     },
     {
@@ -342,7 +342,7 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/agent-team",
-      "lines": 12110,
+      "lines": 12541,
       "islands": 5
     },
     {
@@ -362,7 +362,7 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
-      "lines": 11218,
+      "lines": 11272,
       "islands": 5
     },
     {
@@ -581,7 +581,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/command-management",
-      "lines": 2168,
+      "lines": 2597,
       "islands": 6
     },
     {
@@ -591,7 +591,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/extension-context",
-      "lines": 1508,
+      "lines": 1529,
       "islands": 3
     },
     {
@@ -601,7 +601,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/hook-management",
-      "lines": 10370,
+      "lines": 10389,
       "islands": 9,
       "baseline_review": "!761 hook-output-reportable；2026-12-20 随 !705 同步 master 核准"
     },
@@ -613,7 +613,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/mcp",
-      "lines": 6936,
+      "lines": 7737,
       "islands": 5
     },
     {
@@ -623,7 +623,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/skill-management",
-      "lines": 4445,
+      "lines": 4880,
       "islands": 9
     },
     {
@@ -638,8 +638,8 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/subagent-management",
-      "lines": 2404,
-      "islands": 7
+      "lines": 3018,
+      "islands": 8
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-ask-user",
