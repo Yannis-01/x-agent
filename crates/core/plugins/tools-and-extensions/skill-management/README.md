@@ -5,6 +5,10 @@ Cordis L2，发布 `codeagent.skill.catalog`。模型加载技能和命令所用
 **`Skill`** 工具和按关键词发现技能与命令的 **`skill_search`** 工具也由本插件
 登记到 Tool Runtime。
 
+文件型提示词命令的目录也由本插件提供：配置带有命令目录时
+（`SkillConfig::with_commands`），同一个插件再创建并发布命令目录
+`codeagent.command.catalog`，见下面“命令目录”一节。
+
 ## Service
 
 ```rust
@@ -96,9 +100,55 @@ root.plugin(SkillPlugin, config).await?;
 
 `scope` 必须由宿主签发：`SkillToolConfig::from_authority` 从持有
 `ToolAuthority` 的组合根派生根 scope 和登记归属，插件不自行创建权限域。
-工具运行时是可选依赖：没有挂载它时目录照常工作，只是不登记工具。命令目录
-和斜杠注册表晚于本插件挂载，两个工具在每次调用时查找它们，所以有命令目录
-就服务命令，没有就只服务技能。
+工具运行时是可选依赖：没有挂载它时目录照常工作，只是不登记工具。
+
+两个工具取命令目录的方式有两种：技能插件自己发布命令目录时（见下一节），
+直接把它交给两个工具；没有发布时，两个工具在每次调用时从已发布的服务里
+查找命令目录和斜杠命令注册表，所以有命令目录就服务命令，没有就只服务技能。
+
+## 命令目录
+
+命令是一个带 YAML 文件头的 Markdown 文件，文件路径决定名称，子目录构成 `:`
+命名空间（`team/fix.md` 对应 `team:fix`）。命令目录与技能目录是两份互相独立
+的目录，各自的规则保持不变：命令没有启用状态，项目级来源从工作目录逐级向上
+查找，到用户主目录之前停止。
+
+命令目录由组合根决定是否提供：
+
+```rust
+let config = SkillConfig::for_data_dir(&data_dir)
+    .with_tool(SkillToolConfig::from_authority(&tool_authority))
+    .with_commands(CommandConfig::for_data_dir(&data_dir, &cwd));
+root.plugin(SkillPlugin, config).await?;
+```
+
+`SkillConfig::for_data_dir(..)` 和 `SkillConfig::new(..)` 默认不带命令目录。
+带上之后，同一个插件在发布技能目录之外再发布一个服务
+`codeagent.command.catalog`（`CommandCatalogService`，类型和服务名都在
+`skill-command-contracts` 里），并完成原来由单独的命令插件完成的全部工作：
+
+- 命令的接口（`/api/v{1,2}/command…`），处理函数在 `src/command/http.rs`；
+  这些接口在未挂载时仍对外声明并返回 503，声明与技能接口合在同一份
+  `HTTP_ROUTES` 里；
+- 命令的斜杠命令同步：技能目录先同步，命令目录后同步，所以同名的技能和命令
+  以技能为先，与合并前两个插件的挂载顺序一致；
+- `server.reload` 的 `commands` 类型：重新扫描、重新收集命令定义的钩子，并让
+  斜杠命令立即与目录对齐（`src/command/reload.rs`）；`skills` 类型由另一个
+  监听应答（`src/reload.rs`）；
+- 命令定义的钩子 `command/definitions`：启动后、配置变化后和重载命令时收集
+  （`src/command/hook_definitions.rs`），见
+  [`docs/command-definitions-hook.md`](../../../../../docs/command-definitions-hook.md)。
+
+不带命令目录时这些都不做，命令的接口返回 503（`command catalogue is not mounted`）。
+
+一个插件发布两个服务靠的是在同一次 `apply` 里调用两次 `context.provide(..)`：
+每次按服务的类型分别登记，互不覆盖；其他插件用
+`service_snapshot::<CommandCatalogService>()` 或
+`context.reflect().get::<CommandCatalogService>(ServiceVisibility::Published)`
+都能取到它。
+
+产品宿主整体替换技能插件时，命令目录也一并由替代实现提供：替代实现不提供，
+本进程就没有命令目录。
 
 ## 当前范围
 
@@ -116,6 +166,8 @@ cargo test -p codeagent-plugin-skill-management
 |---|---|
 | `tests/unit/skill_tool.rs` | 描述不含任何资产且不随来源变化、command 胜过 skill、禁用、未知、只挂一个目录、文件变化 |
 | `tests/unit/search/tests.rs` | `skill_search` 的分词、同义词、评分和输出 |
-| `tests/skill_tool_plugin.rs` | 向真实的 `ToolRuntimeService` 登记：名称、来源标签、只读效果、schema、描述符把原始输出转成文本；技能插件带工具配置时登记两个工具、不带时不登记、没有工具运行时目录照常发布、命令目录晚挂载时工具在调用时找到它 |
+| `tests/skill_tool_plugin.rs` | 向真实的 `ToolRuntimeService` 登记：名称、来源标签、只读效果、schema、描述符把原始输出转成文本；技能插件带工具配置时登记两个工具、不带时不登记、没有工具运行时目录照常发布、技能插件自己发布命令目录时两个工具直接使用它、别的插件晚挂载命令目录时工具在调用时找到它 |
+| `tests/command_*.rs` | 命令目录：真实文件布局上的增删查改、策略字段、按工作目录扫描和逐级向上的项目目录、斜杠命令及其命名空间、接口的身份边界和 v1/v2 响应形状、`commands` 类型的重载、命令定义的钩子、`context: fork` 的子任务（源码在 `src/command/`） |
+| `tests/support/mod.rs` | 上面这些套件共用的小工具：只带命令配置的技能插件配置，以及过滤掉内置项的注册表名称列表 |
 | `tests/skill_tool_tool_policy.rs` | 模型经 `Skill` 工具加载技能时的工具限制和运行级规则 |
 | `tests/contract.rs` | 工厂拒绝属于其他逻辑所有者的组件 |

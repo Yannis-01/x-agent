@@ -77,7 +77,7 @@ $probe = Join-Path $env:CARGO_TARGET_DIR 'release/codeagent-f07-skill-replacemen
 & $probe
 ```
 
-被替换的槽位是技能插件在运行时的 ID，也就是它发布的服务名 `codeagent.skill.catalog`（`SkillCatalogService::NAME`）；产品宿主用 `with_replacement(SkillCatalogService::NAME, ..)` 选择替代实现。这是对技能插件的整体替换：技能目录、技能接口、`/<skillname>` 斜杠命令，以及模型加载技能和命令所用的 `Skill`、`skill_search` 工具都由替代实现决定是否提供。两个进程分别在独立临时数据目录和回环端口上启动。夹具在监听就绪后读取原生插件快照，校验该槽位只有一条 Active 记录。`--default` 应观测到 `default_entries=1 replacement_entries=0 replacement_applies=0`，替换运行应观测到 `default_entries=0 replacement_entries=1 replacement_applies=1`。两个进程均须打印 `shutdown=ok` 并退出 0。计数针对替代实现的 `apply`，快照用于核对默认实现的挂载情况。替代插件用于验证装配选择，不提供真实的技能目录。
+被替换的槽位是技能插件在运行时的 ID，也就是它发布的服务名 `codeagent.skill.catalog`（`SkillCatalogService::NAME`）；产品宿主用 `with_replacement(SkillCatalogService::NAME, ..)` 选择替代实现。这是对技能插件的整体替换：技能目录、技能接口、`/<skillname>` 斜杠命令，以及模型加载技能和命令所用的 `Skill`、`skill_search` 工具都由替代实现决定是否提供。命令目录（`codeagent.command.catalog`）默认也由技能插件在同一个插件里提供，所以替换之后命令目录、命令接口、`/<name>` 斜杠命令、`commands` 类型的重载和命令定义的钩子同样由替代实现决定是否提供；替代实现不提供时，本进程没有命令目录，命令接口返回 503。两个进程分别在独立临时数据目录和回环端口上启动。夹具在监听就绪后读取原生插件快照，校验该槽位只有一条 Active 记录。`--default` 应观测到 `default_entries=1 replacement_entries=0 replacement_applies=0`，替换运行应观测到 `default_entries=0 replacement_entries=1 replacement_applies=1`。两个进程均须打印 `shutdown=ok` 并退出 0。计数针对替代实现的 `apply`，快照用于核对默认实现的挂载情况。替代插件用于验证装配选择，不提供真实的技能目录。
 
 ## 集成输入
 
