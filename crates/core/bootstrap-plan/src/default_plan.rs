@@ -73,6 +73,12 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
 };
+use context_management_contracts::memory::{
+    MemoryAgentsService, MemoryAutoExperienceService, MemoryAutoWorkspaceService,
+    MemoryDreamService, MemoryEliminateService, MemoryExperienceService, MemoryGlobalService,
+    MemoryIndexService, MemoryMigrationService, MemoryRulesService, MemoryStatsService,
+    MemoryWorkspaceService,
+};
 use context_management_contracts::services::{EffectLedgerService, SnapshotCaptureService};
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionForkService, SessionHistoryService,
@@ -376,6 +382,71 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(service::<CompactReactiveService>(Batch::Domain).requires(CompactService::NAME));
     plan.push(service::<CompactPrepareService>(Batch::Domain).requires(CompactService::NAME));
     plan.push(service::<ContextDtbService>(Batch::Domain).requires(SessionService::NAME));
+    // 记忆管理第一阶段：契约 → FTS5 → 统计 → 工作目录记忆。旧 SQLite 记忆链路已移除。
+    plan.push(service::<MemoryIndexService>(Batch::Domain));
+    plan.push(
+        PlanEntry::new("memory-index-fts5", Batch::Domain)
+            .requires(MemoryIndexService::NAME)
+            .requires(FileSystemService::NAME),
+    );
+    plan.push(service::<MemoryStatsService>(Batch::Domain).requires(FileSystemService::NAME));
+    // 记忆管理第二阶段：全局/规则先于工作目录（工作目录可选协同条件规则），
+    // 随后 agent/经验/迁移；相对顺序保持 global → rules → agents → experience → migration。
+    plan.push(
+        service::<MemoryGlobalService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(SettingsProvider::NAME)
+            .requires(ContextPromptService::NAME),
+    );
+    plan.push(
+        service::<MemoryRulesService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(SettingsProvider::NAME),
+    );
+    plan.push(
+        service::<MemoryWorkspaceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryIndexService::NAME)
+            .requires(MemoryStatsService::NAME),
+    );
+    plan.push(
+        service::<MemoryAgentsService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(ContextPromptService::NAME),
+    );
+    plan.push(
+        service::<MemoryExperienceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryStatsService::NAME)
+            .optional(ContextAttachmentsService::NAME)
+            .optional(MemoryWorkspaceService::NAME),
+    );
+    plan.push(service::<MemoryMigrationService>(Batch::Domain).requires(FileSystemService::NAME));
+    // 记忆管理第三阶段：淘汰先于自动提取（提取前同步 enforce_memory_limit），
+    // agentloop 事件插件互相独立订阅但装配顺序固定为 workspace → experience → dream。
+    plan.push(
+        service::<MemoryEliminateService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryStatsService::NAME),
+    );
+    plan.push(
+        service::<MemoryAutoWorkspaceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryEliminateService::NAME)
+            .requires(MemoryStatsService::NAME)
+            .optional(ContextPromptService::NAME)
+            .optional(MemoryWorkspaceService::NAME),
+    );
+    plan.push(
+        service::<MemoryAutoExperienceService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryExperienceService::NAME),
+    );
+    plan.push(
+        service::<MemoryDreamService>(Batch::Domain)
+            .requires(FileSystemService::NAME)
+            .requires(MemoryStatsService::NAME),
+    );
 
     // 扩展资产目录：斜杠注册表、技能、命令与子代理目录。
     plan.push(

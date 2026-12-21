@@ -1,10 +1,11 @@
 //! Single-dispatch execution for an already bound model route.
+use crate::model_events::SessionModelEvents;
 use core_contracts::ErrorCategory;
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
-    AdapterCall, BlockHeader, CallFailure, Chunk, ChunkStream, ContentBlock, ContentBlockType,
-    INVALID_PREPARED_CALL, ModelInfo, PreparedCall, PreparedCallBackend, PreparedCompletion,
-    RetryHint,
+    AdapterCall, BlockHeader, CallFailure, CallPurpose, Chunk, ChunkStream, ContentBlock,
+    ContentBlockType, INVALID_PREPARED_CALL, ModelInfo, PreparedCall, PreparedCallBackend,
+    PreparedCompletion, RetryHint,
 };
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -17,7 +18,8 @@ pub(super) fn prepare_dispatch(
     info: ModelInfo,
     retry: RetryHint,
     generation: Option<[u8; 32]>,
-    dispatch: impl FnOnce(AdapterCall) -> ChunkStream + Send + 'static,
+    events: Option<SessionModelEvents>,
+    dispatch: impl FnOnce(AdapterCall, Option<&SessionModelEvents>) -> ChunkStream + Send + 'static,
 ) -> PreparedCall {
     let fallback_header = BlockHeader {
         attempt_id: 1,
@@ -34,7 +36,13 @@ pub(super) fn prepare_dispatch(
         retry,
         None,
         SingleDispatch(Mutex::new(Some(Box::new(move |input| {
-            identify_replies(dispatch(input), fallback_header)
+            let events = events.filter(|_| input.purpose == CallPurpose::Primary);
+            let replies = identify_replies(dispatch(input, events.as_ref()), fallback_header);
+            let replies = terminate_truncated_stream(replies);
+            match events {
+                Some(events) => events.observe_result(replies),
+                None => replies,
+            }
         })))),
     )
 }
@@ -149,6 +157,17 @@ fn completed_block_type(block: &ContentBlock) -> ContentBlockType {
     }
 }
 
+fn terminate_truncated_stream(source: ChunkStream) -> ChunkStream {
+    Box::pin(stream::unfold(Some(source), |source| async {
+        let mut source = source?;
+        match source.next().await {
+            Some(chunk @ Chunk::Finish(_)) => Some((chunk, None)),
+            Some(chunk) => Some((chunk, Some(source))),
+            None => Some((Chunk::Finish(Err(truncated())), None)),
+        }
+    }))
+}
+
 struct SingleDispatch(Mutex<Option<Dispatch>>);
 
 impl PreparedCallBackend for SingleDispatch {
@@ -167,15 +186,7 @@ impl PreparedCallBackend for SingleDispatch {
                 if input.signal.is_cancelled() {
                     return failed(ErrorCategory::Cancelled.into());
                 }
-                let source = dispatch(input);
-                Box::pin(stream::unfold(Some(source), |source| async {
-                    let mut source = source?;
-                    match source.next().await {
-                        Some(chunk @ Chunk::Finish(_)) => Some((chunk, None)),
-                        Some(chunk) => Some((chunk, Some(source))),
-                        None => Some((Chunk::Finish(Err(truncated())), None)),
-                    }
-                })) as ChunkStream
+                dispatch(input)
             })
             .flatten(),
         )

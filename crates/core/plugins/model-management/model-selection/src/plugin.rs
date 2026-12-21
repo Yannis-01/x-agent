@@ -252,6 +252,10 @@ impl Plugin for ModelSelectionPlugin {
                 Ok::<_, Infallible>(())
             })
             .map_err(io::Error::other)?;
+        let mut config = config.clone();
+        if let Some(store) = &mut config.transcript_models {
+            store.enable_notifications(context.clone());
+        }
         let selection = Selection {
             config: config.clone(),
             generation: context.cancellation(),
@@ -287,6 +291,9 @@ impl Plugin for ModelSelectionPlugin {
             );
             refresh.context = Some(context.context().clone().root());
             refresh.listen(&context)?;
+            context
+                .provide(Arc::new(refresh.deployment_refresh_activity()))
+                .map_err(io::Error::other)?;
             if let Some(reader) = config.catalog_reader.clone() {
                 let stop = context.cancellation();
                 let worker = refresh.clone();

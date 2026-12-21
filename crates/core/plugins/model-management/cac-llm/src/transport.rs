@@ -197,6 +197,7 @@ pub(crate) struct HttpTransport {
     pub(crate) require_current_route: bool,
     pub(crate) has_model_content: fn(&Frame) -> bool,
     pub(crate) sent: AtomicBool,
+    pub(crate) json_fallback: AtomicBool,
 }
 
 impl HttpTransport {
@@ -329,7 +330,25 @@ impl Transport for HttpTransport {
                     ..RawUpstreamError::default()
                 }));
             }
-            let frames = if streaming {
+            // Built-in codecs also support a complete JSON response. Reuse the
+            // same response; never replay a prompt or splice partial SSE output.
+            let fallback = streaming
+                && !self.require_current_route
+                && crate::model_events::session_call_active()
+                && response
+                    .headers()
+                    .get_all(header::CONTENT_TYPE)
+                    .iter()
+                    .count()
+                    == 1
+                && response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(JSON));
+            self.json_fallback.store(fallback, Ordering::Release);
+            let frames = if streaming && !fallback {
                 let body = checked_body(response, EVENT_STREAM)
                     .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(

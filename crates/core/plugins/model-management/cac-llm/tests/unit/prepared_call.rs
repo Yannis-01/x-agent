@@ -35,7 +35,8 @@ fn prepared(dispatch: impl FnOnce(AdapterCall) -> ChunkStream + Send + 'static) 
             max_attempts: NonZeroU32::MIN,
         },
         None,
-        dispatch,
+        None,
+        move |input, _| dispatch(input),
     )
 }
 

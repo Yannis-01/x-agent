@@ -4,6 +4,7 @@ mod hook_management;
 mod language_service;
 mod mcp;
 mod message;
+mod model;
 mod permission;
 mod runtime;
 mod server;
@@ -29,6 +30,7 @@ static EVENT_ADAPTERS: LazyLock<HashMap<&str, EventAdapter>> = LazyLock::new(|| 
     let mut adapters = HashMap::new();
     for group in [
         message::ADAPTERS,
+        model::ADAPTERS,
         permission::ADAPTERS,
         runtime::ADAPTERS,
         mcp::ADAPTERS,

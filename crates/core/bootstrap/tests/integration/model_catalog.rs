@@ -155,16 +155,28 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     assert_eq!(status, 200, "{session}");
     let session_id = session["id"].as_str().unwrap().to_owned();
     let id = session_id.clone().into();
-    let probe = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    use cordis_rs::{Listener, ListenerOptions};
+    use model_access_contracts::events::{ModelCallResult, SessionModelResultReadyEvent};
+    let observer = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    let (output, mut results) = mpsc::unbounded_channel();
+    observer
+        .on(
+            Listener::<SessionModelResultReadyEvent>::observer_sync(move |_, event| {
+                output.send(event.clone()).unwrap();
+                Ok(())
+            })
+            .options(ListenerOptions::global()),
+        )
+        .unwrap();
     // Session resolves aliases such as Windows short paths before choosing its data directory.
-    let path = probe
+    let path = observer
         .get::<SessionService>()
         .unwrap()
         .call(|sessions, _| sessions.api.get_session_data_dir(&id))
         .unwrap()
         .unwrap()
         .join("llm/requests.jsonl.gz");
-    probe
+    observer
         .get::<LlmRuntimeService>()
         .unwrap()
         .call_async(|service, _| async move {
@@ -200,6 +212,18 @@ async fn sdv_model_request_file_survives_service_shutdown() {
         .await
         .unwrap();
     expect_request(&mut received, "record me", "model-a", "key-a").await;
+    let event = timeout(DEADLINE, results.recv()).await.unwrap().unwrap();
+    assert_eq!(event.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(event.properties.model_id, "model-a");
+    assert!(matches!(
+        event.properties.result,
+        ModelCallResult::Succeeded { .. }
+    ));
+    assert!(
+        cac_llm_contracts::events::public_model_binding(&observer.context().root(), &event)
+            .is_some()
+    );
+    assert!(results.try_recv().is_err());
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
     upstream.abort();
@@ -221,6 +245,7 @@ async fn sdv_model_request_file_survives_service_shutdown() {
     assert!(!contents.contains("key-a"));
     let row: Value = serde_json::from_str(&contents).unwrap();
     assert_eq!(row["sessionId"], session_id);
+    assert_eq!(row["requestId"], event.properties.model_request_id);
     assert_eq!(row["params"]["metadata"]["session_id"], session_id);
     assert_eq!(row["type"], "full");
     assert_eq!(row["params"]["messages"][0]["content"], "record me");
@@ -944,6 +969,65 @@ async fn assert_session_model(address: SocketAddr, id: &str, provider: &str, mod
     let saved = &body["metadata"]["current_model"];
     assert_eq!(saved["provider_id"], provider, "{body}");
     assert_eq!(saved["model_id"], model, "{body}");
+}
+
+#[tokio::test]
+async fn model_change_notifies_only_the_changed_session_after_success() {
+    use cordis_rs::{Listener, ListenerOptions};
+    use model_selection_contracts::events::SessionModelChangedEvent;
+
+    let data = tempfile::tempdir().unwrap();
+    let (address, stop, server, context) = start_with_probe(data.path()).await;
+    let (send, mut changes) = mpsc::unbounded_channel();
+    context
+        .on(
+            Listener::<SessionModelChangedEvent>::observer_sync(move |_, event| {
+                send.send((event.session_id.clone(), event.properties.clone()))
+                    .unwrap();
+                Ok(())
+            })
+            .options(ListenerOptions::global()),
+        )
+        .unwrap();
+    let directory = form_urlencoded::byte_serialize(data.path().to_str().unwrap().as_bytes())
+        .collect::<String>();
+    let create = format!("/api/v2/session?directory={directory}");
+    let invalid = json!({"providerID":"second","id":"unknown"});
+    assert_eq!(
+        request(address, "POST", &create, Some(json!({"model":invalid})))
+            .await
+            .0,
+        400
+    );
+    assert!(changes.try_recv().is_err());
+    for memory in [true, false] {
+        let first = json!({"providerID":"first","id":"model-a"});
+        let (status, created) = request(
+            address,
+            "POST",
+            &create,
+            Some(json!({
+                "disablePersistence":memory, "model":first
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "{created}");
+        let id = created["id"].as_str().unwrap();
+        let (session, initial) = timeout(DEADLINE, changes.recv()).await.unwrap().unwrap();
+        assert_eq!(session.as_deref(), Some(id));
+        assert_eq!(initial.model_id, "model-a");
+        let next = json!({"providerID":"second","id":"model-b"});
+        for _ in 0..2 {
+            set_selection(address, id, next.clone(), "second", "model-b").await;
+        }
+        let (session, change) = timeout(DEADLINE, changes.recv()).await.unwrap().unwrap();
+        assert_eq!(session.as_deref(), Some(id));
+        assert_eq!(change.provider_id.as_deref(), Some("second"));
+        assert_eq!(change.model_id, "model-b");
+        assert!(changes.try_recv().is_err());
+    }
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]

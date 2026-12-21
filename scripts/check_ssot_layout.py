@@ -4,9 +4,8 @@ from pathlib import Path
 import tomllib
 from check_plugin_boundaries import PLUGIN_DOMAINS, ROOT_LEVEL_PLUGINS, workspace_members
 ROOT=Path(__file__).resolve().parents[1]
-# The reviewed Core baseline has 28 identities after removing the retired SQLite
-# memory plugin (the agent coordination split replaced agent_coordination with
-# the two additions below).
+# The reviewed Core baseline has 29 identities (the agent coordination split
+# replaced the baseline agent_coordination entry with the two additions below).
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
@@ -61,7 +60,7 @@ ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
-    baseline_count=28
+    baseline_count=29
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
     if ids.count("local_subprocess_executor") != 1:

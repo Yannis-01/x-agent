@@ -299,3 +299,357 @@ async fn server_output_converts_internal_permission_properties_to_sdk_fields() {
     );
     adapter.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn model_events_use_the_bound_session_once_in_workspace_and_global_frames() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    for (kind, expected) in [
+        (
+            "model.permission.lost",
+            json!({"session_id":"bound","model":"m","reason":"permission_lost","message":"denied"}),
+        ),
+        (
+            "model.permission.restored",
+            json!({"session_id":"bound","model":"m"}),
+        ),
+        (
+            "model.catalog.empty",
+            json!({"session_id":"bound","reason":"catalog_fetch_failed","message":"unavailable"}),
+        ),
+        (
+            "streaming.fallback",
+            json!({"sessionID":"bound","message":"recovering"}),
+        ),
+    ] {
+        for global in [false, true] {
+            let mut source = expected.clone();
+            if kind.starts_with("model.") {
+                source.as_object_mut().unwrap().remove("session_id");
+                source["model_request_id"] = json!("internal");
+                if global {
+                    source["session_id"] = json!("stale");
+                    source["sessionID"] = json!("stale");
+                }
+            }
+            let event = PublicEventEnvelope::new(
+                "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+                kind,
+                "2026-12-08T02:08:00.407Z",
+                source,
+            )
+            .with_visibility(EnvelopeVisibility::Public)
+            .with_session_id("bound")
+            .with_workspace("D:/project");
+            let frame = SseOutputFrame::Data {
+                event,
+                fact_id: "journal:1".into(),
+                parent_session_id: None,
+                global,
+            };
+            let wire = service
+                .call(|service, _| service.0.convert(&frame))
+                .unwrap()
+                .unwrap();
+            let payload = if global {
+                &wire.data["payload"]
+            } else {
+                &wire.data
+            };
+            assert_eq!(wire.event, kind);
+            assert_eq!(payload["type"], kind);
+            assert_eq!(payload["properties"], expected);
+            let _: core_wire::events::event::Event =
+                serde_json::from_value(payload.clone()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn deployment_catalog_events_keep_the_sdk_names_and_filter_internal_fields() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use core_wire::events::{
+        catalog::EventCatalogModelUpdated, providers::EventProvidersRefreshed,
+    };
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    let convert = |kind: &'static str, properties: serde_json::Value| {
+        let event = PublicEventEnvelope::new("id", kind, "2026-12-08T02:08:00.407Z", properties)
+            .with_visibility(EnvelopeVisibility::Public);
+        service
+            .call(|service, _| {
+                service.0.convert(&SseOutputFrame::Data {
+                    event,
+                    fact_id: "journal:9".into(),
+                    parent_session_id: None,
+                    global: true,
+                })
+            })
+            .unwrap()
+    };
+    let refresh = convert(
+        "cac-llm/catalog.updated",
+        json!({"changed_provider_ids":["private"]}),
+    )
+    .unwrap();
+    assert_eq!(refresh.event, "providers.refreshed");
+    assert_eq!(
+        convert("cac-llm/public.catalog.updated", json!({}))
+            .unwrap()
+            .data,
+        refresh.data
+    );
+    assert_eq!(
+        refresh.data["payload"],
+        json!({"id":"journal:9","type":"providers.refreshed","properties":{}})
+    );
+    let _: EventProvidersRefreshed =
+        serde_json::from_value(refresh.data["payload"].clone()).unwrap();
+    let update = json!({
+        "revision": 7, "provider_id":"p", "model_id":"org/m", "enabled":true,
+        "context_window":8192, "max_input_tokens":4096, "secret":"do-not-forward"
+    });
+    let wire = convert("cac-llm/catalog.model_updated", update.clone()).unwrap();
+    assert_eq!(wire.event, "catalog.model.updated");
+    assert_eq!(
+        convert("cac-llm/public.catalog.model_updated", update.clone())
+            .unwrap()
+            .data,
+        wire.data
+    );
+    assert!(wire.data["directory"].is_null());
+    let payload = &wire.data["payload"];
+    let _: EventCatalogModelUpdated = serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(
+        payload["properties"],
+        json!({
+            "revision":7.0,"model":{"id":"org/m","providerID":"p","enabled":true,"limit":{"context":8192,"input":4096}}
+        })
+    );
+    // Old journal entries already have SDK names and must be replayed unchanged.
+    for (kind, frame) in [
+        ("providers.refreshed", refresh),
+        ("catalog.model.updated", wire),
+    ] {
+        assert_eq!(
+            convert(kind, frame.data["payload"]["properties"].clone())
+                .unwrap()
+                .data,
+            frame.data
+        );
+    }
+    let removed = convert(
+        "cac-llm/catalog.model_updated",
+        json!({
+            "revision":8,"provider_id":"p","model_id":"org/m","enabled":false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        removed.data["payload"]["properties"]["model"],
+        json!({"id":"org/m","providerID":"p","enabled":false})
+    );
+    for invalid in [json!(null), json!("7"), json!(9007199254740993_u64)] {
+        let mut bad = update.clone();
+        bad["revision"] = invalid;
+        assert!(convert("cac-llm/catalog.model_updated", bad).is_err());
+    }
+}
+
+#[tokio::test]
+async fn model_conversions_validate_wire_properties_and_preserve_other_errors() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    use sdk_integration_contracts::services::sse_output::{SseOutputFrame, SseOutputService};
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let adapter = ctx
+        .plugin(PublicEventAdapterPlugin, Default::default())
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let service = ctx.get::<SseOutputService>().unwrap();
+    let convert = |kind: &'static str, properties: serde_json::Value| {
+        let event = PublicEventEnvelope::new("id", kind, "2026-12-08T02:08:00.407Z", properties)
+            .with_session_id("bound")
+            .with_visibility(EnvelopeVisibility::Public);
+        let frame = SseOutputFrame::Data {
+            event,
+            fact_id: "journal:1".into(),
+            parent_session_id: None,
+            global: false,
+        };
+        service
+            .call(|service, _| service.0.convert(&frame))
+            .unwrap()
+    };
+    // 新信封与旧投影在 SDK 出口保持同一种类型和属性。
+    for (name, legacy, properties) in [
+        (
+            "cac-llm/public.session.model_permission_lost",
+            "model.permission.lost",
+            json!({"model":"m","reason":"permission_lost","message":"denied"}),
+        ),
+        (
+            "cac-llm/public.session.model_permission_restored",
+            "model.permission.restored",
+            json!({"model":"m"}),
+        ),
+        (
+            "cac-llm/public.catalog.empty",
+            "model.catalog.empty",
+            json!({"reason":"catalog_fetch_failed","message":"unavailable"}),
+        ),
+        (
+            "cac-llm/public.retry.streaming_fallback",
+            "streaming.fallback",
+            json!({"recovery_mode":"non_streaming"}),
+        ),
+        (
+            "cac-llm/public.session.model_result_ready",
+            "sdk.message",
+            json!({"kind":"failed","model_request_id":"id","error_code":"timeout","message":"timeout"}),
+        ),
+    ] {
+        let wire = convert(name, properties.clone()).unwrap();
+        assert_eq!(wire.event, legacy);
+        assert_eq!(wire.data, convert(legacy, properties).unwrap().data);
+    }
+    for name in [
+        "cac-llm/public.session.retry_scheduled",
+        "cac-llm/public.session.model_result_ready",
+        "cac-llm/public.retry.streaming_fallback",
+    ] {
+        assert!(convert(name, json!({})).is_err(), "{name}");
+    }
+    let reply = convert(
+        "sdk.message",
+        json!({
+            "kind": "reply", "model_request_id": "request", "model_id": "model",
+            "message_id": "reply", "content": [
+                {"type": "text", "text": "answer"},
+                {"type":"tool_use", "id":"tool-1", "name":"read", "input":{"file":"example"}}
+            ], "stop_reason":"tool_use","input_tokens":10,"output_tokens":2,"cached_input_tokens":1
+        }),
+    )
+    .unwrap();
+    let _: core_wire::events::sdk::EventSdkMessage =
+        serde_json::from_value(reply.data.clone()).unwrap();
+    let props = &reply.data["properties"];
+    assert_eq!(props["sessionID"], "bound");
+    assert_eq!(props["message"]["type"], "assistant");
+    assert_eq!(props["message"]["uuid"], "reply");
+    assert_eq!(
+        props["message"]["message"]["content"][1]["input"]["file"],
+        "example"
+    );
+    assert_eq!(
+        props["message"]["message"]["usage"]["cache_read_input_tokens"],
+        1
+    );
+    let failure = convert("sdk.message",json!({
+        "kind":"failed", "model_request_id":"request", "error_code":"timeout","message":"timeout"
+    })).unwrap();
+    let _: core_wire::events::sdk::EventSdkMessage =
+        serde_json::from_value(failure.data.clone()).unwrap();
+    assert_eq!(failure.data["properties"]["message"]["uuid"], "request");
+    assert_eq!(
+        failure.data["properties"]["message"]["type"],
+        "assistant_error"
+    );
+    assert_eq!(
+        failure.data["properties"]["message"]["error_code"],
+        "timeout"
+    );
+    for (kind, input) in [
+        ("sdk.message", json!({"kind":"bad"})),
+        (
+            "sdk.message",
+            json!({"kind":"reply", "model_request_id":"missing-fields"}),
+        ),
+        (
+            "model.permission.lost",
+            json!({"reason":"typo","model":"m","message":"x"}),
+        ),
+        ("model.permission.restored", json!({})),
+        (
+            "model.catalog.empty",
+            json!({"reason":"catalog_fetch_failed","message":42}),
+        ),
+        (
+            "session.error",
+            json!({"kind":"model_retry_scheduled","retry_number":"1"}),
+        ),
+        ("streaming.fallback", json!({"recovery_mode":"typo"})),
+    ] {
+        assert!(convert(kind, input).is_err());
+    }
+    for (kind, properties) in [
+        (
+            "session.error",
+            json!({"sessionID":"bound","retry":false,"final":true}),
+        ),
+        (
+            "session.error",
+            json!({"sessionID":"bound","retry":true,"final":false,"attempt":1}),
+        ),
+        (
+            "sdk.message",
+            json!({"sessionID":"bound","message":{"type":"assistant"}}),
+        ),
+    ] {
+        assert_eq!(
+            convert(kind, properties.clone()).unwrap().data["properties"],
+            properties
+        );
+    }
+    let retry=convert("session.error",json!({
+        "kind":"model_retry_scheduled","error_category":"rate_limited","retry_number":2,"max_retries":4,"delay_ms":500,
+        "model_request_id":"private","raw_error":"internal"
+    })).unwrap();
+    let scheduled = convert(
+        "cac-llm/public.session.retry_scheduled",
+        json!({
+            "error_category":"rate_limited","retry_number":2,"max_retries":4,"delay_ms":500
+        }),
+    )
+    .unwrap();
+    assert_eq!(scheduled.event, "session.error");
+    assert_eq!(scheduled.data, retry.data);
+    let typed: core_wire::events::session::EventSessionError =
+        serde_json::from_value(retry.data.clone()).unwrap();
+    assert_eq!(typed.properties.attempt, Some(2.0));
+    assert_eq!(typed.properties.max_retries, Some(4.0));
+    assert_eq!(typed.properties.retry_delay_ms, Some(500.0));
+    assert_eq!(typed.properties.retry, Some(true));
+    assert_eq!(typed.properties.field_final, Some(false));
+    assert_eq!(typed.properties.session_id.as_deref(), Some("bound"));
+    assert!(!retry.data.to_string().contains("private"));
+    assert!(!retry.data.to_string().contains("internal"));
+    let fallback = convert(
+        "streaming.fallback",
+        json!({"recovery_mode":"non_streaming","model_request_id":"secret"}),
+    )
+    .unwrap();
+    assert_eq!(
+        fallback.data["properties"],
+        json!({"message":"正在恢复生成","sessionID":"bound"})
+    );
+    let _: core_wire::events::streaming::EventStreamingFallback =
+        serde_json::from_value(fallback.data).unwrap();
+}

@@ -109,7 +109,7 @@ impl Stream for ChunkedRecords {
         let this = self.get_mut();
         let mut batch = Vec::new();
         let mut bytes = 0usize;
-        while let Some(record) = this.records.next() {
+        for record in this.records.by_ref() {
             bytes += serialized_len(&record);
             batch.push(record);
             let by_entries = this.max_entries.is_some_and(|limit| batch.len() >= limit);

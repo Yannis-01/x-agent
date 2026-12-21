@@ -90,6 +90,17 @@ impl Drop for Pending {
 }
 
 impl Coordinator {
+    pub(crate) fn deployment_refresh_activity(
+        &self,
+    ) -> model_selection_contracts::services::CatalogRefreshActivity {
+        let state = self.state.clone();
+        let publishes_completion = self.finished.is_some();
+        model_selection_contracts::services::CatalogRefreshActivity(Arc::new(move || {
+            // A forced workspace refresh also refreshes the deployment catalog.
+            publishes_completion && state.lock().is_ok_and(|state| !state.pending.is_empty())
+        }))
+    }
+
     pub fn new(
         refresh: Option<CatalogRefresh>,
         finished: Option<RefreshPublisher>,

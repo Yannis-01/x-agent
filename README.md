@@ -249,7 +249,7 @@ cargo test --workspace --all-targets --locked
 
 | 业务域 | 已交付的逻辑插件 | 预留的逻辑插件 |
 |---|---|---|
-| `context-management` | `session_management` | `context_assembly` |
+| `context-management` | `session_management`、`memory_management` | `context_assembly` |
 | `model-management` | `model_providers`、`model_access`、`model_custom`、`model_selection`、`cac_llm` | 无 |
 | `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management`、`hook_management`、`subagent_management`、`ecosystem_compatibility` | 无 |
 | `execution-and-scheduling` | `agent_runtime`、`background_jobs`、`execution_plans` | `task_management`、`agent_coordination` |

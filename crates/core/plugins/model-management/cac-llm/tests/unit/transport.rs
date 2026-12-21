@@ -97,6 +97,7 @@ fn transport() -> HttpTransport {
         require_current_route: false,
         has_model_content: |_| false,
         sent: AtomicBool::new(false),
+        json_fallback: AtomicBool::new(false),
     }
 }
 
