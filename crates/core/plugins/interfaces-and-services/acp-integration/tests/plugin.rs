@@ -19,10 +19,17 @@ struct Backend {
     events: broadcast::Sender<Value>,
     /// Return an existing session for load/resume tests.
     resume: bool,
+    mcp_sse: bool,
     fail_history_once: std::sync::atomic::AtomicBool,
     pause_abort: std::sync::atomic::AtomicBool,
 }
 impl AcpKernel for Backend {
+    fn supports_image_prompts(&self) -> bool {
+        true
+    }
+    fn supports_mcp_sse(&self) -> bool {
+        self.mcp_sse
+    }
     fn call(
         &self,
         operation: core_runtime_services::acp::AcpOperation,
@@ -86,6 +93,8 @@ impl AcpKernel for Backend {
                 "session.list" => {
                     json!([{"id":"session1","directory":"/project","time":{"updated":1234.0}},{"id":"session2","directory":"/project","time":{"created":2000}},{"id":"unknown","directory":"/project"}])
                 }
+                "session.fork" if self.resume => json!({"id":"branch"}),
+                "session.create" if self.resume => json!({"id":"fresh"}),
                 "session.create" => json!({"id":"session1"}),
                 "global.config.get" if self.resume => json!({"model":"global/model-a"}),
                 "session.model.get" if self.resume => {
@@ -151,6 +160,7 @@ async fn exercise_connection() {
                 events: events.clone(),
                 pause_abort: true.into(),
                 resume: false,
+                mcp_sse: false,
                 fail_history_once: false.into(),
             }),
         )
@@ -333,9 +343,20 @@ async fn exercise_connection() {
     send!(
         json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"session1","prompt":[{"type":"image","data":"YQ==","mimeType":"image/png"}]}})
     );
+    assert_eq!(
+        read!()["result"],
+        json!({"stopReason":"end_turn","_meta":{}})
+    );
+    assert!(received.try_recv().is_err());
+    send!(
+        json!({"id":41,"method":"session/prompt","params":{"sessionId":"session1","prompt":[
+            {"type":"text","text":"/clear"},{"type":"image","data":"YQ==","mimeType":"image/png"}
+        ]}})
+    );
     let (op, args) = received.recv().await.unwrap();
     assert_eq!(op, "session.prompt_async");
-    assert_eq!(args["parts"][0]["url"], "data:image/png;base64,YQ==");
+    assert_eq!(args["parts"][0]["text"], "/clear");
+    assert_eq!(args["parts"][1]["url"], "data:image/png;base64,YQ==");
     events.send(json!("release old reply")).unwrap();
     for (is_final, code) in [(false, "ApiError_001"), (true, "NewProviderError")] {
         events.send(json!({"type":"session.error","properties":{"sessionID":"session1","final":is_final,"error":{"message":code,"error_code":code}}})).unwrap();
@@ -455,6 +476,7 @@ async fn exercise_details() {
                 events: events.clone(),
                 pause_abort: Default::default(),
                 resume: false,
+                mcp_sse: false,
                 fail_history_once: false.into(),
             }),
         )
@@ -670,16 +692,11 @@ async fn exercise_details() {
     );
     emit!(json!({"type":"session.idle","properties":{"sessionID":"session1"}}));
     emit!(json!("queued receipt"));
-    let notification = read!();
-    assert_eq!(
-        notification["params"]["update"]["content"]["text"],
-        "Prompt queued by Core."
-    );
     let completed = read!();
     assert_eq!(completed["id"], 10);
     assert_eq!(
-        completed["result"]["_meta"]["codeAgentCLI"]["commandUuid"],
-        "later"
+        completed["result"],
+        json!({"stopReason":"end_turn","_meta":{}})
     );
     fiber.dispose().await.unwrap();
     serving.await.unwrap().unwrap();
@@ -712,12 +729,13 @@ async fn exercise_mcp_restore() {
                 events: events.clone(),
                 pause_abort: Default::default(),
                 resume: true,
+                mcp_sse: true,
                 fail_history_once: true.into(),
             }),
         )
         .await
         .unwrap();
-    let reference: Value =
+    let mut reference: Value =
         serde_json::from_str(include_str!("fixtures/typescript_session.json")).unwrap();
     let fiber = Factory.activate(&ctx, String::new()).await.unwrap();
     fiber.ready().await.unwrap();
@@ -746,6 +764,7 @@ async fn exercise_mcp_restore() {
         };
     }
     send!(json!({"id":1,"method":"initialize","params":{"clientCapabilities":{}}}));
+    reference["initialize"]["agentCapabilities"]["mcpCapabilities"]["sse"] = json!(true);
     assert_eq!(read!()["result"], reference["initialize"]);
     send!(
         json!({"id":10,"method":"session/load","params":{"sessionId":"session1","cwd":"/project"}})
@@ -763,6 +782,7 @@ async fn exercise_mcp_restore() {
     send!(
         json!({"id":2,"method":"session/load","params":{"sessionId":"session1","cwd":"/project","mcpServers":[
             {"name":"stdio-ok","command":"node","args":["s.js"]},
+            {"name":"sse-ok","type":"sse","url":"https://example.test/events","headers":[{"name":"Accept","value":"text/event-stream"}]},
             {"name":"ws-bad","type":"ws","url":"wss://x"},
         ]}})
     );
@@ -797,9 +817,16 @@ async fn exercise_mcp_restore() {
             added.push(args);
         }
     }
+    added.sort_by_key(|request| {
+        request["mcpAddRequest"]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
     assert_eq!(
         added,
         vec![
+            json!({"directory":"/project","mcpAddRequest":{"source":"config","name":"sse-ok","config":{"type":"sse","url":"https://example.test/events","headers":{"Accept":"text/event-stream"}},"persist":false,"sessionId":"session1"}}),
             json!({"directory":"/project","mcpAddRequest":{"source":"config","name":"stdio-ok","config":{"type":"stdio","command":"node","args":["s.js"]},"persist":false,"sessionId":"session1"}})
         ]
     );
@@ -810,7 +837,47 @@ async fn exercise_mcp_restore() {
         let listed = &response["result"]["sessions"];
         assert_eq!(listed[0]["updatedAt"], "1970-01-01T00:00:01.234Z");
         assert_eq!(listed[1]["updatedAt"], "1970-01-01T00:00:02.000Z");
-        assert!(listed[2].get("updatedAt").is_none());
+        let fallback = listed[2]["updatedAt"].as_str().unwrap();
+        assert_eq!(fallback.len(), 24);
+        assert!(fallback.starts_with(&time::OffsetDateTime::now_utc().year().to_string()));
+        assert!(fallback.ends_with('Z'));
+    }
+    for (command, operation, created) in [
+        ("/fork", "session.fork", "branch"),
+        ("/clear", "session.create", "fresh"),
+    ] {
+        send!(
+            json!({"id":20,"method":"session/prompt","params":{"sessionId":"session1",
+            "prompt":[{"type":"text","text":command}]}})
+        );
+        let notice = read!();
+        assert_eq!(notice["params"]["sessionId"], "session1");
+        assert_eq!(
+            notice["params"]["update"]["content"]["text"],
+            format!("Created session {created}")
+        );
+        let result = read!();
+        assert_eq!(
+            result["result"]["_meta"]["codeAgentCLI"]["sessionId"],
+            created
+        );
+        let calls: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        assert!(calls.iter().all(|(op, _)| *op != "session.prompt_async"));
+        let (_, args) = calls.iter().find(|(op, _)| *op == operation).unwrap();
+        assert_eq!(args["directory"], "/project");
+        if command == "/fork" {
+            assert_eq!(args["sessionID"], "session1");
+        } else {
+            assert_eq!(args["permission_mode"], "plan");
+        }
+        send!(
+            json!({"id":21,"method":"session/resume","params":{"sessionId":created,"cwd":"/project"}})
+        );
+        assert_eq!(read!()["result"]["modes"]["currentModeId"], "plan");
+        assert_eq!(read!()["params"]["sessionId"], created);
+        while let Ok((op, _)) = received.try_recv() {
+            assert_ne!(op, "session.get");
+        }
     }
     send!(
         json!({"id":4,"method":"session/prompt","params":{"sessionId":"session1","prompt":[{"type":"text","text":"no idle event"}]}})

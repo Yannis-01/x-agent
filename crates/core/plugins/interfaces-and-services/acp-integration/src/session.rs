@@ -163,15 +163,17 @@ pub(crate) async fn available_commands(k: &dyn AcpKernel, cwd: &str) -> Value {
     json!(projected)
 }
 
-pub(crate) fn mcp(servers: &Value) -> Value {
+pub(crate) fn mcp(servers: &Value, supports_sse: bool) -> Value {
     let mut configs = json!({});
     for server in array(servers) {
         let Some(name) = server["name"].as_str() else {
             continue;
         };
-        let remote = server["type"] == "http";
+        let remote = server["type"] == "http" || (supports_sse && server["type"] == "sse");
         let mut config = match server["type"].as_str() {
-            Some("http") if server["url"].is_string() => json!({"type":"http","url":server["url"]}),
+            Some(kind) if remote && server["url"].is_string() => {
+                json!({"type":kind,"url":server["url"]})
+            }
             None | Some("stdio") if server["command"].is_string() => {
                 json!({"type":"stdio","command":server["command"]})
             }
@@ -251,10 +253,10 @@ pub(crate) fn prompt_parts(prompt: &Value) -> io::Result<Vec<Value>> {
         }
     }
     let joined = text.join("\n");
-    Ok(if image {
-        parts
-    } else if joined.trim().is_empty() {
+    Ok(if joined.trim().is_empty() {
         vec![]
+    } else if image {
+        parts
     } else {
         vec![json!({"type":"text","text":joined})]
     })
