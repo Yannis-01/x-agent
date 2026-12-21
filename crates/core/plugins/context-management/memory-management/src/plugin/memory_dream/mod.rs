@@ -32,6 +32,7 @@ use crate::memory_dream::{
         DreamStartedEvent, format_rfc3339_ms, public_envelope,
     },
 };
+use crate::memory_extraction::{ExtractionForkGuard, ExtractionKind};
 
 mod executor;
 mod listeners;
@@ -204,6 +205,12 @@ impl Plugin for MemoryDreamPlugin {
         resolved.headless = non_interactive;
         resolved = crate::memory_dream::read_dream_config(provider.as_deref(), &resolved).await;
         let sessions = context.service_snapshot::<SessionService>().ok();
+        crate::plugin::memory_extraction::register_extraction_guard(
+            &context,
+            ExtractionKind::Dream,
+            Arc::new(ExtractionForkGuard::new()),
+            sessions.clone(),
+        )?;
         let transcripts = context.service_snapshot::<TranscriptService>().ok();
         let mut workspace =
             MemoryDream::new(resolved).with_event_emitter(Arc::new(ContextDreamEvents {

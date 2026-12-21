@@ -90,6 +90,42 @@ fn reconcile_cursor_calibrates_or_resets_and_cleans_ranges() {
 }
 
 #[test]
+fn cursor_excludes_anchor_and_keeps_later_turn_increment() {
+    let raw = vec![
+        msg("u1", MessageRole::User, "old"),
+        msg("a1", MessageRole::Assistant, "old-reply"),
+        msg("u2", MessageRole::User, "new"),
+        msg("a2", MessageRole::Assistant, "new-reply"),
+    ];
+    let covered = CoveredRange {
+        cursor_uuid: Some("a1".into()),
+        ranges: Vec::new(),
+    };
+    let eligible = construct_eligible_delta(&raw, &covered);
+    let ids: Vec<&str> = eligible.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["u2", "a2"]);
+}
+
+#[test]
+fn reconciled_compact_anchor_summary_is_excluded_from_next_delta() {
+    let before = CoveredRange {
+        cursor_uuid: Some("old-a".into()),
+        ranges: vec![("old-u".into(), "old-a".into())],
+    };
+    let remaining = vec!["summary".to_owned()];
+    let reconciled = reconcile_covered_range(&before, Some("summary"), &remaining);
+    assert_eq!(reconciled.cursor_uuid.as_deref(), Some("summary"));
+    let raw = vec![
+        msg("summary", MessageRole::User, "Compact summary"),
+        msg("u2", MessageRole::User, "next turn"),
+        msg("a2", MessageRole::Assistant, "next reply"),
+    ];
+    let eligible = construct_eligible_delta(&raw, &reconciled);
+    let ids: Vec<&str> = eligible.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["u2", "a2"]);
+}
+
+#[test]
 fn memory_writes_detected_in_delta_for_memory_directory() {
     let dir = if cfg!(windows) {
         r"D:\work\project\.cac\projects\repo\memory"

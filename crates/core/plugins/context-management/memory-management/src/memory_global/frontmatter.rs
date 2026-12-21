@@ -1,8 +1,14 @@
 //! Frontmatter parsing and content processing for global memory files.
 
+use context_management_contracts::memory::{MemoryFrontmatterType, MemoryLayer};
+
 /// Parsed frontmatter subset used by global memory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedGlobalFrontmatter {
+    /// Memory kind.
+    pub kind: Option<MemoryFrontmatterType>,
+    /// Explicit memory layer.
+    pub layer: Option<MemoryLayer>,
     /// One-line description.
     pub description: String,
     /// Conditional path globs.
@@ -37,13 +43,24 @@ pub fn parse_frontmatter(text: &str) -> Result<ParsedGlobalFrontmatter, String> 
         return Ok(ParsedGlobalFrontmatter::default());
     };
     let get = |key: &str| map.get(serde_yaml::Value::String(key.into()));
+    let kind = get("type")
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(MemoryFrontmatterType::parse);
+    let layer = get("layer")
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(MemoryLayer::parse);
     let description = get("description")
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or_default()
         .trim()
         .to_owned();
     let globs = get("paths").or_else(|| get("globs")).and_then(parse_globs);
-    Ok(ParsedGlobalFrontmatter { description, globs })
+    Ok(ParsedGlobalFrontmatter {
+        kind,
+        layer,
+        description,
+        globs,
+    })
 }
 
 fn parse_globs(value: &serde_yaml::Value) -> Option<Vec<String>> {

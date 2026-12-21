@@ -6,8 +6,8 @@ use std::{
 };
 
 use codeagent_plugin_memory_management::memory_agents::{
-    MemoryAgents, MemoryAgentsConfig, inherited_spawn_env_with, resolve_auto_memory_dir,
-    sanitize_agent_type_for_path,
+    MemoryAgents, MemoryAgentsConfig, inherited_spawn_env_with, resolve_agents_config,
+    resolve_auto_memory_dir, sanitize_agent_type_for_path,
 };
 use context_management_contracts::memory::{
     AgentMemoryScope, CustomAgentDefinition, MemoryError, SnapshotAction,
@@ -39,6 +39,19 @@ fn config(home: &Path) -> MemoryAgentsConfig {
         auto_memory_enabled: true,
         include_external: false,
     }
+}
+
+#[test]
+fn env_disable_overrides_auto_memory_enabled_from_settings() {
+    let base = MemoryAgentsConfig::default();
+    let resolved = resolve_agents_config(&base, Some(true), true);
+    assert!(!resolved.auto_memory_enabled);
+    let resolved = resolve_agents_config(&base, Some(false), false);
+    assert!(!resolved.auto_memory_enabled);
+    let resolved = resolve_agents_config(&base, Some(true), false);
+    assert!(resolved.auto_memory_enabled);
+    let resolved = resolve_agents_config(&base, None, false);
+    assert!(resolved.auto_memory_enabled);
 }
 
 fn project_fixture() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
@@ -170,7 +183,7 @@ fn list_get_delete_and_targeted_scope_permissions() {
 }
 
 #[test]
-fn injects_tools_and_defers_system_prompt_decision() {
+fn tool_list_is_never_modified_and_system_prompt_stays_lazy() {
     let (_root, home, project) = project_fixture();
     let dir = project.to_string_lossy().into_owned();
     let agents = MemoryAgents::new(config(home.path()));
@@ -181,12 +194,7 @@ fn injects_tools_and_defers_system_prompt_decision() {
                 Some(AgentMemoryScope::User)
             )
             .unwrap(),
-        Some(vec![
-            "Read".into(),
-            "Bash".into(),
-            "Write".into(),
-            "Edit".into(),
-        ])
+        Some(vec!["Read".into(), "Bash".into()])
     );
     assert_eq!(
         agents
@@ -419,4 +427,47 @@ fn spawn_env_and_auto_memory_root_share_canonical_git_root() {
         resolve_auto_memory_dir(&cfg, &main.to_string_lossy()),
         resolve_auto_memory_dir(&cfg, &worktree.to_string_lossy())
     );
+    assert_eq!(
+        codeagent_plugin_memory_management::memory_auto_workspace::resolve_memory_dir(
+            &main.to_string_lossy(),
+            None
+        ),
+        codeagent_plugin_memory_management::memory_auto_workspace::resolve_memory_dir(
+            &worktree.to_string_lossy(),
+            None
+        )
+    );
+}
+
+#[test]
+fn disabled_auto_memory_skips_snapshot_initialization() {
+    let (_root, home, project) = project_fixture();
+    let dir = project.to_string_lossy().into_owned();
+    let mut disabled_cfg = config(home.path());
+    disabled_cfg.auto_memory_enabled = false;
+    let agents = MemoryAgents::new(disabled_cfg);
+    let snapshot_dir = agents
+        .get_snapshot_dir_for_agent("agent-off", &dir)
+        .unwrap();
+    write(
+        &Path::new(&snapshot_dir).join("snapshot.json"),
+        r#"{"updatedAt":"2025-03-01T00:00:00Z"}"#,
+    );
+    write(
+        &Path::new(&snapshot_dir).join("MEMORY.md"),
+        "snapshot body\n",
+    );
+    let input = vec![CustomAgentDefinition {
+        agent_type: "agent-off".into(),
+        memory: Some(AgentMemoryScope::User),
+        pending_snapshot_update: None,
+    }];
+    let output = agents
+        .initialize_agent_memory_snapshots(input.clone(), &dir)
+        .unwrap();
+    assert_eq!(output, input);
+    let local_dir = agents
+        .get_agent_memory_dir("agent-off", AgentMemoryScope::User, &dir)
+        .unwrap();
+    assert!(!Path::new(&local_dir).exists());
 }

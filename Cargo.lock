@@ -2160,6 +2160,7 @@ dependencies = [
  "subagent-contracts",
  "tempfile",
  "tokio",
+ "tool-execution-contracts",
  "tower",
  "tracing",
  "uuid",

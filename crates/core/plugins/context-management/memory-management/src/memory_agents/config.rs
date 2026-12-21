@@ -75,3 +75,21 @@ impl MemoryAgentsConfig {
         self.auto_memory_enabled
     }
 }
+
+/// Resolve the effective agent memory config from settings and environment.
+///
+/// Environment disables always win over `autoMemoryEnabled` from settings.
+pub fn resolve_agents_config(
+    base: &MemoryAgentsConfig,
+    auto_memory_setting: Option<bool>,
+    env_disabled: bool,
+) -> MemoryAgentsConfig {
+    let mut resolved = base.clone();
+    if let Some(value) = auto_memory_setting {
+        resolved.auto_memory_enabled = value;
+    }
+    if env_disabled {
+        resolved.auto_memory_enabled = false;
+    }
+    resolved
+}

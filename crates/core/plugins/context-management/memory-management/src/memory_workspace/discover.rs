@@ -12,6 +12,11 @@ use crate::memory_workspace::{
     config::{MemoryWorkspaceConfig, absolute_directory, git_roots},
     detect::path_key,
     frontmatter::{parse_frontmatter, processed_content},
+    instructions::{
+        compat_instruction_files, compat_rule_dir, effective_layer_is_persistent,
+        layer_instruction_files, layer_rule_dirs, local_instruction_files,
+        project_instruction_files, project_rule_dirs,
+    },
     scan::mtime_ms,
 };
 
@@ -29,14 +34,10 @@ struct Discovery<'a> {
 
 impl<'a> Discovery<'a> {
     fn external_allowed(&self, is_user: bool) -> bool {
-        // TODO(memory-external: AR-WS-FP05 requires @include external approval
-        // from getCurrentProjectConfig(directory) keyed by the request directory's git
-        // root; no current configuration/project-config contract exposes an
-        // includeExternal approval field. Current workaround: the caller-supplied
-        // include_external flag defaults to false (fail-closed), while User layer
-        // includes are always allowed. Unblock by adding a request-directory approval
-        // query to the configuration/permission contract and forwarding it here.)
-        is_user || self.config.include_external
+        // AR-WS-FP05: User-layer external includes are always allowed; all
+        // other layers require the request directory's project approval. The
+        // flag defaults to false (fail-closed) when approval cannot be read.
+        is_user || self.config.include_external || self.config.settings.include_external
     }
 
     fn stats(&mut self, directory: &Path) -> MemoryStats {
@@ -87,6 +88,17 @@ impl<'a> Discovery<'a> {
         conditional_pass: bool,
     ) {
         if !path.is_file() {
+            return;
+        }
+        if crate::memory_workspace::env_access::is_truthy("CODEAGENT3_DISABLE_AGENTS_MDS")
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("AGENTS.md")
+                        || name.eq_ignore_ascii_case("AGENTS.local.md")
+                })
+        {
             return;
         }
         let key = path_key(path);
@@ -186,7 +198,9 @@ impl<'a> Discovery<'a> {
             let Ok(frontmatter) = parse_frontmatter(&raw) else {
                 continue;
             };
-            if frontmatter.globs.is_some() {
+            if frontmatter.globs.is_some()
+                && !effective_layer_is_persistent(frontmatter.kind, frontmatter.layer)
+            {
                 conditional_paths.push(path);
             } else {
                 self.add_file(&path, memory_type, None, external_allowed, false);
@@ -203,53 +217,47 @@ impl<'a> Discovery<'a> {
         if !directory.is_dir() {
             return;
         }
-        for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let is_agents = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case("AGENTS.md"));
-                if is_agents {
-                    self.add_file(
-                        &path,
-                        memory_type,
-                        None,
-                        self.external_allowed(is_user),
-                        false,
-                    );
-                }
-            }
+        let external_allowed = self.external_allowed(is_user);
+        for candidate in layer_instruction_files(directory) {
+            self.add_file(&candidate, memory_type, None, external_allowed, false);
         }
-        self.scan_rules(&directory.join("rules"), memory_type, is_user);
-        self.scan_rules(&directory.join(".cac/rules"), memory_type, is_user);
+        for rules in layer_rule_dirs(directory) {
+            self.scan_rules(&rules, memory_type, is_user);
+        }
     }
 
     fn scan_managed_and_user(&mut self) {
         let managed = self.config.managed_dir();
-        self.add_file(
-            &managed.join("AGENTS.md"),
-            MemoryType::Managed,
-            None,
-            self.external_allowed(false),
-            false,
-        );
-        self.scan_rules(&managed.join("rules"), MemoryType::Managed, false);
-        self.scan_rules(&managed.join(".cac/rules"), MemoryType::Managed, false);
+        let managed_external = self.external_allowed(false);
+        for candidate in layer_instruction_files(&managed) {
+            self.add_file(
+                &candidate,
+                MemoryType::Managed,
+                None,
+                managed_external,
+                false,
+            );
+        }
+        for rules in layer_rule_dirs(&managed) {
+            self.scan_rules(&rules, MemoryType::Managed, false);
+        }
 
         if !self.config.settings.user_settings_enabled {
             return;
         }
         let user = self.config.user_dir();
-        self.add_file(
-            &user.join("AGENTS.md"),
-            MemoryType::User,
-            None,
-            self.external_allowed(true),
-            false,
-        );
-        self.scan_rules(&user.join("rules"), MemoryType::User, true);
-        self.scan_rules(&user.join(".cac/rules"), MemoryType::User, true);
+        let user_external = self.external_allowed(true);
+        for candidate in layer_instruction_files(&user) {
+            self.add_file(&candidate, MemoryType::User, None, user_external, false);
+        }
+        for rules in layer_rule_dirs(&user) {
+            self.scan_rules(&rules, MemoryType::User, true);
+        }
+        let compat = self.config.home_dir().join(".claude");
+        for candidate in compat_instruction_files(&compat) {
+            self.add_file(&candidate, MemoryType::User, None, user_external, false);
+        }
+        self.scan_rules(&compat_rule_dir(&compat), MemoryType::User, true);
     }
 
     fn scan_additional_assets(&mut self) {
@@ -290,7 +298,7 @@ impl<'a> Discovery<'a> {
             let key = path_key(ancestor);
             let skip_project = self.skip_project_for_worktree(&key, &git_root_key, &canonical_key);
             if project_enabled && !skip_project {
-                for candidate in [ancestor.join("AGENTS.md"), ancestor.join(".cac/AGENTS.md")] {
+                for candidate in project_instruction_files(ancestor) {
                     self.add_file(
                         &candidate,
                         MemoryType::Project,
@@ -299,13 +307,12 @@ impl<'a> Discovery<'a> {
                         false,
                     );
                 }
-                self.scan_rules(&ancestor.join(".cac/rules"), MemoryType::Project, false);
+                for rules in project_rule_dirs(ancestor) {
+                    self.scan_rules(&rules, MemoryType::Project, false);
+                }
             }
             if local_enabled {
-                for candidate in [
-                    ancestor.join("AGENTS.local.md"),
-                    ancestor.join(".cac/AGENTS.local.md"),
-                ] {
+                for candidate in local_instruction_files(ancestor) {
                     self.add_file(&candidate, MemoryType::Local, None, external_allowed, false);
                 }
             }

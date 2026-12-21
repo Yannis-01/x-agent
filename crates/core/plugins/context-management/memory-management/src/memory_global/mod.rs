@@ -1,7 +1,7 @@
 //! Global user-level memory plugin.
 //!
-//! Discovers managed and user `AGENTS.md` and rules files, builds the
-//! `agents_md` system-prompt section and owns managed-path protection.
+//! Discovers managed and user `AGENTS.md`/`CLAUDE.md`/rules files, injects
+//! base instructions as session attachments and owns managed-path protection.
 
 pub(crate) mod config;
 pub(crate) mod discover;

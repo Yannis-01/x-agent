@@ -61,7 +61,7 @@ pub use session_memory::{
     should_extract_session_memory, substitute_variables, truncate_session_memory,
     truncate_session_memory_for_compact, write_session_notes,
 };
-pub use tool::{ToolProjector, can_use_tool, project_tool_schemas};
+pub use tool::{ToolProjector, can_use_tool, project_tool_schemas, resolve_write_path};
 pub use transcript::session_messages_to_transcript;
 
 use context_management_contracts::memory::{

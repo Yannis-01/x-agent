@@ -1,35 +1,50 @@
 //! Global memory service implementation.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
-use context_management_contracts::memory::{
-    MemoryError, MemoryFileInfo, MemoryGlobalApi, MemoryType,
+use context_management_contracts::{
+    SessionId,
+    memory::{MemoryError, MemoryFileInfo, MemoryGlobalApi, MemoryType},
+    session::AttachmentMessage,
 };
 
 use crate::memory_global::{
     config::MemoryGlobalConfig,
-    discover::{discover_global_files, normalize_path, path_key, within_directory},
+    discover::{
+        discover_global_files, discover_global_files_with_approval, normalize_path, path_key,
+        within_directory,
+    },
     frontmatter::{parse_frontmatter, processed_content},
 };
+use crate::memory_workspace::instructions::{
+    ATTACHMENT_GLOBAL_INSTRUCTIONS, instruction_attachment, is_rule_file_path,
+    rule_file_is_persistent,
+};
 
-/// Context-prompt section name for global AGENTS.md content.
+/// Legacy context-prompt section name retained for compatibility.
 pub const AGENTS_MD_SECTION_NAME: &str = "agents_md";
-/// Context-prompt section priority.
+/// Legacy context-prompt section priority retained for compatibility.
 pub const AGENTS_MD_SECTION_PRIORITY: u32 = 110_u32;
 
 /// Global memory service.
 #[derive(Debug, Clone)]
 pub struct MemoryGlobal {
     config: MemoryGlobalConfig,
+    instructions_surfaced: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 impl MemoryGlobal {
     /// Create a service with the given configuration.
     pub fn new(config: MemoryGlobalConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            instructions_surfaced: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     /// Current configuration.
@@ -43,6 +58,18 @@ impl MemoryGlobal {
         _workspace_id: Option<&str>,
     ) -> Result<Vec<MemoryFileInfo>, MemoryError> {
         Ok(discover_global_files(&self.config))
+    }
+
+    /// List global memories with a request-directory approval override.
+    pub fn list_global_memories_with_approval(
+        &self,
+        _workspace_id: Option<&str>,
+        include_external: Option<bool>,
+    ) -> Result<Vec<MemoryFileInfo>, MemoryError> {
+        Ok(discover_global_files_with_approval(
+            &self.config,
+            include_external,
+        ))
     }
 
     /// Read one global memory file by absolute or relative path.
@@ -94,7 +121,17 @@ impl MemoryGlobal {
 
     /// Build the `agentsMd` section from all global memory files.
     pub fn build_agents_md_section(&self, workspace_id: Option<&str>) -> String {
-        let Ok(files) = self.list_global_memories(workspace_id) else {
+        self.build_agents_md_section_with_approval(workspace_id, None)
+    }
+
+    /// Build the `agentsMd` section using a request-directory approval override.
+    pub fn build_agents_md_section_with_approval(
+        &self,
+        workspace_id: Option<&str>,
+        include_external: Option<bool>,
+    ) -> String {
+        let Ok(files) = self.list_global_memories_with_approval(workspace_id, include_external)
+        else {
             return String::new();
         };
         let sections: Vec<String> = files
@@ -110,6 +147,56 @@ impl MemoryGlobal {
     pub fn is_managed_memory_path(&self, path: &str) -> bool {
         self.config.is_managed_path(path)
     }
+
+    /// Collect Managed/User base instruction attachments, deduplicated per session.
+    pub fn collect_instruction_attachments(
+        &self,
+        session_id: &SessionId,
+        include_external: Option<bool>,
+    ) -> Vec<AttachmentMessage> {
+        {
+            let mut surfaced = self
+                .instructions_surfaced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !surfaced.insert(session_id.clone()) {
+                return Vec::new();
+            }
+        }
+        let files = self.base_instruction_files_with_approval(include_external);
+        files
+            .iter()
+            .filter_map(|file| instruction_attachment(ATTACHMENT_GLOBAL_INSTRUCTIONS, file))
+            .collect()
+    }
+
+    /// Clear per-session instruction injection state (session close).
+    pub fn reset_instruction_session(&self, session_id: &SessionId) {
+        self.instructions_surfaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    fn base_instruction_files_with_approval(
+        &self,
+        include_external: Option<bool>,
+    ) -> Vec<MemoryFileInfo> {
+        let Ok(files) = self.list_global_memories_with_approval(None, include_external) else {
+            return Vec::new();
+        };
+        files
+            .into_iter()
+            .filter(|file| matches!(file.r#type, MemoryType::Managed | MemoryType::User))
+            .filter(|file| !file.content.trim().is_empty())
+            .filter(|file| !is_conditional_global_rule(file))
+            .collect()
+    }
+}
+
+fn is_conditional_global_rule(file: &MemoryFileInfo) -> bool {
+    let path = Path::new(&file.path);
+    is_rule_file_path(path) && file.globs.is_some() && !rule_file_is_persistent(path)
 }
 
 impl MemoryGlobalApi for MemoryGlobal {
@@ -159,10 +246,12 @@ fn resolve_memory_path(
     let raw = Path::new(filename);
     let managed = config.managed_dir();
     let user = config.user_dir();
+    let compat = config.home_dir().join(".claude");
     if raw.is_absolute() {
         let candidate = normalize_path(raw);
         let inside_managed = within_directory(&candidate, &managed);
-        let inside_user = within_directory(&candidate, &user);
+        let inside_user =
+            within_directory(&candidate, &user) || within_directory(&candidate, &compat);
         if !inside_managed && !inside_user {
             return Err(MemoryError::PathForbidden(
                 "global memory path escapes managed/user roots".into(),
@@ -185,10 +274,12 @@ fn resolve_memory_path(
     let candidates = [
         normalize_path(&user.join(raw)),
         normalize_path(&managed.join(raw)),
+        normalize_path(&compat.join(raw)),
     ];
     for candidate in &candidates {
         let inside_managed = within_directory(candidate, &managed);
-        let inside_user = within_directory(candidate, &user);
+        let inside_user =
+            within_directory(candidate, &user) || within_directory(candidate, &compat);
         if (inside_managed || inside_user) && candidate.is_file() {
             return Ok(candidate.clone());
         }

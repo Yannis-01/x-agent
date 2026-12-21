@@ -7,6 +7,7 @@ pub mod memory_auto_workspace;
 pub mod memory_dream;
 pub mod memory_eliminate;
 pub mod memory_experience;
+pub(crate) mod memory_extraction;
 pub mod memory_global;
 pub mod memory_index;
 pub mod memory_index_fts5;

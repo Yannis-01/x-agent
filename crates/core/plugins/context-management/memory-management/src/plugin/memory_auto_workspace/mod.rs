@@ -30,6 +30,7 @@ use crate::memory_auto_workspace::{
     AutoWorkspaceConfig, MemoryAutoWorkspace, MemoryAutoWorkspaceEventEmitter,
     SessionSystemMessageEmitter, read_workspace_config, session_start_inject,
 };
+use crate::memory_extraction::{ExtractionForkGuard, ExtractionKind};
 
 mod executor;
 mod listeners;
@@ -113,7 +114,6 @@ fn field_registration() -> Registration {
         [
             FieldSpec::boolean("memoryExtractEnabled"),
             FieldSpec::integer("memoryExtractInterval"),
-            FieldSpec::integer("autoCompactThreshold"),
             FieldSpec::object("autoMemoryGate").properties([
                 FieldSpec::boolean("adaptiveGateEnabled"),
                 FieldSpec::boolean("ordinaryTurnExtractionEnabled"),
@@ -187,6 +187,12 @@ impl Plugin for MemoryAutoWorkspacePlugin {
         }
         resolved = read_workspace_config(provider.as_deref(), &resolved).await;
         let sessions = context.service_snapshot::<SessionService>().ok();
+        crate::plugin::memory_extraction::register_extraction_guard(
+            &context,
+            ExtractionKind::Workspace,
+            Arc::new(ExtractionForkGuard::new()),
+            sessions.clone(),
+        )?;
         let eliminate = context.service_snapshot::<MemoryEliminateService>().ok();
         let workspace = Arc::new(
             MemoryAutoWorkspace::new(resolved)

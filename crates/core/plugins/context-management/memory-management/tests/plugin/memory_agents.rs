@@ -7,7 +7,7 @@ use std::{
 };
 
 use codeagent_plugin_memory_management::memory_agents::{
-    AGENT_MEMORY_SECTION_NAME, Factory, MemoryAgentsConfig, MemoryAgentsPlugin, PLUGIN_ID,
+    Factory, MemoryAgentsConfig, MemoryAgentsPlugin, PLUGIN_ID,
 };
 use context_management_contracts::context::context_prompt::{
     ContextPromptApi, HookHandle, PostSystemPromptHook, PromptError, PromptOpts, PromptSection,
@@ -136,7 +136,7 @@ async fn factory_rejects_foreign_component() {
 }
 
 #[tokio::test]
-async fn lifecycle_registers_section_and_retires_service() {
+async fn lifecycle_does_not_register_global_section_and_retires_service() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
@@ -165,13 +165,7 @@ async fn lifecycle_registers_section_and_retires_service() {
         .unwrap();
     assert_eq!(fiber.state().state, FiberState::Active);
     assert!(context.get::<MemoryAgentsService>().is_ok());
-    assert!(
-        sections
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, name)| name == AGENT_MEMORY_SECTION_NAME)
-    );
+    assert!(sections.lock().unwrap().is_empty());
     fiber.dispose().await.unwrap();
     assert!(context.get::<MemoryAgentsService>().is_err());
     assert!(sections.lock().unwrap().is_empty());
