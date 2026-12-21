@@ -11,7 +11,6 @@ use crate::{
 };
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use core_contracts::{ApprovalId, TurnId, TurnState, WorkspaceId};
-use tokio::sync::watch;
 
 mod renewal;
 pub(super) mod runtime;
@@ -66,7 +65,6 @@ pub(super) struct ResumeRequest {
     pub(super) key: CheckpointSealKey,
     pub(super) original: Option<(TurnMachine, TurnCheckpoint)>,
     pub(super) authorization: Option<RuntimeApproval>,
-    pub(super) shutdown: Option<watch::Receiver<bool>>,
 }
 
 pub(super) fn consume_checked(
@@ -81,7 +79,6 @@ pub(super) fn consume_checked(
         key,
         original,
         authorization,
-        shutdown,
     } = request;
     let store = selected_store(&state)?;
     let record = store
@@ -114,12 +111,6 @@ pub(super) fn consume_checked(
     let mut app = state
         .lock_app()
         .map_err(|_| TurnRunnerError::StateUnavailable)?;
-    if shutdown
-        .as_ref()
-        .is_some_and(|signal| *signal.borrow() || signal.has_changed().is_err())
-    {
-        return Err(TurnRunnerError::Shutdown);
-    }
     let session_id = record.session_id.as_str().into();
     let active = app
         .session(&session_id)

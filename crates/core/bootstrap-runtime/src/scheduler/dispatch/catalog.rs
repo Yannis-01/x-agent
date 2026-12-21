@@ -1,22 +1,13 @@
 //! 按 Turn 接纳时保存的引用和配置身份选择 Provider。
 
-use super::{DispatchRuntime, StaticDispatch, load_pin};
-use crate::mock_runtime::{
-    agent_loop::{
-        CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-    },
-    application::TurnSnapshot,
+use super::{DispatchRuntime, StaticDispatch};
+use crate::mock_runtime::agent_loop::{
+    CheckpointSealKey, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use crate::{
-    ServerState,
-    approval::renewal::Renewal,
-    model_inference::BoundTurnRuntime,
-    scheduler::model_observation::TextObservation,
-    turn_runner::{TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled},
-};
+use crate::{ServerState, approval::renewal::Renewal, turn_runner::TurnRunnerError};
 use agent_runtime_contracts::{TurnAdmissionScope, TurnProviderBinding};
-use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{ErrorCategory, ModelRouteScope};
+use codeagent_plugin_session_management::storage::ApprovalRenewalReceipt;
+use core_contracts::ModelRouteScope;
 use model_access_contracts::services::{LlmRuntime, ModelProviderService};
 use tokio::sync::watch;
 
@@ -35,64 +26,19 @@ impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
         codeagent_plugin_cac_llm::resolve_bound_provider(self.catalog, scope, pin?)
     }
 
-    fn dispatch<'a, P: KernelModelProvider>(
-        &'a self,
-        provider: &'a P,
-        observer: Option<&'a TextObservation>,
-        model_runtime: Option<&'a BoundTurnRuntime<'a>>,
-    ) -> StaticDispatch<'a, P, G> {
+    fn dispatch<'a, P: KernelModelProvider>(&'a self, provider: &'a P) -> StaticDispatch<'a, P, G> {
         StaticDispatch {
             provider,
             provider_ready: None,
             gateway: self.gateway,
-            observer,
+            observer: None,
             checkpoint_key: self.checkpoint_key,
-            model_runtime,
+            model_runtime: None,
         }
     }
 }
 
 impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
-    async fn execute(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        mut context: KernelContext,
-        approval: Option<LinkedApprovalState>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-        if let Some(disposition) =
-            approval.filter(|outcome| *outcome != LinkedApprovalState::Approved)
-        {
-            let key = self
-                .checkpoint_key
-                .ok_or(TurnRunnerError::CheckpointKeyRequired)?;
-            return close_scheduled_approval(state, turn, context, disposition, key).await;
-        }
-        let pin = load_pin(state, turn).await?;
-        let scope = load_route_scope(state, turn.session_id.as_str()).await?;
-        if let Some(scope) = &scope {
-            context.call.subject_id = scope.owner_id.as_str().into();
-            context.call.workspace_id = scope.workspace_id.as_deref().map(Into::into);
-        }
-        let Some(provider) = self.provider(scope.as_ref(), pin.as_ref()) else {
-            if approval.is_none() {
-                return reject_scheduled(state, turn, &context, shutdown, ErrorCategory::Conflict)
-                    .await;
-            }
-            return Err(TurnRunnerError::PinnedRouteUnavailable);
-        };
-        let store = state.storage.as_ref().ok_or(TurnRunnerError::NoStorage)?;
-        let observer = provider
-            .text_provider_identity()
-            .map(|identity| TextObservation::new(store.clone(), identity));
-        let runtime = BoundTurnRuntime::new(&provider, state);
-        self.dispatch(&provider, observer.as_ref(), Some(&runtime))
-            .runner(state)?
-            .execute(state, turn, context, approval, shutdown)
-            .await
-    }
-
     async fn renew(
         &self,
         state: &ServerState,
@@ -107,7 +53,7 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
                 let provider = self
                     .provider(scope.as_ref(), pin.as_ref())
                     .ok_or(TurnRunnerError::PinnedRouteUnavailable)?;
-                self.dispatch(&provider, None, None)
+                self.dispatch(&provider)
                     .renew(state, command, limits, shutdown)
                     .await
             }

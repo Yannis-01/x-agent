@@ -1,29 +1,26 @@
 //! 每个 Turn 绑定同一组模型描述、工具路由和已验证实例租约。
 
 use super::{
-    super::{SchedulerSettings, model_observation::TextObservation, supervise},
-    DispatchRuntime, RenewalBinding, load_pin, matches_binding, renewal_binding,
+    super::{SchedulerSettings, supervise},
+    DispatchRuntime, RenewalBinding, matches_binding, renewal_binding,
 };
 use crate::mock_runtime::agent_loop::{
-    ApprovalCapability, Budget, CheckpointSealKey, KernelContext, KernelLimits,
-    KernelModelProvider, KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall,
-    TextToolOutcome,
+    ApprovalCapability, Budget, CheckpointSealKey, KernelLimits, KernelModelProvider,
+    KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall, TextToolOutcome,
 };
-use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, VerifiedWorkerTextTool, WasiTextCatalog, WasiTextGateway, WorkerTextGateway,
     approval::renewal::Renewal,
     compose_fingerprints,
-    model_inference::{BoundTurnRuntime, bound_loopback_provider},
     service::{
         plugin_admin_runtime::PluginAdminRuntime,
         wasi_online::{WasiOnline, WasiSnapshot},
     },
-    turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, reject_scheduled},
+    turn_runner::{TurnRunner, TurnRunnerError},
 };
 use agent_runtime_contracts::TurnProviderBinding;
 use codeagent_plugin_model_providers::LoopbackModelService;
-use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
+use codeagent_plugin_session_management::storage::ApprovalRenewalReceipt;
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};
 use std::io;
 use tokio::sync::watch;
@@ -132,12 +129,8 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
         state: &ServerState,
         provider: &'a P,
         gateway: &'a T,
-        observer: Option<&'a TextObservation>,
     ) -> Result<TurnRunner<'a, P, T>, TurnRunnerError> {
         let mut runner = state.turn_runner(provider, gateway)?;
-        if let Some(observer) = observer {
-            runner = runner.with_model_observer(observer);
-        }
         if let Some(key) = &self.checkpoint_key {
             runner = runner.with_checkpoint_key(key);
         }
@@ -211,52 +204,6 @@ fn snapshot_provider(
 }
 
 impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
-    async fn execute(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        context: KernelContext,
-        approval: Option<LinkedApprovalState>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-        let store = state.storage.as_ref().ok_or(TurnRunnerError::NoStorage)?;
-        let snapshot = if approval.is_some_and(|outcome| outcome != LinkedApprovalState::Approved) {
-            // 否决或撤销只关闭等待状态，不调模型或工具，无须已停用版本。
-            self.snapshot(None, WasiSnapshot::default())
-        } else {
-            let pinned = load_pin(state, turn).await?;
-            match self.select(pinned.as_ref(), approval.is_some()) {
-                Some(snapshot) => snapshot,
-                // 管理器或 Provider 退役时保留原队列版本，等待可用执行入口。
-                None if !self.routing_available() => {
-                    return Err(TurnRunnerError::KernelUnavailable);
-                }
-                None if approval.is_none() => {
-                    return reject_scheduled(
-                        state,
-                        turn,
-                        &context,
-                        shutdown,
-                        ErrorCategory::Conflict,
-                    )
-                    .await;
-                }
-                None => return Err(TurnRunnerError::PinnedRouteUnavailable),
-            }
-        };
-        let gateway = self.gateway(snapshot.worker, snapshot.wasi_tools);
-        let observer = snapshot
-            .provider
-            .text_provider_identity()
-            .map(|identity| TextObservation::new(store.clone(), identity));
-        let provider = bound_loopback_provider(&snapshot.provider);
-        let runtime = BoundTurnRuntime::new(&provider, state);
-        self.runner(state, &snapshot.provider, &gateway, observer.as_ref())?
-            .with_model_runtime(&runtime)
-            .execute(state, turn, context, approval, shutdown)
-            .await
-    }
-
     async fn renew(
         &self,
         state: &ServerState,
@@ -272,7 +219,7 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .select(pinned.as_ref(), true)
             .ok_or(TurnRunnerError::PinnedRouteUnavailable)?;
         let gateway = self.gateway(snapshot.worker, snapshot.wasi_tools);
-        self.runner(state, &snapshot.provider, &gateway, None)?
+        self.runner(state, &snapshot.provider, &gateway)?
             .renew(state, command, limits, shutdown)
             .await
     }

@@ -88,10 +88,6 @@ impl AppState {
         self.sessions.len()
     }
 
-    pub fn active_turns(&self) -> Vec<TurnSnapshot> {
-        Vec::new()
-    }
-
     pub fn restore_session(&mut self, session_id: SessionId) {
         self.sessions.entry(session_id).or_default();
     }
