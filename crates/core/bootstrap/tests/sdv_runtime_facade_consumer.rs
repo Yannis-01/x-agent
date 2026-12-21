@@ -217,7 +217,7 @@ impl SessionMetaCwdApi for NoCwd {
         &'a self,
         _session_id: &'a SessionId,
         _target_dir: std::path::PathBuf,
-        _trust: bool,
+        _trust: Option<bool>,
     ) -> context_management_contracts::BoxFuture<'a, Result<CwdChange, CwdError>> {
         Box::pin(async { Err(CwdError::NotFound) })
     }

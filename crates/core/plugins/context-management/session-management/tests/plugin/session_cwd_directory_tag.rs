@@ -228,7 +228,7 @@ async fn cwd_change_updates_session_updated_directory_tag_and_workspace() {
     let cwd = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
     let change = cwd
         .api
-        .set_cwd(&session_id, to.clone(), true)
+        .set_cwd(&session_id, to.clone(), Some(true))
         .await
         .unwrap();
     assert_eq!(change.directory, to);

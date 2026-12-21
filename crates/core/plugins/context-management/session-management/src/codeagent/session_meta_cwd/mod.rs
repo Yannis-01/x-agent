@@ -5,11 +5,12 @@
 //! 的 `cwd` 字段），会话创建时与 `cd` 成功后写入。
 //!
 //! - `cd`：per-session 串行排队 → 目录校验（纯盘符规范化、同目录幂等）→ 信任判断（AR-CW-04：
-//!   未受信任且调用方未声明 `trust=true` 时返回 `NotTrusted`）→ 转录 flush 与迁移 →
+//!   显式 `trust=false` 且未受信任时返回 `NotTrusted`，`trust=true` 登记信任，缺省不拦截）→
+//!   转录 flush 与迁移 →
 //!   `change_cwd` → 写入 session-meta → 改绑事件作用域 → 发 `session/cwd_change`；迁移失败保持
 //!   原目录；写入 session-meta 失败或作用域改绑失败时回滚目录、转录与元数据并让 `cd` 返回错误。
 //!
-//! 消费的服务：`SessionService`、`TranscriptService`、`SessionMetaService`；目标目录的信任判定
+//! 消费的服务：`SessionService`、`TranscriptService`、`SessionMetaService`；目标目录的信任读写
 //! 取自 `workspace_management` 的 `WorkspaceService`（经
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口使用），它缺席或查询
 //! 失败时按未受信任处理。

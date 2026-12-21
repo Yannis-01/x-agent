@@ -86,7 +86,7 @@ async fn the_session_data_dir_is_where_the_transcript_lives() {
     stack
         .service::<SessionMetaCwdService>()
         .api
-        .set_cwd(&session_id, next.clone(), true)
+        .set_cwd(&session_id, next.clone(), Some(true))
         .await
         .unwrap();
     let moved_project = home.path().join("projects").join(sanitize_path(&next));
@@ -140,7 +140,7 @@ async fn an_empty_session_writes_no_file_even_after_cd() {
     stack
         .service::<SessionMetaCwdService>()
         .api
-        .set_cwd(&session_id, next.clone(), true)
+        .set_cwd(&session_id, next.clone(), Some(true))
         .await
         .unwrap();
     let moved_project = home.path().join("projects").join(sanitize_path(&next));

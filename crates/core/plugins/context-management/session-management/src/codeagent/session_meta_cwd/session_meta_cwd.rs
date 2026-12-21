@@ -27,11 +27,11 @@
 //! - [`CwdScopeSwitch`]：`cd` 成功后把会话的事件作用域改绑到新目录（生产实现读宿主的事件作用域
 //!   注册表；缺席时 `cd` 不改绑）；改绑失败是 `cd` 失败，业务层回滚目录、转录与元数据。
 //!
-//! 信任判断（AR-CW-04）：目录校验之后、幂等判定与任何副作用之前判定目标目录是否受信任。未受信任
-//! 且调用方没有声明 `trust=true` 时返回 [`CwdError::NotTrusted`]（HTTP 403），不 flush、不迁移、
-//! 不改目录、不写 session-meta、不发事件；未受信任但声明了 `trust=true` 时放行，结果与事件里的
-//! `trusted` 如实取信任存储的判定（仍是 `false`）。`cd` 不写信任状态，登记信任走
-//! `workspaces.trust.update`。
+//! 信任判断（AR-CW-04）：目录校验之后、幂等判定与任何副作用之前判定目标目录是否受信任。
+//! `trust=Some(false)` 且目标目录未受信任时返回 [`CwdError::NotTrusted`]（HTTP 403），不 flush、
+//! 不迁移、不改目录、不写 session-meta、不发事件；`trust=Some(true)` 时把目标目录登记为受信任
+//! 并继续；`trust=None` 不拦截（保持向后兼容，信任由上层决定）。结果与事件里的 `trusted` 为
+//! 切换后目标目录是否受信任。
 
 use std::collections::HashMap;
 use std::fs;
@@ -55,7 +55,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::TranscriptError;
 use core_contracts::SessionId;
 
-use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
+use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted, trust_directory};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_meta_cwd";
@@ -144,7 +144,7 @@ impl SessionMetaCwd {
     /// 装配业务实现：会话、转录、会话元数据、事件出口与时钟都由插件适配层传入。
     ///
     /// 信任端口经 [`SessionMetaCwd::with_directory_trust`] 接入；不接入时按「未受信任」处理，
-    /// `cd` 只有在调用方声明 `trust=true` 时才会切换目录。
+    /// `trust=true` 无法登记信任，显式 `trust=false` 会被拒绝。
     pub fn new(
         session: Arc<SessionService>,
         transcript: Arc<TranscriptService>,
@@ -206,17 +206,14 @@ impl SessionMetaCwd {
         &self,
         session_id: &SessionId,
         target_dir: PathBuf,
-        trust_declared: bool,
+        trust: Option<bool>,
     ) -> Result<CwdChange, CwdError> {
         let started = self.clock.now();
         // AR-CW-02：目录校验（纯盘符先规范化，再要求绝对路径、存在且是目录）。
         let directory = validate_cd_target(target_dir).await?;
-        // AR-CW-04：未受信任的目录必须由调用方声明 `trust=true` 才能切换。判定放在幂等判定与任何
-        // 副作用之前：未受信任时不得 flush、迁移、改目录或发事件。
-        let trusted = directory_trusted(self.trust.as_deref(), &directory).await;
-        if !trusted && !trust_declared {
-            return Err(CwdError::NotTrusted(directory));
-        }
+        // AR-CW-04：显式拒绝未受信任目录，或在声明信任时把目录登记为受信任。判定放在幂等判定与
+        // 任何副作用之前：被拒绝时不得 flush、迁移、改目录或发事件。
+        let trusted = self.resolve_target_trust(&directory, trust).await?;
         // 会话是否存在、当前在哪个目录：幂等判定与原目录回填都用它。
         let current = self.cwd_of(session_id).await?;
         if same_directory(&current, &directory) {
@@ -294,6 +291,36 @@ impl SessionMetaCwd {
             directory,
             trusted,
         })
+    }
+
+    /// 解析目标目录的信任状态并落实调用方的声明。
+    ///
+    /// - `Some(false)` 且目标未受信任：拒绝（403），不产生副作用；
+    /// - `Some(true)` 且目标未受信任：登记为受信任，成功后 `trusted=true`；
+    /// - `None`：不拦截，也不写信任，返回信任存储的真实判定。
+    async fn resolve_target_trust(
+        &self,
+        directory: &Path,
+        trust: Option<bool>,
+    ) -> Result<bool, CwdError> {
+        let trusted = directory_trusted(self.trust.as_deref(), directory).await;
+        match trust {
+            Some(false) if !trusted => Err(CwdError::NotTrusted(directory.to_path_buf())),
+            Some(true) if !trusted => {
+                match trust_directory(self.trust.as_deref(), directory).await {
+                    Ok(()) => Ok(true),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            reason = error.reason(),
+                            "session_cwd_trust_register_failed"
+                        );
+                        Ok(false)
+                    }
+                }
+            }
+            _ => Ok(trusted),
+        }
     }
 
     /// 会话的当前工作目录。会话尚未登记时先从存储恢复：404 只表示"全局扫描未命中"，
@@ -628,7 +655,7 @@ impl SessionMetaCwdApi for SessionMetaCwd {
         &'a self,
         session_id: &'a SessionId,
         target_dir: PathBuf,
-        trust: bool,
+        trust: Option<bool>,
     ) -> BoxFuture<'a, Result<CwdChange, CwdError>> {
         Box::pin(async move {
             // AR-CW-01：同一会话的 `cd` 串行执行。

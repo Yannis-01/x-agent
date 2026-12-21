@@ -1,4 +1,4 @@
-//! 工作目录信任判定的业务端口与实现。
+//! 工作目录信任读写的业务端口与实现。
 //!
 //! 信任状态由 `workspace_management` 插件的 `WorkspaceService` 维护（`~/.cac.json` 的
 //! `projects[<规范化目录键>].hasTrustDialogAccepted`，父目录受信任时子目录继承）。插件边界允许其他
@@ -8,7 +8,8 @@
 //!
 //! 判定遵循失败关闭：端口缺席（宿主没有挂载 `workspace_management`）或查询失败一律按「未受信任」
 //! 处理，不推断目录受信任。`cd` 与状态栏命令都会把用户配置的目录或命令变成实际动作，缺少信任来源
-//! 时放行等于把安全性建立在一次装配失败上。调用方仍有显式通道：`cd` 带 `trust=true` 声明信任。
+//! 时放行等于把安全性建立在一次装配失败上。`cd` 带 `trust=true` 时经同一端口把目标目录登记为
+//! 受信任（委托 `WorkspaceService::set_trust`，不另造写入逻辑）。
 //!
 //! [`CwdEventSink`]: crate::codeagent::session_meta_cwd::CwdEventSink
 //! [`StatuslineRunner`]: crate::codeagent::session_statusline::StatuslineRunner
@@ -31,6 +32,14 @@ pub trait DirectoryTrust: Send + Sync {
         &'a self,
         directory: &'a Path,
     ) -> BoxFuture<'a, Result<bool, TrustUnavailable>>;
+
+    /// 把目录登记为受信任（写入全局信任配置）。
+    ///
+    /// 写入不可用（服务缺席、已退役或存储拒绝）时返回 [`TrustUnavailable`]。
+    fn trust_directory<'a>(
+        &'a self,
+        directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TrustUnavailable>>;
 }
 
 /// 生产实现：把 `WorkspaceService::is_trusted` 的结论交给业务层。
@@ -42,6 +51,18 @@ impl DirectoryTrust for WorkspaceService {
         Box::pin(async move {
             WorkspaceService::is_trusted(self, directory)
                 .await
+                .map_err(|error| TrustUnavailable::new(error.to_string()))
+        })
+    }
+
+    fn trust_directory<'a>(
+        &'a self,
+        directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TrustUnavailable>> {
+        Box::pin(async move {
+            WorkspaceService::set_trust(self, directory, true)
+                .await
+                .map(|_| ())
                 .map_err(|error| TrustUnavailable::new(error.to_string()))
         })
     }
@@ -94,4 +115,19 @@ pub async fn directory_trusted(trust: Option<&dyn DirectoryTrust>, directory: &P
             false
         }
     }
+}
+
+/// 把目录登记为受信任：端口缺席或写入失败都返回原因，调用方决定是否继续。
+pub async fn trust_directory(
+    trust: Option<&dyn DirectoryTrust>,
+    directory: &Path,
+) -> Result<(), TrustUnavailable> {
+    let Some(trust) = trust else {
+        tracing::debug!(
+            target: LOG_TARGET,
+            "workspace_trust_source_absent"
+        );
+        return Err(TrustUnavailable::new("workspace trust source is absent"));
+    };
+    trust.trust_directory(directory).await
 }

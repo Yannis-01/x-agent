@@ -22,14 +22,14 @@
 //! 切换不改绑；注册表拒绝同代次内的隐式改绑，因此这里先释放原绑定、再以同代次绑定到新目录，
 //! 绑定失败时恢复原工作区并向上返回错误，由业务层回滚目录、转录与元数据后让 `cd` 失败。
 //!
-//! 信任判定：目标目录是否受信任由宿主经
+//! 信任读写：目标目录的信任判定与登记由宿主经
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口注入（配置里携带，
 //! `None` 表示宿主不提供，按未受信任处理）。
 //!
 //! 锁回收：订阅 `session-management/session/next/deleted`，会话删除后回收它的串行锁槽位。
 //!
-//! 信任判定：目标目录是否受信任取自 `workspace_management` 发布的 `WorkspaceService`（可选依赖，
-//! 缺席时按未受信任处理，`cd` 需要显式 `trust=true`）；业务层经
+//! 信任读写：目标目录的信任判定与登记取自 `workspace_management` 发布的 `WorkspaceService`（可选
+//! 依赖，缺席时按未受信任处理且无法登记信任）；业务层经
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口使用它。
 //!
 //! # 装配路径
