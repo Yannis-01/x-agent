@@ -5,6 +5,7 @@ use std::{
     env, io,
     sync::{Arc, Mutex},
 };
+use tracing_subscriber::filter::LevelFilter;
 
 #[path = "tests/collector.rs"]
 mod collector;
@@ -15,34 +16,14 @@ mod model_api_call;
 
 #[test]
 fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-    };
-
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-    impl io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     let captured = Captured::default();
     let writer = captured.clone();
     tracing::subscriber::with_default(
         super::subscriber(
             None,
             move || writer.clone(),
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
+            None::<fn() -> io::Sink>,
+            LevelFilter::INFO,
         ),
         || {
             tracing::error!(target: "codeagent_security", severity = "P0", "fixture security event");
@@ -63,12 +44,7 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
             tracing::error!(target: "external_dependency", "fixture external event");
         },
     );
-    let lines = captured.0.lock().unwrap();
-    let lines: Vec<serde_json::Value> = std::str::from_utf8(&lines)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let lines = captured.lines();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["target"], "codeagent_security");
     assert_eq!(lines[0]["fields"]["severity"], "P0");
@@ -94,11 +70,8 @@ fn local_logging_accepts_permission_approval_workspace_and_sandbox_diagnostics()
         super::subscriber(
             None,
             move || writer.clone(),
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
+            None::<fn() -> io::Sink>,
+            LevelFilter::INFO,
         ),
         || {
             tracing::info!(
@@ -135,249 +108,81 @@ fn local_logging_accepts_permission_approval_workspace_and_sandbox_diagnostics()
     );
 }
 
-/// SDV for `subscriber` 中 Agent Runtime 一族与三个输出层的关系
-///
-/// # Brief
-/// 1. 用三个内存 writer 分别作为本机日志层、Agent Runtime 文件层和 tool-runtime 文件层的输出。
-/// 2. 以协调插件（团队与装配）、Agent Runtime、工具运行时、后台任务的 target，以及宿主自己的 target 和无关 target 各发一条事件。
-/// 3. 断言前四个 target 的事件同时进入运行时文件层与本机层，工具运行时事件另进 tool-runtime 文件层，
-///    宿主事件只进入本机层，无关 target 三处都不进入。
 #[test]
-fn sdv_observability_routes_agent_runtime_family_to_the_runtime_log_and_local_diagnostics() {
-    let local = Captured::default();
-    let runtime_log = Captured::default();
-    let tool_runtime_log = Captured::default();
-    let local_writer = local.clone();
-    let runtime_writer = runtime_log.clone();
-    let tool_runtime_writer = tool_runtime_log.clone();
-    tracing::subscriber::with_default(
-        super::subscriber(
-            None,
-            move || local_writer.clone(),
-            move || runtime_writer.clone(),
-            std::io::sink,
-            std::io::sink,
-            move || tool_runtime_writer.clone(),
-            std::io::sink,
-        ),
-        || {
-            tracing::info!(
+fn application_log_keeps_each_domain_once_and_stderr_keeps_its_existing_policy() {
+    for stderr_level in [None, Some(LevelFilter::INFO), Some(LevelFilter::WARN)] {
+        let file = Captured::default();
+        let stderr = Captured::default();
+        tracing::subscriber::with_default(
+            super::subscriber(
+                None,
+                file.writer(),
+                stderr_level.map(|_| stderr.writer()),
+                stderr_level.unwrap_or(LevelFilter::INFO),
+            ),
+            || {
+                tracing::info!(target: super::TARGET, "host");
+                tracing::debug!(target: super::AGENT_RUNTIME_LOG_TARGET, "runtime");
+                tracing::info!(target: codeagent_plugin_tool_runtime::LOG_TARGET, "tool");
+                tracing::info!(target: super::LOCAL_BACKGROUND_JOBS_TARGET, "job");
+                tracing::info!(target: codeagent_plugin_agent_team::LOG_TARGET, "team");
+                tracing::info!(target: codeagent_plugin_subagent::LOG_TARGET,
+                    agent_id = "agent-1", "dispatch");
+                tracing::warn!(target: codeagent_plugin_subagent::LOG_TARGET,
+                    agent_id = "agent-1", code = "runtime", "dispatch failure");
+                tracing::debug!(target: "codeagent_session", "session");
+                tracing::warn!(target: "codeagent_storage", "storage");
+                let untrusted = tracing::warn_span!(target: "external_dependency", "untrusted",
+                    detail = "private-marker");
+                untrusted.in_scope(|| {
+                    tracing::warn!(target: "external_dependency", detail = "private-marker");
+                    tracing::warn!(target: super::TARGET, "safe event inside untrusted span");
+                });
+            },
+        );
+        let lines = file.lines();
+        assert_eq!(
+            messages(&lines),
+            [
+                "host",
+                "runtime",
+                "tool",
+                "job",
+                "team",
+                "dispatch",
+                "dispatch failure",
+                "session",
+                "storage",
+                "safe event inside untrusted span"
+            ]
+        );
+        assert_eq!(lines[1]["level"], "DEBUG");
+        assert_eq!(lines[5]["fields"]["agent_id"], "agent-1");
+        assert_eq!(lines[6]["fields"]["code"], "runtime");
+        assert!(!file.text().contains("private-marker"));
+        assert!(!stderr.text().contains("private-marker"));
+        let expected: &[&str] = match stderr_level {
+            None => &[],
+            Some(LevelFilter::WARN) => &["dispatch failure", "safe event inside untrusted span"],
+            Some(_) => &[
+                "host",
+                "tool",
+                "job",
+                "team",
+                "dispatch",
+                "dispatch failure",
+                "safe event inside untrusted span",
+            ],
+        };
+        assert_eq!(messages(&stderr.lines()), expected);
+    }
+}
 
-                target: codeagent_plugin_subagent::LOG_TARGET,
-                agent_id = "agent-1",
-                "fixture subagent dispatch event"
-
-            );
-            tracing::info!(
-                target: crate::observability::AGENT_RUNTIME_LOG_TARGET,
-                "fixture runtime event"
-            );
-            tracing::info!(
-                target: codeagent_plugin_tool_runtime::LOG_TARGET,
-                call_id = "call-1",
-                "fixture tool runtime event"
-            );
-            tracing::info!(
-                target: super::LOCAL_BACKGROUND_JOBS_TARGET,
-                task_id = "task-1",
-                "fixture background job event"
-            );
-            tracing::info!(target: super::TARGET, "fixture host event");
-            tracing::info!(target: "external_dependency", "fixture external event");
-        },
-    );
-
-    let runtime_lines = runtime_log.lines();
-    assert_eq!(runtime_lines.len(), 4);
-    assert_eq!(
-        runtime_lines[0]["target"],
-        codeagent_plugin_subagent::LOG_TARGET
-    );
-    assert_eq!(runtime_lines[0]["fields"]["team_name"], "team-1");
-    assert_eq!(
-        runtime_lines[0]["fields"]["message"],
-        "fixture coordination event"
-    );
-    assert_eq!(runtime_lines[1]["target"], "codeagent_agent_runtime");
-    assert_eq!(
-        runtime_lines[1]["fields"]["message"],
-        "fixture runtime event"
-    );
-    assert_eq!(runtime_lines[1]["level"], "INFO");
-    assert_eq!(runtime_lines[2]["target"], "codeagent_tool_runtime");
-    assert_eq!(runtime_lines[2]["fields"]["call_id"], "call-1");
-    assert_eq!(runtime_lines[3]["target"], "codeagent_background_jobs");
-    assert_eq!(runtime_lines[3]["fields"]["task_id"], "task-1");
-
-    let tool_runtime_lines = tool_runtime_log.lines();
-    assert_eq!(tool_runtime_lines.len(), 1);
-    assert_eq!(tool_runtime_lines[0]["target"], "codeagent_tool_runtime");
-    assert_eq!(tool_runtime_lines[0]["fields"]["call_id"], "call-1");
-
-    let local_lines = local.lines();
-    assert_eq!(local_lines.len(), 5);
-    let local_targets: Vec<&str> = local_lines
+fn messages(lines: &[serde_json::Value]) -> Vec<&str> {
+    lines
         .iter()
-        .map(|line| line["target"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        local_targets,
-        [
-            "codeagent_agent_subagent",
-            "codeagent_agent_runtime",
-            "codeagent_tool_runtime",
-            "codeagent_background_jobs",
-            super::TARGET,
-        ]
-    );
-}
-
-/// SDV for `subscriber` 中 context-management 文件层的路由
-///
-/// # Brief
-/// 1. 三个内存 writer 分别对应本机层、Agent Runtime 层和 context-management 文件层。
-/// 2. 发一条 session target、一条 storage target、一条无关 target。
-/// 3. 断言前两条只进 context-management 层（含 DEBUG 级别也要进），无关 target 三层都不进。
-#[test]
-fn sdv_observability_routes_context_management_events_only_to_its_own_file() {
-    let local = Captured::default();
-    let runtime_log = Captured::default();
-    let context_management = Captured::default();
-    let local_writer = local.clone();
-    let runtime_writer = runtime_log.clone();
-    let context_management_writer = context_management.clone();
-    tracing::subscriber::with_default(
-        super::subscriber(
-            None,
-            move || local_writer.clone(),
-            move || runtime_writer.clone(),
-            move || context_management_writer.clone(),
-            std::io::sink,
-            std::io::sink,
-            std::io::sink,
-        ),
-        || {
-            tracing::info!(target: "codeagent_session", "fixture session event");
-            tracing::debug!(target: "codeagent_session", "fixture debug event");
-            tracing::warn!(target: "codeagent_storage", "fixture storage event");
-            tracing::warn!(target: "external_dependency", "fixture external event");
-            tracing::info!(target: super::TARGET, "fixture host event");
-        },
-    );
-
-    let context_management_lines = context_management.lines();
-    assert_eq!(context_management_lines.len(), 3);
-    assert_eq!(context_management_lines[0]["target"], "codeagent_session");
-    assert_eq!(
-        context_management_lines[0]["fields"]["message"],
-        "fixture session event"
-    );
-    assert_eq!(context_management_lines[1]["target"], "codeagent_session");
-    assert_eq!(context_management_lines[1]["level"], "DEBUG");
-    assert_eq!(
-        context_management_lines[1]["fields"]["message"],
-        "fixture debug event"
-    );
-    assert_eq!(context_management_lines[2]["target"], "codeagent_storage");
-    assert_eq!(
-        context_management_lines[2]["fields"]["message"],
-        "fixture storage event"
-    );
-
-    let runtime_lines = runtime_log.lines();
-    assert!(runtime_lines.is_empty());
-
-    let local_lines = local.lines();
-    assert_eq!(local_lines.len(), 1);
-    assert_eq!(local_lines[0]["target"], super::TARGET);
-    assert_eq!(local_lines[0]["fields"]["message"], "fixture host event");
-}
-
-/// SDV for `subscriber` 中子代理模块专属文件层的路由
-///
-/// # Brief
-/// 1. 四个内存 writer 分别对应本机层、Agent Runtime 层、context-management 层与子代理层。
-/// 2. 以子代理 target 发一条 INFO 与一条 WARN，再发一条协调插件 target 与一条无关 target。
-/// 3. 断言子代理事件只进子代理层（INFO 与 WARN 都进，级别不做过滤）；协调插件事件进
-///    Agent Runtime 层与本机层、不进子代理层；无关 target 四层都不进。
-#[test]
-fn sdv_observability_routes_subagent_events_only_to_its_own_file() {
-    let local = Captured::default();
-    let runtime_log = Captured::default();
-    let context_management = Captured::default();
-    let subagent_log = Captured::default();
-    let local_writer = local.clone();
-    let runtime_writer = runtime_log.clone();
-    let context_management_writer = context_management.clone();
-    let subagent_writer = subagent_log.clone();
-    tracing::subscriber::with_default(
-        super::subscriber(
-            None,
-            move || local_writer.clone(),
-            move || runtime_writer.clone(),
-            move || context_management_writer.clone(),
-            std::io::sink,
-            std::io::sink,
-            move || subagent_writer.clone(),
-        ),
-        || {
-            tracing::info!(
-                target: codeagent_plugin_subagent::LOG_TARGET,
-                agent_id = "agent-1",
-                "the subagent dispatch was accepted"
-            );
-            tracing::warn!(
-                target: codeagent_plugin_subagent::LOG_TARGET,
-                agent_id = "agent-1",
-                code = "runtime",
-                "the subagent dispatch failed"
-            );
-            tracing::info!(
-                target: codeagent_plugin_subagent::LOG_TARGET,
-                "fixture coordination event"
-            );
-            tracing::info!(target: "external_dependency", "fixture external event");
-        },
-    );
-
-    let subagent_lines = subagent_log.lines();
-    assert_eq!(subagent_lines.len(), 2);
-    assert_eq!(
-        subagent_lines[0]["target"],
-        codeagent_plugin_subagent::LOG_TARGET
-    );
-    assert_eq!(subagent_lines[0]["level"], "INFO");
-    assert_eq!(subagent_lines[0]["fields"]["agent_id"], "agent-1");
-    assert_eq!(
-        subagent_lines[0]["fields"]["message"],
-        "the subagent dispatch was accepted"
-    );
-    assert_eq!(
-        subagent_lines[1]["target"],
-        codeagent_plugin_subagent::LOG_TARGET
-    );
-    assert_eq!(subagent_lines[1]["level"], "WARN");
-    assert_eq!(subagent_lines[1]["fields"]["code"], "runtime");
-    assert_eq!(
-        subagent_lines[1]["fields"]["message"],
-        "the subagent dispatch failed"
-    );
-
-    let runtime_lines = runtime_log.lines();
-    assert_eq!(runtime_lines.len(), 1);
-    assert_eq!(
-        runtime_lines[0]["target"],
-        codeagent_plugin_subagent::LOG_TARGET
-    );
-
-    let local_lines = local.lines();
-    assert_eq!(local_lines.len(), 1);
-    assert_eq!(
-        local_lines[0]["target"],
-        codeagent_plugin_subagent::LOG_TARGET
-    );
-
-    assert!(context_management.lines().is_empty());
+        .map(|line| line["fields"]["message"].as_str().unwrap())
+        .collect()
 }
 
 /// 把写出的字节收集到共享缓冲区的 writer，供日志层测试断言输出。
@@ -395,11 +200,18 @@ impl io::Write for Captured {
 }
 
 impl Captured {
+    fn writer(&self) -> impl Fn() -> Self + Clone + use<> {
+        let captured = self.clone();
+        move || captured.clone()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
     /// 把捕获到的内容按 JSON 行解析；非 JSON 内容会让测试 panic。
     fn lines(&self) -> Vec<serde_json::Value> {
-        let bytes = self.0.lock().unwrap();
-        std::str::from_utf8(&bytes)
-            .unwrap()
+        self.text()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -469,28 +281,20 @@ fn rejects_non_tls_remote_targets_and_unsafe_authorities() {
 }
 
 #[tokio::test]
-async fn http_diagnostics_are_written_to_a_separate_daily_log() {
+async fn http_diagnostics_keep_sanitized_failures_without_route_churn() {
     use codeagent_plugin_http_server::{LOG_TARGET, PluginHttpRoutes};
     use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::layer::SubscriberExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let local = Captured::default();
-    let console = local.clone();
-    let (writer, guard) = super::buffered_log_writer(dir.path(), "http-server.log");
+    let file = Captured::default();
+    let stderr = Captured::default();
     let subscriber = super::subscriber(
         None,
-        move || console.clone(),
-        io::sink,
-        io::sink,
-        io::sink,
-        io::sink,
-        io::sink,
-    )
-    .with(super::http_log_layer(writer));
-
+        file.writer(),
+        Some(stderr.writer()),
+        LevelFilter::INFO,
+    );
     async {
-        tracing::warn!(target: super::TARGET, "unrelated host diagnostic");
+        tracing::warn!(target: super::TARGET, "host diagnostic");
         tracing::debug!(target: LOG_TARGET, plugin = "probe", "HTTP route registered");
         let request = axum::http::Request::get("/api/v2/sdk/operations/private-marker")
             .body(axum::body::Body::empty())
@@ -502,35 +306,18 @@ async fn http_diagnostics_are_written_to_a_separate_daily_log() {
     }
     .with_subscriber(subscriber)
     .await;
-    drop(guard);
 
-    let local = local.lines();
-    assert_eq!(local.len(), 2);
-    assert_eq!(local[1]["target"], LOG_TARGET);
-    let mut messages = Vec::new();
-    for file in std::fs::read_dir(dir.path()).unwrap() {
-        let file = file.unwrap();
-        assert!(
-            file.file_name()
-                .to_string_lossy()
-                .starts_with("http-server.log.")
-        );
-        let raw = std::fs::read_to_string(file.path()).unwrap();
-        assert!(!raw.contains("private-marker"));
-        for line in raw.lines() {
-            let record: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert_eq!(record["target"], LOG_TARGET);
-            messages.push(record["fields"]["message"].as_str().unwrap().to_owned());
-        }
-    }
-    messages.sort();
+    assert!(!file.text().contains("private-marker"));
     assert_eq!(
-        messages,
+        messages(&file.lines()),
         [
-            "HTTP route registered",
-            "HTTP route registration conflict",
-            "HTTP route unregistered",
+            "host diagnostic",
             "SDK operation lookup failed",
+            "HTTP route registration conflict"
         ]
+    );
+    assert_eq!(
+        messages(&stderr.lines()),
+        ["host diagnostic", "HTTP route registration conflict"]
     );
 }

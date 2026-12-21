@@ -156,7 +156,7 @@ class ModelErrorProjection(unittest.TestCase):
     def check_call_logs(self, folder, failures):
         # Each fixture uses a distinct session, with one turn per run.
         seen = set()
-        for path in folder.rglob("model-management.log*"):
+        for path in folder.rglob("core.log.????-??-??"):
             payload = path.read_text(encoding="utf8")
             self.assertNotIn("private-sentinel", payload)
             for line in payload.splitlines():
