@@ -588,6 +588,21 @@ impl SessionRevertApi for SessionRevert {
         params: SessionRevertParams,
     ) -> BoxFuture<'a, Result<RevertResult, RevertError>> {
         Box::pin(async move {
+            match self
+                .session
+                .api
+                .session_exists(&params.session_id)
+                .await
+                .map_err(map_session_error)?
+            {
+                true => {}
+                false => return Err(RevertError::NotFound("session not found".to_string())),
+            }
+            self.session
+                .api
+                .open_session(&params.session_id, None, None)
+                .await
+                .map_err(map_session_error)?;
             // per-session 串行：并发 revert 在该会话的互斥锁上排队，锁内执行完整编排。
             let lock = self.session_lock(&params.session_id);
             let _serial = lock.lock().await;

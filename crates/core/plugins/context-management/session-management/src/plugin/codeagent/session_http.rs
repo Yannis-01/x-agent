@@ -15,7 +15,8 @@
 mod messages;
 
 use super::super::session_view::{
-    check_session_id, dispatch_info_get_waterfall, session_error, session_json,
+    check_session_id, dispatch_info_get_waterfall, ensure_session_exists, session_error,
+    session_json,
 };
 use crate::codeagent::session::Session;
 use crate::codeagent::session_archive::DELETE_TIMEOUT;
@@ -269,6 +270,7 @@ async fn get(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
+    ensure_session_exists(sessions, &session_id).await?;
     // 给出 `parentSessionId` 时按「该父会话目录下的子代理会话」精确定位：找不到就是 404。
     let response = match parent_session_id {
         None => sessions.api.get_session(&session_id).await,
@@ -295,6 +297,7 @@ async fn activate(
 ) -> Result<Json<SessionSetActiveResponse200>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
+    ensure_session_exists(sessions, &session_id).await?;
     let response = sessions
         .api
         .get_session(&session_id)
@@ -329,6 +332,7 @@ async fn delete(
 ) -> Result<Json<SessionDeleteResponse200>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
+    ensure_session_exists(sessions, &session_id).await?;
     if let Ok(archive) = root.get::<SessionArchiveService>() {
         let deleted_id = session_id.clone();
         archive

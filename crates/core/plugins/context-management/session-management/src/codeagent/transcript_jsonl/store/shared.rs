@@ -11,7 +11,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryValue, OperationId, ReadChunk,
     ReadParams, ReadStreamParams, Revision, SubSessionSummary, TranscriptError,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    TranscriptStoreBackend, TranscriptStoreEnvironment, TranscriptSummary, TranscriptTarget,
 };
 use context_management_contracts::transcript::{TranscriptForkReport, TranscriptForkRequest};
 use core_contracts::SessionId;
@@ -34,6 +34,10 @@ impl SharedJsonlStore {
 impl TranscriptStoreBackend for SharedJsonlStore {
     fn kind(&self) -> &'static str {
         <JsonlStore as TranscriptStoreBackend>::kind(&self.store)
+    }
+
+    fn translation_store_environment(&self) -> Option<TranscriptStoreEnvironment> {
+        <JsonlStore as TranscriptStoreBackend>::translation_store_environment(&self.store)
     }
 
     fn config_fingerprint(&self) -> Option<String> {

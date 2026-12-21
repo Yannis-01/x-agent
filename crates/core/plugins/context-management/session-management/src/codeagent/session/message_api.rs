@@ -58,7 +58,7 @@ use super::codec::{message_entry, op_entry};
 use super::ids::generate_message_id;
 use super::message_store::MessageStoreError;
 use super::registry::SessionEntry;
-use super::session::{Session, map_write_error, registry_poisoned_write};
+use super::session::{Session, map_session_write_error, map_write_error, registry_poisoned_write};
 use super::view_log::{Op, ViewLog, revision_id, revision_number};
 use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 
@@ -240,6 +240,9 @@ impl Session {
         wrap: fn(MessageWriteError) -> E,
         plan: impl FnOnce(&SessionEntry) -> Result<WritePlan, E>,
     ) -> Result<AppendReceipt, E> {
+        self.ensure_open(session_id)
+            .await
+            .map_err(|error| wrap(map_session_write_error(error)))?;
         // ① 读注册表找到会话，取它的写锁与持久化开关（会话生命周期内不变）；注册表锁随语句块释放。
         //    已进入销毁流程的会话不等锁，立即拒绝：dispose 正持有写锁 flush 转录。
         let (write_lock, disable_persistence) = self

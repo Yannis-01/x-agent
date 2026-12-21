@@ -367,6 +367,7 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<SessionResponse, SessionError> {
+        self.ensure_exists(session_id).await?;
         let registered = self.registered(session_id)?;
         let init = if registered.is_none() {
             self.load_init(session_id).await?
@@ -439,6 +440,7 @@ impl Session {
         session_id: &SessionId,
         parent_session_id: &SessionId,
     ) -> Result<SessionResponse, SessionError> {
+        self.ensure_exists(session_id).await?;
         let registered = self.registered(session_id)?;
         let init = match &registered {
             Some(_) => None,
@@ -494,6 +496,27 @@ impl Session {
             .map_err(SessionError::Transcript)
     }
 
+    /// 会话必须存在；未登记的会话在这里触发存在性检查（兼容插槽会话在此完成翻译导入）。
+    pub(super) async fn ensure_exists(&self, session_id: &SessionId) -> Result<(), SessionError> {
+        if self.session_exists(session_id).await? {
+            Ok(())
+        } else {
+            Err(SessionError::NotFound)
+        }
+    }
+
+    /// 会话必须存在且已登记：存在但尚未登记时打开并恢复一次，后续按登记会话操作。
+    pub(super) async fn ensure_open(&self, session_id: &SessionId) -> Result<(), SessionError> {
+        if self.registered(session_id)?.is_some() {
+            return Ok(());
+        }
+        if !self.session_exists(session_id).await? {
+            return Err(SessionError::NotFound);
+        }
+        self.open(session_id, None, None).await?;
+        Ok(())
+    }
+
     /// 跨项目恢复判定（AR-SE-19）：原目录取注册表里的原目录，未登记的会话取 init 条目记录的
     /// 目录，两处都没有 → `NotFound`。新目录与原目录双方规范化后比较（规范化失败时用原路径）：
     /// 相同 → `SameProject`；不同 → `DifferentProject { directory: 原目录, resume_command }`，其中
@@ -507,6 +530,9 @@ impl Session {
         session_id: &SessionId,
         new_cwd: &Path,
     ) -> Result<CrossProjectResumeResult, SessionError> {
+        if self.registered(session_id)?.is_none() {
+            block_on(self.ensure_exists(session_id))?;
+        }
         let original = match self.registered(session_id)? {
             Some(registered) => registered.original_cwd,
             None => recorded_directory(block_on(self.load_init(session_id))?)?,

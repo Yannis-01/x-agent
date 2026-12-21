@@ -80,7 +80,13 @@ async fn suggest(
     if let Some(sessions) = sessions.as_ref() {
         let sid = id.clone();
         let exists = sessions
-            .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
+            .call_async(move |service, _| async move {
+                if !service.api.session_exists(&sid).await? {
+                    return Ok::<bool, context_management_contracts::session::SessionError>(false);
+                }
+                let _ = service.api.open_session(&sid, None, None).await;
+                Ok(true)
+            })
             .await
             .ok()
             .and_then(Result::ok)
