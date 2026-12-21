@@ -113,6 +113,7 @@ use subagent_contracts::{SubagentWorkspacePort, WorkspaceLease};
 use tokio::task::JoinSet;
 
 use crate::lock;
+use crate::subagent::execution::failure::report_cause;
 use crate::subagent::execution::isolation;
 use crate::subagent::execution::task::progress::SubagentProgress;
 use crate::subagent::result::SubagentResults;
@@ -578,7 +579,7 @@ fn finish_task(run: &TrackedRun, settled: &Settled) {
     };
     let result = TaskTerminalResult {
         status,
-        summary: settled.summary.clone(),
+        summary: settled.task_summary(),
         usage: settled.usage.clone(),
     };
     if run.task_runtime.finish(&run.handle, result).is_err() {
@@ -602,6 +603,9 @@ pub(crate) struct Settled {
     pub(crate) summary: Option<String>,
     /// 稳定失败分类；成功为 `None`。取值见 [`crate::subagent::result::outcome`] 的口径表。
     pub(crate) error_type: Option<&'static str>,
+    /// 可外传的失败原因码（见 [`crate::subagent::execution::failure`]）；成功、取消与“正在
+    /// 关闭”为 `None`。它只进任务摘要，不写派发台账：台账的失败分类由 `error_type` 表达。
+    pub(crate) cause: Option<String>,
     /// 本次运行的用量；没有已执行报告时为 `None`。
     pub(crate) usage: Option<UsageSummary>,
 }
@@ -613,6 +617,8 @@ impl Settled {
     /// 运行没有交付结果；它们的消耗属于运行时的用量事实，不在这里重复。
     pub(crate) fn from_report(report: SubmissionReport) -> Self {
         let projection = project_outcome(&report.outcome);
+        // 原因码在结局被借用之后提取：投影只看状态，原因取同一条报告里的稳定标识。
+        let cause = report_cause(&report.outcome, &report.errors);
         let usage = match &report.outcome {
             SubmissionOutcome::Executed(executed)
                 if projection.status == SubagentStatus::Completed =>
@@ -627,6 +633,7 @@ impl Settled {
             status: projection.status,
             summary: projection.summary,
             error_type: projection.error_type,
+            cause,
             usage,
         }
     }
@@ -640,8 +647,22 @@ impl Settled {
             status: SubagentStatus::Failed,
             summary: Some(WAIT_FAILED_SUMMARY.to_owned()),
             error_type: None,
+            cause: None,
             usage: None,
         }
+    }
+
+    /// 写进任务登记簿的摘要：成功取结果摘要，失败取“分类: 原因码”。
+    ///
+    /// 任务登记簿的 `summary` 只有成功的运行带结果正文（失败与取消都是 `None`）。失败时父级
+    /// 原本只能看到标签加状态，分不清“没跑起来”与“跑完失败”、更不知道卡在哪一步；因此这里
+    /// 用失败分类加原因码补一行说明。分类与原因码都是稳定标识，可以直接进任务通知。
+    pub(crate) fn task_summary(&self) -> Option<String> {
+        self.summary.clone().or_else(|| {
+            let cause = self.cause.as_ref()?;
+            let kind = self.error_type?;
+            Some(format!("{kind}: {cause}"))
+        })
     }
 }
 

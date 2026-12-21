@@ -199,13 +199,16 @@ fn a_failed_report_carries_the_first_loop_error_in_the_detail() {
     .expect_err("a failed run is not a success");
 
     // 只取第一条 Loop 错误：它是阻止这次运行的直接原因，其余是连带记录。
+    // `detail` 保留上游原文，`cause` 另给可外传的稳定标识——两者取的是同一条错误。
     assert_eq!(
         error,
         SubagentError::Runtime {
             detail: "ModelRequest/HandlerFailed: the first failure".to_owned(),
+            cause: Some("loop.ModelRequest/HandlerFailed".to_owned()),
         }
     );
     assert_eq!(error.code(), "runtime");
+    assert_eq!(error.cause(), Some("loop.ModelRequest/HandlerFailed"));
 }
 
 #[test]
@@ -223,6 +226,8 @@ fn an_interrupted_report_without_loop_errors_falls_back_to_the_outcome() {
         error,
         SubagentError::Runtime {
             detail: "Interrupted".to_owned(),
+            // 没有循环错误可指：给固定分类，不编一条原因。
+            cause: Some("loop.failed".to_owned()),
         }
     );
 }
@@ -268,6 +273,7 @@ fn a_closing_submission_is_cancelled_and_other_skips_keep_their_fallback() {
         .expect_err("a start failure is a runtime error"),
         SubagentError::Runtime {
             detail: "the run failed to start".to_owned(),
+            cause: Some("agent.runtime.start_failed".to_owned()),
         }
     );
     assert_eq!(
@@ -282,6 +288,7 @@ fn a_closing_submission_is_cancelled_and_other_skips_keep_their_fallback() {
         .expect_err("a faulted instance is a runtime error"),
         SubagentError::Runtime {
             detail: "the agent instance faulted".to_owned(),
+            cause: Some("agent.runtime.faulted".to_owned()),
         }
     );
     assert_eq!(
@@ -299,6 +306,7 @@ fn a_closing_submission_is_cancelled_and_other_skips_keep_their_fallback() {
         .expect_err("a failed predecessor is a runtime error"),
         SubagentError::Runtime {
             detail: "ModelRequest/HandlerFailed: the previous run failed".to_owned(),
+            cause: Some("loop.ModelRequest/HandlerFailed".to_owned()),
         }
     );
 }
@@ -318,6 +326,7 @@ fn a_skipped_submission_appends_the_first_upstream_error_code() {
         .expect_err("a start failure is a runtime error"),
         SubagentError::Runtime {
             detail: "the run failed to start: agent.runtime.loop_create_failed".to_owned(),
+            cause: Some("agent.runtime.loop_create_failed".to_owned()),
         }
     );
     assert_eq!(
@@ -332,6 +341,7 @@ fn a_skipped_submission_appends_the_first_upstream_error_code() {
         .expect_err("a faulted instance is a runtime error"),
         SubagentError::Runtime {
             detail: "the agent instance faulted: agent.runtime.worker_faulted".to_owned(),
+            cause: Some("agent.runtime.worker_faulted".to_owned()),
         }
     );
 
@@ -348,6 +358,7 @@ fn a_skipped_submission_appends_the_first_upstream_error_code() {
         .expect_err("a start failure is a runtime error"),
         SubagentError::Runtime {
             detail: "the run failed to start: agent.runtime.session_create_failed".to_owned(),
+            cause: Some("agent.runtime.session_create_failed".to_owned()),
         }
     );
 }

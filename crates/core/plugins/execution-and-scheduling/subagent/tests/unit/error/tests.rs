@@ -13,6 +13,8 @@ fn a_payloadless_runtime_error_maps_to_the_runtime_family() {
         agent_error(AgentError::SessionNotFound),
         SubagentError::Runtime {
             detail: "agent.runtime.session_not_found".into(),
+            // 上游码同时是可外传的原因：与 `detail` 同一取值，但一个只留进程内、一个可以出门。
+            cause: Some("agent.runtime.session_not_found".into()),
         }
     );
 }
@@ -24,6 +26,29 @@ fn a_new_runtime_variant_falls_back_to_its_stable_code() {
         agent_error(AgentError::InstanceLimit),
         SubagentError::Runtime {
             detail: "agent.runtime.instance_limit".into(),
+            cause: Some("agent.runtime.instance_limit".into()),
+        }
+    );
+}
+
+#[test]
+fn session_and_task_failures_carry_a_shareable_code() {
+    // 会话错误的 `detail` 是固定说明；原因码是另一套更精确的分类，可外传。
+    assert_eq!(
+        session_error(
+            &SessionId::from("session-1"),
+            SessionError::PersistenceDisabled
+        ),
+        SubagentError::Runtime {
+            detail: "the session cannot be persisted in this host".into(),
+            cause: Some("session.persistence_unavailable".into()),
+        }
+    );
+    assert_eq!(
+        task_error(TaskError::QuotaExhausted),
+        SubagentError::Task {
+            detail: "the task quota is exhausted".into(),
+            cause: Some("task.quota_exhausted".into()),
         }
     );
 }

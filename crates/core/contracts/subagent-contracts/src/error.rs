@@ -6,10 +6,21 @@
 //!
 //! `detail` 字段是唯一的例外：它保留上游原文，**可能含本机绝对路径**。它只留在
 //! 进程内（错误对象本身），既不进工具载荷，也不进 SSE 正文与日志属性——需要跨出
-//! 进程的地方一律用 [`SubagentError::code`] 给出的稳定错误码。
+//! 进程的地方一律用 [`SubagentError::code`] 给出的稳定错误码，以及
+//! [`SubagentError::cause`] 给出的稳定失败原因。
 //!
 //! [`SubagentError::code`] 给出 `snake_case` 的稳定错误码，供工具错误载荷
 //! 使用。错误码是契约的一部分：实现调整时不得改动已有变体的码。
+//!
+//! # 两层原因
+//!
+//! `code` 只说明“哪一类失败”（`runtime`、`task`、`agent_type_not_found`……）；同一个
+//! `runtime` 背后可能是建会话失败、Loop 建不出来，也可能是模型请求失败——只给类别时，
+//! 调用方与模型看到的都是同一句“运行失败”，无法判断该重试、换参数还是看日志。
+//! 因此 `Runtime` 与 `Task` 另带 `cause`：**可外传的稳定原因码**，例如
+//! `agent.runtime.session_create_failed`、`loop.ModelRequest/HandlerFailed`、
+//! `session.transcript_failed`。它只由标识组成，不含上游自由文本、提示词与本机路径，
+//! 因此可以进入工具拒绝文案与任务摘要；`detail` 仍然只留在进程内。
 
 /// 派发链路所有可能失败的原因。
 ///
@@ -142,6 +153,11 @@ pub enum SubagentError {
         ///
         /// 上游原文原样保留，可能含本机路径：只用于进程内诊断，不得进入工具载荷、SSE 正文或日志属性。
         detail: String,
+        /// 可外传的稳定失败原因码，见 [`SubagentError::cause`]。
+        ///
+        /// 只允许标识（上游 `AgentError::code` 一类的稳定码，或本层定义的分类码）；映射点
+        /// 拿不到可外传的原因时为 `None`，调用方退回按 [`SubagentError::code`] 的固定文案。
+        cause: Option<String>,
     },
 
     /// 任务运行时调用失败；`detail` 是上游给出的原因。
@@ -151,6 +167,10 @@ pub enum SubagentError {
         ///
         /// 上游原文原样保留，可能含本机路径：只用于进程内诊断，不得进入工具载荷、SSE 正文或日志属性。
         detail: String,
+        /// 可外传的稳定失败原因码，见 [`SubagentError::cause`]。
+        ///
+        /// 只允许标识；拿不到可外传的原因时为 `None`。
+        cause: Option<String>,
     },
 
     /// 操作被取消，通常是代次退出或调用方主动中止。
@@ -195,6 +215,22 @@ impl SubagentError {
             Self::Task { .. } => "task",
             Self::Cancelled => "cancelled",
             Self::Internal { .. } => "internal",
+        }
+    }
+
+    /// 返回可外传的稳定失败原因码。
+    ///
+    /// 与 [`SubagentError::code`] 的分工：`code` 是失败类别，`cause` 是这一类失败里
+    /// **具体为什么**（建会话失败、Loop 建不出来、模型请求失败……）。原因码只由稳定标识
+    /// 组成——上游 `AgentError::code`、本层定义的事件/枚举名——因此可以进入工具拒绝文案
+    /// 与任务摘要；上游自由文本仍只在 `detail` 里，不跨出进程。
+    ///
+    /// 只有 `Runtime` 与 `Task` 带原因：其余变体本身就是精确结论（代理类型不存在、
+    /// 并发超限、取消……），不需要再细分。没有可外传原因时为 `None`。
+    pub fn cause(&self) -> Option<&str> {
+        match self {
+            Self::Runtime { cause, .. } | Self::Task { cause, .. } => cause.as_deref(),
+            _ => None,
         }
     }
 }
