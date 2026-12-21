@@ -207,11 +207,23 @@ async fn same_tool_name_in_two_plugins_does_not_collide() {
         .map(|registration| registration.name().as_str().to_owned())
         .collect();
     assert_eq!(names.len(), 4, "{names:?}");
-    assert!(names.contains("plugin.demo.lookup"), "{names:?}");
-    assert!(names.contains("plugin.demo.lookup.b"), "{names:?}");
-    assert!(names.contains("plugin.other.lookup"), "{names:?}");
+    assert!(names.contains("plugin.demo.a.lookup"), "{names:?}");
+    assert!(names.contains("plugin.demo.b.lookup"), "{names:?}");
+    assert!(names.contains("plugin.other.a.lookup"), "{names:?}");
     assert!(names.contains("lookup"), "{names:?}");
     installed.shutdown().await;
+}
+
+#[test]
+fn extension_file_stem_sanitizes_invalid_characters() {
+    assert_eq!(
+        extension_file_stem("plugin-extension:demo@team:1.0.0:user:a:extensions/my tool.ts"),
+        Some("my-tool".to_owned())
+    );
+    assert_eq!(
+        extension_file_stem("plugin-extension:demo@team:1.0.0:user:a:extensions/a.ts"),
+        Some("a".to_owned())
+    );
 }
 
 #[tokio::test]

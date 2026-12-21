@@ -76,6 +76,10 @@ impl Plugin for ExtensionSidecarPlugin {
             config.scope.clone(),
             config.workspace.clone(),
         ));
+        if let Err(error) = activation::install(&context, activation.clone()) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
+            return Err(error);
+        }
         let registry = extensions::ExtensionRegistry::new(
             config.bridge.clone(),
             Some(Arc::clone(&activation)),
