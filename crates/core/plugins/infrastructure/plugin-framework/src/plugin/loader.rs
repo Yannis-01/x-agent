@@ -61,8 +61,9 @@ impl StartupFailures {
     }
 }
 
-/// A host-side diagnostic carried by io::Error::get_ref(). Callers may group by
-/// code(). The plugin cause and the tree error are for trusted diagnostics only.
+/// 内置插件装配时的准备、激活和配置树错误，可从 [`io::Error::get_ref`] 取得。
+/// 仅覆盖 [`BuiltinLoader`] 及其宿主的装配路径，不改变外部模块或运行期业务错误。
+/// 按 [`Self::code`] 分组。对用户只展示 Display，原始错误链和配置树仅供受信宿主诊断。
 #[non_exhaustive]
 pub enum BuiltinLoadError {
     Preparation(Box<dyn Error + Send + Sync>),
@@ -74,7 +75,8 @@ pub enum BuiltinLoadError {
 }
 
 impl BuiltinLoadError {
-    /// Stable across plugin types, languages and individual error messages.
+    /// 准备、激活和配置树错误分别使用 `cordis.prepare`、`cordis.activate` 和
+    /// `cordis.load`，不随插件类型或底层错误文本变化。
     pub fn code(&self) -> &'static str {
         match self {
             Self::Preparation(_) => "cordis.prepare",

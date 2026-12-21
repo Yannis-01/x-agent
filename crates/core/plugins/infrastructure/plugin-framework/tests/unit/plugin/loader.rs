@@ -29,11 +29,36 @@ fn failing_plugin(calls: Arc<AtomicUsize>) -> PreparedPlugin<FunctionPlugin<()>>
 }
 
 fn assert_tree_conflict(error: io::Error) {
-    let detail = error.get_ref().unwrap().downcast_ref::<BuiltinLoadError>();
+    let detail = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<BuiltinLoadError>()
+        .unwrap();
     assert!(matches!(
         detail,
-        Some(BuiltinLoadError::Tree(ConfigTreeError::Conflict(_)))
+        BuiltinLoadError::Tree(ConfigTreeError::Conflict(_))
     ));
+    assert_eq!(detail.code(), "cordis.load");
+    let cause = detail.source().unwrap();
+    assert!(cause.is::<ConfigTreeError>());
+    assert!(!format!("{error} {error:?}").contains(&cause.to_string()));
+}
+
+#[test]
+fn preparation_keeps_private_causes_out_of_display_and_debug() {
+    for message in ["internal-config-value", "内部配置值"] {
+        let cause = io::Error::other(message);
+        let error = io::Error::other(BuiltinLoadError::Preparation(Box::new(cause)));
+        let detail = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<BuiltinLoadError>()
+            .unwrap();
+        assert_eq!(detail.code(), "cordis.prepare");
+        assert_eq!(detail.source().unwrap().to_string(), message);
+        assert!(error.to_string().contains(detail.code()));
+        assert!(!format!("{error} {error:?}").contains(message));
+    }
 }
 
 #[tokio::test]
