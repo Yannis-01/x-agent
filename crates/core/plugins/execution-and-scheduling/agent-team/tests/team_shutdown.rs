@@ -71,6 +71,31 @@ async fn a_negotiated_close_writes_one_close_request_and_marks_the_member() {
 }
 
 #[tokio::test]
+async fn an_idle_member_can_be_asked_to_close() {
+    let harness = ShutdownHarness::new();
+    let mut member = harness.member();
+    member.status = MemberStatus::Idle;
+    harness.seed_member(member).await;
+    let coordinator = harness.coordinator();
+
+    let result = coordinator
+        .request_shutdown(TEAM, MEMBER)
+        .await
+        .expect("an idle member can be asked to close");
+
+    assert_eq!(result.status, MemberOperationStatus::ShutdownRequested);
+    assert_eq!(
+        harness.manifest_member(MEMBER).await.unwrap().status,
+        MemberStatus::ShutdownRequested
+    );
+    assert_eq!(
+        harness.member_mailbox().await.len(),
+        1,
+        "the idle member receives one close request"
+    );
+}
+
+#[tokio::test]
 async fn accepting_a_close_request_terminates_with_normal_exit() {
     let harness = ShutdownHarness::new();
     harness.seed().await;
@@ -112,39 +137,6 @@ async fn a_second_close_request_is_idempotent() {
         harness.member_mailbox().await.len(),
         1,
         "a member that is not running gets no second close request"
-    );
-}
-
-#[tokio::test]
-async fn a_member_that_is_not_running_gets_no_close_request() {
-    let harness = ShutdownHarness::new();
-    let mut member = harness.member();
-    member.status = MemberStatus::Idle;
-    harness.seed_member(member).await;
-
-    let result = harness
-        .coordinator()
-        .request_shutdown(TEAM, MEMBER)
-        .await
-        .expect("a listed member is addressable even when idle");
-
-    assert_eq!(
-        result.status,
-        MemberOperationStatus::Idle,
-        "the current status is reported idempotently"
-    );
-    assert!(
-        harness.member_mailbox().await.is_empty(),
-        "an idle member has no running round to close"
-    );
-    assert_eq!(
-        harness
-            .manifest_member(MEMBER)
-            .await
-            .expect("the member is still on the roster")
-            .status,
-        MemberStatus::Idle,
-        "the roster is not touched"
     );
 }
 
