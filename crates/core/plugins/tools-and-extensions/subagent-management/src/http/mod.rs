@@ -17,7 +17,8 @@
 //! 不重复校验令牌；缺少身份时保持原有的 401 响应。
 
 use agent_plugin_http::{
-    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
 };
 use axum::{
     body::Bytes,
@@ -27,7 +28,6 @@ use axum::{
 };
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::agent::{
     AgentCreateRequest, AgentCreateRequestScope, AgentDeleteQuery, AgentDeleteRequest,
     AgentDeleteRequestSource, AgentDetailPath, AgentDetailQuery, AgentUpdateRequest,
@@ -464,51 +464,52 @@ impl AgentRoutes {
     }
 }
 
-fn unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new(
-            "unavailable",
-            "subagent catalogue is not mounted",
-            false,
-        )),
-    )
+/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
+/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
+fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
+    ApiError::new(status, code, message)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
         .into_response()
+}
+
+fn unavailable() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ApiErrorCode::ServiceUnavailable,
+        "subagent catalogue is not mounted",
+    )
 }
 
 fn unauthorized() -> Response {
-    (
+    api_error(
         StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse::new(
-            "permission_denied",
-            "Bearer token required",
-            false,
-        )),
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
     )
-        .into_response()
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("validation", message, false)),
-    )
-        .into_response()
+    ApiError::invalid_request("validation", message).into_response()
 }
 
 fn catalogue_error(error: AgentCatalogError) -> Response {
-    let (status, code) = match &error {
-        AgentCatalogError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-        AgentCatalogError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        AgentCatalogError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-        AgentCatalogError::Unsupported(_) => (StatusCode::BAD_REQUEST, "unsupported"),
-        AgentCatalogError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    let status = match &error {
+        AgentCatalogError::NotFound(_) => StatusCode::NOT_FOUND,
+        AgentCatalogError::Invalid(_, _) | AgentCatalogError::Unsupported(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        AgentCatalogError::Conflict(_) => StatusCode::CONFLICT,
+        AgentCatalogError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
-        .into_response()
+    let error = error.to_string();
+    match status {
+        StatusCode::NOT_FOUND => ApiError::not_found("not_found", error).into_response(),
+        StatusCode::CONFLICT => api_error(status, ApiErrorCode::Conflict, error),
+        StatusCode::SERVICE_UNAVAILABLE => {
+            api_error(status, ApiErrorCode::ServiceUnavailable, error)
+        }
+        _ => ApiError::invalid_request("validation", error).into_response(),
+    }
 }
 
 /// 一次目录查询没有拿到结果的原因。
@@ -523,11 +524,7 @@ impl QueryFailure {
         match self {
             Self::Catalogue(error) => catalogue_error(error),
             // 查询任务没有正常结束：按内部错误处理，不把请求挂死。
-            Self::Task(error) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new("internal", error.to_string(), true)),
-            )
-                .into_response(),
+            Self::Task(error) => ApiError::internal(error.to_string()).into_response(),
         }
     }
 }

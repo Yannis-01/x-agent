@@ -148,7 +148,7 @@ async fn routes_require_an_authenticated_identity() {
 
     let (status, body) = request(&fixture.router, Method::GET, "/api/v2/mcp", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -159,7 +159,7 @@ async fn routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -170,7 +170,7 @@ async fn routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -181,7 +181,7 @@ async fn routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -325,7 +325,7 @@ async fn error_responses_keep_their_status_and_code() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
 
     let (status, body) = request(
         &fixture.router,
@@ -336,7 +336,7 @@ async fn error_responses_keep_their_status_and_code() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "unsupported");
+    assert_eq!(body["error"]["code"], "unsupported_feature");
 
     let (status, body) = request(
         &fixture.router,
@@ -347,7 +347,7 @@ async fn error_responses_keep_their_status_and_code() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // 没有匹配的问询不是请求错误：成功标志为假，状态码仍是 200。
     let (status, body) = request(
