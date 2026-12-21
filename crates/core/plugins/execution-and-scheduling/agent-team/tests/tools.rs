@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_team_contracts::team::MemberStatus;
+use agent_team_contracts::team::{MemberStatus, PathCapability};
 use core_contracts::{AgentId, CallContext, RequestId, SessionId, SubjectId, ToolCallId, TraceId};
 use serde_json::{Value, json};
 use support::coordinator::{CoordinatorHarness, TEAM};
@@ -275,6 +275,32 @@ fn an_unknown_teammate_mode_is_rejected_before_the_team_is_written() {
     assert!(
         matches!(error, ToolRuntimeError::InvalidInput { .. }),
         "{error:?}"
+    );
+}
+
+#[test]
+fn allowed_paths_accept_strings_and_capability_objects() {
+    let input = team_tools::parse_create(&json!({
+        "name": TEAM,
+        "allowed_paths": [
+            "/work/docs",
+            {"path": "/work/src", "capabilities": ["edit"]}
+        ]
+    }))
+    .expect("both allowed-path shapes are accepted");
+
+    assert_eq!(input.allowed_paths.len(), 2);
+    assert_eq!(
+        input.allowed_paths[0].capabilities,
+        vec![
+            PathCapability::Read,
+            PathCapability::Edit,
+            PathCapability::Write
+        ]
+    );
+    assert_eq!(
+        input.allowed_paths[1].capabilities,
+        vec![PathCapability::Edit]
     );
 }
 

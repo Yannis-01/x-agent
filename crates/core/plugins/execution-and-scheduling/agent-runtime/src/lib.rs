@@ -1,5 +1,6 @@
 //! Agent Runtime 的公开入口。`v2` 提供进程内 Runtime 与 Loop；`descriptor` 和 `plugin` 暴露插件的目录身份与 Cordis 适配入口。
 mod descriptor;
+mod env_access;
 pub mod maintenance;
 pub mod plugin;
 pub mod v2;

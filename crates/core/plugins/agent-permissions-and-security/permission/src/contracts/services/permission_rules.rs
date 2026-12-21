@@ -35,34 +35,4 @@ impl RuleManagement for RuleManagementService {
     }
 }
 
-/// 对外提供规则查询、新增和删除的 Cordis 服务。
-pub struct EditPermissionRulesService(Arc<dyn EditPermissionRules>);
-impl EditPermissionRulesService {
-    /// 包装规则增删查的业务实现。
-    pub fn new(backend: Arc<dyn EditPermissionRules>) -> Self {
-        Self(backend)
-    }
-}
-impl Service for EditPermissionRulesService {
-    const NAME: &'static str = "codeagent.permission.rule-editing";
-}
-impl EditPermissionRules for EditPermissionRulesService {
-    fn add_permission_rule(
-        &self,
-        request: AddPermissionRuleRequest,
-    ) -> crate::contracts::permission::PermissionFuture<'_, AddPermissionRuleReceipt> {
-        self.0.add_permission_rule(request)
-    }
-    fn delete_permission_rule(
-        &self,
-        request: DeletePermissionRuleRequest,
-    ) -> crate::contracts::permission::PermissionFuture<'_, bool> {
-        self.0.delete_permission_rule(request)
-    }
-    fn list_permission_rules(
-        &self,
-        query: ListPermissionRulesQuery,
-    ) -> crate::contracts::permission::PermissionFuture<'_, Vec<PermissionRuleItem>> {
-        self.0.list_permission_rules(query)
-    }
-}
+pub use permission_contracts::EditPermissionRulesService;

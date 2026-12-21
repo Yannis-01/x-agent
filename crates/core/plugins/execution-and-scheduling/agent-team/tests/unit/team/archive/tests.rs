@@ -22,7 +22,7 @@ fn manifest(team_id: &str, name: &str, revision: u64, member_name: Option<&str>)
         updated_at: stamp,
         leader_id: "leader".into(),
         leader_session: Some("leader-session".into()),
-        allowed_paths: vec![format!("/work/{name}")],
+        allowed_paths: vec![format!("/work/{name}").into()],
         hidden_terminal_pages: vec![format!("page-{name}")],
         teammate_default_model: None,
         teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,
@@ -112,7 +112,7 @@ fn a_conflicting_save_adopts_the_disk_members_and_bumps_the_revision() {
     // 调用方仍然决定名字、描述、白名单与隐藏页。
     assert_eq!(merged.name, "renamed");
     assert_eq!(merged.description.as_deref(), Some("renamed description"));
-    assert_eq!(merged.allowed_paths, vec!["/work/renamed".to_owned()]);
+    assert_eq!(merged.allowed_paths[0].path, "/work/renamed");
     assert_eq!(
         merged.hidden_terminal_pages,
         vec!["page-renamed".to_owned()]

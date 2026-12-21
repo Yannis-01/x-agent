@@ -1241,6 +1241,7 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "core-wire",
+ "environment-management-contracts",
  "futures-util",
  "model-access-contracts",
  "permission-contracts",

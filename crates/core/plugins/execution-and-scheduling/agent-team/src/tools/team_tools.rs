@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use agent_team_contracts::team::{AgentTeam, CreateTeamRequest};
+use agent_team_contracts::team::{AgentTeam, AllowedPath, CreateTeamRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tool_execution_contracts::{
@@ -35,7 +35,8 @@ const CREATE_DESCRIPTION: &str = "Create a team led by the current session. A se
 const DELETE_DESCRIPTION: &str = "Disband a team led by the current session. Every member must have no work in flight; the team directory and its archive are deleted and cannot be restored.";
 
 /// `TeamCreate` 接受的字段：只写字段名，不引用取值。
-const CREATE_FIELDS: &str = "the name, the optional description and the optional teammate_mode";
+const CREATE_FIELDS: &str =
+    "the name, the optional description, the optional teammate_mode and the optional allowed_paths";
 
 /// `TeamDelete` 接受的字段。
 const DELETE_FIELDS: &str = "the team name";
@@ -56,6 +57,9 @@ pub struct TeamCreateInput {
     /// 保留原始字符串而不是直接反序列化成枚举：命令行习惯的 `in-process` 与契约写法
     /// `in_process` 都要接受，取值校验统一交给 [`crate::team::parse_teammate_mode`]。
     pub teammate_mode: Option<String>,
+    /// 成员可访问的路径；字符串等价于全部能力，对象显式给出能力。
+    #[serde(default)]
+    pub allowed_paths: Vec<AllowedPath>,
 }
 
 /// `TeamDelete` 的输入。
@@ -145,6 +149,27 @@ fn create_schema() -> Value {
                 "type": "string",
                 "enum": ["auto", "in-process", "tmux", "iterm2"],
                 "description": "How teammates run: auto detects tmux or iTerm2 split panes, in-process keeps them in this process, tmux and iterm2 request a split pane explicitly."
+            },
+            "allowed_paths": {
+                "type": "array",
+                "description": "Paths that teammates may access. A string allows Read, Edit and Write; an object selects capabilities explicitly.",
+                "items": {
+                    "oneOf": [
+                        {"type": "string", "minLength": 1},
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["path"],
+                            "properties": {
+                                "path": {"type": "string", "minLength": 1},
+                                "capabilities": {
+                                    "type": "array",
+                                    "items": {"type": "string", "enum": ["read", "edit", "write"]}
+                                }
+                            }
+                        }
+                    ]
+                }
             }
         }
     })
@@ -186,6 +211,7 @@ async fn execute_create(
         session_id: caller.session_id,
         leader_agent_id: caller.agent_id,
         teammate_mode,
+        allowed_paths: input.allowed_paths,
     };
     match team.create_team(request).await {
         Ok(info) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(json!({

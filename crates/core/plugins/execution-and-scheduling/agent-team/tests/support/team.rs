@@ -187,7 +187,7 @@ impl TeamHarness {
             updated_at: Utc::now(),
             leader_id: AgentId::from("leader"),
             leader_session: Some(SessionId::from("leader-session")),
-            allowed_paths: vec!["/work".to_owned()],
+            allowed_paths: vec!["/work".into()],
             hidden_terminal_pages: Vec::new(),
             teammate_default_model: None,
             teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,

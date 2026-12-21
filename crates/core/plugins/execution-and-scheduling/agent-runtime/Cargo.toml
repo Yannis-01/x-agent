@@ -14,6 +14,7 @@ session-state-contracts = { workspace = true }
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
 core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
+environment-management-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 core-wire = { workspace = true }
 model-access-contracts = { workspace = true }
