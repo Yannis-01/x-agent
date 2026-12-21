@@ -179,8 +179,9 @@ async fn task_routes_require_an_authenticated_identity() {
     for (path, method) in paths {
         let (status, body) = request(&fixture.router, method, &path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["code"], "permission_denied", "{body}");
-        assert_eq!(body["detail"], "Bearer token required", "{body}");
+        assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+        assert_eq!(body["error"]["error_code"], "auth.invalid_request");
+        assert_eq!(body["error"]["message"], "Bearer token required", "{body}");
     }
 }
 
@@ -347,8 +348,9 @@ async fn unknown_tasks_are_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "task.not_found", "{body}");
-    assert_eq!(body["detail"], "task not found", "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["error_code"], "task.not_found");
+    assert_eq!(body["error"]["message"], "task not found", "{body}");
 
     let (status, body) = request(
         &fixture.router,
@@ -358,8 +360,9 @@ async fn unknown_tasks_are_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "task.not_found", "{body}");
-    assert_eq!(body["detail"], "task not found", "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["error_code"], "task.not_found");
+    assert_eq!(body["error"]["message"], "task not found", "{body}");
 }
 
 #[tokio::test]

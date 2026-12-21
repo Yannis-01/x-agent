@@ -16,15 +16,15 @@
 //! 使用进程的当前工作目录。
 
 use agent_plugin_http::{
-    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
 };
 use axum::{
     extract::Extension,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::command::{
     CommandDeletePath, CommandDeleteQuery, CommandDeleteQueryScope, CommandDetailPath,
     CommandDetailQuery, CommandDetailQueryScope, CommandListAllQuery, CommandListQuery,
@@ -93,37 +93,30 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
 ];
 
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    ApiError::bearer_required().into_response()
 }
 
 fn extension_error(error: ExtensionError) -> Response {
     let (status, code) = match &error {
-        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
         ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
-            (StatusCode::FORBIDDEN, "permission_denied")
+            (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden)
         }
-        ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
-        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        ExtensionError::Locked(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        ExtensionError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
         // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
-        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
+        ExtensionError::Unsupported(_) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            ApiErrorCode::UnsupportedFeature,
+        ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, error.to_string())
+        .expect("valid command error mapping")
+        .with_error_code(format!("command.{}", code.as_str()))
         .into_response()
 }
 

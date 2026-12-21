@@ -8,7 +8,9 @@
 //! 只读取请求扩展里的 `RequestPrincipal`，不重复校验令牌。任务注册表随本插件同代次
 //! 发布，路由只在注册表存在时登记；处理器仍保留注册表缺席时的 503 响应。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+};
 use axum::{
     extract::Extension,
     http::{StatusCode, header},
@@ -17,7 +19,6 @@ use axum::{
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::task::{TaskListQuery, TaskListQueryStatus};
 use core_wire::responses::task::{TaskResource, TaskResourceStatus};
 use std::io;
@@ -118,7 +119,16 @@ impl HttpState {
         match jobs.registry().stop(&id, StopCause::User) {
             Ok(StopResult::Requested | StopResult::AlreadyStopping) => {}
             Ok(StopResult::AlreadyTerminal(_)) => {}
-            Err(error) => return problem(StatusCode::CONFLICT, "conflict", &error.to_string()),
+            Err(error) => {
+                return ApiError::new(
+                    StatusCode::CONFLICT,
+                    ApiErrorCode::Conflict,
+                    error.to_string(),
+                )
+                .expect("409 allows conflict")
+                .with_error_code("task.conflict")
+                .into_response();
+            }
         }
         let Some(view) = jobs.registry().get(&id) else {
             return not_found();
@@ -180,32 +190,23 @@ fn wire_status(status: TaskListQueryStatus) -> TaskResourceStatus {
     }
 }
 
-fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
-    )
-        .into_response()
-}
-
 fn unauthorized() -> Response {
-    problem(
-        StatusCode::UNAUTHORIZED,
-        "permission_denied",
-        "Bearer token required",
-    )
+    ApiError::bearer_required().into_response()
 }
 
 fn unavailable() -> Response {
-    problem(
+    ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
+        ApiErrorCode::ServiceUnavailable,
         "task registry is unavailable",
     )
+    .expect("503 allows service_unavailable")
+    .with_error_code("task.unavailable")
+    .into_response()
 }
 
 fn not_found() -> Response {
-    problem(StatusCode::NOT_FOUND, "task.not_found", "task not found")
+    ApiError::not_found("task.not_found", "task not found").into_response()
 }
 
 /// 为当前代次登记全部任务路由。任何一条登记失败都会阻止插件激活。

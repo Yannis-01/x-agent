@@ -18,7 +18,9 @@
 //! 接受；`workspace` 无法解析成目录，带了就拒绝。按客户端给出的其他目录读写
 //! 配置不在本次交付内。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+};
 
 /// MCP 接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
@@ -98,11 +100,10 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
 use axum::{
     body::Bytes,
     extract::Extension,
-    http::{HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use extension_management_contracts::requests::mcp::{
     McpAddBody, McpAddQuery, McpAddRequestConfigScope, McpConfig, McpConfigHttp, McpConfigSse,
     McpConfigStdio, McpConnectPath, McpConnectQuery, McpDisconnectPath, McpDisconnectQuery,
@@ -120,19 +121,7 @@ use mcp_contracts::{
 use std::{collections::BTreeMap, io};
 
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    ApiError::bearer_required().into_response()
 }
 
 /// 读端点接受任何已鉴别的调用者：启动器，或者带 read 作用域的设备令牌。
@@ -146,34 +135,31 @@ fn require_write(principal: Option<RequestPrincipal>) -> Result<(), Response> {
 }
 
 fn mcp_error(error: McpError) -> Response {
-    let (status, code, retryable) = match error.kind() {
-        McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, "validation", false),
-        McpErrorKind::NotFound => (StatusCode::NOT_FOUND, "not_found", false),
-        McpErrorKind::Conflict => (StatusCode::CONFLICT, "conflict", false),
-        McpErrorKind::Unsupported => (StatusCode::BAD_REQUEST, "unsupported", false),
-        McpErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "permission_denied", false),
-        McpErrorKind::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", true),
-        McpErrorKind::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal", true),
-        McpErrorKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout", true),
+    let (status, code) = match error.kind() {
+        McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        McpErrorKind::NotFound => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
+        McpErrorKind::Conflict => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        McpErrorKind::Unsupported => (StatusCode::BAD_REQUEST, ApiErrorCode::UnsupportedFeature),
+        McpErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden),
+        McpErrorKind::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
+        McpErrorKind::Internal => (StatusCode::INTERNAL_SERVER_ERROR, ApiErrorCode::ServerError),
+        McpErrorKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, ApiErrorCode::GatewayTimeout),
         McpErrorKind::Cancelled => (
-            StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
-            "cancelled",
-            false,
+            StatusCode::from_u16(499).expect("valid cancellation status"),
+            ApiErrorCode::ClientClosed,
         ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), retryable).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, error.to_string())
+        .expect("valid mcp error mapping")
+        .with_error_code(format!("mcp.{}", code.as_str()))
         .into_response()
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("validation", message, false)),
-    )
-        .into_response()
+    ApiError::invalid_request("mcp.invalid_request", message).into_response()
 }
 
 /// 处理过程可能直接以 HTTP 响应结束。响应占用的空间较大，装箱后传递。

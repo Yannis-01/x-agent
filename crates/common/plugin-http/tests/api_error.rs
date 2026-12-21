@@ -197,3 +197,21 @@ async fn business_validation_preserves_the_domain_code_and_public_options() {
         }]})
     );
 }
+
+#[tokio::test]
+async fn bearer_required_returns_sdk_auth_error_and_challenge() {
+    let response = ApiError::bearer_required().into_response();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()["www-authenticate"], "Bearer");
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({
+            "error": {
+                "code": "unauthorized",
+                "error_code": "auth.invalid_request",
+                "message": "Bearer token required"
+            }
+        })
+    );
+}

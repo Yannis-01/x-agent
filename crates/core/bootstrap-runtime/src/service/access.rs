@@ -843,6 +843,12 @@ async fn authorize_bearer(
     )
     .await;
     let Some((identity, authenticated_scope)) = identity else {
+        let path = parts.uri.path();
+        if path.starts_with("/api/v1/") || path.starts_with("/api/v2/") {
+            return Err(Box::new(
+                agent_plugin_http::ApiError::bearer_required().into_response(),
+            ));
+        }
         let status = StatusCode::UNAUTHORIZED;
         return Err((
             status,
