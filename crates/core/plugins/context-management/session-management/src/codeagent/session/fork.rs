@@ -87,6 +87,9 @@ impl Session {
         source_session_id: &SessionId,
         options: ForkOptions,
     ) -> Result<ForkOutcome, ForkError> {
+        self.ensure_exists(source_session_id)
+            .await
+            .map_err(map_session_error_to_fork)?;
         let (records, init) = self.read_fork_source(source_session_id).await?;
         // 分叉继承源会话的真实工作目录：已登记会话取真实目录，未登记的按转录最后一条 cwd
         // 元数据事实回退 init 记录目录；不取 worktree 临时切换后的当前目录，也不取创建目录。
@@ -395,6 +398,9 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<SessionResponse>, ForkError> {
+        self.ensure_exists(session_id)
+            .await
+            .map_err(map_session_error_to_fork)?;
         // 父会话必须存在：没有转录就没有下级。
         if self.read_source(session_id).await?.is_empty() {
             return Err(ForkError::SessionNotFound);
@@ -528,6 +534,14 @@ fn map_session_error(error: SessionError) -> ForkError {
         SessionError::AlreadyExists => {
             ForkError::InvalidInput("target session already exists".into())
         }
+        SessionError::NotFound => ForkError::SessionNotFound,
+        other => ForkError::Persistence(format!("{other:?}")),
+    }
+}
+
+/// 存在性检查的会话错误映射到分叉错误。
+fn map_session_error_to_fork(error: SessionError) -> ForkError {
+    match error {
         SessionError::NotFound => ForkError::SessionNotFound,
         other => ForkError::Persistence(format!("{other:?}")),
     }

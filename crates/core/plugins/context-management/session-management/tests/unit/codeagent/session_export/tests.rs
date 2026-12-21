@@ -141,6 +141,20 @@ impl TranscriptApi for FakeTranscript {
     > {
         unreachable!("export only reads")
     }
+
+    fn session_exists<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<bool, TranscriptError>> {
+        Box::pin(async move {
+            if self.unavailable {
+                return Err(TranscriptError::BackendUnavailable {
+                    session_id: session_id.as_str().to_owned(),
+                });
+            }
+            Ok(!self.main.is_empty())
+        })
+    }
 }
 
 /// 用假转录接口装配导出器。
