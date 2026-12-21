@@ -202,6 +202,8 @@ struct RuntimeState {
     abort_settles_waits: AtomicBool,
     /// 脚本化的对外状态：团队的唤醒判定会查它，未脚本化时 `status` 直接炸在调用点。
     status: Mutex<Option<VisibilityStatus>>,
+    /// 快照里的 `agent_status`；未脚本化时按空闲返回。
+    agent_status: Mutex<Option<AgentStatus>>,
     /// `status` 要在下一次调用返回的错误；取用后清空，只生效一次。
     status_error: Mutex<Option<AgentError>>,
     /// 可选的跨替身调用顺序记录：终止链路用 `abort`/`dispose` 事件断言顺序。
@@ -233,6 +235,7 @@ impl Default for FakeAgentRuntime {
                 run_entries: AtomicUsize::new(0),
                 abort_settles_waits: AtomicBool::new(false),
                 status: Mutex::new(None),
+                agent_status: Mutex::new(None),
                 status_error: Mutex::new(None),
                 log: Mutex::new(None),
                 abort_error: Mutex::new(None),
@@ -363,6 +366,11 @@ impl FakeAgentRuntime {
     /// 只影响 `agent_state.status`，不影响受理、终态与交互式语义；未脚本化时按空闲返回。
     pub fn script_status(&self, status: VisibilityStatus) {
         *self.state.status.lock().unwrap() = Some(status);
+    }
+
+    /// 脚本化快照里的 `agent_status`，供存活判定用例把成员摆成运行中。
+    pub fn script_agent_status(&self, status: AgentStatus) {
+        *self.state.agent_status.lock().unwrap() = Some(status);
     }
 
     /// 脚本化快照的交互式语义（`AgentSnapshot.interactive`）。
@@ -560,7 +568,12 @@ impl AgentRuntimeApi for FakeAgentRuntime {
             agent_state: AgentState {
                 status,
                 loop_status: LoopStatus::Idle,
-                agent_status: AgentStatus::Idle,
+                agent_status: self
+                    .state
+                    .agent_status
+                    .lock()
+                    .unwrap()
+                    .unwrap_or(AgentStatus::Idle),
             },
             interactive,
         })

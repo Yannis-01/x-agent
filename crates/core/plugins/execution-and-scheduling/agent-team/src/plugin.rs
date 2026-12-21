@@ -1,4 +1,4 @@
-//! `agent_team` 的 Cordis 适配器。
+﻿//! `agent_team` 的 Cordis 适配器。
 //!
 //! 适配层只声明上游依赖与生命周期；团队编排、工具注册、事件与回收都在业务模块里。
 //! Service 名不是插件身份：逻辑插件身份见 [`crate::DESCRIPTOR`]。
@@ -51,6 +51,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_task_jobs_adapter::TaskJobsRuntime;
@@ -87,7 +88,7 @@ use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, HostEnvironment, IdentityLayer, LifecycleLayer, Mailbox,
     MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ProbingLocation,
     ShutdownCoordinator, StaticProbe, TeamArchive, TeamContextCache, TeamContextSource,
-    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, current_os,
+    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, TeamProgress, current_os,
 };
 use crate::tools::{team_message_tool, team_tools, teammate_tool, tool_source_id};
 
@@ -176,8 +177,8 @@ impl Plugin for AgentTeamPlugin {
         let task_jobs = required::<TaskJobsService>(&context)?;
         // 可选服务：缺席即降级（附件静态段、成员模式、审批、团队开关、事件投影）。
         let attachments = optional::<ContextAttachmentsService>(&context);
-        let _permission_switch = optional::<SessionPermissionModeSwitchService>(&context);
-        let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
+        let permission_switch = optional::<SessionPermissionModeSwitchService>(&context);
+        let permission_query = optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
         let permission_rules = optional::<EditPermissionRulesService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
@@ -243,6 +244,7 @@ impl Plugin for AgentTeamPlugin {
             Arc::new(TaskJobsRuntime::new(task_jobs.registry().clone())),
             events.clone(),
         );
+        lifecycle.set_permission_modes(permission_query, permission_switch);
         let shutdown = Arc::new(ShutdownCoordinator::new(
             agent_runtime.clone(),
             session.clone(),
@@ -267,6 +269,8 @@ impl Plugin for AgentTeamPlugin {
             agent_runtime.clone(),
             cache.clone(),
         ));
+        // 成员进度表：运行时事件监听器写，存活巡检读。
+        let progress = Arc::new(TeamProgress::new());
         // 投递路由要从档案反查 leader 身份来铸造 `CallerContext`，因此档案句柄留一份给 HTTP 层。
         let http_archive = Arc::clone(&archive);
         let team = Arc::new(TeamCoordinator::with_cache(
@@ -285,12 +289,37 @@ impl Plugin for AgentTeamPlugin {
                 session,
                 settings,
                 permission_rules,
+                progress: Arc::clone(&progress),
                 paths,
             },
             cache.clone(),
         ));
         let team_port: Arc<dyn agent_team_contracts::team::AgentTeam> =
             Arc::<TeamCoordinator>::clone(&team);
+        // 进度监听器 + 30 秒存活巡检：监听器登记失败时不启动巡检，避免把"没有观测"误判成失联。
+        match crate::team::progress::register(&context, Arc::clone(&progress)) {
+            Ok(()) => {
+                let watchdog = Arc::clone(&team);
+                let timer = context.spawn_task(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        if let Err(error) = watchdog.reap_stale_members_as().await {
+                            tracing::warn!(
+                                target: crate::LOG_TARGET,
+                                code = error.code(),
+                                "the team liveness scan failed"
+                            );
+                        }
+                    }
+                });
+                if timer.is_err() {
+                    tracing::warn!("the team liveness timer could not be scheduled");
+                }
+            }
+            Err(_) => tracing::warn!("the team progress listeners could not be registered"),
+        }
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn agent_team_contracts::team::AgentTeam> = Arc::clone(&team_port);
         // 计划退出拦截：团队成员调 ExitPlanMode 时改成 Ask，由权限插件走审批。

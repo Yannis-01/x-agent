@@ -93,6 +93,7 @@ pub mod members;
 pub mod mode;
 pub(crate) mod plan;
 pub mod probe;
+pub mod progress;
 pub mod recovery;
 pub mod shutdown;
 mod state;
@@ -123,6 +124,7 @@ pub use probe::{
     DegradeReason, HostEnvironment, HostOs, RuntimeProbe, Selection, StaticProbe, backend_name,
     current_os, select_backend,
 };
+pub use progress::TeamProgress;
 pub use recovery::{OrphanSweeper, RetainReason, RetainedTeam};
 pub use shutdown::{ConvergenceReport, ShutdownCoordinator};
 pub use types::{TeamPaths, TeamSessionState};
@@ -223,6 +225,8 @@ pub struct TeamPorts {
     pub settings: Option<Arc<SettingsProvider>>,
     /// 规则编辑服务（可选）：派生成员时把 `allowed_paths` 写成会话级 allow 规则。
     pub permission_rules: Option<Arc<EditPermissionRulesService>>,
+    /// 成员进度表：存活超时判定读取最近阶段与进展时刻。
+    pub progress: Arc<TeamProgress>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
 }
@@ -305,6 +309,11 @@ impl TeamCoordinator {
     /// 刷新）。
     pub fn context_cache(&self) -> Arc<TeamContextCache> {
         Arc::clone(&self.cache)
+    }
+
+    /// 成员进度表；存活巡检与诊断读同一份。
+    pub fn progress(&self) -> Arc<TeamProgress> {
+        Arc::clone(&self.ports.progress)
     }
 
     /// 绑定调用方，返回把"这次调用是谁"固定下来的视图。
@@ -515,6 +524,10 @@ impl TeamCoordinator {
                 .await?;
             if result.status != MemberOperationStatus::Terminated {
                 active_members.push(member.name.clone());
+            } else {
+                self.ports
+                    .progress
+                    .forget(&SessionId::from(member.member_agent_id.as_str()));
             }
         }
         // 3. 删除之前再确认一次名册：还有成员就不删（删除不可恢复）。
@@ -714,6 +727,8 @@ impl TeamCoordinator {
             pre_plan_mode,
         };
         self.append_member(&team_name, member.clone()).await?;
+        let progress_session = SessionId::from(member.member_agent_id.as_str());
+        self.ports.progress.track(progress_session.clone());
         // 会话建好、首轮提交之前把团队允许路径转成该成员的会话规则；失败只告警，不阻断派生。
         self.apply_allowed_paths(&manifest, &member, &caller.session_id)
             .await;
@@ -735,6 +750,7 @@ impl TeamCoordinator {
                 Ok(info)
             }
             Err(error) => {
+                self.ports.progress.forget(&progress_session);
                 if let Err(cleanup) =
                     remove_member(&*self.ports.archive, &team_name, &member.name).await
                 {
@@ -907,6 +923,17 @@ impl TeamCoordinator {
         let manifest = self.ports.archive.load(team_name).await?;
         ensure_leader(&manifest, caller)?;
         let result = self.ports.shutdown.terminate(team_name, member_name).await;
+        if let Ok(result) = &result
+            && result.status == MemberOperationStatus::Terminated
+            && let Some(member) = manifest
+                .members
+                .iter()
+                .find(|member| member.name == member_name)
+        {
+            self.ports
+                .progress
+                .forget(&SessionId::from(member.member_agent_id.as_str()));
+        }
         // 终止会写名册：leader 身份缓存按保守口径失效。
         self.cache.forget_leader_identity(&caller.session_id);
         result
@@ -1278,6 +1305,73 @@ impl TeamCoordinator {
 
     /// 对一支团队的每个成员做一次存活观测，返回每个成员的报告。
     ///
+    /// 扫描所有团队的进程内成员，终止已经超过阶段阈值与缓冲的成员。
+    ///
+    /// 进度表由运行时事件维护；没有进度记录的成员（例如本进程恢复出的旧成员）跳过，避免把
+    /// "没有观测"误判成"没有进展"。终止失败只记 WARN，下一拍重试。
+    pub async fn reap_stale_members_as(&self) -> Result<(), AgentTeamError> {
+        let manifests = self.ports.archive.list().await?;
+        let now = Instant::now();
+        let thresholds = HeartbeatThresholds::default();
+        for manifest in manifests {
+            for member in &manifest.members {
+                if member.backend != TeamBackend::InProcess
+                    || member.status != MemberStatus::Running
+                {
+                    continue;
+                }
+                let session = SessionId::from(member.member_agent_id.as_str());
+                let Some(progress) = self.ports.progress.snapshot(&session) else {
+                    continue;
+                };
+                let Ok(snapshot) = self.ports.runtime.api.status(&session) else {
+                    continue;
+                };
+                let report = evaluate(
+                    &LivenessInput {
+                        snapshot: &snapshot,
+                        stage: Some(progress.phase),
+                        last_progress: Some(progress.last_progress),
+                        now,
+                        member_name: &member.name,
+                    },
+                    &thresholds,
+                );
+                if report.alive {
+                    continue;
+                }
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    team_name = %manifest.name,
+                    member_name = %member.name,
+                    phase = ?report.phase,
+                    "a stale team member was terminated"
+                );
+                match self
+                    .ports
+                    .shutdown
+                    .terminate_with_reason(&manifest.name, &member.name, "terminated")
+                    .await
+                {
+                    Ok(result) if result.status == MemberOperationStatus::Terminated => {
+                        self.ports.progress.forget(&session);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            target: crate::LOG_TARGET,
+                            team_name = %manifest.name,
+                            member_name = %member.name,
+                            code = error.code(),
+                            "a stale team member could not be terminated"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 团队名先按单段路径名校验，不合法返回 `Internal { detail: "invalid team name" }`。
     /// 只读：不写心跳文件、不因为判定失联就终止成员。`stage` 与 `last_progress` 都给 `None`：本期
     /// 没有进程内的阶段记录源，判定因此按"运行时状态 + 无进展"计算（空闲永不判死，见 [`liveness`]）。
