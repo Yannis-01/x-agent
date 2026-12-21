@@ -16,7 +16,7 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::{
-    DefaultModelPreferenceResponse, ErrorResponse, ModelReference, SetDefaultModelRequest,
+    DefaultModelPreferenceResponse, ModelReference, SetDefaultModelRequest,
     responses::config::{
         ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
         ProviderInfoStatus,
@@ -672,18 +672,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 fn unauthorized() -> Response {
-    let mut response = (
-        StatusCode::UNAUTHORIZED,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(StatusCode::UNAUTHORIZED),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
-    response
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn invalid_body() -> Response {
@@ -691,13 +680,7 @@ fn invalid_body() -> Response {
 }
 
 fn body_error(status: StatusCode) -> Response {
-    (
-        status,
-        Json(
-            ErrorResponse::new("validation", "invalid JSON request body", false)
-                .with_status(status),
-        ),
-    )
+    agent_plugin_http::ApiError::from_status(status, "validation", "invalid JSON request body")
         .into_response()
 }
 
@@ -783,19 +766,8 @@ impl IntoResponse for ModelError {
                 "model service is unavailable",
             ),
         };
-        let mut response = (
-            status,
-            Json(
-                ErrorResponse::new(code, detail, status == Status::SERVICE_UNAVAILABLE)
-                    .with_status(status),
-            ),
-        )
-            .into_response();
-        if status == Status::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
-        }
-        response
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status == Status::SERVICE_UNAVAILABLE)
+            .into_response()
     }
 }

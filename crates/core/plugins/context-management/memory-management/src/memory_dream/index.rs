@@ -387,7 +387,7 @@ pub fn diff_changed_files(
     changed
 }
 
-/// Memory type label from frontmatter for memory.write events.
+/// Memory type label from frontmatter for memory-management/memory.write events.
 pub fn memory_type_of_file(path: &Path) -> String {
     let Ok(text) = fs::read_to_string(path) else {
         return "project".to_owned();

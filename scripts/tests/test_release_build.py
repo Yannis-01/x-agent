@@ -86,5 +86,9 @@ class ReleaseBuild(unittest.TestCase):
 
     def test_release_packages_match_the_real_workspace_binary_owners(self):
         manifest = tomllib.loads((ROOT / "apps/server/Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(TARGET_PACKAGES, {binary["name"]: manifest["package"]["name"]
-                                           for binary in manifest["bin"]})
+        default_bins = {
+            binary["name"]: manifest["package"]["name"]
+            for binary in manifest["bin"]
+            if "required-features" not in binary
+        }
+        self.assertEqual(TARGET_PACKAGES, default_bins)

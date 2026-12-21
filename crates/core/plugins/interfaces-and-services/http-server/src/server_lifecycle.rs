@@ -95,10 +95,8 @@ const ALL_RELOAD_TYPES: [WireReloadType; 6] = [
 ];
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(core_wire::ErrorResponse::new(code, message, false).with_status(status.as_u16())),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, message)
+        .with_retryable(false)
         .into_response()
 }
 
@@ -292,7 +290,19 @@ pub(crate) async fn reload(
             payload: serde_json::Value::Object(payload),
         });
     }
-    (status, Json(ReloadResult { results })).into_response()
+    reload_response(status, ReloadResult { results })
+}
+
+fn reload_response(status: StatusCode, result: ReloadResult) -> Response {
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        let mut details = serde_json::Map::new();
+        details.insert("results".into(), serde_json::json!(result.results));
+        return ApiError::internal("All reload participants failed")
+            .with_error_code("server.reload_failed")
+            .with_details(details)
+            .into_response();
+    }
+    (status, Json(result)).into_response()
 }
 
 pub(crate) async fn dispose(

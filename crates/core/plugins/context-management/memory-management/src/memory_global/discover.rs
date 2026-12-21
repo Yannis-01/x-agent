@@ -88,7 +88,7 @@ struct Discovery<'a> {
 
 impl<'a> Discovery<'a> {
     fn external_allowed(&self, is_user: bool) -> bool {
-        // TODO(memory-phase1-external: AR-WS-FP05 / AR-GLOB-03 require
+        // TODO(memory-external: AR-WS-FP05 / AR-GLOB-03 require
         // per-request includeExternal approval keyed by the request
         // directory's git root; shared with the phase1 workspace TODO.
         // Current workaround: user layer is always allowed (AR-GLOB-01) and

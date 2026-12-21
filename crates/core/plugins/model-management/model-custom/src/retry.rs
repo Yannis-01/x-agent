@@ -1,4 +1,5 @@
 use crate::settings::ModelSettingsCapabilities;
+use agent_model_inference_support::RetryBudget;
 use cac_llm_contracts::request_log::{AttemptEvent, observe_attempt};
 use core_contracts::structured_model::{AdapterCall, Chunk, ChunkStream};
 use core_contracts::{
@@ -19,6 +20,8 @@ use std::{
 #[path = "../tests/unit/retry.rs"]
 mod tests;
 
+const DEFAULT_RETRIES: u32 = 10;
+
 type AttemptStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
 
 enum AttemptItem {
@@ -29,8 +32,7 @@ enum AttemptItem {
 
 pub(super) struct RetryAdapter {
     inner: Arc<dyn ModelAdapter>,
-    max_retries: u32,
-    max_attempts: NonZeroU32,
+    configured_retries: Option<u32>,
     capabilities: ModelSettingsCapabilities,
     roles: Vec<ModelRole>,
     publication_revision: Option<[u8; 32]>,
@@ -55,29 +57,13 @@ impl RetryAdapter {
         roles: Vec<ModelRole>,
         publication_revision: Option<[u8; 32]>,
     ) -> Arc<dyn ModelAdapter> {
-        // 省略 retry 时保留内层的协议回退预算，但不启用网络错误重试。显式禁用则只发一次。
-        let max_retries = configured_retries.unwrap_or(0);
-        let max_attempts = match configured_retries {
-            None => inner.retry_max_attempts(),
-            Some(count) => NonZeroU32::new(count.saturating_add(1)).expect("at least one attempt"),
-        };
-        if max_retries == 0
-            && max_attempts == inner.retry_max_attempts()
-            && capabilities == ModelSettingsCapabilities::default()
-            && roles.is_empty()
-            && publication_revision.is_none()
-        {
-            inner
-        } else {
-            Arc::new(Self {
-                inner,
-                max_retries,
-                max_attempts,
-                capabilities,
-                roles,
-                publication_revision,
-            })
-        }
+        Arc::new(Self {
+            inner,
+            configured_retries,
+            capabilities,
+            roles,
+            publication_revision,
+        })
     }
 
     fn limit<'a>(&self, request: &KernelModelRequest<'a>) -> KernelModelRequest<'a> {
@@ -99,9 +85,8 @@ impl RetryAdapter {
         context: CallContext,
     ) -> ModelChunkStream<'a> {
         let request = self.limit(&request);
-        Self::retry_stream(
+        self.retry_stream(
             context,
-            self.max_retries,
             move |context| {
                 Ok(self.inner.stream(
                     KernelModelRequest {
@@ -118,7 +103,14 @@ impl RetryAdapter {
                     result
                         .as_ref()
                         .err()
-                        .filter(|error| retryable(error.category, error.usage.is_some()))
+                        .filter(|error| {
+                            error.usage.is_none()
+                                && retryable(
+                                    error.category,
+                                    error.upstream_status(),
+                                    error.diagnostics(),
+                                )
+                        })
                         .map(|error| error.category),
                 ),
                 _ => AttemptItem::Visible,
@@ -130,23 +122,40 @@ impl RetryAdapter {
 
     /// Retry before publishing content. Hold the header until the attempt becomes visible.
     fn retry_stream<'a, T: Send + 'a>(
-        context: CallContext,
-        max_retries: u32,
+        &self,
+        mut context: CallContext,
         open: impl Fn(CallContext) -> Result<AttemptStream<'a, T>, ErrorCategory> + Send + 'a,
         classify: impl Fn(&T) -> AttemptItem + Send + 'a,
         terminal_error: impl Fn(ErrorCategory) -> T + Send + 'a,
     ) -> Result<AttemptStream<'a, T>, ErrorCategory> {
+        // 子代理也使用 Primary。未配置时保留原有的参数回退，不继承主对话的网络重试。
+        let protocol_only = self.configured_retries.is_none()
+            && core_runtime_services::llm::model_call_subagent().is_some();
+        let limit = if protocol_only {
+            self.inner.retry_max_attempts()
+        } else {
+            self.retry_max_attempts()
+        };
         let max_retries = context
             .model_max_attempts()
-            .map_or(max_retries, |limit| max_retries.min(limit.get() - 1));
-        if max_retries == 0 || context.model_single_shot() {
-            return open(context);
+            .unwrap_or(limit)
+            .min(limit)
+            .get()
+            - 1;
+        let max_retries = if context.model_single_shot() {
+            0
+        } else {
+            max_retries
+        };
+        context.set_model_max_attempts(NonZeroU32::new(max_retries + 1).unwrap());
+        let budget = RetryBudget::new(max_retries);
+        if max_retries == 0 || protocol_only {
+            return budget.open(|| open(context));
         }
         let mut attempt_context = context.clone();
         let mut retry_after = attempt_context.capture_model_retry_after();
-        let mut source = open(attempt_context)?;
+        let mut source = budget.open(|| open(attempt_context))?;
         Ok(Box::pin(async_stream::stream! {
-            let mut retries = 0;
             loop {
                 let mut header = None;
                 let mut visible = false;
@@ -167,7 +176,7 @@ impl RetryAdapter {
                     }
                 };
                 let may_retry = retry_reason.is_some() && !visible
-                    && retries < max_retries && context.model_route_still_current();
+                    && budget.can_replay() && context.model_route_still_current();
                 drop(source);
                 if !may_retry {
                     if let Some(header) = header {
@@ -176,6 +185,7 @@ impl RetryAdapter {
                     yield terminal;
                     return;
                 }
+                let retries = budget.attempt() - 1;
                 let wait = retry_after.get().copied().unwrap_or_else(|| backoff(retries));
                 let Some(next) = Instant::now().checked_add(wait).filter(|next| *next < context.deadline) else {
                     yield terminal;
@@ -192,9 +202,11 @@ impl RetryAdapter {
                     observe_attempt(AttemptEvent::RetryTimeout);
                 }
                 while Instant::now() < next && !context.is_cancelled() && context.model_route_still_current() {
-                    tokio::time::sleep_until(
-                        next.min(Instant::now() + Duration::from_millis(25)).into(),
-                    ).await;
+                    let check = next.min(Instant::now() + Duration::from_millis(25));
+                    tokio::select! {
+                        _ = context.cancellation_token.cancelled() => break,
+                        _ = tokio::time::sleep_until(check.into()) => {}
+                    }
                 }
                 let stopped = if context.is_cancelled() {
                     Some(ErrorCategory::Cancelled)
@@ -209,11 +221,14 @@ impl RetryAdapter {
                     yield terminal_error(reason);
                     return;
                 }
-                retries += 1;
+                if !budget.take_retry() {
+                    yield terminal;
+                    return;
+                }
                 let mut attempt_context = context.clone();
                 retry_after = attempt_context.capture_model_retry_after();
                 observe_attempt(AttemptEvent::Start);
-                source = match open(attempt_context) {
+                source = match budget.open(|| open(attempt_context)) {
                     Ok(source) => source,
                     Err(error) => {
                         yield terminal_error(error);
@@ -229,7 +244,7 @@ impl ModelAdapter for RetryAdapter {
     fn identity(&self) -> ModelAdapterIdentity {
         let mut identity = self.inner.identity();
         let max_output_tokens = self.capabilities.max_output_tokens();
-        if self.max_retries != 0 || max_output_tokens.is_some() {
+        if self.configured_retries.is_some() || max_output_tokens.is_some() {
             for identity in [identity.text.as_mut(), identity.approval.as_mut()]
                 .into_iter()
                 .flatten()
@@ -237,7 +252,7 @@ impl ModelAdapter for RetryAdapter {
                 let mut digest = Sha256::new();
                 digest.update(b"codeagent.settings-model.policy.v1\0");
                 digest.update(identity.config_digest);
-                digest.update(self.max_retries.to_le_bytes());
+                digest.update(self.configured_retries.unwrap_or_default().to_le_bytes());
                 digest.update(max_output_tokens.unwrap_or(0).to_le_bytes());
                 identity.config_digest = digest.finalize().into();
             }
@@ -258,7 +273,12 @@ impl ModelAdapter for RetryAdapter {
     }
 
     fn retry_max_attempts(&self) -> NonZeroU32 {
-        self.max_attempts
+        NonZeroU32::new(
+            self.configured_retries
+                .unwrap_or(DEFAULT_RETRIES)
+                .saturating_add(1),
+        )
+        .unwrap()
     }
 
     fn protocol_profile(&self) -> Option<&str> {
@@ -295,9 +315,17 @@ impl ModelAdapter for RetryAdapter {
             })
             .remaining_tokens;
         let inner = self.inner.clone();
-        Self::retry_stream(
+        let mut context = context;
+        if call.purpose != core_contracts::structured_model::CallPurpose::Primary {
+            context.enforce_model_single_shot();
+        }
+        if let Some(budget) = &call.budget {
+            let limit = context.model_max_attempts().unwrap_or(budget.max_attempts);
+            context.set_model_max_attempts(limit.min(budget.max_attempts));
+            context.deadline = context.deadline.min(budget.deadline);
+        }
+        self.retry_stream(
             context,
-            self.max_retries,
             move |context| inner.stream_structured(call.clone(), context, limit),
             |chunk| match chunk {
                 Chunk::Start(_) => AttemptItem::Header,
@@ -305,7 +333,13 @@ impl ModelAdapter for RetryAdapter {
                     result
                         .as_ref()
                         .err()
-                        .filter(|error| retryable(error.category, error.usage.is_some()))
+                        .filter(|error| {
+                            error.usage.is_none()
+                                && error.retry_advice != Some(false)
+                                && !error.switch_requested
+                                && error.recovery_hint.is_none()
+                                && retryable(error.category, error.status_code, error.diagnostics())
+                        })
                         .map(|error| error.category),
                 ),
                 _ => AttemptItem::Visible,
@@ -323,12 +357,37 @@ impl ModelAdapter for RetryAdapter {
     }
 }
 
-fn retryable(category: ErrorCategory, has_usage: bool) -> bool {
-    !has_usage
-        && matches!(
-            category,
-            ErrorCategory::RateLimited | ErrorCategory::Unavailable | ErrorCategory::Timeout
-        )
+fn retryable(
+    category: ErrorCategory,
+    status: Option<u16>,
+    diagnostics: Option<&core_contracts::ModelFailureDiagnostics>,
+) -> bool {
+    use core_contracts::ModelFailureCause as Cause;
+    // Unavailable 还包含永久错误（如 404）、证书和协议失败，不能按大类重放。
+    if !matches!(
+        category,
+        ErrorCategory::RateLimited | ErrorCategory::Unavailable | ErrorCategory::Timeout
+    ) {
+        return false;
+    }
+    match status {
+        Some(408 | 429 | 500 | 502 | 503 | 504 | 529) => true,
+        Some(code) if !(200..300).contains(&code) => false,
+        _ => {
+            matches!(
+                category,
+                ErrorCategory::Timeout | ErrorCategory::RateLimited
+            ) || matches!(
+                diagnostics.and_then(|d| d.cause),
+                Some(
+                    Cause::ConnectionReset
+                        | Cause::ConnectionRefused
+                        | Cause::ConnectionAborted
+                        | Cause::BrokenPipe
+                )
+            )
+        }
+    }
 }
 
 fn backoff(attempt: u32) -> Duration {

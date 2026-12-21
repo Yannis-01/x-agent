@@ -200,8 +200,11 @@ async fn unmounted_task_routes_report_the_registry_as_unavailable() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable", "{body}");
-    assert_eq!(body["detail"], "task registry is unavailable", "{body}");
+    assert_eq!(body["error"]["error_code"], "unavailable", "{body}");
+    assert_eq!(
+        body["error"]["message"], "task registry is unavailable",
+        "{body}"
+    );
 
     let (status, body) = request(
         &router,
@@ -211,7 +214,7 @@ async fn unmounted_task_routes_report_the_registry_as_unavailable() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable", "{body}");
+    assert_eq!(body["error"]["error_code"], "unavailable", "{body}");
 }
 
 #[tokio::test]

@@ -17,8 +17,8 @@ use codeagent_plugin_sdk_integration::plugin::browser::{
     BrowserStreamHandler, PROTOCOL,
 };
 use context_management_contracts::session::service::SessionService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility};
 use core_runtime_services::http_server::RequestPrincipal;
 use identity_and_credentials_contracts::identity::{MAX_TOKEN_TTL, TokenScope};
 use identity_and_credentials_contracts::services::DeviceCredentials;
@@ -101,8 +101,8 @@ async fn start() -> Fixture {
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
 
-    let credentials = create_credentials(browser_support::MemoryStore::default())
-        .expect("device credentials");
+    let credentials =
+        create_credentials(browser_support::MemoryStore::default()).expect("device credentials");
     context
         .plugin(CredentialsPlugin, credentials.clone())
         .await
@@ -226,7 +226,7 @@ async fn missing_credentials_are_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     fixture
         .credentials
@@ -253,7 +253,7 @@ async fn missing_credentials_are_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -288,8 +288,16 @@ async fn launcher_and_device_tokens_issue_codes_and_redeem_once() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body["token"].as_str().is_some_and(|token| !token.is_empty()));
-    assert!(body["csrf_token"].as_str().is_some_and(|token| !token.is_empty()));
+    assert!(
+        body["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
+    assert!(
+        body["csrf_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
 
     let (status, body) = request(
         &fixture.router,
@@ -301,7 +309,7 @@ async fn launcher_and_device_tokens_issue_codes_and_redeem_once() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     fixture
         .credentials
@@ -348,7 +356,7 @@ async fn launcher_and_device_tokens_issue_codes_and_redeem_once() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["error_code"], "permission_denied");
 }
 
 #[tokio::test]
@@ -377,11 +385,9 @@ async fn device_ticket_opens_the_browser_socket_once() {
         ],
         Some(json!({})),
         |request| {
-            request.extensions_mut().insert(
-                RequestPrincipal::Device {
-                    owner_id: "local-user".to_owned(),
-                },
-            );
+            request.extensions_mut().insert(RequestPrincipal::Device {
+                owner_id: "local-user".to_owned(),
+            });
         },
     )
     .await;
@@ -422,7 +428,7 @@ async fn device_ticket_opens_the_browser_socket_once() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -440,7 +446,7 @@ async fn device_ticket_opens_the_browser_socket_once() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -453,14 +459,12 @@ async fn device_ticket_opens_the_browser_socket_once() {
         ],
         Some(json!({})),
         |request| {
-            request.extensions_mut().insert(
-                RequestPrincipal::Device {
-                    owner_id: "local-user".to_owned(),
-                },
-            );
+            request.extensions_mut().insert(RequestPrincipal::Device {
+                owner_id: "local-user".to_owned(),
+            });
         },
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "not_found");
 }

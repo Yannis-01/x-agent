@@ -2987,6 +2987,55 @@ async fn ut_enabling_plugin_loads_into_running_unit() {
 }
 
 #[tokio::test]
+async fn ut_extension_registration_rejects_directory_mismatch() {
+    let (_directory, root, entry) = plugin_root();
+    let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
+    let bridge = SidecarBridge::new(ext_policy(), transport.clone());
+    bridge
+        .register_plugin_extension(
+            ext_request(
+                "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts",
+                &entry,
+                &root,
+            ),
+            ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 同 ID 再次注册：directory 与策略根目录不一致，必须被拒绝。
+    let other = _directory.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut mismatched = ext_request(
+        "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts",
+        &entry,
+        &other,
+    );
+    mismatched.worktree = other.to_string_lossy().into_owned();
+    let error = bridge
+        .register_plugin_extension(
+            mismatched,
+            ExtensionPolicy {
+                project: None,
+                // 目录仍指向原 root，模拟后写者用别的目录复用同 ID。
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind, SidecarErrorKind::InvalidRequest));
+    // 后写者的失败回滚不能清掉先写者的登记。
+    assert!(bridge.has_registered_plugins());
+    assert_eq!(
+        bridge.plugin_root("plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts"),
+        Some(root)
+    );
+}
+
+#[tokio::test]
 async fn ut_cleanup_does_not_start_unit() {
     let (_directory, root, entry) = plugin_root();
     let transport = MockTransport::new(unload_error_handler(Arc::new(AtomicBool::new(false))));
@@ -3041,6 +3090,78 @@ async fn ut_failed_unload_keeps_state_for_retry() {
     assert_eq!(bridge.plugin_root(plugin_id), Some(root.clone()));
 
     fail.store(false, Ordering::SeqCst);
+    bridge.unregister_plugin_extension(plugin_id).await.unwrap();
+    assert!(!bridge.has_registered_plugins());
+    assert_eq!(bridge.plugin_root(plugin_id), None);
+}
+
+#[tokio::test]
+async fn ut_unload_not_loaded_is_idempotent_success() {
+    let (_directory, root, entry) = plugin_root();
+    // 单元侧已经卸载：plugin/unload 回 "not loaded"。
+    let handler: FrameHandler = Box::new(move |line: &str| {
+        let frame: Value = serde_json::from_str(line).expect("test transport frame");
+        let Some(id) = frame["id"].as_u64() else {
+            return Vec::new();
+        };
+        match frame["method"].as_str() {
+            Some("unit/initialize") => vec![initialize_response(id)],
+            Some("plugin/load") => {
+                let plugin_id = &frame["params"]["pluginId"];
+                vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "manifest/report",
+                        "params": {
+                            "pluginId": plugin_id,
+                            "hooks": [],
+                            "tools": [],
+                            "commands": [],
+                            "subscriptions": []
+                        }
+                    })
+                    .to_string(),
+                    json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"pluginId": plugin_id, "loadSeq": 1}
+                    })
+                    .to_string(),
+                ]
+            }
+            Some("plugin/unload") => vec![
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": "plugin is not loaded",
+                        "data": {"code": "plugin.failed"}
+                    }
+                })
+                .to_string(),
+            ],
+            Some("unit/shutdown") => {
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()]
+            }
+            _ => Vec::new(),
+        }
+    });
+    let transport = MockTransport::new(handler);
+    let bridge = SidecarBridge::start(ext_policy(), transport.clone())
+        .await
+        .unwrap();
+    let plugin_id = "plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts";
+    bridge
+        .register_plugin_extension(
+            ext_request(plugin_id, &entry, &root),
+            ExtensionPolicy {
+                project: None,
+                root: root.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 单元侧已卸载（例如上次卸载请求超时），重试按幂等成功处理。
     bridge.unregister_plugin_extension(plugin_id).await.unwrap();
     assert!(!bridge.has_registered_plugins());
     assert_eq!(bridge.plugin_root(plugin_id), None);

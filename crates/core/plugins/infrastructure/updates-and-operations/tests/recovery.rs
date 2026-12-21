@@ -219,7 +219,10 @@ async fn report_route_requires_a_trusted_native_launcher() {
     ] {
         let (status, body, _) = request(&router, REPORT, principal, &[]).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["detail"], "a trusted native launcher is required");
+        assert_eq!(
+            body["error"]["message"],
+            "a trusted native launcher is required"
+        );
     }
 
     let (status, _, _) = request(
@@ -242,8 +245,11 @@ async fn runtime_fault_preserves_the_maintenance_error() {
     for path in [SUMMARY, REPORT] {
         let (status, body, _) = request(&router, path, Some(RequestPrincipal::Launcher), &[]).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["detail"], "primary storage requires maintenance");
-        assert_eq!(body["retryable"], false);
+        assert_eq!(
+            body["error"]["message"],
+            "primary storage requires maintenance"
+        );
+        assert_eq!(body["error"]["details"]["retryable"], false);
     }
 }
 
@@ -272,7 +278,7 @@ async fn declared_routes_answer_503_while_the_plugin_is_unmounted() {
     for path in [SUMMARY, REPORT] {
         let (status, body, _) = request(&router, path, Some(RequestPrincipal::Launcher), &[]).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["detail"], "recovery evidence is unavailable");
+        assert_eq!(body["error"]["message"], "recovery evidence is unavailable");
     }
 }
 
@@ -287,7 +293,10 @@ async fn standalone_routes_preserve_the_composition_root_fallbacks() {
     assert_eq!(body["state"], "RecoveryError");
     let (status, body, _) = request(&router, REPORT, Some(RequestPrincipal::Launcher), &[]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["detail"], "a trusted native launcher is required");
+    assert_eq!(
+        body["error"]["message"],
+        "a trusted native launcher is required"
+    );
 
     let empty = standalone_routes(None, "v1");
     let (status, body, _) = request(&empty, SUMMARY, None, &[]).await;

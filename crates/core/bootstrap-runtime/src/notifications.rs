@@ -221,5 +221,10 @@ fn problem(status: StatusCode, request_id: Option<&str>) -> Response {
     if let Some(request_id) = request_id {
         problem = problem.with_request_id(request_id);
     }
-    (status, [(header::CACHE_CONTROL, "no-store")], Json(problem)).into_response()
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        agent_plugin_http::ApiError::from(problem),
+    )
+        .into_response()
 }

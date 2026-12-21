@@ -310,7 +310,7 @@ async fn catalog_routes_require_an_authenticated_identity() {
         let (status, body, _) =
             request(&fixture.router, Method::GET, path, None, false, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["code"], "permission_denied");
+        assert_eq!(body["error"]["code"], "unauthorized");
     }
 }
 

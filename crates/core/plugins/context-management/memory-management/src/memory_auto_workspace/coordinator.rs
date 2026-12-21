@@ -39,9 +39,9 @@ use crate::memory_auto_workspace::{
 
 /// Event emission port.
 pub trait MemoryAutoWorkspaceEventEmitter: Send + Sync {
-    /// Emit `memory.write`.
+    /// Emit `memory-management/memory.write`.
     fn emit_write(&self, payload: MemoryWritePayload);
-    /// Emit `memory.delete`.
+    /// Emit `memory-management/memory.delete`.
     fn emit_delete(&self, payload: MemoryDeletePayload);
 }
 

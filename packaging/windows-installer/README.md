@@ -6,7 +6,7 @@
 
 | 层级 | 目录 | 职责 |
 |---|---|---|
-| **NSIS 极简引导层** | `nsis/installer.nsi` | 仅做 LZMA 固实自解压、WebView2 注册表预检、透传 `/S`、`/D=`、`--upgrade` 等参数给 Rust 可执行文件并传递退出码，不包含任何旧式 NSIS 页面或业务脚本 |
+| **NSIS 极简引导层** | `nsis/installer.nsi` | 对引导主程序做 LZMA 压缩自解压（已压缩 payload 归档免二次压缩）、WebView2 注册表预检、透传 `/S`、`/D=`、`--upgrade` 等参数给 Rust 可执行文件并传递退出码，不包含任何旧式 NSIS 页面或业务脚本 |
 | **Tauri v2 宿主层** | `crates/installer-app` | 920×600 无边框 WebView2 桌面 UI + `--silent` / `--uninstall` 无头命令行双模式入口 |
 | **离线前端层** | `ui/` | 1:1 复刻 `codeagent_b.html` 方案 B 视觉与 7 步流程；Tailwind CSS 编译为本地静态 CSS，零外部 CDN 依赖 |
 | **Rust 核心引擎** | `crates/installer-core` | 真实系统环境检测、路径/磁盘校验、SHA-256 校验与安全解压、事务安装与失败回滚、PATH / 快捷方式 / 开机自启 / 控制面板卸载注册、自删除卸载器 |

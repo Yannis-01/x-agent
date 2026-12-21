@@ -86,7 +86,7 @@
 
 ### Requirement: memory-experience 索引、两阶段检索、反馈与预取
 
-`memory-experience` SHALL 读写 `_experienceIndex.json` 与 `lexical-v1.json`，支持 updatedAt 双格式、低质量计数与正面标记保留、损坏自愈重建、V2 硬校验与 legacy 差异、以及旧索引低质量计数经 `memory-stats` 回填；SHALL 按 `MEMORY_RECALL_V2` 分发 V1（includes/top-1/300ms/3.5 阈值）与 V2（BM25F 五字段/top-3/2s/拒答三选一/强信号×2/同义词/错误签名+2/衰减 0.5/最小分 6.0）；SHALL 执行低质量惩罚 1→-8、2→-15、≥3 硬过滤且检索不读 stats；SHALL 提供注入格式（V2 完整小节 token 预算 2000，V1 guidanceSummary）、lastHitTracker、`memory.recall` 与经验事件；SHALL 检测强否定 64/弱否定 12/正面 15 模式并在负面时调 `memory-stats.degrade_memory_stat` 且累加索引计数，正面只写索引标记；SHALL 实现四层预取门控、错误签名提取、非阻塞预取与 `relevant_experiences` 附件及序列化器；SHALL 订阅当前 turn end 等价事件（`LoopLifecycleWaterfall` AfterTurnEnd）执行反馈检测；SHALL 导出 `REFINE_INSTRUCTIONS` 等常量与 `build_refine_prompt`。
+`memory-experience` SHALL 读写 `_experienceIndex.json` 与 `lexical-v1.json`，支持 updatedAt 双格式、低质量计数与正面标记保留、损坏自愈重建、V2 硬校验与 legacy 差异、以及旧索引低质量计数经 `memory-stats` 回填；SHALL 按 `MEMORY_RECALL_V2` 分发 V1（includes/top-1/300ms/3.5 阈值）与 V2（BM25F 五字段/top-3/2s/拒答三选一/强信号×2/同义词/错误签名+2/衰减 0.5/最小分 6.0）；SHALL 执行低质量惩罚 1→-8、2→-15、≥3 硬过滤且检索不读 stats；SHALL 提供注入格式（V2 完整小节 token 预算 2000，V1 guidanceSummary）、lastHitTracker、`memory-management/memory.recall` 与经验事件；SHALL 检测强否定 64/弱否定 12/正面 15 模式并在负面时调 `memory-stats.degrade_memory_stat` 且累加索引计数，正面只写索引标记；SHALL 实现四层预取门控、错误签名提取、非阻塞预取与 `relevant_experiences` 附件及序列化器；SHALL 订阅当前 turn end 等价事件（`LoopLifecycleWaterfall` AfterTurnEnd）执行反馈检测；SHALL 导出 `REFINE_INSTRUCTIONS` 等常量与 `build_refine_prompt`。
 
 #### Scenario: 索引损坏自愈与字段保留
 - **WHEN** `_experienceIndex.json` 损坏或 lexical 索引缺失，且已有索引条目含 low_quality_recall_count=2、positive_feedback=true
@@ -122,7 +122,7 @@
 
 ### Requirement: memory-migration 首次召回回迁
 
-`memory-migration` SHALL 订阅 `memory.search.first_recall` 事件并执行 ContextFS → legacy 一次性回迁；SHALL 支持反向类型映射、描述生成（aliases[0]→正文首行 100 字符→title）、写入 `<slug>.md`、`MEMORY.md` 索引按 filename 去重追加、`.migrated-to-legacy` 标记幂等与 dry-run 预览；SHALL 跳过非 active 与未知类型，单条目错误记入报告并继续，不删除原目录。
+`memory-migration` SHALL 订阅 `memory-management/memory.search.first_recall` 事件并执行 ContextFS → legacy 一次性回迁；SHALL 支持反向类型映射、描述生成（aliases[0]→正文首行 100 字符→title）、写入 `<slug>.md`、`MEMORY.md` 索引按 filename 去重追加、`.migrated-to-legacy` 标记幂等与 dry-run 预览；SHALL 跳过非 active 与未知类型，单条目错误记入报告并继续，不删除原目录。
 
 #### Scenario: 批量回迁与幂等
 - **WHEN** contextfs/memories 下存在 profile、preferences、experiences 等 active 条目且无标记

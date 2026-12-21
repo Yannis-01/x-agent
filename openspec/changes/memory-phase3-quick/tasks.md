@@ -2,13 +2,13 @@
 
 ## 1. 契约扩展与共享常量
 
-- [x] 1.1 Write tests：在 `context-management-contracts/tests/memory_phase3_contracts.rs` 覆盖四服务槽名称、phase3 类型默认值与 serde、`REFINE_INSTRUCTIONS` 共享常量与 `memory-experience` 重导出，确认 RED。
-- [x] 1.2 Implement：新增 `memory/types_phase3.rs`、`memory/constants_phase3.rs`、`memory/services_phase3.rs` 并导出；`memory-experience` 改为重导出共享 `REFINE_INSTRUCTIONS`。
+- [x] 1.1 Write tests：在 `context-management-contracts/tests/memory_governance_contracts.rs` 覆盖四服务槽名称、phase3 类型默认值与 serde、`REFINE_INSTRUCTIONS` 共享常量与 `memory-experience` 重导出，确认 RED。
+- [x] 1.2 Implement：在 `memory/{memory_eliminate,memory_auto_workspace,memory_auto_experience,memory_dream}/` 新增各插件 `types.rs`/`api.rs`/`service.rs`，在 `memory/common/constants.rs` 集中共享常量并导出；`memory-experience` 改为重导出共享 `REFINE_INSTRUCTIONS`。
 - [x] 1.3 Verify：运行契约测试与 `memory-experience` 回归、fmt/clippy 局部检查，确认 GREEN 并提交。
 
 ## 2. memory_eliminate 子模块
 
-- [x] 2.1 Write tests：在 `memory-management/tests/`（`memory_eliminate`） 覆盖配置默认/解析与非法回退、目录计数排除与不可读、阈值触发/未触发、三级分层判定与保护窗口、`memory.delete` 事件、unlink 失败继续、`enforce_memory_limit` 同步层间重扫/取消/未超限无事件、遥测字段、服务槽与插件生命周期/工厂归属，确认 RED。
+- [x] 2.1 Write tests：在 `memory-management/tests/`（`memory_eliminate`） 覆盖配置默认/解析与非法回退、目录计数排除与不可读、阈值触发/未触发、三级分层判定与保护窗口、`memory-management/memory.delete` 事件、unlink 失败继续、`enforce_memory_limit` 同步层间重扫/取消/未超限无事件、遥测字段、服务槽与插件生命周期/工厂归属，确认 RED。
 - [x] 2.2 Implement：在单一 crate 内新增 `memory_eliminate` 子模块（配置、扫描、分级淘汰、enforce 同步限额、事件发射器、tracing 遥测、env_access/settings、插件适配与服务发布）。
 - [x] 2.3 Verify：运行 memory_eliminate 测试与 fmt/clippy 局部检查，确认 GREEN 并提交。
 
@@ -20,7 +20,7 @@
 
 ## 4. memory_auto_experience 子模块
 
-- [x] 4.1 Write tests：在 `memory-management/tests/`（`memory_auto_experience_*`） 覆盖门控/独立触发失败隔离、per-session coalescing 与 trailing 上限、三步提取提示词、轨迹读取、写入路径发现、memory.write/experience_saved/索引重建与 MEMORY.md 清理、session.closed 排空、服务槽与插件生命周期/工厂归属，确认 RED。
+- [x] 4.1 Write tests：在 `memory-management/tests/`（`memory_auto_experience_*`） 覆盖门控/独立触发失败隔离、per-session coalescing 与 trailing 上限、三步提取提示词、轨迹读取、写入路径发现、memory-management/memory.write/experience_saved/索引重建与 MEMORY.md 清理、session.closed 排空、服务槽与插件生命周期/工厂归属，确认 RED。
 - [x] 4.2 Implement：在单一 crate 内新增 `memory_auto_experience` 子模块（配置与开关、状态机、提示词、轨迹与路径发现、可注入经验执行端口与子代理适配、索引维护接缝、事件/遥测、turn end/session.closed 订阅、插件适配与服务发布）。
 - [x] 4.3 Verify：运行 memory_auto_experience 测试与 fmt/clippy 局部检查，确认 GREEN 并提交。
 

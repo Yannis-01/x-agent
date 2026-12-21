@@ -351,3 +351,26 @@ async fn done_without_finish_reason_is_not_a_transport_error() {
     assert_eq!(diagnostics.failure_stage, Some("missing_finish_reason"));
     assert_eq!(diagnostics.io_error_kind, None);
 }
+
+#[test]
+fn first_content_accepts_reasoning_only_when_it_has_text() {
+    use serde_json::json;
+    let active = |delta| {
+        has_model_content(&model_access_contracts::inference::Frame {
+            event: None,
+            data: serde_json::to_vec(&json!({"choices":[{"index":0,"delta":delta}]})).unwrap(),
+        })
+    };
+    for key in ["reasoning_content", "reasoning"] {
+        assert!(active(json!({(key):"progress"})));
+        assert!(!active(json!({(key):""})));
+        assert!(!active(json!({(key):{"kind":"metadata"}})));
+    }
+    assert!(active(
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"progress"}]})
+    ));
+    assert!(!active(
+        json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]})
+    ));
+    assert!(!active(json!({"role":"assistant"})));
+}

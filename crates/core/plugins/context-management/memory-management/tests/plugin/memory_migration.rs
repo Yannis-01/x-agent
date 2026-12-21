@@ -82,9 +82,14 @@ async fn first_recall_event_triggers_one_time_migration() {
     assert_eq!(fiber.state().state, FiberState::Active);
     assert!(context.get::<MemoryMigrationService>().is_ok());
     context
-        .emit::<MemoryFirstRecallEvent>(MemoryFirstRecallPayload {
-            memory_dir: root.to_string_lossy().into_owned(),
-        })
+        .emit::<MemoryFirstRecallEvent>(
+            codeagent_plugin_memory_management::event_envelope::envelope_for::<
+                MemoryFirstRecallEvent,
+                _,
+            >(MemoryFirstRecallPayload {
+                memory_dir: root.to_string_lossy().into_owned(),
+            }),
+        )
         .unwrap();
     assert!(root.join("a.md").exists());
     assert!(root.join("contextfs/memories/.migrated-to-legacy").exists());

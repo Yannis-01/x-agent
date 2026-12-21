@@ -1,12 +1,12 @@
 //! Cordis adapter for memory-dream.
 //!
-//! TODO(memory-phase3-external: 进程启动 dream 调度入口待定时后台服务另行设计)：
+//! TODO(memory-external: 进程启动 dream 调度入口待定时后台服务另行设计)：
 //! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.1/3.1.6.4（“进程启动调度入口待定时
 //! 后台服务另行设计”）；当前仓 `SchedulerService` 是 Turn 调度器而非通用定时服务，故仅接入
 //! turn_end 后台任务触发，不新增伪调度器。解除阻塞需宿主定时后台服务提供周期任务端口并在进程
 //! 启动装配后注册 dream 调度。
 //!
-//! TODO(memory-phase3-external: 结构化 observability writeStructuredEvent 端口缺失)：
+//! TODO(memory-external: 结构化 observability writeStructuredEvent 端口缺失)：
 //! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.7（auto_dream.* / eviction.*
 //! 遥测）；当前以 tracing 固定事件名/字段等价承载。解除阻塞需 observability-service-contracts
 //! 提供通用结构化事件端口后替换 emit 逻辑。
@@ -63,11 +63,13 @@ impl DreamEventEmitter for ContextDreamEvents {
     fn emit_write(&self, memory_dir: &str, filename: &str, memory_type: &str) {
         if self
             .context
-            .emit::<MemoryWriteEvent>(MemoryWritePayload {
-                memory_dir: memory_dir.to_owned(),
-                filename: filename.to_owned(),
-                memory_type: memory_type.to_owned(),
-            })
+            .emit::<MemoryWriteEvent>(crate::event_envelope::envelope_for::<MemoryWriteEvent, _>(
+                MemoryWritePayload {
+                    memory_dir: memory_dir.to_owned(),
+                    filename: filename.to_owned(),
+                    memory_type: memory_type.to_owned(),
+                },
+            ))
             .is_err()
         {
             debug!("memory_dream_write_event_dispatch_failed");

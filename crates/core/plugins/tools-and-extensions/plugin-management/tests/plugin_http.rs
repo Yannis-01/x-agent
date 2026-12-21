@@ -253,3 +253,42 @@ async fn device_tokens_can_read_but_cannot_write() {
     assert_eq!(body["error"]["code"], "forbidden");
     assert_eq!(body["error"]["error_code"], "auth.root_token_required");
 }
+
+#[tokio::test]
+async fn marketplace_failures_identify_the_domain() {
+    let fixture = start().await;
+    for (method, path, input, expected, reason) in [
+        (
+            Method::POST,
+            "/api/v2/marketplaces",
+            Some(json!({})),
+            StatusCode::BAD_REQUEST,
+            "marketplace.invalid_request",
+        ),
+        (
+            Method::GET,
+            "/api/v2/marketplaces/ghost",
+            None,
+            StatusCode::NOT_FOUND,
+            "marketplace.not_found",
+        ),
+        (
+            Method::GET,
+            "/api/v2/marketplaces/ghost/plugins/missing",
+            None,
+            StatusCode::NOT_FOUND,
+            "marketplace.not_found",
+        ),
+    ] {
+        let (status, body) = request(
+            &fixture.router,
+            method,
+            path,
+            Some(RequestPrincipal::Launcher),
+            input,
+        )
+        .await;
+        assert_eq!(status, expected, "{path}: {body}");
+        assert_eq!(body["error"]["error_code"], reason);
+    }
+}

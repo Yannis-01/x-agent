@@ -29,13 +29,13 @@ use crate::memory_experience::{
 
 /// Event emitter port for experience memory.
 pub trait MemoryExperienceEventEmitter: Send + Sync {
-    /// Emit `memory.recall`.
+    /// Emit `memory-management/memory.recall`.
     fn emit_recall(&self, payload: MemoryRecallPayload);
-    /// Emit `memory.experience_inject.completed`.
+    /// Emit `memory-management/memory.experience_inject.completed`.
     fn emit_inject_completed(&self, payload: MemoryExperienceInjectCompletedPayload);
-    /// Emit `memory.experience_feedback.applied`.
+    /// Emit `memory-management/memory.experience_feedback.applied`.
     fn emit_feedback_applied(&self, payload: MemoryExperienceFeedbackAppliedPayload);
-    /// Emit `memory.delete`.
+    /// Emit `memory-management/memory.delete`.
     fn emit_delete(&self, payload: MemoryDeletePayload);
 }
 

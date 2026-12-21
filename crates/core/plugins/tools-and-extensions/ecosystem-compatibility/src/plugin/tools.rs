@@ -5,7 +5,7 @@ use codeagent_compatibility_plugin_host_manager::{
     ToolExecuteResponse,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::Instant,
 };
@@ -40,7 +40,6 @@ impl ExtensionTools {
     ) -> Self {
         let mut owners = HashMap::<String, ToolRegistrationOwner>::new();
         let mut registrations = Vec::new();
-        let mut used = HashSet::new();
         for declaration in declarations {
             let owner = owners
                 .entry(declaration.plugin_id.clone())
@@ -53,7 +52,6 @@ impl ExtensionTools {
                 declaration,
                 owner,
                 workspace,
-                &mut used,
             ) {
                 Ok(registration) => registrations.push(registration),
                 Err(error) => tracing::warn!(
@@ -81,23 +79,21 @@ fn register_tool(
     declaration: PluginTool,
     owner: ToolRegistrationOwner,
     workspace: &str,
-    used: &mut HashSet<String>,
 ) -> Result<ToolRegistration, ToolRuntimeError> {
     let PluginTool { plugin_id, tool } = declaration;
     let plugin_name = extension_plugin_name(&plugin_id);
-    let (mut registered, wire) = match &plugin_name {
-        Some(name) => (
-            format!("{TOOL_NAMESPACE}{name}.{}", tool.name),
-            tool.name.clone(),
-        ),
+    // 固定三段式 plugin.<插件名>.<脚本文件名词干>.<工具名>：同一插件的不同脚本
+    // 声明同名工具时互不覆盖，名称也不随声明顺序变化。
+    let (registered, wire) = match &plugin_name {
+        Some(name) => {
+            let stem = extension_file_stem(&plugin_id).unwrap_or_else(|| "extension".to_owned());
+            (
+                format!("{TOOL_NAMESPACE}{name}.{stem}.{}", tool.name),
+                tool.name.clone(),
+            )
+        }
         None => (tool.name.clone(), tool.name.clone()),
     };
-    // 同一插件的两个脚本声明同名工具时，用脚本文件名词干区分，两个都能进目录。
-    if !used.insert(registered.clone()) {
-        let stem = extension_file_stem(&plugin_id).unwrap_or("extension");
-        registered = format!("{registered}.{stem}");
-        used.insert(registered.clone());
-    }
     let source = ToolSourceId::new(format!("codeagent/extension/{plugin_id}/{}", tool.name))?;
     let definition = build_definition(
         registered,
@@ -112,11 +108,23 @@ fn register_tool(
     runtime.register(scope, definition, options)
 }
 
-/// 扩展脚本的文件名词干，用来区分同一插件里同名的工具。
-fn extension_file_stem(plugin_id: &str) -> Option<&str> {
+/// 扩展脚本的文件名词干，用来区分同一插件里不同脚本的同名工具。
+/// `ToolName` 不接受的字符替换为 `-`，为空时回退为 `extension`。
+fn extension_file_stem(plugin_id: &str) -> Option<String> {
     let file = plugin_id.rsplit(':').next()?;
-    let name = file.rsplit('/').next()?;
-    name.split('.').next().filter(|stem| !stem.is_empty())
+    let name = file.rsplit(['/', '\\']).next()?;
+    let stem = name.split('.').next().filter(|stem| !stem.is_empty())?;
+    let sanitized: String = stem
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 /// 插件扩展 ID 里的插件名；旧扩展返回 `None`。

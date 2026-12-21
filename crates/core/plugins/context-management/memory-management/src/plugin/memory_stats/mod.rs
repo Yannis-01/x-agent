@@ -51,7 +51,8 @@ impl Plugin for MemoryStatsPlugin {
         let recall_store = store.clone();
         context
             .on(
-                Listener::<MemoryRecallEvent>::observer_sync(move |_, payload| {
+                Listener::<MemoryRecallEvent>::observer_sync(move |_, envelope| {
+                    let payload = envelope.properties;
                     recall_store.record_recall(
                         &payload.memory_dir,
                         &payload.filename,
@@ -66,7 +67,8 @@ impl Plugin for MemoryStatsPlugin {
         let delete_store = store.clone();
         context
             .on(
-                Listener::<MemoryDeleteEvent>::observer_sync(move |_, payload| {
+                Listener::<MemoryDeleteEvent>::observer_sync(move |_, envelope| {
+                    let payload = envelope.properties;
                     if let Err(error) =
                         delete_store.remove_memory_stat(&payload.memory_dir, &payload.filename)
                     {
@@ -81,7 +83,8 @@ impl Plugin for MemoryStatsPlugin {
         let write_store = store.clone();
         context
             .on(
-                Listener::<MemoryWriteEvent>::observer_sync(move |_, payload| {
+                Listener::<MemoryWriteEvent>::observer_sync(move |_, envelope| {
+                    let payload = envelope.properties;
                     write_store.sync_after_write(&payload.memory_dir);
                     Ok(())
                 })

@@ -35,6 +35,8 @@ impl HttpsModelProvider {
             request_options: Arc::default(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
+            extensions: None,
+            history: None,
             configured_output_limit: None,
             usage_mode: UsageMode::Strict,
             profile: HttpsModelProtocol::OpenAiChat.profile().into(),
@@ -1584,6 +1586,31 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
             if matches!(reply.content.as_slice(), [model_access_contracts::inference::ContentBlock::Text { text, .. }] if text == "Hello"))
         );
         assert!(started.elapsed() > first_content);
+        if protocol == HttpsModelProtocol::OpenAiChat {
+            let thinking = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n";
+            let completed = decode([
+                (0, header),
+                (10, thinking),
+                (15, thinking),
+                (15, text),
+                (10, terminal),
+            ])
+            .collect::<Vec<_>>()
+            .await;
+            assert!(matches!(completed.last(), Some(Ok(Chunk::Finish(Ok(_))))));
+            let stalled = decode([
+                (0, header),
+                (10, thinking),
+                (30, text),
+                (0, HEARTBEAT),
+                (0, terminal),
+            ])
+            .collect::<Vec<_>>()
+            .await;
+            assert!(
+                matches!(stalled.last(),Some(Ok(Chunk::Finish(Err(failure)))) if failure.to_public_error().code == "timeout")
+            );
+        }
     }
 }
 
@@ -1799,6 +1826,9 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 assert!(request.get("enable_thinking").is_none());
                 let partial_tool = messages.len() == 1 && messages[0]["content"] == "run echo";
                 let (message, finish) = match messages.as_slice() {
+                    [user] if user["content"] == "tagged stream" => {
+                        (json!({"role":"assistant","content":"<think>check</think>answer"}), "stop")
+                    }
                     [user] if user["content"] == "plain stream" => {
                         assert!(request.get("tools").is_none());
                         (json!({"role":"assistant","content":"working","reasoning":{"kind":"metadata"},"reasoning_content":"check input"}), "stop")
@@ -1822,6 +1852,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                     [user, assistant, result] => {
                         assert_eq!(user["content"], "run echo");
                         assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+                        assert_eq!(assistant["reasoning_content"],"check input");
                         assert_eq!(
                             result,
                             &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
@@ -1867,10 +1898,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let adapter = gateway
         .model_with_defaults(
             &model.model_id,
-            ModelDefaults {
-                thinking_format: Some(ThinkingFormat::Qwen),
-                ..ModelDefaults::default()
-            },
+            serde_json::from_value(
+                json!({"thinkingFormat":"qwen","reasoningTags":true,"replayReasoning":true}),
+            )
+            .unwrap(),
             None,
         )
         .unwrap();
@@ -1885,12 +1916,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         BTreeMap::from([(model.clone(), adapter)]),
     );
     let context = || {
-        CallContext::new(
+        let mut ctx = CallContext::new(
             "request".into(),
             "trace".into(),
             Instant::now() + Duration::from_secs(10),
             "owner".into(),
-        )
+        );
+        ctx.session_id = Some("replay-session".into());
+        ctx
     };
     let runtime = crate::ScopedModelRuntime::for_catalog(
         &catalog,
@@ -1901,7 +1934,11 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             contains: |profile| profile == "openai-chat",
             register: |_, _| unreachable!(),
         },
-    );
+    )
+    .with_fixed_target(model_access_contracts::inference::ModelTargetOptions {
+        route: model.provider_id.clone(),
+        model_id: Some(model.model_id.clone()),
+    });
     let mut call = AdapterCall {
         messages: vec![AdapterMessage {
             role: Role::User,
@@ -2174,6 +2211,19 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         assert_eq!(rx.try_recv().unwrap().as_deref(), Some("gateway"));
         assert!(rx.try_recv().is_err());
     }
+    call.messages[0].content = MessageContent::Text("tagged stream".into());
+    let reply = runtime
+        .prepare_call(options.clone(), None)
+        .await
+        .unwrap()
+        .complete(call.clone())
+        .await
+        .unwrap();
+    assert!(matches!(&reply.content[..], [
+        ContentBlock::Thinking { thinking, .. },
+        ContentBlock::Text { text, .. },
+    ] if text == "answer" && thinking == "check"));
+
     call.messages[0].content = MessageContent::Text("plain JSON".into());
     controls.transport = Some(TransportPreference::NonStream);
     let mut unsupported = controls.clone();

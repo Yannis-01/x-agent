@@ -199,7 +199,20 @@ fn validation(message: impl Into<String>) -> Response {
     ApiError::invalid_request("validation", message).into_response()
 }
 
-/// 插件管理没有完成操作的原因对应的响应。
+fn marketplace_failure(error: PluginError) -> Response {
+    match error {
+        PluginError::NotFound(message) => {
+            ApiError::not_found("marketplace.not_found", format!("{message} not found"))
+                .into_response()
+        }
+        PluginError::Invalid(field, reason) => {
+            ApiError::validation_error("marketplace.invalid_request", &field, &reason, &[])
+                .into_response()
+        }
+        other => failure(other),
+    }
+}
+
 /// 插件管理没有完成操作的原因对应的响应。
 fn failure(error: PluginError) -> Response {
     // 先取出说明文字，再按错误的原因选择状态码和类别。
@@ -527,6 +540,9 @@ impl HttpState {
             .await
         {
             Ok(detail) => Json(detail_of(&detail)).into_response(),
+            Err(PluginError::NotFound(_)) => {
+                ApiError::not_found("not_found", "Plugin not found").into_response()
+            }
             Err(error) => failure(error),
         }
     }
@@ -685,7 +701,7 @@ impl HttpState {
                 })
                 .into_response()
             }
-            Err(error) => failure(error),
+            Err(error) => marketplace_failure(error),
         }
     }
 
@@ -722,7 +738,7 @@ impl HttpState {
                 },
             })
             .into_response(),
-            Err(error) => failure(error),
+            Err(error) => marketplace_failure(error),
         }
     }
 
@@ -782,7 +798,15 @@ impl HttpState {
                 })
                 .into_response()
             }
-            Err(error) => failure(error),
+            Err(PluginError::NotFound(_)) => ApiError::not_found(
+                "marketplace.not_found",
+                format!(
+                    "Plugin {} or marketplace {} not found",
+                    path.plugin_name, path.marketplace_name
+                ),
+            )
+            .into_response(),
+            Err(error) => marketplace_failure(error),
         }
     }
 
@@ -793,7 +817,11 @@ impl HttpState {
             return response;
         }
         let Ok(body) = parse_body::<MarketplaceAddBody>(&body) else {
-            return validation("the request body does not match the contract");
+            return ApiError::invalid_request(
+                "marketplace.invalid_request",
+                "the request body does not match the contract",
+            )
+            .into_response();
         };
         // 市场登记在用户级，与项目无关。相对路径按服务的工作目录解析。
         let request = AddMarketplaceRequest {
@@ -807,7 +835,7 @@ impl HttpState {
                 already_materialized: added.already_materialized,
             })
             .into_response(),
-            Err(error) => failure(error),
+            Err(error) => marketplace_failure(error),
         }
     }
 
@@ -835,7 +863,7 @@ impl HttpState {
                 ),
             })
             .into_response(),
-            Err(error) => failure(error),
+            Err(error) => marketplace_failure(error),
         }
     }
 
@@ -859,7 +887,7 @@ impl HttpState {
                 message: format!("marketplace {} refreshed", refreshed.name),
             })
             .into_response(),
-            Err(error) => failure(error),
+            Err(error) => marketplace_failure(error),
         }
     }
 
@@ -875,7 +903,11 @@ impl HttpState {
             return response;
         }
         let Ok(body) = parse_body::<AutoUpdateBody>(&body) else {
-            return validation("the request body does not match the contract");
+            return ApiError::invalid_request(
+                "marketplace.invalid_request",
+                "the request body does not match the contract",
+            )
+            .into_response();
         };
         match self
             .service
@@ -897,7 +929,7 @@ impl HttpState {
                 })
                 .into_response()
             }
-            Err(error) => failure(error),
+            Err(error) => marketplace_failure(error),
         }
     }
 }

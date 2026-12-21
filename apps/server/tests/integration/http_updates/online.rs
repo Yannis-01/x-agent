@@ -1214,7 +1214,7 @@ async fn downloads_signed_archive_reports_progress_and_only_installs_its_receipt
         .await;
     assert!(matches!(
         conflict,
-        Err((StatusCode::CONFLICT, problem)) if problem["code"] == "update_busy"
+        Err((StatusCode::CONFLICT, problem)) if problem["error"]["error_code"] == "update_busy"
     ));
     operation_lock.unlock().unwrap();
     drop(operation_lock);

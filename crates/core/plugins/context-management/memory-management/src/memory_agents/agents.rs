@@ -11,7 +11,7 @@ use crate::memory_agents::{config::MemoryAgentsConfig, path, prompt, snapshot};
 
 /// Event emitter port for agent memory.
 pub trait MemoryAgentsEventEmitter: Send + Sync {
-    /// Emit `memory.delete`.
+    /// Emit `memory-management/memory.delete`.
     fn emit_delete(&self, payload: MemoryDeletePayload);
 }
 

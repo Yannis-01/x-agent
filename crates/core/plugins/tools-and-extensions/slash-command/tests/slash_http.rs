@@ -685,3 +685,27 @@ async fn execute_reports_a_missing_conversation_runtime_after_an_admission_not_f
     assert_eq!(body["error"]["code"], "service_unavailable");
     assert_eq!(body["error"]["message"], "agent runtime is unavailable");
 }
+
+#[tokio::test]
+async fn both_session_command_versions_require_auth_and_a_command() {
+    let (_runtime, router) = start().await;
+    for version in ["v1", "v2"] {
+        let path = format!("/api/{version}/session/session-1/command");
+        let (status, _) = call(&router, "POST", &path, None, Some("{}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = call(
+            &router,
+            "POST",
+            &path,
+            Some(RequestPrincipal::Launcher),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["message"], "Command is required");
+        assert_eq!(
+            body["error"]["details"]["validation_errors"][0]["path"][0],
+            "command"
+        );
+    }
+}
