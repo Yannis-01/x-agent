@@ -2609,6 +2609,7 @@ dependencies = [
  "model-selection-contracts",
  "observability-service-contracts",
  "permission-contracts",
+ "ring",
  "rmp-serde",
  "rusqlite",
  "rustc-hash",

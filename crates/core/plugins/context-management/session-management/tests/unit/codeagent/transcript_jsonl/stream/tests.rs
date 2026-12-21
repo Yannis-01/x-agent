@@ -789,3 +789,51 @@ fn select_and_snapshot_filters_work_in_both_directions() {
         vec![vec![3], vec![1]],
     );
 }
+
+#[test]
+fn parallel_forward_matches_sequential_for_large_modern_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.jsonl");
+    let mut content = String::new();
+    // 首行带 format 与行内修订号（走并行路径），后面混入无行内修订号的行验证消费端顺序补号。
+    for revision in 0..15000_u64 {
+        if revision == 0 {
+            content.push_str(&entry_line(revision, Some(2), "user"));
+        } else if revision % 1000 == 7 {
+            let value = serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{revision}"),
+                "message": { "role": "user", "content": "legacy-like" },
+            });
+            content.push_str(&format!("{value}\n"));
+        } else {
+            content.push_str(&entry_line(revision, None, "user"));
+        }
+    }
+    assert!(
+        content.len() > 1024 * 1024,
+        "fixture must cross the parallel threshold"
+    );
+    std::fs::write(&path, content.as_bytes()).unwrap();
+
+    let params = ReadStreamParams::default();
+    let chunk = ReadChunk::Batch(256);
+    let sequential: Vec<EntryRecord> = forward(content.as_bytes(), params.clone(), chunk)
+        .flat_map(|batch| batch.unwrap())
+        .collect();
+    assert!(crate::codeagent::transcript_jsonl::stream_parallel::eligible(&path, &params, chunk));
+    let parallel = crate::codeagent::transcript_jsonl::stream_parallel::ParallelForward::new(
+        path,
+        session(),
+        chunk,
+    )
+    .unwrap();
+    let parallel: Vec<EntryRecord> = parallel.flat_map(|batch| batch.unwrap()).collect();
+    let normalize = |records: Vec<EntryRecord>| {
+        records
+            .into_iter()
+            .map(|record| (record.revision, record.entry.to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(normalize(parallel), normalize(sequential));
+}

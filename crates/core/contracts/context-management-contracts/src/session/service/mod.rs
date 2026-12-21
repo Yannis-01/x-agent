@@ -28,6 +28,8 @@ pub mod session_meta_tag;
 pub mod session_meta_title;
 #[path = "../../service/session-revert/mod.rs"]
 pub mod session_revert;
+#[path = "../../service/session-view-log/mod.rs"]
+pub mod session_view_log;
 #[path = "../../service/session-worktree/mod.rs"]
 pub mod session_worktree;
 
@@ -46,6 +48,9 @@ pub use session_meta_cwd::SessionMetaCwdService;
 pub use session_meta_tag::SessionMetaTagService;
 pub use session_meta_title::SessionMetaTitleService;
 pub use session_revert::SessionRevertService;
+pub use session_view_log::{
+    SessionViewLog, SessionViewLogApi, SessionViewLogService, SessionViewSlot,
+};
 pub use session_worktree::{
     SessionWorktreeEnterEvent, SessionWorktreeExitEvent, SessionWorktreeService,
 };

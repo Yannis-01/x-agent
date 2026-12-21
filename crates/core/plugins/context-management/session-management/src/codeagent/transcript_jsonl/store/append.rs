@@ -93,6 +93,14 @@ impl JsonlStore {
             .await?;
         let file = target.file();
         let runtime = target.runtime();
+        let existing_duplicate = match explicit_uuid.as_deref() {
+            Some(uuid) => {
+                self.find_existing_uuid(session_id, runtime, file, uuid)
+                    .await?
+            }
+            None => None,
+        };
+        let runtime = target.runtime();
         let reserved = self.reserve_append(
             session_id,
             runtime,
@@ -100,6 +108,7 @@ impl JsonlStore {
             entry,
             expected_revision,
             agent_file_created,
+            existing_duplicate,
         )?;
         // 已入队（或判定为重复）：此后与迁移无关，锁外等回执。
         drop(relocation_guard);
@@ -188,19 +197,57 @@ impl JsonlStore {
                     "transcript read failed; refusing to initialize write state",
                 ));
             }
-            if need_identity && !init.identity_loaded {
-                init.identity = super::super::write_init::scan_identity(file.clone()).await;
-                init.identity_loaded = true;
+            if need_identity && !init.bloom_loaded {
+                let scanned = super::super::write_init::scan(file.clone()).await;
+                if scanned.read_failed {
+                    return Err(io_error(
+                        session_id,
+                        "transcript read failed while building uuid filter",
+                    ));
+                }
+                init.bloom = scanned.bloom;
+                init.bloom_loaded = scanned.bloom_loaded;
             }
             let format = init.format;
             if !initialize(runtime, init) {
                 return Err(super::unsupported_format(session_id, format));
             }
-        } else if need_identity && !super::identity_loaded(runtime) {
-            let loaded = super::super::write_init::scan_identity(file.clone()).await;
-            super::merge_loaded_identity(runtime, loaded);
+        } else if need_identity && !super::bloom_loaded(runtime) {
+            let scanned = super::super::write_init::scan(file.clone()).await;
+            if scanned.read_failed {
+                return Err(io_error(
+                    session_id,
+                    "transcript read failed while building uuid filter",
+                ));
+            }
+            super::merge_loaded_bloom(runtime, scanned.bloom);
         }
         Ok((target, agent_file_created))
+    }
+
+    /// 显式 uuid 的历史去重：优先在进程内增量索引命中；否则 Bloom 预筛，可疑时精确扫描。
+    async fn find_existing_uuid(
+        &self,
+        session_id: &SessionId,
+        runtime: &Mutex<ChainRuntime>,
+        file: &Path,
+        uuid: &str,
+    ) -> Result<Option<Revision>, TranscriptError> {
+        {
+            let rt = runtime.lock().unwrap();
+            if let Some(revision) = rt.identity.get(uuid) {
+                return Ok(Some(revision));
+            }
+            if !rt.bloom_loaded || !rt.bloom.may_contain_uuid(uuid) {
+                return Ok(None);
+            }
+        }
+        super::super::write_init::find_uuid(file.to_path_buf(), uuid.to_owned())
+            .await
+            .map_err(|()| TranscriptError::BackendError {
+                session_id: session_id.as_str().to_owned(),
+                reason: "transcript read failed while scanning for existing uuid".to_owned(),
+            })
     }
 
     /// 同一把锁串行执行删除栅栏复检、修订仲裁与入队，不跨 await。
@@ -212,6 +259,7 @@ impl JsonlStore {
         entry: EntryValue,
         expected_revision: Option<Revision>,
         agent_file_created: bool,
+        existing_duplicate: Option<Revision>,
     ) -> Result<Reservation, TranscriptError> {
         let mut rt = runtime.lock().unwrap();
         if self.is_deleted(session_id) {
@@ -228,6 +276,19 @@ impl JsonlStore {
             if expected != actual {
                 return Err(TranscriptError::StaleRevision { expected, actual });
             }
+        }
+        if let Some(revision) = existing_duplicate {
+            let uuid = entry
+                .get(UUID)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !uuid.is_empty() {
+                rt.identity.insert_first(&uuid, revision);
+            }
+            return Ok(Reservation::Duplicate(super::receipt_for(
+                session_id, revision, uuid,
+            )));
         }
         self.enqueue_entry(session_id, &mut rt, file, entry)
     }

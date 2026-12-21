@@ -29,7 +29,7 @@ impl Clone for IdentityState {
     }
 }
 
-fn uuid_fingerprint(uuid: &str) -> u64 {
+pub(super) fn uuid_fingerprint(uuid: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for &byte in uuid.as_bytes() {
         hash ^= u64::from(byte);
