@@ -30,14 +30,14 @@ use std::sync::{Arc, Mutex};
 
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 
-/// session 插件按设计注册的端点数：列出、查询、读取消息、删除，各一份 v1 与 v2。
-const SESSION_ROUTES: usize = 5_usize;
+/// session 插件注册的端点数：v1 四个（列表/查询/消息/删除）+ v2 五个（多一个 activate）。
+const SESSION_ROUTES: usize = 9_usize;
 const ROUTES: [(Method, &str); 5_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
     (Method::GET, "/api/v1/session/{session_id}/message"),
     (Method::DELETE, "/api/v1/session/{session_id}"),
-    (Method::POST, "/api/v1/session/{session_id}/activate"),
+    (Method::POST, "/api/v2/session/{session_id}/activate"),
 ];
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
@@ -55,8 +55,8 @@ async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) 
     )
     .await;
     assert!(
-        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2_usize).await,
-        "the session plugin did not register its endpoints twice"
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin did not register its endpoints"
     );
     (dir, routes, runtime)
 }
@@ -84,10 +84,12 @@ async fn session_plugin_registers_exactly_the_designed_endpoints() {
             "{route:?} was not registered"
         );
     }
-    assert_eq!(
-        routes.len(),
-        SESSION_ROUTES * 2_usize,
-        "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES} session routes)"
+    assert_eq!(routes.len(), SESSION_ROUTES, "unexpected extra endpoints");
+    assert!(
+        routes
+            .router(Method::POST, "/api/v1/session/{session_id}/activate")
+            .is_none(),
+        "v1 activate is not declared by the v1 contract"
     );
 }
 
@@ -155,8 +157,8 @@ async fn list_excludes_the_current_session_without_shortening_the_page() {
     let current = items[0]["id"].as_str().unwrap().to_owned();
     let (status, body) = call(
         &routes,
-        (Method::POST, "/api/v1/session/{session_id}/activate"),
-        &format!("/api/v1/session/{current}/activate"),
+        (Method::POST, "/api/v2/session/{session_id}/activate"),
+        &format!("/api/v2/session/{current}/activate"),
         None,
     )
     .await;

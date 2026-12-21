@@ -96,11 +96,18 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
         "time": time_json,
         // 契约的 title 是必填字符串。
         "title": item.title.clone().unwrap_or_default(),
-        "tag": item.tag,
         "metadata": item.metadata,
-        "fileSize": item.file_size,
-        "messageCount": item.message_count,
     });
+    // 可选字段没有值时省略：契约用 `present` 解析，显式 null 会被当成类型错误。
+    if let Some(tag) = item.tag.as_ref() {
+        value["tag"] = serde_json::json!(tag);
+    }
+    if let Some(file_size) = item.file_size {
+        value["fileSize"] = serde_json::json!(file_size);
+    }
+    if let Some(message_count) = item.message_count {
+        value["messageCount"] = serde_json::json!(message_count);
+    }
     // 契约用 `present` 解析可选字段，null 会被当成类型错误；没有父会话时省略这个键。
     if let Some(parent) = item.info.parent_id.as_ref() {
         value["parentID"] = serde_json::json!(parent.to_string());

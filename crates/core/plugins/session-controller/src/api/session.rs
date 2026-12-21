@@ -42,8 +42,11 @@ struct SessionQuery {
 struct CreateBody {
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default, rename = "parentID", alias = "parentId")]
     parent_id: Option<String>,
     agent: Option<String>,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, serde_json::Value>>,
     model: Option<CreateModel>,
     #[serde(default)]
     permission: Option<serde_json::Value>,
@@ -51,6 +54,7 @@ struct CreateBody {
     // 接口唯一接受的写法，继续兼容；两种写法都不能静默丢弃，否则会话会以默认模式登记。
     #[serde(default, rename = "permission_mode", alias = "permissionMode")]
     permission_mode: Option<String>,
+    #[serde(default, rename = "workspaceID", alias = "workspaceId")]
     workspace_id: Option<String>,
     #[serde(default)]
     set_current_as_parent: bool,
@@ -116,7 +120,7 @@ async fn create(
     query: SessionQuery,
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let params: BTreeMap<String, serde_json::Value> = body
+    let mut params: BTreeMap<String, serde_json::Value> = body
         .as_object()
         .map(|fields| {
             fields
@@ -125,8 +129,21 @@ async fn create(
                 .collect()
         })
         .unwrap_or_default();
+    // 契约的 metadata 是对象；保留原始字段名转交给订阅方的同时校验形状，非法类型按请求体错误拒绝。
+    if params
+        .get("metadata")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(invalid_request("metadata must be an object"));
+    }
     let body: CreateBody =
         serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
+    if let Some(metadata) = body.metadata {
+        params.insert(
+            "metadata".to_owned(),
+            serde_json::Value::Object(metadata.into_iter().collect()),
+        );
+    }
     let id = |value: Option<String>| value.map(SessionId::from);
     let permission_mode = match body.permission_mode.as_deref() {
         None | Some("") => None,
@@ -237,6 +254,14 @@ async fn create(
         .await
         .map_err(session_error)?;
     let mut response = session_json(&response);
+    if let Some(workspace_id) = sessions
+        .api
+        .get_workspace_id(&created.context.session_id)
+        .ok()
+        .flatten()
+    {
+        response["workspaceID"] = serde_json::json!(workspace_id.as_str());
+    }
     if let Some(model) = selected_model
         && model.provider_id.is_some()
     {

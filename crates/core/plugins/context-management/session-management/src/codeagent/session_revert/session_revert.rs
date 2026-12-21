@@ -231,6 +231,7 @@ impl SessionRevert {
         session_id: &SessionId,
         message_id: &MessageId,
         operation: RevertOperation,
+        feedback: Option<String>,
     ) -> Result<RevertResult, RevertError> {
         let compact = self
             .compact
@@ -249,7 +250,7 @@ impl SessionRevert {
         let request = CompactRequest {
             operation_id: uuid::Uuid::new_v4().to_string(),
             trigger: CompactTrigger::Manual,
-            custom_instructions: None,
+            custom_instructions: feedback,
             message_id: Some(message_id.clone()),
             direction: Some(direction),
             model: choice.model,
@@ -300,6 +301,7 @@ impl SessionRevert {
             message_id,
             part_id,
             operation,
+            feedback,
         } = params;
         let operation = operation.unwrap_or_default();
 
@@ -313,7 +315,7 @@ impl SessionRevert {
             RevertOperation::Summarize | RevertOperation::SummarizeUpTo
         ) {
             return self
-                .summarize_locked(&session_id, &message_id, operation)
+                .summarize_locked(&session_id, &message_id, operation, feedback)
                 .await;
         }
 
@@ -336,7 +338,7 @@ impl SessionRevert {
         };
         // 子代理回退标记的锚点时刻：取锚点消息自己的时间戳，回退后视图已被重建，这里先留一份。
         let anchor_timestamp = view.messages[anchor].head().timestamp.clone();
-        // `code` 不动会话：不截断视图、不写回退边界、不做 token 补偿，`removedMessageIDs` 为空。
+        // `code` 不动会话：不截断视图、不写回退边界、不做 token 补偿，`removedMessageIds` 为空。
         let reverts_conversation = matches!(
             operation,
             RevertOperation::Both | RevertOperation::Conversation
@@ -404,7 +406,7 @@ impl SessionRevert {
             append_accumulated_tokens(&self.transcript, &session_id, accumulated_tokens).await;
         }
 
-        // 回退完成通知：`code` 只回文件也算一次回退（会话未动，`removedMessageIDs` 为空）。
+        // 回退完成通知：`code` 只回文件也算一次回退（会话未动，`removedMessageIds` 为空）。
         // 被移除消息的 `session-management/message/removed` 由 `rewind_message` 的视图重建路径逐条发布，本插件不
         // 重复发布（否则同一消息会有两条移除事件）。
         self.events

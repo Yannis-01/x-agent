@@ -45,6 +45,7 @@ use context_management_contracts::transcript::transcript::{
 };
 use core_contracts::SessionId;
 
+use super::SESSION_METADATA_PLUGIN;
 use super::events::MetaEventPort;
 use super::projection::{METADATA_ENTRY_TYPES, project_record};
 use super::store::{MetaRow, MetaStore};
@@ -190,6 +191,33 @@ impl SessionMeta {
             && let Ok(mut cache) = self.inner.cache.write()
         {
             cache.entry(session_id.clone()).or_default();
+        }
+        // 创建请求里的通用 metadata 按对象字段逐项落为 MetadataChanged 事实；写入发生在创建通知的
+        // 等待路径内，创建接口返回前就能通过会话查询读到这些字段。
+        if let Some(metadata) = params
+            .get("metadata")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (name, value) in metadata {
+                let write = SetSessionMetaParams {
+                    session_id: session_id.clone(),
+                    plugin_name: SESSION_METADATA_PLUGIN.to_owned(),
+                    name: name.clone(),
+                    value: value.clone(),
+                    operation_id: None,
+                    expected_revision: None,
+                    expected_metadata_projection_revision: None,
+                };
+                if let Err(error) = self.set(write).await {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        field = name.as_str(),
+                        error = ?error,
+                        "session_meta_create_metadata_failed"
+                    );
+                }
+            }
         }
         self.inner
             .events

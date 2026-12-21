@@ -433,7 +433,7 @@ async fn http_session_revert_restores_the_child_session_file() {
         "父会话回退经真实 HTTP 必须把子会话改过的文件写回"
     );
     assert!(
-        body["revert"]["removedMessageIDs"]
+        body["revert"]["removedMessageIds"]
             .as_array()
             .is_some_and(|ids| !ids.is_empty()),
         "会话回退应移除锚点之后的消息：{body}"

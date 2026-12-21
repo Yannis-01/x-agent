@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::codec::init_entry;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
+use codeagent_plugin_session_management::codeagent::session_meta::SESSION_METADATA_PLUGIN;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
@@ -295,6 +296,63 @@ async fn created_sessions_reach_session_meta_through_the_create_waterfall() {
     );
     service.api.close_session(&sid, None).await.unwrap();
     wait_until(|| seen.lock().unwrap().iter().any(|event| event == "closed")).await;
+    for fiber in fibers.into_iter().rev() {
+        fiber.dispose().await.unwrap();
+    }
+}
+
+/// SDV for create-request metadata persistence.
+/// # Brief
+/// Metadata given on session creation is stored as session-meta KV entries and is returned by the
+/// session detail before any asynchronous create listener runs.
+#[tokio::test]
+async fn create_request_metadata_is_persisted_and_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, fibers, _seen) = mount_all(dir.path(), support::test_config(dir.path())).await;
+    let service = runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap();
+    let meta = runtime
+        .context()
+        .service_snapshot::<SessionMetaService>()
+        .unwrap();
+    let mut params = context_management_contracts::session::session::CreateSessionParams::default();
+    params.params.insert(
+        "metadata".to_owned(),
+        json!({
+            "desktop_session_id": "desktop-1",
+            "desktop_workspace_path": "C:/work",
+            "count": 2,
+            "nested": {"flag": true}
+        }),
+    );
+    let sid = service
+        .api
+        .create_session(params)
+        .await
+        .unwrap()
+        .context
+        .session_id;
+    let session = service.api.get_session(&sid).await.unwrap();
+    assert_eq!(
+        session.metadata.get("desktop_session_id"),
+        Some(&json!("desktop-1"))
+    );
+    assert_eq!(
+        session.metadata.get("desktop_workspace_path"),
+        Some(&json!("C:/work"))
+    );
+    assert_eq!(session.metadata.get("count"), Some(&json!(2)));
+    assert_eq!(session.metadata.get("nested"), Some(&json!({"flag": true})));
+    assert_eq!(
+        meta.api
+            .get_session_meta(&sid, SESSION_METADATA_PLUGIN, "desktop_session_id")
+            .await
+            .unwrap(),
+        Some(json!("desktop-1"))
+    );
+    service.api.close_session(&sid, None).await.unwrap();
     for fiber in fibers.into_iter().rev() {
         fiber.dispose().await.unwrap();
     }
