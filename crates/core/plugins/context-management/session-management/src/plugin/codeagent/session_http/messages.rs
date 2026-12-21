@@ -4,12 +4,17 @@
 //! 契约是 `core-wire` 的 `SessionMessagesQuery` 与 `MessageWithPartsArrayWithCursor`；
 //! 缺省参数下的响应与分页前保持逐字段一致。
 
+#[path = "messages_stream.rs"]
+mod stream;
+
 use super::super::super::session_view::{check_session_id, session_error};
 use super::invalid_request;
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
+use crate::codeagent::session::Session;
 use crate::codeagent::session::view;
 use crate::codeagent::session::{display, pre_compact};
 use agent_plugin_http::{ApiError, Json};
+use axum::response::{IntoResponse, Response};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
@@ -51,6 +56,46 @@ pub(super) struct MessagesQuery {
     expand_subagent: Option<bool>,
     /// 父会话 ID：给出即表示这条会话挂在它的 `subagents/` 下。
     parent_session_id: Option<String>,
+}
+
+impl MessagesQuery {
+    /// 缺省参数且不展开子代理：走槽位快照流式渲染，保持原默认响应逐字段一致。
+    fn is_streaming_default(&self) -> bool {
+        self.directory.is_none()
+            && self.workspace.is_none()
+            && self.limit.is_none()
+            && self.before.is_none()
+            && self.after.is_none()
+            && self.around.is_none()
+            && self.role.is_none()
+            && self.skip_global_scan.is_none()
+            && self.expand_subagent.is_none()
+            && self.parent_session_id.is_none()
+    }
+}
+
+/// 读取会话消息并投影为线上结构：缺省查询走流式快路径，带参数查询沿用完整查询实现。
+pub(super) async fn handle_messages(
+    sessions: &SessionService,
+    local_sessions: &Session,
+    transcripts: &TranscriptService,
+    settings: Option<&SettingsProvider>,
+    session_id: String,
+    query: MessagesQuery,
+) -> Result<Response, ApiError> {
+    if query.is_streaming_default() {
+        return stream::messages(
+            sessions,
+            local_sessions,
+            transcripts,
+            settings,
+            session_id,
+            None,
+        )
+        .await;
+    }
+    let Json(value) = messages(sessions, transcripts, settings, session_id, query).await?;
+    Ok(Json(value).into_response())
 }
 
 /// 消息游标：在最终列表上定位窗口。

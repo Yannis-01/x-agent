@@ -58,7 +58,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use context_management_contracts::BoxFuture;
@@ -73,14 +75,15 @@ use context_management_contracts::transcript::{empty_entry_stream, error_entry_s
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 
-use super::format::{FORMAT_VERSION, entry_type};
-use super::identity::{IdentityState, identity_state_from_records};
+use super::format::{FORMAT_VERSION, RecordKind, entry_type, record_kind};
+use super::identity::IdentityState;
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
 };
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
+use super::write_init::{WriteInit, WriteStamp};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -106,6 +109,8 @@ struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
     identity: IdentityState,
+    /// 是否已经从盘上加载完整 uuid 去重索引。
+    identity_loaded: bool,
     /// 是否已从盘上重建过。
     initialized: bool,
     /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
@@ -113,23 +118,24 @@ struct ChainRuntime {
 }
 
 impl ChainRuntime {
-    /// 首次访问时用 `loaded` 重建修订与链状态；已初始化则不动。
-    /// 从盘上重建写侧状态；文件第一条条目没有当前格式版本时返回 `false`（拒绝升级旧格式）。
-    fn initialize(&mut self, loaded: &LoadedTranscript) -> bool {
+    /// 首次访问时用 [`WriteInit`] 重建修订与链状态；已初始化则不动。
+    /// 文件第一条条目没有当前格式版本时返回 `false`（拒绝升级旧格式）。
+    fn initialize(&mut self, init: WriteInit) -> bool {
         if self.initialized {
             return true;
         }
-        if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+        if init.has_records && init.format != Some(FORMAT_VERSION) {
             return false;
         }
         // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
-        self.format_pending = loaded.records.is_empty();
-        self.revision = loaded.revision();
+        self.format_pending = !init.has_records;
+        self.revision = init.revision;
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
-        if let Some(branch) = loaded.branch() {
+        if let Some(branch) = init.branch {
             self.revision = self.revision.max(branch.parent_revision);
         }
-        self.identity = identity_state_from_records(&loaded.records);
+        self.identity = init.identity;
+        self.identity_loaded = init.identity_loaded;
         self.initialized = true;
         true
     }
@@ -139,8 +145,19 @@ fn is_initialized(runtime: &Mutex<ChainRuntime>) -> bool {
     runtime.lock().unwrap().initialized
 }
 
-fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) -> bool {
-    runtime.lock().unwrap().initialize(loaded)
+fn identity_loaded(runtime: &Mutex<ChainRuntime>) -> bool {
+    runtime.lock().unwrap().identity_loaded
+}
+
+/// 显式 uuid 追加前合并盘上完整去重索引（生成 uuid 的元数据写入不需要扫描历史）。
+fn merge_loaded_identity(runtime: &Mutex<ChainRuntime>, loaded: IdentityState) {
+    let mut rt = runtime.lock().unwrap();
+    rt.identity.merge(loaded);
+    rt.identity_loaded = true;
+}
+
+fn initialize(runtime: &Mutex<ChainRuntime>, init: WriteInit) -> bool {
+    runtime.lock().unwrap().initialize(init)
 }
 
 /// 写失败后的回滚：撤销 `recorded` 里的 uuid（游标不回退）；失败条目声明过格式版本时，
@@ -152,7 +169,7 @@ fn rollback_failed_append(
 ) {
     let mut runtime = runtime.lock().unwrap();
     if let Some(uuid) = uuid {
-        runtime.identity.recorded.remove(uuid);
+        runtime.identity.remove(uuid);
     }
     if declared_format {
         runtime.format_pending = true;
@@ -249,6 +266,87 @@ pub struct JsonlStore {
     /// 主文件已删但目录清理失败的删除目标：保留到目录清理成功，供重试。
     pending_deletions: Arc<Mutex<HashMap<SessionId, DeletePlan>>>,
     path_cache: Mutex<HashMap<SessionId, PathBuf>>,
+    /// 最近一次完整正向读算出的写侧初始化状态（单槽）：打开会话后紧接着的首次追加
+    /// （例如恢复时的元数据事实写入）直接复用，不必再扫一遍整份转录。
+    write_init: Mutex<Option<(PathBuf, WriteStamp, WriteInit)>>,
+}
+
+/// 流式冷启动读完整转录时顺带记录写侧初始化摘要：紧随其后的首次元数据写入无需再全量扫描文件。
+fn wrap_write_init_summary(
+    store: Arc<JsonlStore>,
+    path: PathBuf,
+    stamp: WriteStamp,
+    format: Option<u64>,
+    inner: BoxEntryStream<'static>,
+) -> BoxEntryStream<'static> {
+    struct SummaryStream {
+        inner: BoxEntryStream<'static>,
+        store: Arc<JsonlStore>,
+        path: PathBuf,
+        stamp: WriteStamp,
+        format: Option<u64>,
+        max_revision: Option<Revision>,
+        has_records: bool,
+        failed: bool,
+        done: bool,
+    }
+    impl futures_util::Stream for SummaryStream {
+        type Item = Result<Vec<EntryRecord>, TranscriptError>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(batch))) => {
+                    if !batch.is_empty() {
+                        self.has_records = true;
+                        let max = self.max_revision.unwrap_or(0);
+                        self.max_revision = Some(
+                            batch
+                                .iter()
+                                .map(|record| record.revision)
+                                .fold(max, Revision::max),
+                        );
+                    }
+                    Poll::Ready(Some(Ok(batch)))
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    self.failed = true;
+                    Poll::Ready(Some(Err(error)))
+                }
+                Poll::Ready(None) => {
+                    if !self.done {
+                        self.done = true;
+                        if !self.failed {
+                            let init = WriteInit {
+                                format: self.format,
+                                branch: None,
+                                read_failed: false,
+                                has_records: self.has_records,
+                                revision: self
+                                    .max_revision
+                                    .map_or(0, |revision| revision.saturating_add(1)),
+                                identity: super::identity::IdentityState::default(),
+                                identity_loaded: false,
+                            };
+                            self.store
+                                .remember_write_init(self.path.clone(), self.stamp, init);
+                        }
+                    }
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+    Box::pin(SummaryStream {
+        inner,
+        store,
+        path,
+        stamp,
+        format,
+        max_revision: None,
+        has_records: false,
+        failed: false,
+        done: false,
+    })
 }
 
 impl JsonlStore {
@@ -270,6 +368,7 @@ impl JsonlStore {
             uuid_locks: Mutex::new(HashMap::new()),
             pending_deletions: Arc::default(),
             path_cache: Mutex::new(HashMap::new()),
+            write_init: Mutex::new(None),
         }
     }
 
@@ -554,6 +653,28 @@ impl JsonlStore {
         }
         first_error.map_or(Ok(()), |reason| Err(io_error(session_id, reason)))
     }
+
+    /// 记住一次完整读得到的写侧初始化状态（单槽，带文件身份快照）。
+    fn remember_write_init(&self, path: PathBuf, stamp: WriteStamp, init: WriteInit) {
+        if let Ok(mut slot) = self.write_init.lock() {
+            *slot = Some((path, stamp, init));
+        }
+    }
+
+    /// 取出与当前文件状态匹配的写侧初始化状态；过期则丢弃。
+    fn take_write_init(&self, path: &Path) -> Option<WriteInit> {
+        let mut slot = self.write_init.lock().ok()?;
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(stored, stamp, _)| stored == path && stamp.matches(path));
+        if matches {
+            return slot.take().map(|(_, _, init)| init);
+        }
+        if slot.as_ref().is_some_and(|(stored, _, _)| stored == path) {
+            *slot = None;
+        }
+        None
+    }
 }
 
 type ReceiptTable = Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>;
@@ -710,7 +831,51 @@ impl TranscriptStoreBackend for JsonlStore {
                 let session_id = session_of(target).clone();
                 match self.resolve_read_target(target).await {
                     // branch 形态需要拼接父会话记录，不属于单文件流式读取：返回一个错误项。
-                    Ok(Some(path)) => super::stream::spawn(path, session_id, params, chunk, true),
+                    Ok(Some(path)) => {
+                        let cacheable = params.select.is_none()
+                            && params.key_values.is_none()
+                            && params.range.from == 0
+                            && params.range.to.is_none()
+                            && params.range.limit.is_none()
+                            && params.limit.is_none()
+                            && matches!(params.direction, ReadDirection::Forward)
+                            && !params.skip_file_history_snapshots;
+                        let tracked = if cacheable {
+                            match super::stream::probe_head(&path, &session_id) {
+                                Ok(Some(head))
+                                    if head.format == Some(super::format::FORMAT_VERSION)
+                                        && !head.legacy
+                                        && head.branch.is_none() =>
+                                {
+                                    WriteStamp::of(&path).map(|stamp| {
+                                        let inner = super::stream::spawn(
+                                            path.clone(),
+                                            session_id.clone(),
+                                            params.clone(),
+                                            chunk,
+                                            true,
+                                        );
+                                        wrap_write_init_summary(
+                                            Arc::clone(&self),
+                                            path.clone(),
+                                            stamp,
+                                            head.format,
+                                            inner,
+                                        )
+                                            as BoxEntryStream<'static>
+                                    })
+                                }
+                                Ok(_) => None,
+                                Err(error) => return error_entry_stream(error),
+                            }
+                        } else {
+                            None
+                        };
+                        match tracked {
+                            Some(stream) => stream,
+                            None => super::stream::spawn(path, session_id, params, chunk, true),
+                        }
+                    }
                     // 目标确实没有历史（从未落盘、子代理文件尚未写出）：空流。
                     Ok(None) => empty_entry_stream(),
                     Err(error) => error_entry_stream(error),
@@ -802,6 +967,29 @@ impl JsonlStore {
         if head.format != Some(FORMAT_VERSION) {
             return Err(unsupported_format(session_id, head.format));
         }
+        // 完整正向读（无 select / 过滤 / 区间 / limit / 快照跳过）之后多半会紧跟首次写入：
+        // 先记下文件身份，读完后把写侧初始化状态缓存到单槽，供追加直接复用。
+        let cache_write_init = !head.legacy
+            && head.branch.is_none()
+            && stream_params.select.is_none()
+            && stream_params.key_values.is_none()
+            && stream_params.range.from == 0
+            && stream_params.range.to.is_none()
+            && stream_params.range.limit.is_none()
+            && stream_params.limit.is_none()
+            && matches!(stream_params.direction, ReadDirection::Forward)
+            && !stream_params.skip_file_history_snapshots;
+        let write_stamp = cache_write_init.then(|| WriteStamp::of(&path)).flatten();
+        let write_path = write_stamp.map(|_| path.clone());
+        // branch 形态要拼父会话基线，收齐后还要统一过滤 / 截取，不能把 limit 提前到流上。
+        let stream_params = if head.branch.is_some() {
+            ReadStreamParams {
+                limit: None,
+                ..stream_params
+            }
+        } else {
+            stream_params
+        };
         let mut stream = super::stream::spawn(
             path,
             session_id.clone(),
@@ -822,6 +1010,17 @@ impl JsonlStore {
             };
             Ok(self.resolve_branch_baseline(session_id, &loaded).await)
         } else {
+            if let (Some(stamp), Some(path)) = (write_stamp, write_path)
+                && records
+                    .iter()
+                    .all(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
+            {
+                self.remember_write_init(
+                    path,
+                    stamp,
+                    super::write_init::from_records(&records, head.format),
+                );
+            }
             Ok(records)
         }
     }
@@ -1010,11 +1209,22 @@ fn io_error_type(error: &std::io::Error) -> &'static str {
 /// `key_values` / 区间 / `limit` / 方向不在此处施加：流固定正向读回全部选中记录，
 /// 收齐后再由 `passes_filters` 与 `apply_limit_owned` 处理（行为与不推下时完全一致）。
 fn stream_params_for(params: &ReadParams) -> ReadStreamParams {
+    // 正向且其余过滤全在流上生效时，`limit` 可以提前到流上：凑够若干条就停止扫描。
+    // `key_values` / 非零起点区间仍收齐后处理，不能提前截断。
+    let limit = if matches!(params.direction, ReadDirection::Forward)
+        && params.key_values.is_none()
+        && params.range.from == 0
+        && params.range.to.is_none()
+    {
+        params.limit.or(params.range.limit)
+    } else {
+        None
+    };
     ReadStreamParams {
         select: params.select.clone(),
         key_values: None,
         range: Default::default(),
-        limit: None,
+        limit,
         direction: ReadDirection::Forward,
         skip_file_history_snapshots: params.opts.skip_file_history_snapshots,
     }

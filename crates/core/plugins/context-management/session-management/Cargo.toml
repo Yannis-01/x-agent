@@ -252,3 +252,12 @@
 
 [ "dev-dependencies"."observability-service-contracts" ]
 "workspace" = true
+
+[dev-dependencies.codeagent-plugin-session-state]
+path = "../../session-state"
+
+[dependencies.memmap2]
+workspace = true
+
+[dependencies.rmp-serde]
+workspace = true
