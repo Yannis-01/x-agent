@@ -5,10 +5,10 @@
 //! [`NativeResidentClient`]. Host-only inputs (the catalog publication read,
 //! workspace scope resolution and the refresh event) arrive through callbacks.
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Query};
 use axum::{
     body::Bytes,
-    extract::{Extension, Query, rejection::QueryRejection},
+    extract::Extension,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -187,7 +187,7 @@ pub(crate) fn register(
             move |principal: Option<Extension<RequestPrincipal>>,
                   native: Option<Extension<NativeResidentClient>>,
                   headers: HeaderMap,
-                  query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
+                  query: Result<Query<ModelCatalogQuery>, Response>| {
                 catalog_response(
                     catalog.clone(),
                     principal.map(|Extension(principal)| principal),
@@ -252,7 +252,7 @@ async fn catalog_response(
     principal: Option<RequestPrincipal>,
     native_resident: bool,
     headers: HeaderMap,
-    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, Response>,
     config_providers: bool,
 ) -> Response {
     let Some(principal) = principal else {
@@ -265,9 +265,9 @@ async fn catalog_response(
         .is_none_or(|check| check(&headers));
     let query = match query {
         Ok(Query(query)) => query,
-        Err(_) => {
+        Err(response) => {
             return if providers_read {
-                invalid_selector()
+                response
             } else {
                 missing_catalog_scope()
             };

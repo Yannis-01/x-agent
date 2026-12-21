@@ -11,7 +11,7 @@ use crate::plugin::approval::decision::{
     commit_runtime_decision, current_unix_time, hash, is_runtime_approval_id, parse_decision,
     validate_runtime_decision,
 };
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path};
 use authorization_and_approval_contracts::services::GatewayGuard;
 use authorization_and_approval_contracts::{
     ApprovalBindingRecord, AutomaticPolicyDecision, NewApprovalRequest, PolicyEvaluationAudit,
@@ -19,8 +19,8 @@ use authorization_and_approval_contracts::{
     RuntimeApprovalDecisionKind, RuntimeApprovalService, RuntimeApprovalStore,
 };
 use axum::{
-    Json, Router,
-    extract::{Extension, Path, rejection::JsonRejection},
+    Router,
+    extract::Extension,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -30,7 +30,6 @@ use core_contracts::capability::{
     risk,
 };
 use core_runtime_services::http_server::{DeviceIdentity, RequestPrincipal};
-use core_wire::ErrorResponse;
 use core_wire::requests::permission::{ApprovalRespondRequest, CapabilityHttpRequest};
 use core_wire::responses::permission::PolicyDecisionResponse;
 use serde::Deserialize;
@@ -118,21 +117,6 @@ pub(crate) fn plugin_backend(
 #[derive(Clone)]
 struct HttpState {
     backend: Arc<dyn ApprovalHttpBackend>,
-}
-
-fn json_rejection(error: JsonRejection) -> Response {
-    let status = match error.status() {
-        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-        status => status,
-    };
-    (
-        status,
-        Json(
-            ErrorResponse::new("validation", "invalid JSON request body", false)
-                .with_status(status),
-        ),
-    )
-        .into_response()
 }
 
 fn validation(detail: &'static str, request_id: Option<&str>) -> Response {
@@ -381,14 +365,14 @@ impl HttpState {
     async fn evaluate(
         &self,
         principal: Option<RequestPrincipal>,
-        input: Result<Json<CapabilityHttpRequest>, JsonRejection>,
+        input: Result<Json<CapabilityHttpRequest>, Response>,
     ) -> Response {
         if let Err(error) = require_launcher(principal) {
             return error.into_response();
         }
         let input = match input {
             Ok(Json(input)) => input,
-            Err(error) => return json_rejection(error),
+            Err(error) => return error,
         };
         let request = match to_capability_request(input) {
             Ok(request) => request,
@@ -411,11 +395,11 @@ impl HttpState {
         principal: Option<RequestPrincipal>,
         device: Option<DeviceIdentity>,
         approval_id: String,
-        input: Result<Json<DecisionInput>, JsonRejection>,
+        input: Result<Json<DecisionInput>, Response>,
     ) -> Response {
         let input = match input {
             Ok(Json(input)) => input,
-            Err(error) => return json_rejection(error),
+            Err(error) => return error,
         };
         match input {
             DecisionInput::Runtime(input) => {
@@ -494,14 +478,14 @@ impl HttpState {
         &self,
         principal: Option<RequestPrincipal>,
         approval_id: String,
-        input: Result<Json<CapabilityHttpRequest>, JsonRejection>,
+        input: Result<Json<CapabilityHttpRequest>, Response>,
     ) -> Response {
         if let Err(error) = require_launcher(principal) {
             return error.into_response();
         }
         let input = match input {
             Ok(Json(input)) => input,
-            Err(error) => return json_rejection(error),
+            Err(error) => return error,
         };
         let request = match to_capability_request(input) {
             Ok(request) => request,
@@ -682,7 +666,7 @@ pub(crate) fn register(
         Method::POST,
         EVALUATE_PATH,
         move |principal: Option<Extension<RequestPrincipal>>,
-              input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
+              input: Result<Json<CapabilityHttpRequest>, Response>| {
             let approval = approval.clone();
             async move {
                 approval
@@ -700,7 +684,7 @@ pub(crate) fn register(
         move |principal: Option<Extension<RequestPrincipal>>,
               device: Option<Extension<DeviceIdentity>>,
               Path(approval_id): Path<String>,
-              input: Result<Json<DecisionInput>, JsonRejection>| {
+              input: Result<Json<DecisionInput>, Response>| {
             let approval = approval.clone();
             async move {
                 approval
@@ -722,7 +706,7 @@ pub(crate) fn register(
         AUTHORIZE_PATH,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(approval_id): Path<String>,
-              input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
+              input: Result<Json<CapabilityHttpRequest>, Response>| {
             let approval = approval.clone();
             async move {
                 approval
@@ -759,7 +743,7 @@ pub fn standalone_host_routes(
             EVALUATE_PATH,
             agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
-                      input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
+                      input: Result<Json<CapabilityHttpRequest>, Response>| {
                     let evaluate = evaluate.clone();
                     async move {
                         evaluate
@@ -775,7 +759,7 @@ pub fn standalone_host_routes(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       device: Option<Extension<DeviceIdentity>>,
                       Path(approval_id): Path<String>,
-                      input: Result<Json<DecisionInput>, JsonRejection>| {
+                      input: Result<Json<DecisionInput>, Response>| {
                     let respond = respond.clone();
                     async move {
                         respond
@@ -795,7 +779,7 @@ pub fn standalone_host_routes(
             agent_plugin_http::HostMethod::post(
                 move |principal: Option<Extension<RequestPrincipal>>,
                       Path(approval_id): Path<String>,
-                      input: Result<Json<CapabilityHttpRequest>, JsonRejection>| {
+                      input: Result<Json<CapabilityHttpRequest>, Response>| {
                     let authorize = authorize.clone();
                     async move {
                         authorize

@@ -659,6 +659,34 @@ async fn mark_idle_writes_the_report_for_a_finished_round() {
 }
 
 #[tokio::test]
+async fn settling_a_shutdown_requested_member_keeps_the_close_state() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness
+        .layer()
+        .mark_status(TEAM, MEMBER, MemberStatus::ShutdownRequested)
+        .await
+        .expect("the member can be marked as closing");
+
+    harness
+        .layer()
+        .mark_idle(TEAM, MEMBER, Some("waiting for close"))
+        .await
+        .expect("a closing member can still settle its round");
+
+    assert_eq!(
+        harness.manifest_member().await.status,
+        MemberStatus::ShutdownRequested,
+        "settling a closing member must not silently reopen it as idle"
+    );
+    assert_eq!(
+        harness.leader_mailbox().await.len(),
+        1,
+        "the idle report is still written for the leader"
+    );
+}
+
+#[tokio::test]
 async fn a_long_reply_is_reduced_to_the_summary_bound() {
     let harness = MemberHarness::new();
     harness.seed().await;

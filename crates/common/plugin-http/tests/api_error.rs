@@ -158,3 +158,42 @@ fn goal_categories_derive_session_scoped_reasons() {
         "server.error"
     );
 }
+
+#[tokio::test]
+async fn business_validation_preserves_the_domain_code_and_public_options() {
+    let response = ApiError::validation_error(
+        "session.invalid_request",
+        "permission_mode",
+        "Invalid option",
+        &["default", "plan", "bypassPermissions"],
+    )
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let error = &value["error"];
+    assert_eq!(error["error_code"], "session.invalid_request");
+    assert_eq!(
+        error["message"],
+        "Invalid option: expected one of default|plan|bypassPermissions"
+    );
+    assert_eq!(
+        error["details"],
+        json!({"validation_errors":[{
+            "path":["permission_mode"], "message":"Invalid option",
+            "expected":["default","plan","bypassPermissions"]
+        }]})
+    );
+    let empty = ApiError::validation_error(
+        "session.invalid_request",
+        "question",
+        "Cannot be empty",
+        &[],
+    );
+    assert_eq!(
+        json!(empty)["details"],
+        json!({"validation_errors":[{
+            "path":["question"],"message":"Cannot be empty"
+        }]})
+    );
+}

@@ -937,24 +937,35 @@ impl LifecycleInner {
         failure_reason: Option<String>,
         last_turn_summary: Option<String>,
     ) -> Result<(), AgentTeamError> {
-        let (manifest, member) = write_member_status(
-            &*self.archive,
-            team_name,
-            member_name,
-            MemberStatus::Idle,
-            Utc::now(),
-        )
-        .await?;
+        let current = self.archive.load(team_name).await?;
+        let status = current
+            .members
+            .iter()
+            .find(|member| member.name == member_name)
+            .map(|member| member.status)
+            .ok_or_else(|| AgentTeamError::MemberNotFound {
+                team_name: team_name.to_owned(),
+                member_name: member_name.to_owned(),
+            })?;
+        // 状态机只把 running 结算成 idle；已经 shutdown_requested 的成员保持原状态，
+        // 等关闭接受路径收尾，不能被结算静默改回 idle。
+        let next = transition(Some(status), MemberTrigger::RoundSettled)
+            .next
+            .unwrap_or(MemberStatus::Idle);
+        let (manifest, member) =
+            write_member_status(&*self.archive, team_name, member_name, next, Utc::now()).await?;
         // 名册已经写稳（写后重读确认）——`idle` 事件跟着名册事实走，不跟着汇报的投递走：汇报写
         // 失败时这一轮也结束了、没有重试机会；事件若排在汇报之后，下游会永远停在 `running`。
         // 汇报本身仍尽力写，失败按结算失败记 WARN（见模块文档的取舍）。
-        self.events.member_status_changed(
-            team_name,
-            member_name,
-            Some(member.member_agent_id.as_str()),
-            manifest.leader_session.as_ref().map(SessionId::as_str),
-            MemberStatus::Idle,
-        );
+        if next != status {
+            self.events.member_status_changed(
+                team_name,
+                member_name,
+                Some(member.member_agent_id.as_str()),
+                manifest.leader_session.as_ref().map(SessionId::as_str),
+                next,
+            );
+        }
         self.events
             .teammate_idle(
                 team_name,

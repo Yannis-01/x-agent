@@ -4,14 +4,14 @@
 //! 传输 DTO。归属校验、幂等与状态迁移都在端口内部（[`AgentTeam`](agent_team_contracts::team::AgentTeam) 的实现），
 //! 处理器不复制这些规则。
 
+use agent_plugin_http::{Json, Path};
 use std::sync::Arc;
 
 use agent_team_contracts::team::{
     MemberModeChange, SendMessageRequest, SetMemberModesRequest, TeamSummary,
 };
-use axum::Json;
 use axum::body::Body;
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use context_management_contracts::context::PermissionMode;

@@ -5,9 +5,10 @@ use crate::{
     service::{ShutdownSignal, wait_for_shutdown},
 };
 use agent_event_journal::{EventView, JournalError};
+use agent_plugin_http::{Json, Query};
 use axum::{
-    Extension, Json,
-    extract::{Query, State},
+    Extension,
+    extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };

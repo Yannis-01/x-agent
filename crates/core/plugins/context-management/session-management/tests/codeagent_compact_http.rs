@@ -253,6 +253,65 @@ async fn compact_plugin_registers_summarize_routes() {
     assert_eq!(body.as_ref(), b"true");
 }
 
+/// SDV for the summarize endpoint error format.
+/// # Brief
+/// Business failures and request extraction failures both use the shared API error envelope.
+#[tokio::test]
+async fn summarize_errors_use_the_shared_api_error_envelope() {
+    use agent_plugin_http::Method;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+
+    let (_runtime, _root, _session, routes) = mount_summarize_harness().await;
+    for version in ["v1", "v2"] {
+        let router = routes
+            .router(
+                Method::POST,
+                &format!("/api/{version}/session/{{session_id}}/summarize"),
+            )
+            .expect("summarize route");
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/api/{version}/session/missing/summarize"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{version}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{version}: {body}");
+        assert_eq!(
+            body["error"]["error_code"], "session.not_found",
+            "{version}: {body}"
+        );
+        assert_eq!(
+            body["error"]["message"], "session not found",
+            "{version}: {body}"
+        );
+    }
+
+    let router = routes
+        .router(Method::POST, "/api/v2/session/{session_id}/summarize")
+        .expect("v2 summarize route");
+    let request = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v2/session/session/summarize")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    assert_eq!(
+        body["error"]["error_code"], "session.invalid_request",
+        "{body}"
+    );
+    assert!(body["error"]["message"].is_string(), "{body}");
+}
+
 /// 永不返回的引擎：用来证明 v1 只受理、不等模型。
 struct HangingEngine;
 
@@ -264,7 +323,13 @@ impl CompactEngine for HangingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<context_management_contracts::session_management::compact::CompactSummary, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         Box::pin(std::future::pending())
     }
 }

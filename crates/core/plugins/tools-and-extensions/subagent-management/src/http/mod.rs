@@ -16,11 +16,12 @@
 //! 作用域，通过后请求扩展里带有 [`RequestPrincipal`]。处理器只读取身份，
 //! 不重复校验令牌；缺少身份时保持原有的 401 响应。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
+use agent_plugin_http::{
+    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+};
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

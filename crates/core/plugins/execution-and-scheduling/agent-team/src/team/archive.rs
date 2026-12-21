@@ -39,6 +39,8 @@ use fs_contracts::{
 };
 use subagent_contracts::BoxFuture;
 
+use super::state::{MemberTrigger, transition};
+
 use super::types::{TeamPaths, directory_missing, is_single_segment};
 
 /// 一次团队根目录扫描的结果。
@@ -205,7 +207,11 @@ impl ArchiveLayer {
                         Err(AgentError::NotFound | AgentError::Disposed)
                     )
                 {
-                    member.status = MemberStatus::Idle;
+                    if transition(Some(member.status), MemberTrigger::OfflineRecovered).next
+                        == Some(MemberStatus::Idle)
+                    {
+                        member.status = MemberStatus::Idle;
+                    }
                     member.updated_at = Utc::now();
                     changed += 1;
                 }

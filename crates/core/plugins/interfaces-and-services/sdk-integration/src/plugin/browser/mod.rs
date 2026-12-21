@@ -23,7 +23,7 @@
 mod auth;
 mod tickets;
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path};
 use axum::{
     extract::{DefaultBodyLimit, Request},
     handler::Handler,
@@ -37,8 +37,8 @@ use futures_util::future::BoxFuture;
 use identity_and_credentials_contracts::services::DeviceCredentials;
 use std::{convert::Infallible, io, sync::Arc};
 
-pub use auth::{BrowserIssueSource, ISSUE_PATH, REDEEM_PATH, csrf_matches, native_required};
 pub(crate) use auth::LauncherIssuer;
+pub use auth::{BrowserIssueSource, ISSUE_PATH, REDEEM_PATH, csrf_matches, native_required};
 pub use tickets::{
     BrowserConnection, BrowserLease, PROTOCOL, SOCKET_PATH, TICKET_PATH, invalid_ticket,
 };
@@ -84,8 +84,7 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
 ///
 /// 组件在票据校验通过后把 [`BrowserConnection`] 放入请求扩展，再把原始请求交给该处理器；
 /// 升级响应、游标错误与连接内的撤销检查仍由宿主实现。
-pub type BrowserStreamHandler =
-    Arc<dyn Fn(Request) -> BoxFuture<'static, Response> + Send + Sync>;
+pub type BrowserStreamHandler = Arc<dyn Fn(Request) -> BoxFuture<'static, Response> + Send + Sync>;
 
 /// 浏览器路由组件的配置。
 #[derive(Clone)]
@@ -183,7 +182,7 @@ fn register(
         ctx,
         Method::POST,
         REDEEM_PATH,
-        (move |headers: HeaderMap, body: axum::Json<auth::BrowserExchange>| {
+        (move |headers: HeaderMap, body: Json<auth::BrowserExchange>| {
             let state = redeem.clone();
             async move { auth::redeem(state, headers, body.0).await }
         })
@@ -197,7 +196,7 @@ fn register(
         ISSUE_PATH,
         (move |headers: HeaderMap,
                source: Option<axum::Extension<BrowserIssueSource>>,
-               body: auth::WriteJson<auth::IssueBrowserCode>| {
+               body: Json<auth::IssueBrowserCode>| {
             let state = issue.clone();
             async move {
                 auth::issue(
@@ -218,10 +217,10 @@ fn register(
             ctx,
             Method::POST,
             TICKET_PATH,
-            (move |path: axum::extract::Path<String>,
+            (move |path: Path<String>,
                    headers: HeaderMap,
                    principal: Option<axum::Extension<RequestPrincipal>>,
-                   body: auth::WriteJson<tickets::TicketRequest>| {
+                   body: Json<tickets::TicketRequest>| {
                 let state = ticket.clone();
                 async move {
                     tickets::issue(
@@ -242,9 +241,7 @@ fn register(
             ctx,
             Method::GET,
             SOCKET_PATH,
-            move |path: axum::extract::Path<String>,
-                  headers: HeaderMap,
-                  request: Request| {
+            move |path: Path<String>, headers: HeaderMap, request: Request| {
                 let state = socket.clone();
                 let stream = stream.clone();
                 async move { tickets::socket(state, stream, path.0, headers, request).await }

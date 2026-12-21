@@ -4,10 +4,11 @@ use super::global_config::{
     authorize, invalid_request, project_config, read_config_patch, settings_error, unavailable,
 };
 use crate::{UserGlobalSettings, settings::WorkspaceBinding};
-use agent_plugin_http::{ApiError, DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
+use agent_plugin_http::{
+    ApiError, DeclaredRoute, HttpRegistrar, Json, Method, Query, RequestDirectory,
+};
 use axum::{
-    Json,
-    extract::{FromRequestParts, Query, Request},
+    extract::{FromRequestParts, Request},
     http::header,
     response::{IntoResponse, Response},
 };
@@ -75,8 +76,7 @@ async fn patch(
         parts.extensions.get::<RequestPrincipal>().cloned(),
         parts.extensions.get::<NativeResidentClient>().is_some(),
     )?;
-    let Query(mut query) =
-        Query::<ConfigUpdateQuery>::try_from_uri(&parts.uri).map_err(|_| invalid_request())?;
+    let Query(mut query) = Query::<ConfigUpdateQuery>::from_request_parts(&mut parts, &()).await?;
     if query.workspace.is_none() && query.directory.is_none() {
         let directory = RequestDirectory::from_request_parts(&mut parts, &())
             .await

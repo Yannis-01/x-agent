@@ -28,6 +28,7 @@
 
 pub mod recovery;
 
+use agent_plugin_http::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -111,8 +112,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         RECOVERY_CANDIDATES_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<String>| {
                 let generation = Arc::clone(&generation);
                 async move { recovery::list_candidates(generation.active(), principal, path).await }
             }
@@ -125,7 +125,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         {
             let generation = Arc::clone(&generation);
             move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>,
+                  path: Path<String>,
                   body: Body| {
                 async move { recovery::resume(generation.active(), principal, path, body).await }
             }

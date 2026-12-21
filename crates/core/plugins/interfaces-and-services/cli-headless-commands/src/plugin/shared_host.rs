@@ -1,5 +1,6 @@
 //! Exposes the same headless execution port through authenticated shared access.
 use crate::{HeadlessAccepted, HeadlessRequest};
+use agent_plugin_http::Path;
 use agent_runtime_contracts::execution_and_scheduling::RuntimeLifecycle;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use axum::{
@@ -174,7 +175,7 @@ impl Plugin for SharedHeadlessPlugin {
         let cancellation = ctx.cancellation();
         registrar.register(&ctx, agent_plugin_http::Method::GET,
             &Self::result_path("{session_id}", "{submission_id}"),
-            move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, axum::extract::Path((session_id, submission_id)): axum::extract::Path<(String, String)>| {
+            move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, Path((session_id, submission_id)): Path<(String, String)>| {
                 let context = context.clone();
                 let cancellation = cancellation.clone();
                 async move {

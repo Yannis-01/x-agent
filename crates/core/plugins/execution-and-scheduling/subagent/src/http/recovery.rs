@@ -14,11 +14,11 @@
 //! （`no_response_requested`）不算 API 错误。恢复响应不含 `statusPayload`：契约类型里已经没有
 //! 这个字段。
 
+use agent_plugin_http::{Json, Path};
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Body;
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use core_contracts::{AgentId, SessionId};
