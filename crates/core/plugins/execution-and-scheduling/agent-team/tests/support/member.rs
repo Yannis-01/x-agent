@@ -37,7 +37,7 @@ use subagent_contracts::ports::TaskRuntimePort;
 
 use codeagent_plugin_agent_team::team::{
     IdentityResolver, LifecycleLayer, MemberLedger, MemberLifecycle, NewMailboxEntry,
-    ShutdownCoordinator, SpawnMember, TeamEventSink,
+    ShutdownCoordinator, SpawnMember, TaskHistoryLayer, TeamEventSink,
 };
 
 use super::fake_services::{
@@ -86,6 +86,8 @@ pub struct MemberHarness {
     ledger: Arc<Mutex<MemberLedger>>,
     /// 域内取消信号：用例可以 `cancel` 它观察轮次是否随之收场。
     signal: CancellationToken,
+    /// 任务历史层：结算后可直接读 JSONL。
+    history: Arc<TaskHistoryLayer>,
 }
 
 impl Default for MemberHarness {
@@ -118,6 +120,11 @@ impl MemberHarness {
             signal.clone(),
             task_runtime.clone(),
         )));
+        let history = Arc::new(TaskHistoryLayer::new(
+            team.fs_service(),
+            team.paths().clone(),
+            signal.clone(),
+        ));
         let layer = LifecycleLayer::new(
             runtime_service,
             session_service,
@@ -127,6 +134,7 @@ impl MemberHarness {
             ledger.clone(),
             task_runtime,
             TeamEventSink::disabled(),
+            Arc::clone(&history),
         );
         Self {
             team,
@@ -136,7 +144,13 @@ impl MemberHarness {
             layer,
             ledger,
             signal,
+            history,
         }
+    }
+
+    /// 任务历史层；结算后读 JSONL。
+    pub fn history(&self) -> Arc<TaskHistoryLayer> {
+        Arc::clone(&self.history)
     }
 
     /// 用同一组上游（档案、邮箱、身份、台账、任务运行时、代次信号）装配关闭协调器。
