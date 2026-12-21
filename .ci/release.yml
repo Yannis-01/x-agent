@@ -33,5 +33,8 @@ artifacts:
     - file: "CodeAgent-Setup-*-x64.exe"
     - zip: "codeagent-*-linux-x64.zip"
       contains: [bin/codeagent, bin/tui/codeagent-tui, resources/sidecar/core/src/main.ts, release.json]
+    - file: "CodeAgent-Setup-*-linux-x64.run"
     - zip: "codeagent-*-linux-arm64.zip"
       contains: [bin/codeagent, bin/tui/codeagent-tui, resources/sidecar/core/src/main.ts, release.json]
+    - file: "CodeAgent-Setup-*-linux-arm64.run"
+    - file: "install*.sh"

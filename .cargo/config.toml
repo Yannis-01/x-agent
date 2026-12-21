@@ -13,10 +13,21 @@ rustflags = [
 ]
 
 [build]
-## 8并发
-jobs = 8
+# 不要在此硬编码 build.jobs：Cargo 默认使用宿主机 CPU 核数（8 核机器上仍为 8）。
+# 硬编码 jobs 会覆盖从 .ci/parallel.py、.ci/ci.yml (cargo-jobserver: shared)
+# 和 .ci/wiki_desktop.py 继承的 GNU Make FIFO jobserver（CARGO_MAKEFLAGS / MAKEFLAGS），
+# 导致并行编译进程各自拉满 8 并发、引发 N×8 抖动。
 # 增量编译仅 dev 生效（Cargo 默认）；不要在此全局开启 incremental：
 # release/dist 需完整编译（与 CI 产物一致，且 LTO 与增量互斥）。
 
 [net]
 git-fetch-with-cli = true
+
+[env]
+# 为裸 `cargo check --target aarch64-unknown-linux-gnu`（如 PR 门禁跨平台编译校验）
+# 提供 zig / cargo-zigbuild 的 C/ASM 编译器与归档器兜底；Cargo `[env]` 默认 `force = false`，
+# 不会覆盖 `cargo zigbuild` 或外部显式注入的同名环境变量。
+CC_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-cc", relative = true }
+CXX_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-c++", relative = true }
+AR_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-ar", relative = true }
+RANLIB_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-ranlib", relative = true }

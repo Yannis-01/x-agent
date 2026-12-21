@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -402,6 +403,45 @@ class LinuxInstallerBuildTests(unittest.TestCase):
                     f"bash sourced activation failed: {bash_smoke.stderr}\n{bash_smoke.stdout}",
                 )
                 self.assertIn(f"ACTIVATED:{install_target.as_posix()}", bash_smoke.stdout)
+
+    def test_concurrent_linux_installer_builds_into_shared_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "shared-dist"
+            cli_bin = tmp_path / "codeagent-installer-cli"
+            cli_bin.write_bytes(b"ELF_CLI_CONCURRENT")
+
+            zips = {}
+            for plat in ("linux-x64", "linux-arm64"):
+                zpath = tmp_path / f"codeagent-2.4.0-{plat}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr("bin/codeagent", f"core-{plat}".encode())
+                    zf.writestr("bin/tui/codeagent-tui", f"tui-{plat}".encode())
+                    zf.writestr("release.json", json.dumps({"version": "2.4.0"}))
+                zips[plat] = zpath
+
+            def build_one(plat: str):
+                return self.mod.build_linux_installer(
+                    target_platform=plat,
+                    desktop_zip=zips[plat],
+                    cli_bin=cli_bin,
+                    skip_cargo_build=True,
+                    profile="external",
+                    output_dir=out_dir,
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = dict(zip(("linux-x64", "linux-arm64"), pool.map(build_one, ("linux-x64", "linux-arm64"))))
+
+            for plat, (run_path, digest, install_sh) in results.items():
+                self.assertTrue(run_path.is_file(), plat)
+                self.assertEqual(hashlib.sha256(run_path.read_bytes()).hexdigest(), digest)
+                sha_text = (out_dir / f"{run_path.name}.sha256").read_text(encoding="ascii")
+                self.assertEqual(sha_text, f"{digest}  {run_path.name}\n")
+                self.assertTrue(install_sh.is_file())
+
+            leftover_tmps = [p.name for p in out_dir.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftover_tmps, [])
 
 
 if __name__ == "__main__":
