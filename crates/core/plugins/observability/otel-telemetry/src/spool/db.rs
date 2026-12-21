@@ -29,7 +29,7 @@ pub(super) struct Db {
     live: Live,
 }
 
-// Preserve normal live Langfuse export, but never pass the content to SQLite,
+// Preserve live GenAI content, but never pass the content to SQLite,
 // including its WAL and temporary files. Under backpressure use the stored copy.
 #[derive(Default)]
 struct Live {
@@ -231,20 +231,12 @@ impl Db {
 }
 
 fn live_copy(spans: &mut Vec<Span>) -> Option<Vec<u8>> {
-    if !spans
-        .iter()
-        .any(|s| s.attributes.iter().any(|a| a.key.starts_with("langfuse.")))
-    {
+    if !spans.iter().any(|s| s.attributes.iter().any(wire::is_body)) {
         return None;
     }
     let body = wire::encode_buffer(spans, wire::identity());
     for span in spans {
-        let before = span.attributes.len();
-        span.attributes.retain(|a| !a.key.starts_with("langfuse."));
-        if before != span.attributes.len() {
-            span.attributes
-                .push(wire::text("codeagent.body.omitted", "persistence"));
-        }
+        wire::omit_bodies(span, "persistence");
     }
     Some(body)
 }

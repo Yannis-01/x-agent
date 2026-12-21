@@ -8,6 +8,11 @@ fn finished(ms: u64, end: u64) -> Span {
         attributes: vec![
             text("codeagent.outcome", "completed"),
             text("session.id", "private-id"),
+            text("gen_ai.conversation.id", "private-id"),
+            text("gen_ai.input.messages", "not-for-logs"),
+            text("gen_ai.output.messages", "not-for-logs"),
+            text("gen_ai.tool.call.arguments", "not-for-logs"),
+            text("gen_ai.tool.call.result", "not-for-logs"),
             text("future.untrusted", "not-for-logs"),
         ],
         start_time_unix_nano: end - ms * 1_000_000,
@@ -45,6 +50,10 @@ fn summary_and_failure_link_to_existing_spans_without_copying_arbitrary_attribut
     let rec = diagnostic(&span, 3_000_000).unwrap();
     assert_eq!(rec.trace_id, span.trace_id);
     assert_eq!(rec.span_id, span.span_id);
+    assert!(
+        rec.attributes
+            .contains(&text("gen_ai.conversation.id", "private-id"))
+    );
     let body = encode_logs(&identity(), vec![rec]);
     assert!(!body.windows(12).any(|w| w == b"not-for-logs"));
     span.name = "tool.call".into();

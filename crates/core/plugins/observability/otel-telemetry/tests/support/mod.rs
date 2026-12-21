@@ -47,6 +47,38 @@ impl<'a> Run<'a> {
         run
     }
 
+    pub fn prompted(ctx: &'a Context, session: &'a str, id: &'a str, text: &str) -> Self {
+        use context_management_contracts::session::{
+            ConversationMessage, Message, MessageBlock, MessageCreatedPayload, MessageHead,
+            MessageId, service::MessageCreatedEvent,
+        };
+        let run = Self { ctx, session, id };
+        let head = MessageHead {
+            id: MessageId("prompt".into()),
+            uuid: "prompt".into(),
+            timestamp: "2026-12-12T02:00:00.000Z".into(),
+            is_persist: true,
+            is_mute: false,
+            meta: [("isUserPrompt".into(), true.into())].into(),
+        };
+        run.emit::<MessageCreatedEvent, _>(MessageCreatedPayload {
+            message_id: head.id.clone(),
+            uuid: head.uuid.clone(),
+            message: Message::User(ConversationMessage {
+                head,
+                content: vec![MessageBlock::Text { text: text.into() }],
+                subtype: None,
+                model_response_id: None,
+                usage: None,
+                synthesized: false,
+                is_api_error: false,
+                stop_reason: None,
+            }),
+        });
+        run.stage(None, LoopStage::LoopStart);
+        run
+    }
+
     pub fn start(ctx: &'a Context, session: &'a str, id: &'a str, parent: Option<&str>) -> Self {
         let run = Self { ctx, session, id };
         let mut tags =
@@ -146,6 +178,21 @@ impl<'a> Run<'a> {
             provider_id: "provider".into(),
             model_id: "chat-model".into(),
             mode: PRIVATE.into(),
+        });
+    }
+
+    pub fn reply_text(&self, attempt: u32, text: &str) {
+        self.emit::<ev::LlmBlockReceivedEvent, _>(ev::LlmBlockReceived {
+            session_id: self.session.into(),
+            run_id: self.id.into(),
+            turn_id: "turn/1".into(),
+            block: ev::LlmBlock {
+                message_id: message_id(attempt),
+                part_id: "prt_0".into(),
+                started_at_ms: 1,
+                ended_at_ms: Some(2),
+                content: ev::LlmBlockContent::Text { text: text.into() },
+            },
         });
     }
 

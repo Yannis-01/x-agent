@@ -124,7 +124,7 @@ try {
 }
 ```
 
-启动 Core 后，在同一会话连续发起两次独立输入。两个顶层 Run 应产生两条 Trace，共用 `session.id`。正常回复时检查 `agent.run → model.phase → model.reply`，触发工具审批时检查 `agent.run → tool.call → permission.request`。所有 Span 均带 `codeagent.run.id` 和 `codeagent.outcome`，轮内操作另带 `codeagent.turn.id`。
+启动 Core 后，在同一会话连续发起两次独立输入。两个顶层 Run 应产生两条 Trace，共用 `gen_ai.conversation.id`。该字段与 `session.id` 都指向根会话，诊断日志沿用相同标识。正常回复时检查 `agent.run → model.phase → model.reply`，触发工具审批时检查 `agent.run → tool.call → permission.request`。所有 Span 均带 `codeagent.run.id` 和 `codeagent.outcome`，轮内操作另带 `codeagent.turn.id`。
 
 | Span 名 | `gen_ai.operation.name` | 可核对的内容 |
 |---|---|---|
@@ -171,13 +171,30 @@ try {
 
 比较用量时同时报告 `reported` 的覆盖率。运行合计无法拆到每次模型请求，也没有缓存计价和实际账单，无法核算真实费用。上下文消息数不代表 Token 数。运行成功不代表答案正确，准确度需要用独立评测结果验证。
 
+### GenAI 输入输出
+
+插件采用 [OpenTelemetry GenAI v1.41 的 Span 属性约定](https://github.com/open-telemetry/semantic-conventions/blob/v1.41.0/docs/gen-ai/gen-ai-spans.md)。为兼容将属性映射为字符串的索引，消息数组以 JSON 字符串写入 OTLP Span。新数据不再写入 `langfuse.observation.input` 和 `langfuse.observation.output`。依赖旧键的看板需更新查询，历史记录保留原字段。
+
+| Span | 属性 | 取值 |
+|---|---|---|
+| `agent.run` | `gen_ai.input.messages` | 本次提交的用户文本，角色为 `user` |
+| `agent.run`、`model.reply` | `gen_ai.output.messages` | 可见回复文本，角色为 `assistant`。运行节点只记录末轮可确认的完整回答 |
+| `tool.call` | `gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` | 分别记录参数 JSON 和可用的返回文本或结构化结果 JSON |
+| `agent.run` | `gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens` | 仅在 `codeagent.run.usage_status=reported` 时记录，与现有运行汇总相同。统计时选一套字段 |
+
+例如，解码后的输出消息如下。回复通知没有提供模型停止原因，因此 `finish_reason` 取 `unknown`。运行时没有提供逐次请求的完整消息列表和用量，插件不会把根节点的用户输入和 Token 总量复制到每次模型回复上。
+
+```json
+[{"role":"assistant","parts":[{"type":"text","content":"你好"}],"finish_reason":"unknown"}]
+```
+
 ## 采集边界与投递诊断
 
 - **启用 Trace 后，新 Trace 会携带用户输入、模型可见文本、工具入参和返回正文**，可能包括业务数据、路径和文件内容。仅连接有权接收这些数据的端点。插件对常见凭证做尽力遮盖，无法识别任意文本中的所有秘密。Metrics、Logs 和本机诊断不复制正文。插件仅观察 Cordis 通知，不读历史、SSE 或业务服务，不导出整条事件、隐藏推理、审批规则和私有匹配键。
-- `langfuse.observation.input` 和 `langfuse.observation.output` 映射到对应节点。运行输入优先匹配提交标识和用户消息标识。仅有提前确认的用户消息时，在同会话无并发、10 秒内仅有一个候选的情况下匹配，并标记 `confirmed_prompt_inferred`。合成消息和静默消息不参与。
+- 运行输入优先匹配提交标识和用户消息标识。仅有提前确认的用户消息时，在同会话无并发、10 秒内仅有一个候选的情况下匹配，并标记 `confirmed_prompt_inferred`。合成消息和静默消息不参与。
 - 模型节点按运行、轮次、消息和已结束的 `prt_N` 文本块重组可见回复。只将成功运行末轮唯一成功且未发现截断的回复作为运行输出，标记 `last_turn_reconstructed`。通知丢失可能导致缺字。没有回复事件时不从工具结果推测答案。部分 AgentKernel 版本仅发布阶段事件，因而只有 `model.phase`。
 - 工具优先按运行、轮次和调用标识配对。缺少上层通知时，执行层开始事件只能关联到同会话唯一有轮次的运行，并标记 `execution_session_inferred`。返回事件还须匹配同一调用引用。结果采用已发布的文本，文本为空时使用结构化结果。缺少执行起点时不伪造工具耗时。
-- 单字段上限 128 KiB，超长文本按 UTF-8 边界截取，超大结构体省略，分别标记 `codeagent.input.truncated` 或 `codeagent.output.truncated`。待关联正文共享 16 MiB 预算。持久化仅保存结构化副本，在线上报仍可携带正文。
+- 单字段上限 128 KiB，包含消息结构和 JSON 转义。超长文本按 UTF-8 边界截取并保留完整 JSON 结构，超大结构体省略，分别标记 `codeagent.input.truncated` 或 `codeagent.output.truncated`。待关联正文共享 16 MiB 预算。正文仅供在线上报。内存队列限流或从磁盘副本恢复时，可通过 `codeagent.body.omitted` 的 `backpressure` 或 `persistence` 判断省略原因。
 - 当前运行时未在 `LoopStart` 提供父子代理身份，子代理独立建链。跨代理关联目前仅用模拟通知验证。运行时、模型、工具和权限维护方可查阅[事件适配指南](ADAPTATION.md)，了解可选标签、已有事件及验证方法。
 - 通知回调不等待磁盘或网络。入口容量 4096 条，其中为运行开始和结算预留 256 条。后台按 200 毫秒或批量阈值提交，未提交的事件仍可能丢失。正常卸载最多等待 3 秒。
 - 插件每分钟扫描一次，普通 Run 闲置 30 分钟、含待决审批的 Run 闲置 25 小时后回收。回收或卸载时将未结束的运行和操作尽力按 `unknown` 收尾，不补造用量。

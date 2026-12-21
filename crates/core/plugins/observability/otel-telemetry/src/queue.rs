@@ -1,6 +1,6 @@
 //! A slow collector must not let a burst of child operations crowd out every run.
 //! Keep summary capacity separate and prefer it at each new dispatch opportunity.
-use crate::wire::Span;
+use crate::wire::{self, Span};
 use tokio::sync::mpsc;
 
 pub(crate) struct Output {
@@ -48,13 +48,7 @@ impl Output {
         // One producer and FIFO receivers. Reserve at most 32 body-bearing
         // entries per queue (2 x 128 KiB each), retaining links during outages.
         if queue.max_capacity() - queue.capacity() >= 32 {
-            let before = span.attributes.len();
-            span.attributes
-                .retain(|a| !a.key.starts_with("langfuse.observation."));
-            if before != span.attributes.len() {
-                span.attributes
-                    .push(crate::wire::text("codeagent.body.omitted", "backpressure"));
-            }
+            wire::omit_bodies(&mut span, "backpressure");
         }
         if let Some(tx) = &self.signals {
             if let Ok(slot) = tx.try_reserve() {
@@ -71,7 +65,7 @@ impl Output {
                     attributes: span
                         .attributes
                         .iter()
-                        .filter(|a| !a.key.starts_with("langfuse."))
+                        .filter(|a| !wire::is_body(a))
                         .cloned()
                         .collect(),
                     ..Default::default()
