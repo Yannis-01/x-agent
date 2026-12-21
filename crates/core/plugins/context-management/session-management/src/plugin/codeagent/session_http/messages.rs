@@ -61,8 +61,8 @@ pub(super) struct MessagesQuery {
 impl MessagesQuery {
     /// 缺省参数且不展开子代理：走槽位快照流式渲染，保持原默认响应逐字段一致。
     fn is_streaming_default(&self) -> bool {
-        self.directory.is_none()
-            && self.workspace.is_none()
+        self._directory.is_none()
+            && self._workspace.is_none()
             && self.limit.is_none()
             && self.before.is_none()
             && self.after.is_none()
