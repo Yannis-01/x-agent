@@ -1029,6 +1029,54 @@ async fn a_silent_fork_can_be_terminated_through_the_same_entry() {
     );
 }
 
+#[tokio::test]
+async fn a_child_session_inherits_the_parent_sessions_current_working_directory() {
+    // 问题 #92：派发请求不带目录时，子会话必须落在父会话**当前**的工作目录里。原样把 `None`
+    // 交给会话服务会退到服务进程的工作目录——TUI 共用的服务进程在它自己的数据目录里运行，
+    // 子代理因此会在另一个代码仓里工作，打开子代理转录时父会话的目录断言也对不上子会话。
+    let harness = Harness::new();
+    harness
+        .session
+        .script_parent_cwd("C:/projects/parent-session");
+
+    harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect("the fake runtime completes the run");
+
+    let created = harness.session.created_sessions();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0].cwd,
+        Some(PathBuf::from("C:/projects/parent-session")),
+        "the child session starts in the parent session's current directory"
+    );
+}
+
+#[tokio::test]
+async fn an_explicitly_requested_working_directory_wins_over_the_parent_sessions() {
+    // 内部调用方可以显式指定目录（隔离派发也走这条通道）：计划的 `cwd` 优先于父会话目录。
+    let harness = Harness::new();
+    harness
+        .session
+        .script_parent_cwd("C:/projects/parent-session");
+    let mut request = input("say hi");
+    request.cwd = Some(PathBuf::from("C:/projects/isolation-worktree"));
+
+    harness
+        .dispatch_sync(request, caller())
+        .await
+        .expect("the fake runtime completes the run");
+
+    let created = harness.session.created_sessions();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0].cwd,
+        Some(PathBuf::from("C:/projects/isolation-worktree")),
+        "an explicitly requested directory is never replaced"
+    );
+}
+
 /// 等隔离工作副本出现收尾记录；最多两秒，超时即判定用例失败而不是继续等。
 async fn released(workspace: &FakeWorkspace) -> Vec<SessionId> {
     for _ in 0..200 {
