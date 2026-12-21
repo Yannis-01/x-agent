@@ -130,7 +130,10 @@ pub(super) fn encode(
         input,
         call.system.iter().map(|s| s.text.as_str()).collect(),
         tools(&call.tools, false),
-        true,
+        super::OutputOptions {
+            parallel: true,
+            request_controls: Some((call, controls)),
+        },
         streaming,
         WireModelControls {
             temperature: controls.temperature,

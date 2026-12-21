@@ -62,3 +62,28 @@ fn certificate_errors_keep_the_public_network_failure_contract() {
     );
     assert_eq!(connection_failure(&error).to_public_error().code, "network");
 }
+
+#[test]
+fn attempt_timers_are_bounded_by_the_callers_remaining_budget() {
+    let secs = Duration::from_secs;
+    let defaults = attempt_timers(secs(3600), (None, None));
+    assert_eq!(defaults.first_token, secs(480));
+    assert_eq!(defaults.stream_idle, secs(480));
+    assert_eq!(defaults.end_to_end, secs(1800));
+    let custom = attempt_timers(secs(900), (Some(secs(20)), Some(secs(650))));
+    assert_eq!(custom.first_token, secs(20));
+    assert_eq!(custom.stream_idle, secs(20));
+    assert_eq!(custom.end_to_end, secs(650));
+    for limit in [secs(0), secs(8)] {
+        let capped = attempt_timers(limit, (None, Some(secs(3000))));
+        assert_eq!(
+            capped,
+            TimerSet {
+                connect: limit,
+                first_token: limit,
+                stream_idle: limit,
+                end_to_end: limit
+            }
+        );
+    }
+}

@@ -3,7 +3,7 @@
 use super::{HttpsModelProvider, ResponseFormat};
 use crate::hooks::{self, TerminalOutcome, filter_chunk};
 use crate::reasoning_policy::AgentPreference;
-use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
+use crate::transport::{HttpTransport, attempt_timers, model_request};
 use agent_model_inference_support::RequestBodyDebug;
 use agent_model_inference_support::observation::Truncation;
 use cac_llm_contracts::ModelRequestView;
@@ -18,13 +18,13 @@ use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, BlockHeader, CallFailure, CallMetadata, CallPurpose, Chunk,
     ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest, Endpoint,
     FirstFrameClass, HttpMethod, MessageContent, ModelReply, ProtocolCodec, Role, SendFailure,
-    SystemBlock, ThinkingConfig, TimerSet, Transport, TransportPreference,
+    SystemBlock, ThinkingConfig, Transport, TransportPreference,
 };
 use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
 use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tool_execution_contracts::services::text_tool_name as tool_name;
 
@@ -108,7 +108,7 @@ impl HttpsModelProvider {
         {
             return Err(ErrorCategory::Validation.into());
         }
-        self.encode_adapter_call(codec, &call, request.remaining_tokens, format)
+        self.encode_adapter_call(codec, &call, request.remaining_tokens, format, context)
     }
 
     fn encode_adapter_call(
@@ -117,6 +117,7 @@ impl HttpsModelProvider {
         call: &AdapterCall,
         budget: u64,
         format: ResponseFormat,
+        scope: &CallContext,
     ) -> Result<EncodedRequest, CallFailure> {
         let context = self.encode_context(budget, format)?;
         if let Some(agent) = AgentPreference::current()
@@ -124,12 +125,30 @@ impl HttpsModelProvider {
         {
             agent.encoded(&context.controls);
         }
-        if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
+        let mut encoded = if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat) {
             let thinking = self.chat_thinking(&context)?;
-            agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(call, &context, thinking)
+            if let Some(history) = &self.history
+                && call.purpose == CallPurpose::Primary
+                && !call.tools.is_empty()
+            {
+                agent_codec_openai_chat::OpenAiChatCodec::encode_with_history(
+                    call,
+                    &context,
+                    thinking,
+                    |text| history.contains(scope, text),
+                )
+            } else {
+                agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(
+                    call, &context, thinking,
+                )
+            }
         } else {
             codec.encode(call, &context)
+        }?;
+        if let Some(options) = &self.extensions {
+            super::extensions::apply(&mut encoded.body, options, scope)?;
         }
+        Ok(encoded)
     }
 
     /// 合并模型控制项与本轮输出预算，确定上游返回 SSE 或 JSON。
@@ -237,6 +256,16 @@ impl HttpsModelProvider {
                         &call,
                     ),
                 )
+            } else if self.codec.builtin == Some(super::HttpsModelProtocol::OpenAiChat)
+                && self.defaults.reasoning_tags == Some(true)
+            {
+                Arc::new(
+                    agent_codec_openai_chat::OpenAiChatCodec::new(
+                        self.codec.codec.profile().clone(),
+                        self.usage_mode,
+                    )
+                    .with_reasoning_tags(),
+                )
             } else {
                 self.codec.codec.clone()
             };
@@ -294,13 +323,10 @@ impl HttpsModelProvider {
             sent: AtomicBool::new(false),
             json_fallback: AtomicBool::new(false),
         });
-        let timers = TimerSet {
-            connect: CONNECT_TIMEOUT,
-            first_token: Duration::from_secs(480),
-            stream_idle: Duration::from_secs(480),
-            end_to_end: CONNECT_TIMEOUT
-                .min(context.deadline.saturating_duration_since(Instant::now())),
-        };
+        let timers = attempt_timers(
+            context.deadline.saturating_duration_since(Instant::now()),
+            crate::env_access::timeouts(encoded.streaming),
+        );
         let signal = signal.clone();
         let mut frames = transport
             .send(encoded, &timers, &signal)
@@ -388,6 +414,7 @@ fn hooked_stream(
 ) {
     let status = Arc::new(Mutex::new(None));
     let status_slot = status.clone();
+    let budget = agent_model_inference_support::RetryBudget::current();
     (
         Box::pin(async_stream::stream! {
             let bus = provider.hook_bus();
@@ -418,15 +445,22 @@ fn hooked_stream(
                 if attempt > 1 {
                     observe_attempt(AttemptEvent::Start);
                 }
+                let physical_attempt = budget.as_ref().map_or(attempt, |b| b.attempt());
+                let can_repeat = budget.as_ref().is_none_or(|b| b.remaining() > 0);
+                // 每次物理发送独立收集等待提示，避免参数回退前的响应污染下一次重试。
+                let mut attempt_context = context.clone();
+                let retry_after = attempt_context.capture_model_retry_after();
                 let attempt_stream = run_attempt(
                     &attempt_provider,
                     codec.clone(),
                     &source,
-                    &context,
+                    &attempt_context,
                     bus.clone(),
                     &model,
                     purpose,
                     attempt,
+                    can_repeat,
+                    budget.is_some() && physical_attempt > 1,
                     &signal,
                     pending_request.take(),
                     pending_call.take(),
@@ -443,14 +477,23 @@ fn hooked_stream(
                 while let Some(mut chunk) = agent_model_inference_support::with_provider_mapper(
                     provider.error_mapper.clone(), chunks.next(),
                 ).await {
+                    if let Some(history) = &provider.history
+                        && matches!(&source, AttemptSource::Structured { call, .. } if call.purpose == CallPurpose::Primary)
+                        && let Chunk::Finish(Ok(reply)) = &chunk
+                    {
+                        history.record(&context, &reply.content);
+                    }
                     if let Chunk::Finish(Err(failure)) = &mut chunk {
+                        if let Some(wait) = retry_after.get() {
+                            context.report_model_retry_after(*wait);
+                        }
                         let mut diagnostics = failure.diagnostics().copied().unwrap_or_default();
-                        diagnostics.attempt = std::num::NonZeroU32::new(attempt);
+                        diagnostics.attempt = std::num::NonZeroU32::new(physical_attempt);
                         failure.set_diagnostics(diagnostics);
                     }
-                    if !visible && let Some(agent) = &agent
-                        && !matches!(chunk, Chunk::Start(_) | Chunk::Finish(_)) {
-                        agent.mark_visible();
+                    if !visible && !matches!(chunk, Chunk::Start(_) | Chunk::Finish(_)) {
+                        if let Some(agent) = &agent { agent.mark_visible(); }
+                        if let Some(budget) = &budget { budget.mark_visible(); }
                         visible = true;
                     }
                     yield chunk;
@@ -461,6 +504,11 @@ fn hooked_stream(
                     .take();
                 match next {
                     Some(AttemptRetry { request, call }) => {
+                        if let Some(budget) = &budget
+                            && (!context.model_route_still_current() || !budget.take_retry()) {
+                            yield Chunk::Finish(Err(ErrorCategory::Unavailable.into()));
+                            return;
+                        }
                         pending_request = request;
                         pending_call = call;
                         attempt += 1;
@@ -490,6 +538,8 @@ async fn run_attempt(
     model: &ModelRef,
     purpose: CallPurpose,
     attempt: u32,
+    can_repeat: bool,
+    replay: bool,
     signal: &CancellationToken,
     pending_request: Option<ModelRequestView>,
     pending_call: Option<AdapterCall>,
@@ -510,6 +560,8 @@ async fn run_attempt(
         &model,
         purpose,
         attempt,
+        can_repeat,
+        replay,
         &signal,
         pending_request,
         pending_call,
@@ -586,6 +638,7 @@ async fn run_attempt(
             &model,
             purpose,
             attempt,
+            can_repeat,
             &view,
             call.as_ref(),
             &signal,
@@ -652,6 +705,8 @@ async fn open_attempt(
     model: &ModelRef,
     purpose: CallPurpose,
     attempt: u32,
+    can_repeat: bool,
+    replay: bool,
     signal: &CancellationToken,
     pending_request: Option<ModelRequestView>,
     pending_call: Option<AdapterCall>,
@@ -708,10 +763,13 @@ async fn open_attempt(
     }
     let agent = AgentPreference::matching(context, &provider.model)
         .filter(|_| provider.codec.builtin.is_some());
+    // before Hook 可能异步等待，重发前再次核对路由代次。
+    if (replay || agent.as_ref().is_some_and(|agent| agent.fallback()))
+        && !context.model_route_still_current()
+    {
+        return Err(AttemptAction::Finish(ErrorCategory::Unavailable.into()));
+    }
     if let Some(agent) = &agent {
-        if agent.fallback() && !context.model_route_still_current() {
-            return Err(AttemptAction::Finish(ErrorCategory::Unavailable.into()));
-        }
         agent.sent(context);
     }
     let debug = attempt_debug(provider, call.as_ref());
@@ -746,7 +804,7 @@ async fn open_attempt(
                     call.as_ref(),
                     failure,
                     signal,
-                    allow_hook_retry(attempt),
+                    can_repeat && allow_hook_retry(attempt),
                 )
                 .await
             } else {
@@ -754,7 +812,8 @@ async fn open_attempt(
             };
             match outcome {
                 Ok(TerminalOutcome::Done(_))
-                    if rejected
+                    if can_repeat
+                        && rejected
                         && !signal.is_cancelled()
                         && !context.is_cancelled()
                         && !call.as_ref().is_some_and(|c| c.signal.is_cancelled())
@@ -785,6 +844,7 @@ async fn settle_attempt(
     model: &ModelRef,
     purpose: CallPurpose,
     attempt: u32,
+    can_repeat: bool,
     view: &ModelRequestView,
     call: Option<&AdapterCall>,
     signal: &CancellationToken,
@@ -804,7 +864,7 @@ async fn settle_attempt(
                         call,
                         reply,
                         signal,
-                        allow_hook_retry(attempt),
+                        can_repeat && allow_hook_retry(attempt),
                     )
                     .await
                 }
@@ -836,7 +896,7 @@ async fn settle_attempt(
                         call,
                         failure,
                         signal,
-                        allow_hook_retry(attempt),
+                        can_repeat && allow_hook_retry(attempt),
                     )
                     .await
                 }
@@ -1025,8 +1085,13 @@ fn encode_attempt(
             ) {
                 return Err(ErrorCategory::Validation.into());
             }
-            let encoded =
-                provider.encode_adapter_call(codec, call, *remaining_tokens, provider.format)?;
+            let encoded = provider.encode_adapter_call(
+                codec,
+                call,
+                *remaining_tokens,
+                provider.format,
+                context,
+            )?;
             Ok((encoded, Some(call.clone())))
         }
         AttemptSource::Kernel {
@@ -1057,7 +1122,7 @@ fn encode_for_source(
     match source {
         AttemptSource::Structured {
             remaining_tokens, ..
-        } => provider.encode_adapter_call(codec, call, *remaining_tokens, provider.format),
+        } => provider.encode_adapter_call(codec, call, *remaining_tokens, provider.format, context),
         AttemptSource::Kernel {
             messages,
             remaining_tokens,
@@ -1135,6 +1200,14 @@ fn truncated_call_failure() -> CallFailure {
 }
 
 fn attempt_debug(provider: &HttpsModelProvider, call: Option<&AdapterCall>) -> RequestBodyDebug {
+    // The optional body dump includes all vendor fields. Never persist private extensions.
+    if provider.extensions.as_deref().is_some_and(|options| {
+        !options.body.is_empty()
+            || options.metadata_passthrough
+            || (options.allow_environment && crate::env_access::extra_body().is_some())
+    }) {
+        return RequestBodyDebug::default();
+    }
     match call {
         Some(call) => RequestBodyDebug::capture(
             provider.endpoint.path(),

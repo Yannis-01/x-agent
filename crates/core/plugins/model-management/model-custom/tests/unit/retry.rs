@@ -270,3 +270,24 @@ async fn structured_retry_stops_after_reasoning_is_visible() {
         }
     }
 }
+
+#[path = "retry/gateway.rs"]
+mod gateway;
+
+#[tokio::test]
+async fn known_usage_prevents_replaying_a_rate_limited_attempt() {
+    let upstream = Arc::new(Attempts {
+        calls: AtomicUsize::new(0),
+        visible_failure: false,
+        first_failure: || {
+            ModelFailure::from(ErrorCategory::RateLimited).with_usage(Some(ModelUsage {
+                input_tokens: 5,
+                ..Default::default()
+            }))
+        },
+    });
+    let adapter = RetryAdapter::wrap(upstream.clone(), 10);
+    let chunks: Vec<_> = adapter.stream(request(), context()).collect().await;
+    assert!(matches!(chunks.last(),Some(ModelChunk::Finish(Err(error))) if error.usage.is_some()));
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}

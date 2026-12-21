@@ -308,6 +308,12 @@ struct AddProvider {
     protocol: Option<String>,
     credential_ref: Option<ProviderCredential>,
     retry: Option<ProviderRetry>,
+    #[serde(rename = "extraBody")]
+    extra_body: Option<Document>,
+    #[serde(rename = "extraMetadata")]
+    extra_metadata: Option<Document>,
+    #[serde(rename = "metadataPassthrough")]
+    metadata_passthrough: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -724,6 +730,9 @@ impl HttpState {
                 protocol: body.protocol,
                 credential_ref: body.credential_ref,
                 retry: body.retry,
+                extra_body: body.extra_body,
+                extra_metadata: body.extra_metadata,
+                metadata_passthrough: body.metadata_passthrough,
                 ..Default::default()
             }),
         )

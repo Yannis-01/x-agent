@@ -19,8 +19,15 @@ use serde_json::{Value, json};
 use std::{num::NonZeroU32, sync::Mutex, time::Instant};
 use tokio::net::TcpListener;
 
+#[path = "controls.rs"]
+mod controls;
+
 struct Route(HttpsModelProvider, u32);
 impl ModelAdapter for Route {
+    fn model_capabilities(&self) -> core_contracts::ModelCapabilities {
+        self.0.model_capabilities()
+    }
+
     fn protocol_profile(&self) -> Option<&str> {
         self.0.protocol_profile()
     }
@@ -152,6 +159,31 @@ impl Fixture {
     }
 
     async fn send(&self, preference: &str, explicit: Option<&str>) -> Vec<Chunk> {
+        let mut controls = CallControls::default();
+        controls.effort_value = explicit.map(|s| EffortValue(s.into()));
+        controls.transport = Some(TransportPreference::NonStream);
+        let call = AdapterCall {
+            messages: vec![AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text("hello".into()),
+            }],
+            system: vec![],
+            tools: vec![],
+            metadata: Default::default(),
+            purpose: CallPurpose::Primary,
+            budget: None,
+            task_budget: None,
+            signal: Default::default(),
+        };
+        self.send_with(preference, controls, call).await
+    }
+
+    async fn send_with(
+        &self,
+        preference: &str,
+        controls: CallControls,
+        call: AdapterCall,
+    ) -> Vec<Chunk> {
         let model = ModelRef {
             provider_id: Some("gateway".into()),
             model_id: "hy4".into(),
@@ -204,9 +236,6 @@ impl Fixture {
         )
         .with_agent_models(&configs)
         .with_request_log(self.logger.clone());
-        let mut controls = CallControls::default();
-        controls.effort_value = explicit.map(|s| EffortValue(s.into()));
-        controls.transport = Some(TransportPreference::NonStream);
         let prepared = SessionModelFallback::Initial
             .scope(
                 &context,
@@ -220,19 +249,6 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let call = AdapterCall {
-            messages: vec![AdapterMessage {
-                role: Role::User,
-                content: MessageContent::Text("hello".into()),
-            }],
-            system: vec![],
-            tools: vec![],
-            metadata: Default::default(),
-            purpose: CallPurpose::Primary,
-            budget: None,
-            task_budget: None,
-            signal: Default::default(),
-        };
         prepared.stream(call).collect().await
     }
 }
@@ -670,4 +686,62 @@ async fn request_log_separates_requested_and_effective_controls_on_each_attempt(
     assert_eq!(rows[2]["attemptNumber"], 2);
     assert_eq!(rows[0]["requestId"], rows[2]["requestId"]);
     assert!(rows[2].to_string().contains("provider_rejected_parameter"));
+}
+
+#[tokio::test]
+async fn effort_fallback_spends_a_retry_before_rate_limiting() {
+    use crate::reasoning_policy::{AgentPreference, scope_stream};
+    use agent_model_inference_support::RetryBudget;
+    for retries in [0, 1, 2] {
+        let fixture = Fixture::new(
+            None,
+            vec![
+                (400, refused("unsupported_parameter")),
+                (429, json!({"error":{"message":"busy"}})),
+            ],
+        )
+        .await;
+        let mut context = CallContext::new(
+            "req".into(),
+            "run".into(),
+            Instant::now() + Duration::from_secs(8),
+            "test".into(),
+        );
+        context.set_model_max_attempts(NonZeroU32::new(3).unwrap());
+        context.set_model_route_check(|| true);
+        let agent = AgentPreference::apply(
+            &context,
+            &ModelRef {
+                provider_id: None,
+                model_id: "hy4".into(),
+            },
+            None,
+            &mut CallControls::default(),
+            None,
+            EffortValue("high".into()),
+        );
+        let budget = RetryBudget::new(retries);
+        let source = budget.open(|| {
+            fixture
+                .provider
+                .stream_structured(super::hooks_tests::structured_call(), context, 64)
+                .unwrap()
+        });
+        let chunks: Vec<_> = scope_stream(Some(agent), source).collect().await;
+        let Some(Chunk::Finish(Err(failure))) = chunks.last() else {
+            panic!("expected failure")
+        };
+        let seen = fixture.requests.lock().unwrap();
+        assert_eq!(seen[0]["reasoning_effort"], "high");
+        if retries == 0 {
+            assert_eq!(seen.len(), 1);
+            assert_eq!(failure.status_code, Some(400));
+        } else {
+            assert_eq!(seen.len(), 2);
+            assert!(seen[1].get("reasoning_effort").is_none());
+            assert_eq!(failure.status_code, Some(429));
+        }
+        assert_eq!(budget.remaining(), retries.saturating_sub(1));
+        assert_eq!(budget.can_replay(), retries == 2);
+    }
 }

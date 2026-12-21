@@ -100,7 +100,7 @@ fn provider(address: SocketAddr, bus: Arc<crate::hooks::ModelHookBus>) -> HttpsM
     provider
 }
 
-fn structured_call() -> AdapterCall {
+pub(super) fn structured_call() -> AdapterCall {
     AdapterCall {
         messages: vec![AdapterMessage {
             role: Role::User,
@@ -321,15 +321,21 @@ async fn before_hook_blocks_the_request_with_a_custom_error() {
 
 #[tokio::test]
 async fn failed_hook_rewrites_the_request_body_and_retries() {
-    assert_failed_hook_retries(false).await;
+    assert_failed_hook_retries(false, None).await;
 }
 
 #[tokio::test]
 async fn failed_hook_with_agent_preference_counts_each_attempt_once() {
-    assert_failed_hook_retries(true).await;
+    assert_failed_hook_retries(true, None).await;
 }
 
-async fn assert_failed_hook_retries(with_agent_preference: bool) {
+#[tokio::test]
+async fn custom_hook_retry_obeys_the_shared_budget_even_without_agent_preferences() {
+    assert_failed_hook_retries(false, Some(0)).await;
+    assert_failed_hook_retries(false, Some(1)).await;
+}
+
+async fn assert_failed_hook_retries(with_agent_preference: bool, retries: Option<u32>) {
     let started = Arc::new(AtomicUsize::new(0));
     let retried = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -425,11 +431,29 @@ async fn assert_failed_hook_retries(with_agent_preference: bool) {
             model_access_contracts::inference::EffortValue("high".into()),
         )
     });
-    let source = provider
-        .stream_structured(structured_call(), context, 64)
-        .unwrap();
+    context.set_model_route_check(|| true);
+    let budget = retries.map(agent_model_inference_support::RetryBudget::new);
+    let open = || {
+        provider
+            .stream_structured(structured_call(), context, 64)
+            .unwrap()
+    };
+    let source = match &budget {
+        Some(budget) => budget.open(open),
+        None => open(),
+    };
     let source = crate::reasoning_policy::scope_stream(preference, source);
     let chunks: Vec<_> = with_attempt_observer(observer, source.collect()).await;
+    if let Some(budget) = budget {
+        assert_eq!(budget.remaining(), 0);
+    }
+    if retries == Some(0) {
+        assert!(matches!(chunks.last(), Some(Chunk::Finish(Err(_)))));
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert!(recv.try_recv().is_err());
+        server.abort();
+        return;
+    }
     let Some(retry) = recv.try_recv().unwrap() else {
         panic!("missing retry decision")
     };

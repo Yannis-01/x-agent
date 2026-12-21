@@ -19,7 +19,8 @@ use http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
 use http_body_util::Full;
 use model_access_contracts::inference::ThinkingConfig;
 use model_providers_contracts::model_defaults::{
-    DiscoveredModel, ModelDefaults, ModelDiscoveryFuture, RequestOverrides, SettingsModelGateway,
+    DiscoveredModel, ModelDefaults, ModelDiscoveryFuture, RequestExtensions, RequestOverrides,
+    SettingsModelGateway,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -31,7 +32,9 @@ use std::{
 };
 
 mod dispatch;
+mod extensions;
 mod reasoning;
+mod reasoning_history;
 mod registry;
 mod thinking;
 use registry::RegisteredCodec;
@@ -101,6 +104,8 @@ pub struct HttpsModelProvider {
     request_options: Arc<GatewayRequestOptions>,
     disable_thinking: bool,
     defaults: ModelDefaults,
+    extensions: Option<Arc<RequestExtensions>>,
+    history: Option<Arc<reasoning_history::History>>,
     configured_output_limit: Option<u32>,
     usage_mode: UsageMode,
     profile: Arc<str>,
@@ -190,6 +195,9 @@ impl HttpsModelProvider {
                 "the model protocol does not support thinking controls",
             ));
         }
+        self.history = (self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat)
+            && defaults.replay_reasoning == Some(true))
+        .then(Default::default);
         self.defaults = defaults;
         self.configured_output_limit = output_limit;
         Ok(self)
@@ -275,6 +283,9 @@ impl HttpsModelProvider {
         digest.update(self.model.as_bytes());
         digest.update([u8::from(self.disable_thinking)]);
         self.request_options.update_digest(&mut digest);
+        if let Some(options) = &self.extensions {
+            extensions::update_digest(options, &mut digest);
+        }
         if self.defaults != ModelDefaults::default() {
             digest.update(b"\0model-defaults-v1\0");
             if let Ok(encoded) = serde_json::to_vec(&self.defaults) {
@@ -583,6 +594,8 @@ impl HttpsModelGateway {
             request_options: self.request_options.clone(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
+            extensions: None,
+            history: None,
             configured_output_limit: None,
             usage_mode: UsageMode::GatewayFinal,
             profile: self.profile.clone(),
@@ -654,6 +667,22 @@ impl SettingsModelGateway for HttpsModelGateway {
 
     fn discover_models_for<'a>(&'a self, configured: &'a [String]) -> ModelDiscoveryFuture<'a> {
         Box::pin(self.catalog(configured))
+    }
+
+    fn model_with_extensions(
+        &self,
+        id: &str,
+        defaults: ModelDefaults,
+        output_limit: Option<u32>,
+        extensions: Arc<RequestExtensions>,
+    ) -> io::Result<Arc<dyn ModelAdapter>> {
+        let mut provider = self
+            .model(id.to_owned())?
+            .with_model_defaults(defaults, output_limit)?;
+        if provider.codec.builtin.is_some() {
+            provider.extensions = Some(extensions);
+        }
+        Ok(Arc::new(provider))
     }
 
     fn model_with_defaults(
