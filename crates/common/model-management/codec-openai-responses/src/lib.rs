@@ -13,7 +13,8 @@ use core_contracts::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use model_access_contracts::inference::{
-    BlockHeader, Chunk, ContentBlock, ContentBlockType, ModelReply, ReasoningDelta, StopReason,
+    AdapterCall, BlockHeader, CallControls, Chunk, ContentBlock, ContentBlockType, ModelReply,
+    ReasoningDelta, StopReason,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ fn encode(
     tool_catalog: &TextToolCatalog,
     streaming: bool,
     controls: WireModelControls,
-    schemas: Option<&[model_access_contracts::inference::ToolSchema]>,
+    request_controls: Option<(&AdapterCall, &CallControls)>,
 ) -> Result<Bytes, ErrorCategory> {
     if request.remaining_tokens == 0 {
         return Err(ErrorCategory::ResourceExhausted);
@@ -80,7 +81,7 @@ fn encode(
     if input.is_empty() || expected_feedback.is_some() {
         return Err(ErrorCategory::Validation);
     }
-    let tools = schemas.map_or_else(
+    let tools = request_controls.map_or_else(
         || {
             enabled_tools
                 .iter()
@@ -93,7 +94,7 @@ fn encode(
                 })
                 .collect()
         },
-        |schemas| structured::tools(schemas, true),
+        |(call, _)| structured::tools(&call.tools, true),
     );
     let mut controls = controls;
     controls.output_tokens = controls
@@ -104,10 +105,18 @@ fn encode(
         input,
         instructions,
         tools,
-        false,
+        OutputOptions {
+            parallel: false,
+            request_controls,
+        },
         streaming,
         controls,
     )
+}
+
+struct OutputOptions<'a> {
+    parallel: bool,
+    request_controls: Option<(&'a AdapterCall, &'a CallControls)>,
 }
 
 fn payload(
@@ -115,7 +124,7 @@ fn payload(
     input: Vec<Value>,
     instructions: Vec<&str>,
     tools: Vec<Value>,
-    parallel: bool,
+    options: OutputOptions<'_>,
     streaming: bool,
     controls: WireModelControls,
 ) -> Result<Bytes, ErrorCategory> {
@@ -142,7 +151,14 @@ fn payload(
     }
     if !tools.is_empty() {
         payload["tools"] = tools.into();
-        payload["parallel_tool_calls"] = parallel.into();
+        payload["parallel_tool_calls"] = options.parallel.into();
+    }
+    if let Some((call, controls)) = options.request_controls {
+        agent_model_inference_support::openai::OpenAiApi::Responses.apply(
+            &mut payload,
+            call,
+            controls,
+        )?;
     }
     let encoded = serde_json::to_vec(&payload).map_err(|_| ErrorCategory::Internal)?;
     agent_model_inference_support::observation::record_model_request(

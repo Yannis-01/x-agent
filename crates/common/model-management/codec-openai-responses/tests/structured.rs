@@ -42,6 +42,36 @@ fn request() -> AdapterCall {
     }
 }
 #[test]
+fn fixed_tools_keep_serial_dispatch_and_honor_explicit_format() {
+    let mut call = request();
+    let name = tool_execution_contracts::services::text_tool_name(
+        core_contracts::TextOperation::Uppercase,
+    );
+    call.tools[0].name = name.into();
+    let codec = OpenAiResponsesCodec::new(ProtocolProfile::openai_responses());
+    let mut ctx = EncodeContext {
+        model: "fixture".into(),
+        capabilities: Default::default(),
+        controls: Default::default(),
+        max_output_tokens: Some(42),
+    };
+    ctx.controls.output_format = Some(JsonFormat(json!({"type":"json_object"})));
+    ctx.controls.tool_choice = Some(ToolChoice::Tool {
+        name: name.into(),
+        disable_parallel_tool_use: None,
+    });
+    let bytes = codec.encode(&call, &ctx).ok().unwrap().body;
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["parallel_tool_calls"], false);
+    assert_eq!(body["text"]["format"]["type"], "json_object");
+    assert_eq!(body["tool_choice"], json!({"type":"function","name":name}));
+    ctx.controls.tool_choice = Some(ToolChoice::Any {
+        disable_parallel_tool_use: Some(false),
+    });
+    assert!(codec.encode(&call, &ctx).is_err());
+}
+
+#[test]
 fn parallel_results_pair_by_call_id_and_keep_declared_schema() {
     let mut call = request();
     let codec = OpenAiResponsesCodec::for_call(ProtocolProfile::openai_responses(), &call);

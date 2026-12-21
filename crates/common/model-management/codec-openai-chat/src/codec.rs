@@ -75,6 +75,9 @@ impl ProtocolCodec for OpenAiChatCodec {
     fn protocol_features(&self) -> ProtocolFeatures {
         ProtocolFeatures {
             system_as_message: true,
+            tool_choice: true,
+            parallel_tool_calls: true,
+            structured_outputs: true,
             usage_in_stream: true,
             streaming_same_endpoint: true,
             ..ProtocolFeatures::default()

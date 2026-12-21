@@ -47,6 +47,9 @@ impl ProtocolCodec for OpenAiResponsesCodec {
     fn protocol_features(&self) -> ProtocolFeatures {
         ProtocolFeatures {
             block_stop_events: true,
+            tool_choice: true,
+            parallel_tool_calls: true,
+            structured_outputs: true,
             usage_in_stream: true,
             streaming_same_endpoint: true,
             ..ProtocolFeatures::default()
@@ -72,7 +75,7 @@ impl ProtocolCodec for OpenAiResponsesCodec {
             &TextToolCatalog::default(),
             input.streaming,
             input.controls.clone(),
-            Some(&call.tools),
+            Some((call, &context.controls)),
         )?;
         Ok(json_post(PATH, body, input.streaming))
     }

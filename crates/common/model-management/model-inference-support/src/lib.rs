@@ -4,6 +4,7 @@ mod error;
 pub mod gateway_address;
 mod managed_provider;
 pub mod observation;
+pub mod openai;
 mod scope;
 pub mod sse;
 pub mod tools;

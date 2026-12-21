@@ -4,6 +4,7 @@ use crate::{
     streaming::{ReplyFragments, SseEvent, UsageMode, read_sse},
 };
 use agent_model_inference_support::observation::Truncation;
+use agent_model_inference_support::openai::OpenAiApi;
 use agent_model_inference_support::{
     CONTEXT_ATTACHMENT_BLOCK, context_attachment_text, json_post, missing_body, protocol_failure,
     tools::WireCall, wire_frames,
@@ -173,6 +174,7 @@ pub(super) fn encode_with_history(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
+    OpenAiApi::Chat.apply(&mut body, call, &context.controls)?;
     if streaming {
         body["stream_options"] = json!({"include_usage": true});
     }
