@@ -124,7 +124,7 @@ async fn publishes_service_and_round_trips_media() {
     );
     let (status, list) = http::call(
         &mounted.routes,
-        (Method::GET, "/api/v2/session/{session_id}/media"),
+        (Method::GET, "/api/v2/session/{sessionID}/media"),
         &format!("/api/v2/session/{SID}/media"),
         None,
     )
@@ -135,7 +135,7 @@ async fn publishes_service_and_round_trips_media() {
         &mounted.routes,
         (
             Method::GET,
-            "/api/v2/session/{session_id}/media/{media_type}/{media_id}",
+            "/api/v2/session/{sessionID}/media/{type}/{mediaID}",
         ),
         &format!("/api/v2/session/{SID}/media/image/{}", parsed.id),
         None,
@@ -147,7 +147,7 @@ async fn publishes_service_and_round_trips_media() {
     assert_eq!(item["size_bytes"], 5.0);
     let (status, _) = http::call(
         &mounted.routes,
-        (Method::GET, "/api/v2/session/{session_id}/media"),
+        (Method::GET, "/api/v2/session/{sessionID}/media"),
         &format!("/api/v2/session/{SID}/media?type=unknown"),
         None,
     )

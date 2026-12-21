@@ -33,8 +33,8 @@ use core_wire::requests::skill::{SkillGetPath, SkillGetQuery, SkillGetQueryScope
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
 use extension_management_contracts::extensions::SkillDetail;
 use extension_management_contracts::requests::skill::{
-    SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillListQuery,
-    SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
+    SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillExistsQuery,
+    SkillListQuery, SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
     SkillDisableResponse, SkillEnableResponse, SkillExistsResponse, SkillExistsResponseData,
@@ -314,13 +314,20 @@ pub(crate) fn register(
             move |principal: Option<Extension<RequestPrincipal>>,
                   headers: HeaderMap,
                   request: RequestDirectory,
-                  query: Query<SkillExistsQueryParams>| {
+                  uri: axum::http::Uri,
+                  query: Result<Query<SkillExistsQuery>, Response>| {
                 let checking = Arc::clone(&checking);
                 async move {
                     if let Err(response) = authorize(principal) {
                         return response;
                     }
-                    exists(&checking, &headers, &request, &query.0)
+                    match query {
+                        Ok(Query(query)) => exists(&checking, &headers, &request, &query),
+                        // SDK 要求 id 必填，缺失时仍返回原有的技能字段错误。
+                        Err(_) if Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
+                            .is_ok_and(|params| !params.contains_key("id")) => required("id"),
+                        Err(response) => response,
+                    }
                 }
             },
         )?;
@@ -467,17 +474,6 @@ async fn list(
     Json(items).into_response()
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct SkillExistsQueryParams {
-    #[serde(default)]
-    pub id: String,
-    /// 只检查项目级（`true`）或用户级（`false`）；缺省时两个作用域都算。
-    #[serde(default, rename = "isProject")]
-    pub is_project: Option<bool>,
-    #[serde(default)]
-    pub directory: Option<String>,
-}
-
 fn required(field: &str) -> Response {
     ApiError::validation_error(
         "skill.invalid_request",
@@ -492,7 +488,7 @@ fn exists(
     service: &SkillCatalogService,
     _headers: &HeaderMap,
     request: &RequestDirectory,
-    query: &SkillExistsQueryParams,
+    query: &SkillExistsQuery,
 ) -> Response {
     if query.id.trim().is_empty() {
         return required("id");

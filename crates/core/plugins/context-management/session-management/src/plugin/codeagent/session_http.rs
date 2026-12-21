@@ -30,14 +30,14 @@ use context_management_contracts::session::service::{SessionArchiveService, Sess
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
 use core_wire::requests::session::{
-    SessionDeletePath, SessionGetPath, SessionGetQuery, SessionMessagesPath, SessionSetActivePath,
+    SessionDeletePath, SessionGetPath, SessionGetQuery, SessionListQuery, SessionListQueryScope,
+    SessionMessagesPath, SessionMessagesQuery, SessionSetActivePath,
 };
 
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_wire::responses::session::{SessionDeleteResponse200, SessionSetActiveResponse200};
-use serde::Deserialize;
 use std::{io, sync::Arc};
 
 /// 注册的 API 版本前缀。两个版本的会话端点参数与响应格式相同（见 `core-openapi` 的 v1/v2
@@ -45,39 +45,36 @@ use std::{io, sync::Arc};
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 const LOG_TARGET: &str = "codeagent_session";
 
-/// `GET /session` 的 query param；字段名与对外 API 一致。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionQuery {
-    directory: Option<String>,
-    workspace: Option<String>,
+/// SDK 的布尔查询参数既可传布尔值，也可传字符串 "true" 或 "false"。
+/// 在 Option 内转换，保留缺省与显式 false 的区别。
+trait QueryFlag {
+    fn into_bool(self) -> bool;
 }
 
-/// `GET /session` 的其余筛选与分页参数，全部可选。
-///
-/// 数值参数按契约的 JSON number 形状收：`start`/`end`/`limit` 可以是小数，`offset` 是契约的
-/// `i64`（`minimum: 0`）。转换集中在 [`list`] 里的三个函数，非法值一律 400，不把 serde 的原文
-/// 转发给调用方。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListQuery {
-    #[serde(flatten)]
-    common: SessionQuery,
-    scope: Option<String>,
-    path: Option<String>,
-    roots: Option<bool>,
-    start: Option<f64>,
-    end: Option<f64>,
-    search: Option<String>,
-    limit: Option<f64>,
-    #[serde(default)]
-    offset: Option<i64>,
-    include_worktrees: Option<bool>,
-    exclude_current_session: Option<bool>,
-    exclude_team: Option<bool>,
-    include_archived: Option<bool>,
-    /// 是否把子代理会话（转录落在父会话目录 `subagents/` 下）一并列出；缺省只列主转录。
-    with_sub_session: Option<bool>,
+macro_rules! query_flags {
+    ($($flag:ident => $text:ident),+ $(,)?) => {$(
+        impl QueryFlag for core_wire::requests::session::$flag {
+            fn into_bool(self) -> bool {
+                use core_wire::requests::session::$text;
+                match self {
+                    Self::Variant1(value) => value,
+                    Self::Variant2($text::True) => true,
+                    Self::Variant2($text::False) => false,
+                }
+            }
+        }
+    )+};
+}
+
+query_flags! {
+    SessionListQueryRoots => SessionListQueryRootsVariant2,
+    SessionListQueryIncludeWorktrees => SessionListQueryIncludeWorktreesVariant2,
+    SessionListQueryExcludeCurrentSession => SessionListQueryExcludeCurrentSessionVariant2,
+    SessionListQueryExcludeTeam => SessionListQueryExcludeTeamVariant2,
+    SessionListQueryIncludeArchived => SessionListQueryIncludeArchivedVariant2,
+    SessionListQueryWithSubSession => SessionListQueryWithSubSessionVariant2,
+    SessionMessagesQuerySkipGlobalScan => SessionMessagesQuerySkipGlobalScanVariant2,
+    SessionMessagesQueryExpandSubagent => SessionMessagesQueryExpandSubagentVariant2,
 }
 
 /// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
@@ -102,7 +99,7 @@ pub(crate) fn register(
         http.register(ctx, Method::GET, &collection, {
             let sessions = Arc::clone(&sessions);
             let active = Arc::clone(&active);
-            move |Query(query): Query<ListQuery>| {
+            move |Query(query): Query<SessionListQuery>| {
                 let sessions = Arc::clone(&sessions);
                 let active = Arc::clone(&active);
                 async move { list(&sessions, &active, query).await }
@@ -124,7 +121,7 @@ pub(crate) fn register(
             let transcripts = Arc::clone(&transcripts);
             let settings = settings.clone();
             move |Path(SessionMessagesPath { session_id }): Path<SessionMessagesPath>,
-                  Query(query): Query<messages::MessagesQuery>| {
+                  Query(query): Query<SessionMessagesQuery>| {
                 let sessions = Arc::clone(&sessions);
                 let local_sessions = local_sessions.clone();
                 let transcripts = Arc::clone(&transcripts);
@@ -172,17 +169,15 @@ pub(crate) fn register(
 async fn list(
     sessions: &SessionService,
     active: &ActiveSessionService,
-    query: ListQuery,
+    query: SessionListQuery,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    let scope = match query.scope.as_deref() {
-        None | Some("") => None,
-        Some("project") => Some(SessionScope::Project),
-        Some("all") => Some(SessionScope::All),
-        Some(_) => return Err(invalid_request("scope must be one of: project, all")),
-    };
+    let scope = query.scope.map(|scope| match scope {
+        SessionListQueryScope::Project => SessionScope::Project,
+        SessionListQueryScope::All => SessionScope::All,
+    });
     let limit = count_param("limit", query.limit)?;
     // 剔除当前会话发生在分页之后：多取一条，剔除后再截断，页大小与偏移都不变。
-    let current = match query.exclude_current_session {
+    let current = match query.exclude_current_session.map(QueryFlag::into_bool) {
         Some(true) => active.current().map(|session| session.session_id),
         _ => None,
     };
@@ -193,22 +188,22 @@ async fn list(
     let items = sessions
         .api
         .list_sessions(ListSessionsParams {
-            directory: query.common.directory.map(Into::into),
-            workspace_id: query.common.workspace.map(Into::into),
+            directory: query.directory.map(Into::into),
+            workspace_id: query.workspace.map(Into::into),
             scope,
             path: query.path.map(Into::into),
-            roots: query.roots,
+            roots: query.roots.map(QueryFlag::into_bool),
             start: millis_param("start", query.start)?,
             end: millis_param("end", query.end)?,
             search: query.search,
             limit: request_limit,
             offset: offset_param(query.offset)?,
-            include_worktrees: query.include_worktrees,
+            include_worktrees: query.include_worktrees.map(QueryFlag::into_bool),
             // 会话服务不持有活跃会话：当前会话由这里剔除，服务层不看这个字段。
             exclude_current_session: None,
-            exclude_team: query.exclude_team,
-            include_archived: query.include_archived,
-            with_sub_session: query.with_sub_session,
+            exclude_team: query.exclude_team.map(QueryFlag::into_bool),
+            include_archived: query.include_archived.map(QueryFlag::into_bool),
+            with_sub_session: query.with_sub_session.map(QueryFlag::into_bool),
         })
         .await
         .map_err(session_error)?;
