@@ -37,8 +37,9 @@ use extension_management_contracts::requests::skill::{
     SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
-    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
-    SkillValidateResponse, SkillValidationError,
+    SkillDisableResponse, SkillEnableResponse, SkillExistsResponse, SkillExistsResponseData,
+    SkillInfo, SkillInfoSkillState, SkillInfoSource, SkillRemoveResponse, SkillValidateResponse,
+    SkillValidationError,
 };
 use skill_command_contracts::{ExtensionScope, SkillCatalogService, SkillState};
 use std::{io, path::PathBuf, sync::Arc};
@@ -232,13 +233,6 @@ fn extension_error(error: skill_command_contracts::ExtensionError) -> Response {
             message,
         ),
     }
-}
-
-/// enable / disable / remove 共用的回执形状：`{ success, message }`。
-fn receipt(success: bool, message: impl Into<String>) -> Response {
-    let message = message.into();
-    let body = serde_json::json!({ "success": success, "message": message });
-    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// 这次请求对应的工作目录：请求体或查询参数中的 `directory` 优先，其次是
@@ -730,14 +724,16 @@ fn set_state(
     directory: &std::path::Path,
 ) -> Response {
     match service.set_state_at(id, state, Some(directory)) {
-        Ok(_) => {
-            let message = if state == SkillState::Off {
-                format!("skill {id} disabled")
-            } else {
-                format!("skill {} set to {}", id, state.as_str())
-            };
-            receipt(true, message)
-        }
+        Ok(_) if state == SkillState::Off => Json(SkillDisableResponse {
+            success: true,
+            message: format!("skill {id} disabled"),
+        })
+        .into_response(),
+        Ok(_) => Json(SkillEnableResponse {
+            success: true,
+            message: format!("skill {} set to {}", id, state.as_str()),
+        })
+        .into_response(),
         Err(error) => extension_error(error),
     }
 }
@@ -779,7 +775,11 @@ async fn delete(
         },
     };
     match removed {
-        Ok(true) => receipt(true, format!("skill {} removed", request.id)),
+        Ok(true) => Json(SkillRemoveResponse {
+            success: true,
+            message: format!("skill {} removed", request.id),
+        })
+        .into_response(),
         // 目录里已经没有这个技能：如实报告未删除，不回执成功。
         Ok(false) => extension_error(skill_command_contracts::ExtensionError::NotFound(
             request.id,

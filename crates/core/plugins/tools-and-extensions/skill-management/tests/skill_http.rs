@@ -293,3 +293,28 @@ async fn blank_skill_inputs_are_rejected_before_catalog_lookup() {
         }
     }
 }
+
+#[tokio::test]
+async fn skill_write_receipts_match_on_both_versions() {
+    for version in ["v1", "v2"] {
+        let (_runtime, router, user, _project) = start().await;
+        write_skill(user.path(), "safe-edit", "Edit with care.");
+        for (method, suffix, message) in [
+            ("POST", "/disable", "skill safe-edit disabled"),
+            ("POST", "/enable", "skill safe-edit set to on"),
+            ("DELETE", "", "skill safe-edit removed"),
+        ] {
+            let path = format!("/api/{version}/skill{suffix}");
+            let (status, body) = call(
+                &router,
+                method,
+                &path,
+                Some(RequestPrincipal::Launcher),
+                Some(r#"{"id":"safe-edit"}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body, json!({"success":true,"message":message}), "{path}");
+        }
+    }
+}
