@@ -635,28 +635,31 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
     let text =
         fs::read_to_string(session_file(home.path(), working_dir(), session.as_str())).unwrap();
     let mut raw = text.lines();
-    // 第一条条目声明格式版本，键序仍是 type → uuid → timestamp → 内部修订号。
+    // 第一条条目声明格式版本，行首键序是 type → uuid → timestamp → revision。
     let first = raw.next().unwrap();
     assert!(
         first.starts_with(concat!(
             r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-01T12:00:00.000Z","#,
-            r#""_codeagentRevision":0,"#
-        )) && first.contains(r#""format":2"#),
+            r#""revision":0,"cwd":"#
+        )) && first.contains(r#""format":2"#)
+            && first.contains(r#""msg_count":1"#),
         "{text}"
     );
     // 带 subtype 的条目：subtype 紧跟 type。
+    let second = raw.next().unwrap();
     assert!(
-        raw.next().unwrap().starts_with(concat!(
+        second.starts_with(concat!(
             r#"{"type":"system","subtype":"compact_boundary","uuid":"cb","#,
-            r#""timestamp":"2026-12-01T12:00:01.000Z","_codeagentRevision":1,"#
-        )),
+            r#""timestamp":"2026-12-01T12:00:01.000Z","revision":1,"cwd":"#
+        )) && second.contains(r#""msg_count":1"#),
         "{text}"
     );
+    let third = raw.next().unwrap();
     assert!(
-        raw.next().unwrap().starts_with(concat!(
+        third.starts_with(concat!(
             r#"{"type":"user","uuid":"u-2","timestamp":"2026-12-01T12:00:00.000Z","#,
-            r#""_codeagentRevision":2,"#
-        )),
+            r#""revision":2,"cwd":"#
+        )) && third.contains(r#""msg_count":2"#),
         "{text}"
     );
     // 读回：内容条目按文件序，元数据（压缩边界）接在消息之后。
@@ -2360,8 +2363,8 @@ async fn list_transcripts_scans_all_projects_newest_first() {
     let b = &listed[position(&listed, &session_b)];
     assert_eq!(a.message_count, 2);
     assert_eq!(b.message_count, 1);
-    assert_eq!(a.first_prompt.as_deref(), Some("first A"));
-    assert_eq!(b.first_prompt.as_deref(), Some("first B"));
+    assert_eq!(a.first_prompt, None);
+    assert_eq!(b.first_prompt, None);
     assert_eq!((a.created_at, a.updated_at), (epoch_ms(0), epoch_ms(1)));
     assert_eq!((b.created_at, b.updated_at), (epoch_ms(10), epoch_ms(10)));
     assert_eq!(
@@ -2396,6 +2399,57 @@ async fn list_transcripts_scans_all_projects_newest_first() {
     let summary = &listed[position(&listed, &empty)];
     assert_eq!(summary.message_count, 0);
     assert!(summary.first_prompt.is_none());
+}
+
+#[tokio::test]
+async fn appended_entries_carry_cumulative_message_count_across_restart() {
+    let home = tempdir();
+    let cwd = entry_cwd(home.path());
+    let session = sid();
+    let initial = store(home.path());
+    initial
+        .create_transcripts(&session, working_dir(), None)
+        .await
+        .unwrap();
+    for input in [
+        user_input(&cwd, None, "one"),
+        assistant_input(&cwd, None, 1, "two"),
+    ] {
+        initial
+            .append_entry(&session, input_value(&input), None, None)
+            .await
+            .unwrap();
+    }
+    let file = session_file(home.path(), working_dir(), session.as_str());
+    let disk = lines(&file);
+    assert_eq!(disk[0]["msg_count"], json!(1));
+    assert_eq!(disk[1]["msg_count"], json!(2));
+    let raw = read(&initial, &session_target(&session), &ReadParams::default()).await;
+    assert_eq!(raw.len(), 2);
+    assert!(
+        raw.iter()
+            .all(|record| record.entry.get("msg_count").is_none()),
+        "内部累积字段不得暴露给读取方"
+    );
+
+    // 重启（新 store 实例）后从盘上恢复累积计数：元数据不增加消息数，后续消息继续累加。
+    let reopened = store(home.path());
+    for entry in [
+        summary_value("u-1", "meta"),
+        input_value(&user_input(&cwd, None, "three")),
+    ] {
+        reopened
+            .append_entry(&session, entry, None, None)
+            .await
+            .unwrap();
+    }
+    let disk = lines(&file);
+    assert_eq!(disk[2]["msg_count"], json!(2));
+    assert_eq!(disk[3]["msg_count"], json!(3));
+    let listed = reopened.list_transcripts(None).await.unwrap();
+    let summary = &listed[position(&listed, &session)];
+    assert_eq!(summary.message_count, 3);
+    assert_eq!(summary.first_prompt, None);
 }
 
 // ---- 子代理 ----

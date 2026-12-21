@@ -1183,7 +1183,7 @@ async fn ids_of(process: &Process, session_id: &SessionId) -> Vec<String> {
 /// 升级前写法的一条会话消息：角色在顶层 `type`，内容块以 `type` 判别。
 fn legacy_message(index: usize, role: &str, text: &str, cwd: &str) -> Value {
     json!({
-        "_codeagentRevision": index,
+        "revision": index,
         "cwd": cwd,
         "isSidechain": false,
         "message": {
@@ -1230,7 +1230,7 @@ async fn a_transcript_written_before_this_change_is_rejected_after_a_restart() {
     assert!(header.contains("\"format\":2"), "{header}");
     let cwd = workspace.to_string_lossy();
     let init = json!({
-        "_codeagentRevision": 0_u64,
+        "revision": 0_u64,
         "cwd": cwd,
         "isMeta": true,
         "isSidechain": false,

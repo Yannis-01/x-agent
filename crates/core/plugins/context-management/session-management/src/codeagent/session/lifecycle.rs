@@ -1319,12 +1319,11 @@ impl Session {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let first_prompt = crate::codeagent::transcript_jsonl::lite::head_prompt_for_path(&path);
         Some(TranscriptSummary {
             session_id: session_id.clone(),
             file_size,
             message_count,
-            first_prompt,
+            first_prompt: None,
             created_at: first_timestamp.unwrap_or(mtime),
             updated_at: last_timestamp.unwrap_or(mtime),
         })

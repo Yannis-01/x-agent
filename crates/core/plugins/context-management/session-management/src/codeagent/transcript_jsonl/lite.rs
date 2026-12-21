@@ -2,19 +2,19 @@
 //! 会话文件产出一条 [`TranscriptSummary`]，按 `updated_at` 降序返回。
 //!
 //! # 每个文件做什么
-//! - **全文件遍历**：`BufReader::read_until` 逐行读取（单行可达数百 KB，不用会因非法 UTF-8
-//!   出错的 `lines()`），每行 [`parse_record`]：成功的行累计记录数，其中类别为
-//!   [`EntryType::TranscriptMessage`] 的行计入 `message_count`——这是**精确**值；同时记下首 / 末个
-//!   可解析的 `timestamp`（任何记录类型，按文件顺序，不是最小 / 最大值），分别作为
+//! - **尾行摘要优先**：现代写入端在每条记录上写累积 `msg_count`（消息数）。列表摘要只需从
+//!   文件尾部回扫到最近一条可解析记录，取该字段作为 `message_count`，再回扫到最近一个可解析
+//!   `timestamp` 作为 `updated_at`；不再顺序读完整个文件。旧文件（尾行没有该字段）、尾行损坏等
+//!   情况回退到下面的全文件遍历，结果与遍历口径完全一致。
+//! - **全文件遍历（回退）**：`BufReader::read_until` 逐行读取（单行可达数百 KB，不用会因非法
+//!   UTF-8 出错的 `lines()`），每行 [`parse_record`]：成功的行累计记录数，其中每条记录按
+//!   [`super::format::entry_message_count`] 口径累计 `message_count`——这是**精确**值；同时记下
+//!   首 / 末个可解析的 `timestamp`（任何记录类型，按文件顺序，不是最小 / 最大值），分别作为
 //!   `created_at` / `updated_at`；一个都没有才取文件 mtime（毫秒）。
-//! - **head 窗口**：文件开头至多 [`TAIL_WINDOW_BYTES`]，只用于 `first_prompt`：第一条
-//!   `first-prompt` 条目的 `firstPrompt`；否则第一条 `type=user` 且 `isMeta != true` 的
-//!   `message.content` 文本（字符串，或数组中首个文本块的 `text`；新文件以 `part_type` 判别，
-//!   旧文件以 `type` 判别）。空字符串视为无。
-//!   超过 [`PROMPT_TRUNCATE_LENGTH`]（200）个**字符**时截断并追加 `"…"`（按字符边界截，不按字节）。
-//!   窗口只解析以 `\n` 结尾的完整行；首条提示在窗口之外时为 `None`。
-//!   （设计稿里的 tail 窗口原本用于取末个时间戳；计数遍历既然已经读完整个文件，时间戳直接
-//!   取自遍历，比窗口更精确，tail 窗口因此不再读取。）
+//! - **元数据字段**：`first_prompt` 属于 session-meta 的业务元数据，转录摘要不再读取文件头
+//!   计算它，统一返回 `None`；列表与详情的首条提示从 session-meta 读取（与 title / cwd /
+//!   permission_mode / model 同源）。`created_at` 仍从文件开头首个可解析时间戳得出，通常只需
+//!   读第一行。
 //!
 //! # 失败语义
 //! - `projects_root` 不存在 → `Ok(vec![])`；存在但不是目录、`read_dir` 失败或某个项目目录
@@ -36,38 +36,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
-    EntryRecord, EntryType, EntryValue, SubSessionSummary, TranscriptError, TranscriptSummary,
+    EntryType, SubSessionSummary, TranscriptError, TranscriptSummary,
 };
 use core_contracts::SessionId;
-use serde_json::Value;
 use tokio::task::spawn_blocking;
 
-use super::format::{
-    IS_META, MESSAGE, RecordKind, TYPE, entry_timestamp_millis, entry_type, parse_record,
-    record_kind, split_lines,
-};
+use super::format::{entry_timestamp_millis, parse_record, parse_record_with_message_count};
 use super::layout::{Layout, SUBAGENTS_DIR, validate_session_id};
 use super::raw_scan::{plain_string, skip_json_value, skip_ws};
 use super::time::parse_iso8601_millis;
 
+pub(crate) use super::format::entry_message_count as message_count;
+
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
-/// head 窗口大小（设计稿常量 `TAIL_WINDOW = 64KB`，沿用其名；tail 窗口的角色已由全文件遍历的
-/// 精确时间戳取代，见模块文档）。
-pub const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+/// 尾行回扫的读块大小；单行超过它时跨块拼接。
+const TAIL_READ_CHUNK_BYTES: usize = 64 * 1024;
 
-/// `first_prompt` 的最大字符数（设计稿 `PROMPT_TRUNCATE_LENGTH = 200`）；超过时截断并追加 `"…"`。
-pub const PROMPT_TRUNCATE_LENGTH: usize = 200;
-
-/// `first-prompt` 条目的提示字段。
-const FIRST_PROMPT: &str = "firstPrompt";
-/// `message.content` 字段。
-const CONTENT: &str = "content";
-/// 内容块的判别字段，以及文本块的取值与其 `text` 字段。
-const TEXT_BLOCK: &str = "text";
-const TEXT: &str = "text";
-/// 用户消息的磁盘 `type`。
-const USER: &str = "user";
 /// 子代理转录文件的文件名前缀。
 const AGENT_PREFIX: &str = "agent-";
 
@@ -291,58 +276,232 @@ fn scan_file(path: &Path, session_id: &SessionId) -> Option<TranscriptSummary> {
         .map_err(|error| log_skip(path, &error))
         .ok()?;
     let size = metadata.len();
-    // 刚打开的句柄位于开头：顺序读完整个文件——精确计数，并顺带记下首 / 末个可解析时间戳。
-    let stats = count_file(BufReader::new(&mut file))
-        .map_err(|error| log_skip(path, &error))
-        .ok()?;
-    if stats.records == 0 && size > 0 {
-        tracing::debug!(
-            target: LOG_TARGET,
-            path = %path.display(),
-            size,
-            "skipped transcript file: no parseable record"
-        );
-        return None;
-    }
-    let head = read_head(&mut file, size)
-        .map_err(|error| log_skip(path, &error))
-        .ok()?;
-    let head = parse_window(&head);
     let mtime = mtime_millis(&metadata);
-    Some(TranscriptSummary {
+    if size == 0 {
+        return Some(empty_summary(session_id, mtime));
+    }
+    let tail = scan_tail(&mut file, size)
+        .map_err(|error| log_skip(path, &error))
+        .ok()?;
+    match tail {
+        TailOutcome::Summary {
+            message_count,
+            updated_at,
+        } => {
+            let created_at = first_timestamp_forward(&mut file)
+                .map_err(|error| log_skip(path, &error))
+                .ok()?;
+            Some(TranscriptSummary {
+                session_id: session_id.clone(),
+                file_size: size,
+                message_count,
+                first_prompt: None,
+                created_at: created_at.unwrap_or(mtime),
+                updated_at: updated_at.unwrap_or(mtime),
+            })
+        }
+        TailOutcome::Legacy => {
+            let summary = scan_file_legacy(&mut file, session_id, size, mtime)
+                .map_err(|error| log_skip(path, &error))
+                .ok()?;
+            if summary.is_none() {
+                log_no_parseable_record(path, size);
+            }
+            summary
+        }
+        TailOutcome::Corrupt => {
+            log_no_parseable_record(path, size);
+            None
+        }
+    }
+}
+
+/// 空文件是尚未写入条目的会话：0 条消息，首 / 末时间都取 mtime。
+fn empty_summary(session_id: &SessionId, mtime: u64) -> TranscriptSummary {
+    TranscriptSummary {
+        session_id: session_id.clone(),
+        file_size: 0,
+        message_count: 0,
+        first_prompt: None,
+        created_at: mtime,
+        updated_at: mtime,
+    }
+}
+
+/// 旧格式回退：顺序读完整个文件，精确计数并取首 / 末个可解析时间戳。
+fn scan_file_legacy(
+    file: &mut File,
+    session_id: &SessionId,
+    size: u64,
+    mtime: u64,
+) -> io::Result<Option<TranscriptSummary>> {
+    file.seek(SeekFrom::Start(0))?;
+    let stats = count_file(BufReader::new(&mut *file))?;
+    if stats.records == 0 {
+        return Ok(None);
+    }
+    Ok(Some(TranscriptSummary {
         session_id: session_id.clone(),
         file_size: size,
         message_count: stats.messages,
-        first_prompt: first_prompt(&head),
+        first_prompt: None,
         created_at: stats.first_timestamp.unwrap_or(mtime),
         updated_at: stats.last_timestamp.unwrap_or(mtime),
+    }))
+}
+
+fn log_no_parseable_record(path: &Path, size: u64) {
+    tracing::debug!(
+        target: LOG_TARGET,
+        path = %path.display(),
+        size,
+        "skipped transcript file: no parseable record"
+    );
+}
+
+/// 从文件开头按行正向扫描到首个可解析时间戳。
+fn first_timestamp_forward(file: &mut File) -> io::Result<Option<u64>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(&mut *file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let Some(record) = parse_record(&line, 0) else {
+            continue;
+        };
+        if let Some(timestamp) = entry_timestamp_millis(&record.entry) {
+            return Ok(Some(timestamp));
+        }
+    }
+}
+
+/// 尾行回扫的结果。
+enum TailOutcome {
+    /// 最近一条可解析记录带内部累积消息数：可直接产出摘要。
+    Summary {
+        message_count: u64,
+        updated_at: Option<u64>,
+    },
+    /// 最近一条可解析记录没有内部累积消息数（旧文件）：需全文回退扫描。
+    Legacy,
+    /// 非空文件里没有任何可解析记录（损坏）。
+    Corrupt,
+}
+
+/// 从文件尾部向前回扫，直到拿到累积消息数与最近的可解析时间戳。
+fn scan_tail(file: &mut File, size: u64) -> io::Result<TailOutcome> {
+    let mut lines = TailLines::new(file, size);
+    let mut saw_record = false;
+    let mut message_count: Option<u64> = None;
+    let mut updated_at: Option<u64> = None;
+    while let Some(line) = lines.next_line()? {
+        let Some((record, summary)) = parse_record_with_message_count(&line, 0) else {
+            continue;
+        };
+        if !saw_record {
+            saw_record = true;
+            let Some(count) = summary else {
+                return Ok(TailOutcome::Legacy);
+            };
+            message_count = Some(count);
+        }
+        if updated_at.is_none() {
+            updated_at = entry_timestamp_millis(&record.entry);
+        }
+        if message_count.is_some() && updated_at.is_some() {
+            break;
+        }
+    }
+    Ok(match message_count {
+        Some(message_count) => TailOutcome::Summary {
+            message_count,
+            updated_at,
+        },
+        None => TailOutcome::Corrupt,
     })
 }
 
-/// 读取 head 窗口：文件开头至多 [`TAIL_WINDOW_BYTES`] 字节（文件不超过窗口大小时即整个文件）。
-fn read_head(file: &mut File, size: u64) -> io::Result<Vec<u8>> {
-    read_at(file, 0, size.min(TAIL_WINDOW_BYTES))
+/// 反向按块切行：从最新的一行向更早的行迭代，支持跨块长行与末尾无换行的完整 JSON 行。
+struct TailLines<'a> {
+    file: &'a mut File,
+    position: u64,
+    carry: Vec<u8>,
+    lines: std::vec::IntoIter<Vec<u8>>,
+    done: bool,
 }
 
-/// 从 `start` 起最多读 `len` 字节。文件在此期间被截短时读到多少算多少，不报错。
-fn read_at(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(len).read_to_end(&mut bytes)?;
-    Ok(bytes)
+impl<'a> TailLines<'a> {
+    fn new(file: &'a mut File, size: u64) -> Self {
+        Self {
+            file,
+            position: size,
+            carry: Vec::new(),
+            lines: Vec::new().into_iter(),
+            done: size == 0,
+        }
+    }
+
+    fn next_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(line) = self.lines.next() {
+                return Ok(Some(line));
+            }
+            if self.done || self.position == 0 {
+                self.done = true;
+                return Ok(None);
+            }
+            self.read_block()?;
+        }
+    }
+
+    fn read_block(&mut self) -> io::Result<()> {
+        let start = self.position.saturating_sub(TAIL_READ_CHUNK_BYTES as u64);
+        let len = usize::try_from(self.position - start).unwrap_or(TAIL_READ_CHUNK_BYTES);
+        let mut block = vec![0_u8; len];
+        self.file.seek(SeekFrom::Start(start))?;
+        self.file.read_exact(&mut block)?;
+        self.position = start;
+        block.extend_from_slice(&self.carry);
+        self.carry.clear();
+        let at_start = self.position == 0;
+        let segments: Vec<&[u8]> = block.split(|byte| *byte == b'\n').collect();
+        let last = segments.len() - 1;
+        let mut lines = Vec::new();
+        if segments.len() == 1 {
+            if at_start {
+                if !segments[0].is_empty() {
+                    lines.push(segments[0].to_vec());
+                }
+            } else {
+                self.carry = segments[0].to_vec();
+            }
+        } else {
+            if !segments[last].is_empty() {
+                lines.push(segments[last].to_vec());
+            }
+            for segment in segments[1..last].iter().rev() {
+                if !segment.is_empty() {
+                    lines.push(segment.to_vec());
+                }
+            }
+            if at_start {
+                if !segments[0].is_empty() {
+                    lines.push(segments[0].to_vec());
+                }
+            } else {
+                self.carry = segments[0].to_vec();
+            }
+        }
+        self.lines = lines.into_iter();
+        Ok(())
+    }
 }
 
-/// 窗口内的完整行逐行解析为记录；空行 / 损坏行 / 类别未知的行丢弃，末尾半行已被 [`split_lines`] 丢弃。
-fn parse_window(bytes: &[u8]) -> Vec<EntryRecord> {
-    let (lines, _) = split_lines(bytes);
-    lines
-        .iter()
-        .filter_map(|line| parse_record(line, 0))
-        .collect()
-}
-
-/// 全文件遍历的统计：可解析记录总数、其中 [`EntryType::TranscriptMessage`] 的条数、首 / 末个
-/// 可解析的 `timestamp`（按文件顺序，任何记录类型）。
+/// 全文件遍历的统计：可解析记录总数、按 [`super::format::entry_message_count`] 累计的消息数、
+/// 首 / 末个可解析的 `timestamp`（按文件顺序，任何记录类型）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FileStats {
     records: u64,
@@ -353,15 +512,6 @@ struct FileStats {
 
 /// 顺序读完 `reader`（应位于文件开头）统计 [`FileStats`]。单行可达数百 KB：用 `read_until` 读进
 /// 复用的缓冲；没有 `\n` 结尾的末行仍作为一行参与解析。
-/// 已登记会话恢复摘要用：只读文件 head 窗口（最多 64KiB）提取 `first_prompt`，不做全文件计数扫描。
-pub(crate) fn head_prompt_for_path(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    let head = read_head(&mut file, size).ok()?;
-    let parsed = parse_window(&head);
-    first_prompt(&parsed)
-}
-
 fn count_file(mut reader: impl BufRead) -> io::Result<FileStats> {
     let mut stats = FileStats::default();
     let mut line: Vec<u8> = Vec::new();
@@ -464,73 +614,6 @@ fn fast_count_line(line: &[u8]) -> Option<FastLine> {
                 at = skip_ws(line, at);
             }
         }
-    }
-}
-
-/// 一条记录贡献的消息数：消息条目 1 条；操作条目按内联消息数计；其余 0。
-pub(crate) fn message_count(entry: &EntryValue) -> u64 {
-    match record_kind(entry) {
-        Some(RecordKind::Message) => 1,
-        Some(RecordKind::Op) => entry
-            .get("op")
-            .and_then(|op| op.get("with"))
-            .and_then(Value::as_array)
-            .map_or(0, |with| with.len() as u64),
-        Some(RecordKind::Branch | RecordKind::Metadata) | None => 0,
-    }
-}
-
-/// head 窗口内的首条提示：先找 `first-prompt` 条目，没有再取首条非旁路 user 的文本；截断见
-/// [`truncate_prompt`]。两者都没有 → `None`。
-fn first_prompt(head: &[EntryRecord]) -> Option<String> {
-    let entries = || head.iter().map(|record| &record.entry);
-    let text = entries()
-        .find_map(first_prompt_entry_text)
-        .or_else(|| entries().find_map(user_prompt_text))?;
-    Some(truncate_prompt(text))
-}
-
-/// `first-prompt` 条目的 `firstPrompt`（须为非空字符串）；不是该条目、字段缺失、非字符串或为空 → `None`。
-fn first_prompt_entry_text(entry: &EntryValue) -> Option<&str> {
-    if entry_type(entry) != Some(EntryType::FirstPrompt) {
-        return None;
-    }
-    non_empty(entry.get(FIRST_PROMPT)?.as_str()?)
-}
-
-/// `type=user` 且 `isMeta != true` 的 `message.content` 文本：字符串，或数组中首个文本块的 `text`
-/// （块以 `type` 判别）；`isMeta` 只有恰好为 `true` 才算旁路。
-/// content 为其他形状（例如只有 `tool_result` 块的工具结果）、或文本为空 → `None`。
-fn user_prompt_text(entry: &EntryValue) -> Option<&str> {
-    if entry.get(TYPE)?.as_str()? != USER
-        || entry.get(IS_META).and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    let content = entry.get(MESSAGE)?.get(CONTENT)?;
-    let text = match content {
-        Value::String(text) => Some(text.as_str()),
-        Value::Array(blocks) => blocks
-            .iter()
-            .find(|block| block.get(TYPE).and_then(Value::as_str) == Some(TEXT_BLOCK))
-            .and_then(|block| block.get(TEXT))
-            .and_then(Value::as_str),
-        _ => None,
-    }?;
-    non_empty(text)
-}
-
-/// 空字符串视为无。
-fn non_empty(text: &str) -> Option<&str> {
-    (!text.is_empty()).then_some(text)
-}
-
-/// 超过 [`PROMPT_TRUNCATE_LENGTH`] 个字符时截到该长度并追加 `"…"`；否则原样复制。
-/// 按字符边界截（`char_indices` 给出第 N+1 个字符的字节偏移），不会切在多字节字符中间。
-fn truncate_prompt(prompt: &str) -> String {
-    match prompt.char_indices().nth(PROMPT_TRUNCATE_LENGTH) {
-        Some((offset, _)) => format!("{}…", &prompt[..offset]),
-        None => prompt.to_owned(),
     }
 }
 

@@ -90,8 +90,8 @@ fn resolve_title_skips_blank_and_non_string_values() {
 }
 
 #[test]
-fn stored_first_prompt_precedes_the_transcript_summary() {
-    // 标题插件落盘的 first_prompt 优先于转录摘要里的首条用户消息。
+fn stored_first_prompt_precedes_the_explicit_fallback() {
+    // 标题插件落在 session-meta 的 first_prompt 优先于调用方显式提供的回退文本。
     assert_eq!(
         resolve_title(
             &metas(&[("first_prompt", "stored prompt")]),
@@ -107,7 +107,7 @@ fn stored_first_prompt_precedes_the_transcript_summary() {
         ),
         "AI"
     );
-    // 存储值为空白时回退到摘要。
+    // 存储值为空白时使用调用方显式提供的回退文本。
     assert_eq!(
         resolve_title(&metas(&[("first_prompt", "  ")]), Some("summary prompt")),
         "summary prompt"

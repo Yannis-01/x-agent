@@ -36,7 +36,7 @@ use context_management_contracts::session::session::{
     CreateSessionParams, ListSessionsParams, SessionError, SessionResponse,
 };
 use context_management_contracts::session::session_archive::ArchiveError;
-use context_management_contracts::session::session_meta::MetaError;
+use context_management_contracts::session::session_meta::{MetaError, SetSessionMetaParams};
 use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
@@ -350,6 +350,20 @@ async fn create_with_message(root: &Context) -> SessionId {
         .unwrap()
         .api
         .append_message(&id, support::user_message("msg-1", "hello"), None)
+        .await
+        .unwrap();
+    root.service_snapshot::<SessionMetaService>()
+        .unwrap()
+        .api
+        .set_session_meta(SetSessionMetaParams {
+            session_id: id.clone(),
+            plugin_name: "session-meta-title".to_owned(),
+            name: "first_prompt".to_owned(),
+            value: serde_json::json!("hello"),
+            operation_id: None,
+            expected_revision: None,
+            expected_metadata_projection_revision: None,
+        })
         .await
         .unwrap();
     id

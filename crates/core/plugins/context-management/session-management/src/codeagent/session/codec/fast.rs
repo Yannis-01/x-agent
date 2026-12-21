@@ -67,7 +67,7 @@ fn fast_project_user(fields: &serde_json::Map<String, Value>) -> Option<Projecte
                 }
             }
             // 信封字段：参与解析但不进消息头 meta。
-            "format" | "_codeagentRevision" => {}
+            "format" | "revision" => {}
             _ => {
                 meta.insert(key.clone(), value.clone());
             }

@@ -75,7 +75,7 @@ use context_management_contracts::transcript::{empty_entry_stream, error_entry_s
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 
-use super::format::{FORMAT_VERSION, RecordKind, entry_type, record_kind};
+use super::format::{FORMAT_VERSION, RecordKind, entry_message_count, entry_type, record_kind};
 use super::identity::IdentityState;
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
@@ -108,6 +108,8 @@ pub use shared::SharedJsonlStore;
 struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
+    /// 已占号记录的累积消息数（写入端每条记录带上截至本条的累积值）。
+    message_count: u64,
     identity: IdentityState,
     /// 是否已经从盘上加载完整 uuid 去重索引。
     identity_loaded: bool,
@@ -130,6 +132,7 @@ impl ChainRuntime {
         // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
         self.format_pending = !init.has_records;
         self.revision = init.revision;
+        self.message_count = init.message_count;
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
         if let Some(branch) = init.branch {
             self.revision = self.revision.max(branch.parent_revision);
@@ -166,8 +169,10 @@ fn rollback_failed_append(
     runtime: &Mutex<ChainRuntime>,
     uuid: Option<&str>,
     declared_format: bool,
+    message_count_delta: u64,
 ) {
     let mut runtime = runtime.lock().unwrap();
+    runtime.message_count = runtime.message_count.saturating_sub(message_count_delta);
     if let Some(uuid) = uuid {
         runtime.identity.remove(uuid);
     }
@@ -286,6 +291,7 @@ fn wrap_write_init_summary(
         stamp: WriteStamp,
         format: Option<u64>,
         max_revision: Option<Revision>,
+        message_count: u64,
         has_records: bool,
         failed: bool,
         done: bool,
@@ -297,6 +303,10 @@ fn wrap_write_init_summary(
                 Poll::Ready(Some(Ok(batch))) => {
                     if !batch.is_empty() {
                         self.has_records = true;
+                        self.message_count =
+                            batch.iter().fold(self.message_count, |total, record| {
+                                total.saturating_add(entry_message_count(&record.entry))
+                            });
                         let max = self.max_revision.unwrap_or(0);
                         self.max_revision = Some(
                             batch
@@ -323,6 +333,7 @@ fn wrap_write_init_summary(
                                 revision: self
                                     .max_revision
                                     .map_or(0, |revision| revision.saturating_add(1)),
+                                message_count: self.message_count,
                                 identity: super::identity::IdentityState::default(),
                                 identity_loaded: false,
                             };
@@ -343,6 +354,7 @@ fn wrap_write_init_summary(
         stamp,
         format,
         max_revision: None,
+        message_count: 0,
         has_records: false,
         failed: false,
         done: false,
