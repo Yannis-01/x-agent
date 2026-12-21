@@ -207,6 +207,37 @@ async fn sdv_plan_mode_exit_gate_asks_when_a_listener_requires_approval() {
     plugin.dispose().await.unwrap();
 }
 
+/// 没有目标路径的只读工具（如 ToolSearch）不访问任何文件，不是文件操作：
+/// default 模式下不需要审批，直接允许；没有声明只读的调用仍然进入询问。
+#[tokio::test]
+async fn sdv_read_only_tool_without_a_path_is_allowed() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let plugin = support::permission_evaluate::mount_permission(&root, vec![]).await;
+    support::permission_evaluate::open(&root, "default").await;
+    let evaluator = support::permission_evaluate::evaluator(&root);
+
+    let search = policy_input("ToolSearch", json!({ "query": "read" }), ToolEffect::ReadOnly, None);
+    assert_eq!(
+        handle_tool_execute_before(&evaluator, &search).await.unwrap(),
+        PreToolDecision::Allow
+    );
+
+    // 只读标记来自工具注册信息，模型输入里的同名字段不能代替。
+    let spoofed = policy_input(
+        "AnyTool",
+        json!({ "isReadOnly": true }),
+        ToolEffect::Mutating,
+        None,
+    );
+    assert!(matches!(
+        handle_tool_execute_before(&evaluator, &spoofed).await.unwrap(),
+        PreToolDecision::Ask { .. }
+    ));
+
+    plugin.dispose().await.unwrap();
+}
+
 /// 交互式问答工具本身就是向用户提问的通道：执行前不进入权限审批，
 /// 让提问在工具调用时立即登记（否则用户要先过一层权限弹窗）。
 #[tokio::test]
@@ -225,10 +256,10 @@ async fn sdv_ask_user_question_is_not_gated_by_permission() {
         PreToolDecision::Allow
     );
 
-    // 只读不免审批：没有允许规则的普通只读工具仍然进入询问。
-    let read = policy_input("Read", json!({}), ToolEffect::ReadOnly, None);
+    // 没有声明只读的调用不是文件操作以外的保证：仍然进入询问。
+    let write = policy_input("Read", json!({}), ToolEffect::Mutating, None);
     assert!(matches!(
-        handle_tool_execute_before(&evaluator, &read).await.unwrap(),
+        handle_tool_execute_before(&evaluator, &write).await.unwrap(),
         PreToolDecision::Ask { .. }
     ));
 

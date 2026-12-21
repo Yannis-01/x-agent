@@ -47,6 +47,7 @@ evaluate_permission(request)
   → 按 mode_id 找到当前 permission mode，检查状态格式和可用性
   → 系统白名单：路径命中 → 直接 Allow
   → 取得本次使用的检查项，执行规则判断 → 结果 A；A 为 Deny 时立即返回 Deny
+  → 工具声明为只读且本次调用没有目标路径（不是文件操作）→ 直接 Allow，与模式无关
   → 当前 permission mode 根据结果 A 判断 → 结果 B
   → 路径安全检查（目录范围 → 点文件 → cd+git）→ 最终结果
 ```
@@ -64,6 +65,8 @@ cd+git 组合检查位于路径安全层，在模式判断之后执行：auto �
 
 判断失败时返回错误，不会把失败当作 Allow。`evaluate_permission` 只给出结果，不创建询问、不等待用户，也不执行工具。
 
+工具注册时声明为只读、且本次调用没有目标路径的调用（例如 `ToolSearch`、`AskUserQuestion`）不访问任何文件，不是文件操作：规则没有拒绝时直接 Allow，不再交给权限模式判断，因此在六种模式下结论一致。没有声明只读的调用不受影响；显式的拒绝规则仍然优先。
+
 工具输入 `request.input` 是 JSON 对象，权限模块从中读取 `command`、`file_path`、`isReadOnly`、`resolvedFilePath`。`isReadOnly` 缺失时按写操作处理。
 
 ## 权限模式和会话状态
@@ -72,7 +75,7 @@ cd+git 组合检查位于路径安全层，在模式判断之后执行：auto �
 
 | 模式 | 结果 A 为 Ask 时 |
 |---|---|
-| default | 只读且路径在允许目录内 → Allow；其余 Ask |
+| default | 只读且路径在允许目录内 → Allow；其余 Ask（没有目标路径的只读调用已在模式判断之前放行，见上） |
 | plan | 只读 → Allow；写 → Deny |
 | acceptEdits | 写且路径在允许目录内 → Allow；其余 Ask |
 | bypassPermissions | Allow |

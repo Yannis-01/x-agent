@@ -330,12 +330,24 @@ fn structured(result: &tool_execution_contracts::ToolResult) -> serde_json::Valu
 async fn execute_tool_runs_a_target_that_needs_approval() {
     let chain = Chain::mount().await;
 
+    // ToolSearch 只检索工具索引，不访问文件，不是文件操作：不经过审批直接完成。
     let search = chain.start(
         "ToolSearch",
         "call-search",
         serde_json::json!({ "query": TARGET }),
     );
-    let found = chain.approve_and_finish(search, "ToolSearch").await;
+    let found = tokio::time::timeout(Duration::from_secs(5), search)
+        .await
+        .expect("ToolSearch finishes without approval")
+        .unwrap();
+    let found = match found.outcome() {
+        Ok(ToolOutcome::Completed(output)) => output.clone(),
+        other => panic!("ToolSearch did not complete: {other:?}"),
+    };
+    assert!(
+        chain.list_pending().await.permissions.is_empty(),
+        "ToolSearch creates no approval request"
+    );
     assert_eq!(structured(&found)["matches"], serde_json::json!([TARGET]));
 
     let execute = chain.start(
