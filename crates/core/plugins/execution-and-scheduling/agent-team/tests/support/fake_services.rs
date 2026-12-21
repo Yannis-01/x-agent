@@ -682,6 +682,8 @@ struct SessionState {
     data_root: Option<PathBuf>,
     /// `get_cwd` 的回答；`None` 时返回 `NotFound`，读工作目录的用例必须显式脚本化。
     cwd: Mutex<Option<PathBuf>>,
+    /// 已关闭的成员会话，按调用顺序。
+    closed: Mutex<Vec<SessionId>>,
 }
 
 /// 会话分叉替身的脚本。
@@ -732,6 +734,11 @@ impl FakeSession {
     /// 按打开顺序返回被打开过的会话标识。
     pub fn opened_sessions(&self) -> Vec<SessionId> {
         self.state.opened.lock().unwrap().clone()
+    }
+
+    /// 按关闭顺序返回被关闭的会话标识。
+    pub fn closed_sessions(&self) -> Vec<SessionId> {
+        self.state.closed.lock().unwrap().clone()
     }
 
     /// 脚本化 `get_cwd` 的回答；读工作目录的用例在装配后调用。
@@ -863,10 +870,18 @@ impl SessionApi for FakeSession {
     /// 同步执行不关闭子会话：会话随父会话生命周期管理。
     fn close_session<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        session_id: &'a SessionId,
         _reason: Option<SessionCloseReason>,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
-        unreachable!("sync execution never closes the child session")
+        self.state.closed.lock().unwrap().push(session_id.clone());
+        Box::pin(async {
+            Ok(CloseReport {
+                hooks_elapsed: None,
+                mcp_disconnect_failures: Vec::new(),
+                skipped_resources: Vec::new(),
+                disposed: true,
+            })
+        })
     }
 
     /// 同步执行不删除会话。

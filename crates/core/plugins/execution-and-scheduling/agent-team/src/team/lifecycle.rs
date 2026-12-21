@@ -209,6 +209,7 @@ use subagent_contracts::ports::{
 
 use super::archive::TeamArchive;
 use super::events::TeamEventSink;
+use super::history::{TaskHistoryLayer, TaskHistoryOutcome, TaskHistoryRecord};
 use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
@@ -455,6 +456,7 @@ impl LifecycleLayer {
         ledger: Arc<Mutex<MemberLedger>>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         events: TeamEventSink,
+        history: Arc<TaskHistoryLayer>,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
@@ -466,6 +468,7 @@ impl LifecycleLayer {
                 ledger,
                 task_runtime,
                 events,
+                history,
                 leader_options: Mutex::new(BTreeMap::new()),
                 permission_modes: Mutex::new(None),
             }),
@@ -571,6 +574,8 @@ struct LifecycleInner {
     leader_options: Mutex<BTreeMap<String, AgentOptions>>,
     /// 计划模式所需的权限模式查询与切换服务；缺任一项时 `force_plan` 退回直接以 `plan` 建会话。
     permission_modes: Mutex<Option<PermissionModes>>,
+    /// 团队任务历史：每轮结算追加一条。
+    history: Arc<TaskHistoryLayer>,
 }
 
 /// 进入计划模式并记录“进入前模式”所需的两项权限服务。
@@ -733,6 +738,7 @@ impl LifecycleInner {
             session_id,
             submission_id: receipt.submission_id.to_string(),
             task_id: task_id.clone(),
+            started_at: Utc::now(),
         };
         let settle = settle_future(&self, &round);
         // 锁不跨 `await`：登记是同步动作，之后函数直接返回。
@@ -905,6 +911,8 @@ impl LifecycleInner {
                     summary.clone(),
                     Some(run.usage),
                 );
+                self.record_history(round, TaskHistoryOutcome::Completed)
+                    .await;
                 let settled = self
                     .finish(
                         &round.team_name,
@@ -926,6 +934,8 @@ impl LifecycleInner {
                     summary.clone(),
                     Some(run.usage),
                 );
+                self.record_history(round, TaskHistoryOutcome::Stopped)
+                    .await;
                 let settled = self
                     .finish(
                         &round.team_name,
@@ -950,6 +960,7 @@ impl LifecycleInner {
     /// 任务登记簿同样先结算成 `Failed`（摘要与用量都为 `None`：失败轮次没有可交付的结果）。
     async fn settle_failed(&self, round: &MemberRound, reason: &str) {
         self.settle_task(round, TaskTerminalStatus::Failed, None, None);
+        self.record_history(round, TaskHistoryOutcome::Failed).await;
         let settled = self
             .finish(
                 &round.team_name,
@@ -961,6 +972,27 @@ impl LifecycleInner {
             .await;
         if let Err(error) = settled {
             log_settle_failure(round, &error);
+        }
+    }
+
+    /// 追加一轮任务历史；失败只 WARN，不影响结算。
+    async fn record_history(&self, round: &MemberRound, outcome: TaskHistoryOutcome) {
+        let record = TaskHistoryRecord {
+            team_name: round.team_name.clone(),
+            member_name: round.member_name.clone(),
+            task_id: round.task_id.as_ref().map(|task| task.as_str().to_owned()),
+            submission_id: round.submission_id.clone(),
+            started_at: round.started_at,
+            finished_at: Utc::now(),
+            outcome,
+        };
+        if self.history.record(&record).await.is_err() {
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                team_name = %round.team_name,
+                member_name = %round.member_name,
+                "the task history entry could not be appended"
+            );
         }
     }
 
@@ -1297,6 +1329,7 @@ impl LifecycleInner {
             session_id,
             submission_id: receipt.submission_id.to_string(),
             task_id: task_id.clone(),
+            started_at: Utc::now(),
         };
         let settle = settle_future(&self, &round);
         let mut ledger = lock(&self.ledger);

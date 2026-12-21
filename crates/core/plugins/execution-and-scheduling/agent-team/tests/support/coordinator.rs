@@ -32,8 +32,8 @@ use subagent_contracts::{BoxFuture, CallerContext};
 
 use codeagent_plugin_agent_team::team::{
     AgentTeamForCaller, IdentityResolver, LifecycleLayer, MemberLedger, OrphanSweeper,
-    ProbingLocation, ShutdownCoordinator, TeamArchive, TeamContextAttachment, TeamContextSource,
-    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, TeamProgress,
+    ProbingLocation, ShutdownCoordinator, TaskHistoryLayer, TeamArchive, TeamContextAttachment,
+    TeamContextSource, TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, TeamProgress,
 };
 
 use super::fake_services::{
@@ -108,6 +108,11 @@ impl CoordinatorHarness {
         let session_service = Arc::new(session_service(session.clone()));
         let archive = team.archive_service();
         let mailbox = team.mailbox_service();
+        let history = Arc::new(TaskHistoryLayer::new(
+            team.fs_service(),
+            team.paths().clone(),
+            signal.clone(),
+        ));
         let identity: Arc<dyn IdentityResolver> = Arc::new(team.identity());
         // 生命周期层与关闭协调器共用同一份台账：终止成员会取消本层派生出来的在途轮次。
         let ledger = Arc::new(Mutex::new(MemberLedger::new(
@@ -123,6 +128,7 @@ impl CoordinatorHarness {
             ledger.clone(),
             Arc::new(tasks.clone()),
             TeamEventSink::disabled(),
+            Arc::clone(&history),
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             runtime_service.clone(),
@@ -158,6 +164,7 @@ impl CoordinatorHarness {
             settings: None,
             permission_rules,
             progress: Arc::new(TeamProgress::new()),
+            history,
             paths: team.paths().clone(),
         }));
         Self {

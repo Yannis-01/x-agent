@@ -61,6 +61,7 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
+    SessionWorktreeService,
 };
 use context_management_contracts::session::session::{SessionClosedPayload, SessionDeletedPayload};
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
@@ -87,8 +88,9 @@ use crate::http::{self, HttpServices};
 use crate::team::{
     ArchiveLayer, CoordinatorTeamContext, HostEnvironment, IdentityLayer, LifecycleLayer, Mailbox,
     MailboxLayer, MapperServices, MemberLedger, OrphanSweeper, ProbingLocation,
-    ShutdownCoordinator, StaticProbe, TeamArchive, TeamContextCache, TeamContextSource,
-    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, TeamProgress, current_os,
+    ShutdownCoordinator, StaticProbe, TaskHistoryLayer, TeamArchive, TeamContextCache,
+    TeamContextSource, TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, TeamProgress,
+    current_os,
 };
 use crate::tools::{team_message_tool, team_tools, teammate_tool, tool_source_id};
 
@@ -150,6 +152,7 @@ impl Plugin for AgentTeamPlugin {
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
             .optional::<EditPermissionRulesService>()
+            .optional::<SessionWorktreeService>()
             .optional::<FeatureFlagSdk>()
             .optional::<SettingsProvider>()
             // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
@@ -181,6 +184,7 @@ impl Plugin for AgentTeamPlugin {
         let permission_query = optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
         let permission_rules = optional::<EditPermissionRulesService>(&context);
+        let worktree = optional::<SessionWorktreeService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
         let settings = optional::<SettingsProvider>(&context);
 
@@ -218,6 +222,11 @@ impl Plugin for AgentTeamPlugin {
         let location: Arc<dyn crate::team::LocationAdapter> = Arc::new(ProbingLocation::hostless(
             Arc::new(StaticProbe(environment)),
         ));
+        let history = Arc::new(TaskHistoryLayer::new(
+            Arc::clone(&fs),
+            paths.clone(),
+            signal.clone(),
+        ));
         let archive: Arc<dyn TeamArchive> =
             Arc::new(ArchiveLayer::new(fs.clone(), paths.clone(), signal.clone()));
         let mailbox: Arc<dyn Mailbox> = Arc::new(MailboxLayer::new(
@@ -243,6 +252,7 @@ impl Plugin for AgentTeamPlugin {
             ledger.clone(),
             Arc::new(TaskJobsRuntime::new(task_jobs.registry().clone())),
             events.clone(),
+            Arc::clone(&history),
         );
         lifecycle.set_permission_modes(permission_query, permission_switch);
         let shutdown = Arc::new(ShutdownCoordinator::new(
@@ -256,6 +266,7 @@ impl Plugin for AgentTeamPlugin {
             signal.clone(),
             events.clone(),
         ));
+        shutdown.set_worktree(worktree);
         let sweeper = Arc::new(OrphanSweeper::new(
             archive.clone(),
             paths.clone(),
@@ -290,6 +301,7 @@ impl Plugin for AgentTeamPlugin {
                 settings,
                 permission_rules,
                 progress: Arc::clone(&progress),
+                history,
                 paths,
             },
             cache.clone(),
@@ -319,6 +331,25 @@ impl Plugin for AgentTeamPlugin {
                 }
             }
             Err(_) => tracing::warn!("the team progress listeners could not be registered"),
+        }
+        // 任务历史保留期：启动时清理一次，此后每 24 小时一次。
+        let history_team = Arc::clone(&team);
+        let history_timer = context.spawn_task(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = history_team.prune_task_history_as().await {
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        code = error.code(),
+                        "the task history retention scan failed"
+                    );
+                }
+            }
+        });
+        if history_timer.is_err() {
+            tracing::warn!("the task history retention timer could not be scheduled");
         }
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn agent_team_contracts::team::AgentTeam> = Arc::clone(&team_port);

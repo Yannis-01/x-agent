@@ -89,6 +89,11 @@ impl TeamHarness {
         &self.paths
     }
 
+    /// 真实文件系统服务句柄；任务历史层与档案层共用同一份存储。
+    pub fn fs_service(&self) -> Arc<FileSystemService> {
+        Arc::clone(&self.fs_service)
+    }
+
     /// 用本装配的上游服务构造档案层。
     pub fn archive(&self) -> ArchiveLayer {
         ArchiveLayer::new(

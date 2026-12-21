@@ -82,6 +82,7 @@ pub mod approval;
 pub mod archive;
 pub mod attachments;
 pub mod events;
+pub mod history;
 pub mod identity;
 pub mod launch;
 pub mod lease;
@@ -109,6 +110,7 @@ pub use attachments::{
     register, register_mappers, unregister,
 };
 pub use events::TeamEventSink;
+pub use history::{TaskHistoryLayer, TaskHistoryOutcome, TaskHistoryRecord};
 pub use identity::{IdentityLayer, IdentityResolver, cross_check};
 pub use launch::{
     LaunchFuture, LaunchSpec, LaunchedPane, PaneLauncher, SubprocessPaneLauncher, iterm2_script,
@@ -228,6 +230,8 @@ pub struct TeamPorts {
     pub permission_rules: Option<Arc<EditPermissionRulesService>>,
     /// 成员进度表：存活超时判定读取最近阶段与进展时刻。
     pub progress: Arc<TeamProgress>,
+    /// 任务历史层：每轮结算追加一条记录，按保留期清理。
+    pub history: Arc<TaskHistoryLayer>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
 }
@@ -329,6 +333,64 @@ impl TeamCoordinator {
                 agent_id,
             },
         }
+    }
+
+    /// 读一次全局 `cleanupPeriodDays`；缺失、非数字或非正数时按 30 天。
+    async fn cleanup_period_days(&self, session_id: &SessionId) -> u64 {
+        const FIELD: &str = "cleanupPeriodDays";
+        const DEFAULT: u64 = 30;
+        let Some(settings) = self.ports.settings.as_ref() else {
+            return DEFAULT;
+        };
+        let Ok(cwd) = self.ports.session.api.get_cwd(session_id) else {
+            return DEFAULT;
+        };
+        let Ok(workspace) = settings
+            .bind_workspace(WorkspaceBinding {
+                root: cwd.clone(),
+                directory: cwd,
+                enabled_sources: None,
+                flag_document: None,
+            })
+            .await
+        else {
+            return DEFAULT;
+        };
+        let Ok(ConfigRead::Workspace(view)) = settings.read_config(&workspace, None).await else {
+            return DEFAULT;
+        };
+        view.effective
+            .get(FIELD)
+            .and_then(|value| value.as_number())
+            .and_then(|number| number.as_str().parse::<u64>().ok())
+            .filter(|days| *days > 0)
+            .unwrap_or(DEFAULT)
+    }
+
+    /// 按每支团队的全局保留期清理任务历史；单队失败只 WARN，继续下一队。
+    pub async fn prune_task_history_as(&self) -> Result<(), AgentTeamError> {
+        let manifests = self.ports.archive.list().await?;
+        for manifest in manifests {
+            let days = match &manifest.leader_session {
+                Some(session) => self.cleanup_period_days(session).await,
+                None => 30,
+            };
+            let cutoff = Utc::now() - chrono::Duration::days(i64::try_from(days).unwrap_or(30));
+            if self
+                .ports
+                .history
+                .prune(&manifest.name, cutoff)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    team_name = %manifest.name,
+                    "the task history could not be pruned"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// 读一次 `teammateDefaultModel` 并解析成团队快照。
