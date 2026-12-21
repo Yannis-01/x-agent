@@ -18,8 +18,10 @@ PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
 # Session orchestration and its coordination service are distinct root plugins.
 SESSION_CONTROLLER_DESIGN_ADDITIONS={"session_controller","session_state"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
+# The Skill tool the model loads assets with belongs to the skill-management crate,
+# and so does the command catalogue: the command-management plugin was merged into it.
 # The subagent definition design adds its own L2 crate beside them.
-EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor","subagent_management"}
+EXTENSION_DESIGN_ADDITIONS={"skill_management","slash_command","extension_context","local_subprocess_executor","subagent_management"}
 # The MCP resource design adds one L2 crate for the three resource tools.
 MCP_RESOURCES_DESIGN_ADDITIONS={"tool_mcp_resources"}
 # The Hooks sub-module design adds one independent L2 crate in tools-and-extensions.

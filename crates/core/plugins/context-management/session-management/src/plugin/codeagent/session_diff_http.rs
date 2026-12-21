@@ -96,14 +96,12 @@ impl DiffRoutes {
         let bound = self
             .sessions
             .call_async(move |sessions, _| async move {
-                match sessions.api.get_workspace(&id) {
-                    Err(SessionError::NotFound) => {
-                        // 仅使用会话自身的持久化绑定恢复。
-                        sessions.api.open_session(&id, None, None).await?;
-                        sessions.api.get_workspace(&id)
-                    }
-                    result => result,
+                if !sessions.api.session_exists(&id).await? {
+                    return Err(SessionError::NotFound);
                 }
+                // 仅使用会话自身的持久化绑定恢复，绝不把查询目录传给 open_session。
+                sessions.api.open_session(&id, None, None).await?;
+                sessions.api.get_workspace(&id)
             })
             .await
             .map_err(|_| unavailable())?

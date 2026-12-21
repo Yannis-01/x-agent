@@ -34,8 +34,6 @@ use fast::fast_project;
 
 /// init 条目顶层 `subtype` 的取值。
 pub const INIT_SUBTYPE: &str = "init";
-/// 元数据事实条目的 `subtype`（`type=system` 的 `MetadataChanged`）。
-pub const METADATA_SUBTYPE: &str = "metadata_changed";
 /// 压缩边界条目顶层 `subtype` 的取值。
 pub const COMPACT_BOUNDARY_SUBTYPE: &str = "compact_boundary";
 /// 回退边界条目顶层 `subtype` 的取值。
@@ -368,6 +366,11 @@ fn project_non_message(entry: &EntryValue) -> Option<Projected> {
     {
         return Some(boundary_from_disk(entry));
     }
+    if kind == Some("attachment")
+        && subtype.is_some_and(context_management_contracts::transcript::is_metadata_change_subtype)
+    {
+        return Some(Projected::Other);
+    }
     if !matches!(
         kind,
         Some("system" | "user" | "assistant" | "attachment" | "extension")
@@ -401,12 +404,15 @@ pub enum CwdMetaChange {
 
 /// 解析 `MetadataChanged` 条目里的 cwd 事实。
 ///
-/// 只认 `type=system`、`subtype=metadata_changed`、`plugin_name=session-meta-cwd`、
+/// 只认 `type=attachment`、`subtype=metadata-change/{name}`、`plugin_name=session-meta-cwd`、
 /// `name=cwd` 的条目：其他写入方的同名键不是会话工作目录。`deleted=true` 或值不是字符串时按
 /// 删除处理；值按写入时的路径字符串恢复，不做规范化（与 init 条目一致）。
 pub fn cwd_meta_change(entry: &EntryValue) -> CwdMetaChange {
-    if entry.get(TYPE).and_then(Value::as_str) != Some("system")
-        || entry.get(SUBTYPE).and_then(Value::as_str) != Some(METADATA_SUBTYPE)
+    if entry.get(TYPE).and_then(Value::as_str) != Some("attachment")
+        || !entry
+            .get(SUBTYPE)
+            .and_then(Value::as_str)
+            .is_some_and(context_management_contracts::transcript::is_metadata_change_subtype)
         || entry.get(META_PLUGIN).and_then(Value::as_str) != Some(CWD_META_PLUGIN)
         || entry.get(META_NAME).and_then(Value::as_str) != Some(CWD_META_FIELD)
     {

@@ -7,9 +7,10 @@ pub use stream::{ReadChunkExt, chunked_entries_stream, empty_entry_stream, error
 
 pub mod transcript_ext;
 pub use transcript_ext::{
-    AssistantEntryInputExt, EntryTypeExt, MessagePartExt, OperationEntryInputExt, PartKindExt,
-    ProviderEntryInputExt, SessionInitEntryInputExt, SystemEntryInputExt, SystemMessageExt,
-    UsagePayloadExt, UserContentExt, UserEntryInputExt, UserMessageExt,
+    AssistantEntryInputExt, EntryTypeExt, METADATA_CHANGE_SUBTYPE_PREFIX, MessagePartExt,
+    OperationEntryInputExt, PartKindExt, ProviderEntryInputExt, SessionInitEntryInputExt,
+    SystemEntryInputExt, SystemMessageExt, UsagePayloadExt, UserContentExt, UserEntryInputExt,
+    UserMessageExt, is_metadata_change_subtype, metadata_change_subtype,
 };
 
 #[path = "transcript-jsonl/mod.rs"]

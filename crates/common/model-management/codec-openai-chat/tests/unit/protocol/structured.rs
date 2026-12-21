@@ -1,5 +1,116 @@
 use super::*;
 
+#[tokio::test]
+async fn length_keeps_final_delta_and_usage_without_completing_truncated_tools() {
+    let mut output = reply_stream([
+        r#"{"choices":[{"index":0,"delta":{"reasoning_content":"plan"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"part","tool_calls":[{"index":0,"id":"first","type":"function","function":{"name":"echo","arguments":"{}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"second","type":"function","function":{"name":"echo","arguments":"{\"value\":"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"ial"},"finish_reason":"length"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":2}}}"#,
+        "[DONE]",
+    ]);
+    let mut completed = Vec::new();
+    let mut text = String::new();
+    let mut receipts = Vec::new();
+    let reply = loop {
+        match output.next().await.unwrap().unwrap() {
+            Chunk::TextDelta { text: delta, .. } => text.push_str(&delta),
+            Chunk::BlockCompleted { block_index, block } => {
+                assert_eq!(block_index as usize, completed.len());
+                completed.push(block);
+            }
+            Chunk::Usage(usage) => receipts.push(usage),
+            Chunk::Finish(result) => break result.unwrap(),
+            _ => {}
+        }
+    };
+    assert!(output.next().await.is_none());
+    assert_eq!(text, "partial");
+    assert_eq!(reply.finish, StopReason::MaxTokens);
+    assert_eq!(receipts, [reply.usage]);
+    assert_eq!(reply.usage.input_tokens, 7);
+    assert_eq!(reply.usage.output_tokens, 3);
+    assert_eq!(reply.usage.cached_input_tokens, 2);
+    assert_eq!(reply.content, completed);
+    assert!(matches!(completed.as_slice(), [
+        ContentBlock::Thinking { thinking, .. }, ContentBlock::Text { text, .. }
+    ] if thinking == "plan" && text == "partial"));
+}
+
+#[test]
+fn length_in_json_keeps_only_safe_blocks_even_for_tool_only_output() {
+    for text in [Some("partial"), None] {
+        let response = json!({
+            "choices": [{"message": {
+                "role":"assistant", "content":text,
+                "tool_calls":[{"id":"call_1","type":"function",
+                    "function":{"name":"echo","arguments":"{"}}]
+            }, "finish_reason":"length"}],
+            "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}
+        });
+        let (reply, truncated_tool) =
+            decode_reply(&serde_json::to_vec(&response).unwrap(), false).unwrap();
+        assert!(truncated_tool);
+        assert_eq!(reply.finish, StopReason::MaxTokens);
+        assert_eq!(reply.usage.output_tokens, 3);
+        match text {
+            Some(part) => assert!(matches!(reply.content.as_slice(),
+                [ContentBlock::Text { text, .. }] if text == part)),
+            None => assert!(reply.content.is_empty()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn length_on_first_frame_keeps_reasoning_but_filter_still_fails() {
+    let output = reply_stream([
+        r#"{"choices":[{"index":0,"delta":{"reasoning_content":"plan"},"finish_reason":"length"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        "[DONE]",
+    ]);
+    let chunks = output.collect::<Vec<_>>().await;
+    assert!(matches!(chunks.as_slice(), [
+        Ok(Chunk::Start(_)),
+        Ok(Chunk::ReasoningDelta { block_index: 0, .. }),
+        Ok(Chunk::BlockCompleted { block: ContentBlock::Thinking { thinking, .. }, .. }),
+        Ok(Chunk::Usage(usage)),
+        Ok(Chunk::Finish(Ok(reply))),
+    ] if thinking == "plan" && reply.finish == StopReason::MaxTokens && *usage == reply.usage));
+
+    let filtered = reply_stream([
+        r#"{"choices":[{"index":0,"delta":{"content":"blocked"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        "[DONE]",
+    ]).collect::<Vec<_>>().await;
+    assert!(matches!(filtered.as_slice(), [
+        Ok(Chunk::Start(_)), Ok(Chunk::Finish(Err(error)))
+    ] if error.category == ErrorCategory::PermissionDenied && error.usage.is_some()));
+}
+
+#[tokio::test]
+async fn length_needs_a_valid_receipt_and_stream_terminator() {
+    let end = r#"{"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":"length"}]}"#;
+    let receipt =
+        r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#;
+    let invalid =
+        r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":9}}"#;
+    for mut output in [
+        reply_stream([end, "[DONE]"]),
+        reply_stream([end, invalid, "[DONE]"]),
+        reply_stream([end, receipt]),
+    ] {
+        let mut failed = false;
+        while let Some(chunk) = output.next().await {
+            assert!(!failed);
+            match chunk.unwrap() {
+                Chunk::Start(_) | Chunk::TextDelta { .. } => {}
+                Chunk::Finish(Err(_)) => failed = true,
+                _ => panic!("invalid stream published a result"),
+            }
+        }
+        assert!(failed);
+    }
+}
+
 #[test]
 fn decodes_tool_call_with_provider_index() {
     let response = json!({
@@ -18,7 +129,9 @@ fn decodes_tool_call_with_provider_index() {
         }],
         "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
     });
-    let reply = decode_reply(&serde_json::to_vec(&response).unwrap(), false).unwrap();
+    let (reply, truncated_tool) =
+        decode_reply(&serde_json::to_vec(&response).unwrap(), false).unwrap();
+    assert!(!truncated_tool);
 
     assert_eq!(reply.finish, StopReason::ToolUse);
     assert!(reply.content.iter().any(|block| matches!(
@@ -367,11 +480,14 @@ fn stop_validates_tool_arguments_and_respects_filtered_terminals() {
         "usage":{"prompt_tokens":3,"completion_tokens":2}
     });
     let decode = |reply: &Value| decode_reply(&serde_json::to_vec(reply).unwrap(), false);
-    assert_eq!(decode(&reply).unwrap().finish, StopReason::ToolUse);
-    for reason in ["length", "content_filter"] {
-        reply["choices"][0]["finish_reason"] = json!(reason);
-        assert!(decode(&reply).is_err());
-    }
+    assert_eq!(decode(&reply).unwrap().0.finish, StopReason::ToolUse);
+    reply["choices"][0]["finish_reason"] = json!("length");
+    let (limited, truncated) = decode(&reply).unwrap();
+    assert!(truncated);
+    assert_eq!(limited.finish, StopReason::MaxTokens);
+    assert_eq!(limited.content.len(), 1);
+    reply["choices"][0]["finish_reason"] = json!("content_filter");
+    assert!(decode(&reply).is_err());
     reply["choices"][0]["finish_reason"] = json!("stop");
     for arguments in ["{", "[]", "null"] {
         reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json!(arguments);
@@ -401,6 +517,37 @@ async fn structured_reasoning_ignores_opaque_details_and_prefers_native_text() {
         }
     }
     assert_eq!(thinking, "one two three");
+}
+
+#[tokio::test]
+async fn length_inside_reasoning_tags_keeps_thinking_without_exposing_text() {
+    let check = |reply: ModelReply| {
+        assert_eq!(reply.finish, StopReason::MaxTokens);
+        assert!(matches!(reply.content.as_slice(),
+            [ContentBlock::Thinking { thinking, .. }] if thinking == "plan"));
+    };
+    let body = br#"{"choices":[{"message":{"role":"assistant","content":"<think>plan"},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
+    check(decode_reply(body, true).unwrap().0);
+    let mut stream = stream_with_tags(
+        [
+            r#"{"choices":[{"index":0,"delta":{"content":"<think>pl"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"an"},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            "[DONE]",
+        ],
+        true,
+    );
+    let mut finishes = 0;
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            Chunk::TextDelta { .. } => panic!("reasoning leaked into text"),
+            Chunk::Finish(result) => {
+                check(result.unwrap());
+                finishes += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(finishes, 1);
 }
 
 #[tokio::test]
@@ -440,7 +587,7 @@ async fn tagged_reasoning_is_opt_in_and_handles_partial_delimiters() {
         );
     }
     let json = br#"{"choices":[{"message":{"role":"assistant","reasoning":"plan","content":"<think>plan</think>answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
-    let reply = decode_reply(json, true).unwrap();
+    let (reply, _) = decode_reply(json, true).unwrap();
     assert!(
         matches!(reply.content.as_slice(),[ContentBlock::Text{text,..},ContentBlock::Thinking{thinking,..}] if text=="answer" && thinking=="plan")
     );

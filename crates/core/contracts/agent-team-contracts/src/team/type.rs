@@ -36,6 +36,118 @@ pub enum TeamBackend {
     Iterm2,
 }
 
+/// 团队允许路径上的一项能力。
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathCapability {
+    /// 读取路径下的文件。
+    Read,
+    /// 编辑路径下的文件（同时隐含写规则）。
+    Edit,
+    /// 新建或覆盖路径下的文件。
+    Write,
+}
+
+/// 团队允许成员访问的一条路径。
+///
+/// 旧档案里这个位置是纯字符串：读取时按“路径 + Read/Edit/Write 全允许 +
+/// `added_by = "unknown"`”兼容；新写入一律用对象。`capabilities` 为空表示不允许任何能力。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct AllowedPath {
+    /// 路径原文；相对路径在应用规则时按团队工作目录展开。
+    pub path: String,
+    /// 允许的能力列表；重复能力按一次处理。
+    pub capabilities: Vec<PathCapability>,
+    /// 添加这条路径的调用方标识；旧档案记为 `unknown`。
+    pub added_by: String,
+    /// 添加时间；旧档案或未记录时为 `None`。
+    pub added_at: Option<DateTime<Utc>>,
+}
+
+/// 旧字符串或新对象两种形状的统一读取。
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum AllowedPathRepr {
+    /// 新档案：完整对象。
+    Object {
+        /// 路径原文。
+        path: String,
+        /// 允许的能力；缺省为全部能力。
+        #[serde(default = "all_path_capabilities")]
+        capabilities: Vec<PathCapability>,
+        /// 添加者；缺省记为 `unknown`。
+        #[serde(default = "unknown_added_by")]
+        added_by: String,
+        /// 添加时间。
+        #[serde(default)]
+        added_at: Option<DateTime<Utc>>,
+    },
+    /// 旧档案：只有路径，按全部能力兼容。
+    Legacy(String),
+}
+
+impl<'de> serde::Deserialize<'de> for AllowedPath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match AllowedPathRepr::deserialize(deserializer)? {
+            AllowedPathRepr::Object {
+                path,
+                capabilities,
+                added_by,
+                added_at,
+            } => Self {
+                path,
+                capabilities,
+                added_by,
+                added_at,
+            },
+            AllowedPathRepr::Legacy(path) => Self {
+                path,
+                capabilities: all_path_capabilities(),
+                added_by: unknown_added_by(),
+                added_at: None,
+            },
+        })
+    }
+}
+
+impl From<&str> for AllowedPath {
+    /// 旧字符串写法：全部能力且没有审计信息。
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            capabilities: all_path_capabilities(),
+            added_by: unknown_added_by(),
+            added_at: None,
+        }
+    }
+}
+
+impl From<String> for AllowedPath {
+    /// 旧字符串写法：全部能力且没有审计信息。
+    fn from(path: String) -> Self {
+        Self::from(path.as_str())
+    }
+}
+
+/// 没有显式能力时使用的全允许列表。
+fn all_path_capabilities() -> Vec<PathCapability> {
+    vec![
+        PathCapability::Read,
+        PathCapability::Edit,
+        PathCapability::Write,
+    ]
+}
+
+/// 旧档案没有添加者时使用的稳定取值。
+fn unknown_added_by() -> String {
+    "unknown".to_owned()
+}
+
 /// 成员在团队档案里的状态（三态）。
 ///
 /// 这是档案事实源上的成员状态，与任务运行时的执行状态相互独立：成员一轮工作结束
@@ -185,8 +297,8 @@ pub struct TeamManifest {
     pub leader_id: AgentId,
     /// leader 的会话标识；`None` 表示档案里缺这条记录（旧档案或建队未完成）。
     pub leader_session: Option<SessionId>,
-    /// 允许成员访问的路径白名单；空列表表示不做额外限制。
-    pub allowed_paths: Vec<String>,
+    /// 允许成员访问的路径、能力与审计记录；空列表表示不做额外限制。
+    pub allowed_paths: Vec<AllowedPath>,
     /// 在界面上隐藏的终端页标识；空列表表示不隐藏。
     pub hidden_terminal_pages: Vec<String>,
     /// 建档时解析的队友默认模型快照；`None` 表示不指定，交给运行时默认。
@@ -625,6 +737,12 @@ pub struct CreateTeamRequest {
     /// 非法取值应在进入本请求之前按 `InvalidMode` 拒绝（字段类型已经是契约取值，不存在"未知取值"）。
     #[serde(default)]
     pub teammate_mode: Option<RuntimeLocation>,
+    /// 成员可访问的路径与能力；空列表表示不写额外规则。
+    ///
+    /// 字符串写法等价于“全部能力”；对象写法显式给出 `capabilities`。`added_by` / `added_at`
+    /// 由服务端在建队时按调用方覆盖，客户端给值不参与归属判断。
+    #[serde(default)]
+    pub allowed_paths: Vec<AllowedPath>,
 }
 
 /// 派生成员的请求。

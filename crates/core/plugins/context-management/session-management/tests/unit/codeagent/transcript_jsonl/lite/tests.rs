@@ -924,8 +924,9 @@ fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
             "message": {"role": "user", "content": "first question"}
         })),
         encode_line(&json!({
-            "type": "system",
-            "subtype": "metadata_changed",
+            "type": "attachment",
+            "subtype": "metadata-change/n",
+            "isMute": true,
             "uuid": "m-1",
             "timestamp": "2026-01-01T00:00:02.000Z",
             "_codeagentRevision": 2,

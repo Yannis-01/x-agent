@@ -349,7 +349,12 @@ impl Harness {
         self.backend
             .entries(&self.sid())
             .into_iter()
-            .filter(|entry| entry["type"] == "system" && entry["subtype"] == "metadata_changed")
+            .filter(|entry| {
+                entry["type"] == "attachment"
+                    && entry["subtype"]
+                        .as_str()
+                        .is_some_and(|subtype| subtype.starts_with("metadata-change/"))
+            })
             .collect()
     }
 }
@@ -359,9 +364,13 @@ async fn set_appends_metadata_changed_before_cache_update() {
     let h = harness();
     h.seed_session();
     let receipt = h.set("k", json!(1)).await;
-    // 事实先进入转录：恰好一条 metadata_changed，带写入方与值。
+    // 事实先进入转录：恰好一条 metadata-change attachment，带写入方与值。
     let entries = h.metadata_entries();
     assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["type"], json!("attachment"));
+    assert_eq!(entries[0]["subtype"], json!("metadata-change/k"));
+    assert_eq!(entries[0]["isMute"], json!(true));
+    assert!(entries[0].get("message").is_none());
     assert_eq!(entries[0]["plugin_name"], json!("p"));
     assert_eq!(entries[0]["name"], json!("k"));
     assert_eq!(entries[0]["value"], json!(1));
@@ -384,6 +393,27 @@ async fn set_appends_metadata_changed_before_cache_update() {
     assert!(h.store.rows("s").is_empty());
     assert_eq!(h.meta.get(&h.sid(), "p", "k").await.unwrap(), None);
     assert!(h.port.updated.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_system_metadata_changed_is_ignored() {
+    let h = harness();
+    h.backend.seed(
+        &h.sid(),
+        vec![serde_json::json!({
+            "type": "system",
+            "subtype": "metadata_changed",
+            "plugin_name": "p",
+            "name": "k",
+            "value": 1,
+            "deleted": false,
+            "source": "set",
+            "metadata_projection_revision": 1,
+            "expected_metadata_projection_revision": null,
+        })],
+    );
+    h.meta.session_opened(&h.sid());
+    assert_eq!(h.meta.get(&h.sid(), "p", "k").await.unwrap(), None);
 }
 
 #[tokio::test]

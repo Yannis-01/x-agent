@@ -481,6 +481,11 @@ impl CompactRange {
         self.state.remove(session_id);
     }
 
+    /// 会话删除后清除引用状态与关闭墓碑。
+    pub(crate) fn forget_session(&self, session_id: &SessionId) {
+        self.state.forget(session_id);
+    }
+
     /// 校验单个区间并返回闭区间位置。
     ///
     /// 端点标签先经引用状态解析回消息标识；解析不到时按原始消息标识定位（兼容直接给出 UUID

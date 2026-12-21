@@ -233,21 +233,19 @@ fn record_usage(
 pub fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bool {
     serde_json::from_slice::<Chunk>(&frame.data).is_ok_and(|chunk| {
         chunk.choices.iter().any(|choice| {
-            !matches!(
-                choice.finish_reason.as_deref(),
-                Some("length" | "content_filter")
-            ) && (choice
-                .delta
-                .content
-                .as_ref()
-                .is_some_and(|text| !text.is_empty())
-                || choice.delta.reasoning.text().is_some()
-                || choice.delta.tool_calls.iter().flatten().any(|call| {
-                    call.function
-                        .as_ref()
-                        .and_then(|function| function.arguments.as_ref())
-                        .is_some_and(|arguments| !arguments.is_empty())
-                }))
+            choice.finish_reason.as_deref() != Some("content_filter")
+                && (choice
+                    .delta
+                    .content
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty())
+                    || choice.delta.reasoning.text().is_some()
+                    || choice.delta.tool_calls.iter().flatten().any(|call| {
+                        call.function
+                            .as_ref()
+                            .and_then(|function| function.arguments.as_ref())
+                            .is_some_and(|arguments| !arguments.is_empty())
+                    }))
         })
     })
 }
@@ -310,10 +308,9 @@ impl ReplyFragments {
             self.finish_reason.is_some(),
             usage_mode,
         )?;
-        if matches!(
-            self.finish_reason.as_deref(),
-            Some("length" | "content_filter")
-        ) {
+        if self.finish_reason.as_deref() == Some("content_filter")
+            || (fixed_text_tools && self.finish_reason.as_deref() == Some("length"))
+        {
             return Ok(chunks);
         }
         let calls = delta.tool_calls.unwrap_or_default();
@@ -334,9 +331,12 @@ impl ReplyFragments {
             }
         }
         // Match the structured stream order when one upstream frame carries both fields.
-        let (content, tagged) = self
-            .tags
-            .split(delta.content, self.finish_reason.is_some())?;
+        // 长度截断时，未闭合的推理标签仍属于推理内容，不能按正常结束校验。
+        let finished = self
+            .finish_reason
+            .as_deref()
+            .is_some_and(|reason| reason != "length");
+        let (content, tagged) = self.tags.split(delta.content, finished)?;
         let native = if fixed_text_tools {
             None
         } else {

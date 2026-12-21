@@ -46,8 +46,9 @@ pub fn register(
 
 /// 切换会话工作目录。
 ///
-/// `trust` 在契约里可省略，原样交给业务层：目录未受信任且 `trust` 缺省或为 `false` 时业务层返回
-/// `NotTrusted`（HTTP 403），下面映射成 `forbidden`；目录已受信任时 `trust` 不产生额外效果。
+/// `trust` 在契约里可省略，原样交给业务层：`Some(false)` 且目录未受信任时业务层返回
+/// `NotTrusted`（HTTP 403），下面映射成 `forbidden`；`Some(true)` 把目录登记为受信任；缺省
+/// （`None`）不拦截，保持向后兼容。
 async fn cd(
     cwd: &SessionMetaCwdService,
     root: &Context,
@@ -56,7 +57,7 @@ async fn cd(
 ) -> Result<Json<Value>, ApiError> {
     let session_id = SessionId::from(session_id.to_owned());
     let directory = PathBuf::from(body.directory);
-    let trust = body.trust.unwrap_or(false);
+    let trust = body.trust;
     let change = cwd
         .api
         .set_cwd(&session_id, directory, trust)

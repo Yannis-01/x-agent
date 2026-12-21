@@ -121,6 +121,11 @@ impl ContextBtw {
         self
     }
 
+    /// 会话关闭或删除：丢弃该会话的旁路回答缓存。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        self.cache.forget(session_id);
+    }
+
     /// 端点/命令入口：装配请求上下文后回答一次旁路提问。
     ///
     /// 与契约方法的分工：契约方法接收调用方给的快照（便于复用同一修订），本方法自己组装快照

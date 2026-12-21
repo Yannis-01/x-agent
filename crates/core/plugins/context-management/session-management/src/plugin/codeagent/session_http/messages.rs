@@ -7,7 +7,7 @@
 #[path = "messages_stream.rs"]
 mod stream;
 
-use super::super::super::session_view::{check_session_id, session_error};
+use super::super::super::session_view::{check_session_id, ensure_session_open, session_error};
 use super::invalid_request;
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::Session;
@@ -221,6 +221,9 @@ async fn load_view(
     parent_session_id: Option<&SessionId>,
     skip_global_scan: bool,
 ) -> Result<MessageView, ApiError> {
+    if parent_session_id.is_none() && !skip_global_scan {
+        ensure_session_open(sessions, session_id).await?;
+    }
     match sessions.api.get_session_messages(session_id, None) {
         Ok(view) => Ok(view),
         Err(SessionError::NotFound) if skip_global_scan && parent_session_id.is_none() => {

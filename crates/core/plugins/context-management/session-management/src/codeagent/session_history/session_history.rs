@@ -63,7 +63,7 @@ impl EffectIdentity {
 ///
 /// 内存变更按登记顺序存放，[`EffectRange`] 的起止按该顺序中首尾命中 `from`、`to` 的变更截取；
 /// 服务侧记录按服务键排序后补充，合并结果因此可复现。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SessionHistory {
     /// 进程级变更服务注册表：`service_key` 去重，后注册者覆盖先注册者。
     services: Arc<Mutex<HashMap<String, Arc<dyn BackupService>>>>,
@@ -83,6 +83,16 @@ impl SessionHistory {
             effects: Arc::new(Mutex::new(HashMap::new())),
             next_effect_id: Arc::new(AtomicU64::new(0)),
             checkpoints: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 会话关闭或删除：丢弃该会话的内存变更登记与检查点历史。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        if let Ok(mut effects) = self.effects.lock() {
+            effects.remove(session_id);
+        }
+        if let Ok(mut checkpoints) = self.checkpoints.lock() {
+            checkpoints.remove(session_id);
         }
     }
 

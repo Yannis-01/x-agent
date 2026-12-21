@@ -515,6 +515,7 @@ impl PluginHarness {
             session_id: SessionId::from(LEADER_SESSION),
             leader_agent_id: AgentId::from(LEADER_AGENT),
             teammate_mode: None,
+            allowed_paths: Vec::new(),
         }
     }
 
@@ -1425,6 +1426,7 @@ async fn closing_a_session_reclaims_its_teams_and_leaves_other_sessions_alone() 
             session_id: SessionId::from(OTHER_SESSION),
             leader_agent_id: AgentId::from("other-lead"),
             teammate_mode: None,
+            allowed_paths: Vec::new(),
         })
         .await
         .expect("a team of another session is created");
@@ -1534,6 +1536,7 @@ async fn deleting_a_session_reclaims_its_teams() {
             session_id: SessionId::from(OTHER_SESSION),
             leader_agent_id: AgentId::from("other-lead"),
             teammate_mode: None,
+            allowed_paths: Vec::new(),
         })
         .await
         .expect("the team is created");

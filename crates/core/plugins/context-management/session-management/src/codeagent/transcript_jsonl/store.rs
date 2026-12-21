@@ -69,7 +69,7 @@ use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue,
     OperationId, ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision,
     SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    TranscriptStoreBackend, TranscriptStoreEnvironment, TranscriptSummary, TranscriptTarget,
 };
 use context_management_contracts::transcript::{empty_entry_stream, error_entry_stream};
 use core_contracts::SessionId;
@@ -654,6 +654,47 @@ impl JsonlStore {
         first_error.map_or(Ok(()), |reason| Err(io_error(session_id, reason)))
     }
 
+    /// 会话关闭或删除：尽力排空该会话写队列后，释放进程内的会话登记、路径缓存、
+    /// 迁移/操作锁槽位与读取缓存。
+    ///
+    /// 跨代次幂等回执（`receipts`）与删除栅栏（`deleted`）属于持久幂等/墓碑语义，保留不删。
+    pub(crate) async fn forget_session(&self, session_id: &SessionId) {
+        let _ = self.flush_queues(session_id).await;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let state = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(state) = state {
+            paths.push(state.file.clone());
+            let sidechains = state
+                .sidechains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            paths.extend(sidechains.values().map(|agent| agent.file.clone()));
+        }
+        if let Some(path) = self
+            .path_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id)
+        {
+            paths.push(path);
+        }
+        self.relocate_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        self.operation_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(sid, _), _| sid != session_id);
+        for path in &paths {
+            self.cache.invalidate(path);
+        }
+    }
+
     /// 记住一次完整读得到的写侧初始化状态（单槽，带文件身份快照）。
     fn remember_write_init(&self, path: PathBuf, stamp: WriteStamp, init: WriteInit) {
         if let Ok(mut slot) = self.write_init.lock() {
@@ -696,6 +737,13 @@ fn shared_receipts(config_home: &Path) -> ReceiptTable {
 impl TranscriptStoreBackend for JsonlStore {
     fn kind(&self) -> &'static str {
         JSONL_BACKEND_KIND
+    }
+
+    fn translation_store_environment(&self) -> Option<TranscriptStoreEnvironment> {
+        Some(TranscriptStoreEnvironment {
+            config_home: self.cfg.config_home.clone(),
+            session_data_dir: self.layout.projects_root().to_path_buf(),
+        })
     }
 
     /// 以目标会话身份派生新转录：clone / branch 的落盘语义只在这里实现一次。

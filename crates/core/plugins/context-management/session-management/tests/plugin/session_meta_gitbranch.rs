@@ -134,7 +134,7 @@ async fn cd_and_worktree_refresh_git_branch_before_returning() {
         .unwrap();
     wait_branch(&meta, &id, "branch-a").await;
 
-    let change = cwd.api.set_cwd(&id, repo_b, true).await.unwrap();
+    let change = cwd.api.set_cwd(&id, repo_b, Some(true)).await.unwrap();
     assert_eq!(stored_branch(&meta, &id).await.as_deref(), Some("branch-b"));
     assert_eq!(
         change.session.metadata.get(GIT_BRANCH),
@@ -305,7 +305,12 @@ async fn metadata_before_first_user_message_stays_in_memory_until_prompt() {
     let metadata_names: Vec<&str> = records
         .iter()
         .filter(|record| {
-            record.entry.get("subtype") == Some(&serde_json::json!("metadata_changed"))
+            record.entry.get("type") == Some(&serde_json::json!("attachment"))
+                && record
+                    .entry
+                    .get("subtype")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|subtype| subtype.starts_with("metadata-change/"))
         })
         .filter_map(|record| record.entry.get("name").and_then(serde_json::Value::as_str))
         .collect();

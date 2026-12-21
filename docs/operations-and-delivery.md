@@ -541,7 +541,7 @@ TUI 登录后检查更新，随后每 5 分钟查新。使用 `/update` 打开�
 
 ### 独立 TUI 安装包
 
-桌面包包含 Core 原生程序 `bin/codeagent` 和独立 TUI `bin/tui/codeagent-tui`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的两个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。
+桌面包包含 Core 原生程序 `bin/codeagent`、独立 TUI `bin/tui/codeagent-tui` 和目标平台对应的 ripgrep `bin/rg`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的这三个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。Windows 和 Linux 安装包由桌面包生成，安装器把桌面包的全部成员解压到安装目录，因此 ripgrep 位于主程序旁的 `bin/rg`。使用 `-CoreBin` 和 `-TuiBin` 直接指定两个可执行文件构建 Windows 安装包时，脚本从仓库的 `vendor/ripgrep/x64-win32/` 取 ripgrep 一并放入。
 
 Jenkins 将 `codeagent`、`codeagent-plugin-pack`、`codeagent-updater` 和 `codeagent-launcher` 平铺在各平台的工件目录。专用服务发行包的 Core 入口为 `bin/codeagent`。桌面包使用下面的 `--tui-workspace` 命令单独构建。
 

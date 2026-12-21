@@ -1508,6 +1508,18 @@ async fn the_retry_backoff_only_applies_to_the_session_that_failed() {
     );
 }
 
+#[test]
+fn forget_session_clears_retry_backoff() {
+    let (title, _) = harness();
+    let session = sid("s");
+    title.defer_retry(&session);
+    assert!(title.in_retry_backoff(&session));
+
+    title.forget_session(&session);
+
+    assert!(!title.in_retry_backoff(&session));
+}
+
 // ─── 候选格式关 ───────────────────────────────────────────────────────────────
 
 #[test]

@@ -14,8 +14,9 @@ pub struct CwdChange {
     /// 变更后的工作目录：已在 `cd` 的校验阶段解析成规范写法（不含 `.` / `..`），与 session-meta、
     /// `session-management/session/cwd_change` 事件及响应里的取值一致。
     pub directory: PathBuf,
-    /// 目标目录是否受信任：取信任来源的真实判定，不取「是否被拦下」。调用方以 `trust=true` 声明
-    /// 信任、强行切到未受信任的目录时为 `false`；信任来源缺席或查询失败同样为 `false`（见
+    /// 目标目录是否受信任：切换后信任存储里目标目录的判定。调用方以 `trust=true` 声明信任并
+    /// 成功保存后为 `true`；未声明或声明 `trust=false` 时按信任存储的真实判定，查询来源缺席或
+    /// 查询失败时为 `false`（见
     /// [`SessionMetaCwdApi::set_cwd`](crate::session::session_meta_cwd::SessionMetaCwdApi::set_cwd)）。
     pub trusted: bool,
 }
@@ -25,7 +26,7 @@ pub struct CwdChange {
 pub enum CwdError {
     /// 目标目录不存在、不是目录或不是绝对路径。
     InvalidDirectory(PathBuf),
-    /// 目标目录未受信任，且调用方未置 `trust=true`（HTTP 403）。
+    /// 目标目录未受信任，且调用方显式声明 `trust=false`（HTTP 403）。
     NotTrusted(PathBuf),
     /// 会话不存在。
     NotFound,

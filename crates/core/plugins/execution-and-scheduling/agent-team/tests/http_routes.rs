@@ -154,6 +154,7 @@ impl HttpHarness {
                 session_id: SessionId::from(session),
                 leader_agent_id: AgentId::from(format!("lead-{session}")),
                 teammate_mode: None,
+                allowed_paths: Vec::new(),
             })
             .await
             .expect("the team is created");
@@ -296,6 +297,10 @@ async fn every_route_answers_401_without_a_principal() {
             payload["error"]["code"], "unauthorized",
             "the envelope names the refusal: {payload}"
         );
+        assert_eq!(
+            payload["error"]["error_code"], "team.unauthorized",
+            "the envelope carries the stable reason: {payload}"
+        );
     }
 }
 
@@ -344,8 +349,9 @@ async fn the_team_list_is_scoped_by_the_requesting_principal() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+    assert_eq!(payload["error"]["code"], "forbidden", "{payload}");
     assert_eq!(
-        payload["error"]["error_code"], "permission_denied",
+        payload["error"]["error_code"], "team.permission_denied",
         "{payload}"
     );
 }
@@ -386,11 +392,11 @@ async fn device_principals_are_refused_on_the_routes_the_plugin_cannot_scope() {
             "{method} {uri} refuses a device principal: {payload}"
         );
         assert_eq!(
-            payload["error"]["error_code"], "permission_denied",
+            payload["error"]["code"], "forbidden",
             "{method} {uri}: {payload}"
         );
         assert_eq!(
-            payload["error"]["code"], "forbidden",
+            payload["error"]["error_code"], "team.permission_denied",
             "{method} {uri}: {payload}"
         );
     }
@@ -433,7 +439,11 @@ async fn a_retired_generation_answers_503_instead_of_touching_services() {
         StatusCode::SERVICE_UNAVAILABLE,
         "a retired generation reports itself as unavailable: {payload}"
     );
-    assert_eq!(payload["error"]["error_code"], "unavailable", "{payload}");
+    assert_eq!(payload["error"]["code"], "service_unavailable", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "team.unavailable",
+        "{payload}"
+    );
 }
 
 #[tokio::test]
@@ -526,7 +536,11 @@ async fn an_invalid_team_name_is_refused_before_the_archive_is_read() {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {payload}");
         assert_eq!(
-            payload["error"]["error_code"], "validation",
+            payload["error"]["code"], "invalid_request",
+            "{method} {uri}: {payload}"
+        );
+        assert_eq!(
+            payload["error"]["error_code"], "team.invalid_request",
             "{method} {uri}: {payload}"
         );
         assert_eq!(
@@ -566,7 +580,15 @@ async fn a_corrupt_archive_is_a_server_failure() {
         StatusCode::INTERNAL_SERVER_ERROR,
         "a corrupt archive is a server-side failure: {payload}"
     );
-    assert_eq!(payload["error"]["error_code"], "internal", "{payload}");
+    assert_eq!(payload["error"]["code"], "server_error", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "team.server_error",
+        "{payload}"
+    );
+    assert_eq!(
+        payload["error"]["details"]["cause"], "archive_corrupt",
+        "{payload}"
+    );
 }
 
 #[tokio::test]
@@ -588,8 +610,11 @@ async fn an_oversized_body_is_refused_with_413() {
         )
         .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{payload}");
-    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
     assert_eq!(payload["error"]["code"], "invalid_request", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "team.invalid_request",
+        "{payload}"
+    );
 }
 
 #[tokio::test]

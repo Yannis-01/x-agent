@@ -6,7 +6,8 @@
 
 use agent_team_contracts::team::{
     CompletionStatus, IdleReason, MailboxCursor, Member, MemberModel, MemberPhase, MemberStatus,
-    MembershipPointer, SenderCursor, StructuredMessage, TeamBackend, TeamManifest, TeamRole,
+    MembershipPointer, PathCapability, SenderCursor, StructuredMessage, TeamBackend, TeamManifest,
+    TeamRole,
 };
 use chrono::{TimeZone, Utc};
 use core_contracts::{AgentId, SessionId};
@@ -147,7 +148,7 @@ fn a_legacy_manifest_without_snapshot_fields_still_loads() {
         "updated_at": created_at,
         "leader_id": "lead",
         "leader_session": "session-leader",
-        "allowed_paths": [],
+        "allowed_paths": ["/legacy/team/path"],
         "hidden_terminal_pages": [],
         "revision": 1,
         "members": [{
@@ -173,6 +174,18 @@ fn a_legacy_manifest_without_snapshot_fields_still_loads() {
     assert_eq!(manifest.teammate_default_model, None);
     assert_eq!(manifest.teammate_backend, TeamBackend::InProcess);
     assert_eq!(manifest.members[0].pre_plan_mode, None);
+    assert_eq!(manifest.allowed_paths.len(), 1);
+    assert_eq!(manifest.allowed_paths[0].path, "/legacy/team/path");
+    assert_eq!(manifest.allowed_paths[0].added_by, "unknown");
+    assert_eq!(manifest.allowed_paths[0].added_at, None);
+    assert_eq!(
+        manifest.allowed_paths[0].capabilities,
+        vec![
+            PathCapability::Read,
+            PathCapability::Edit,
+            PathCapability::Write
+        ]
+    );
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! 传输 DTO。归属校验、幂等与状态迁移都在端口内部（[`AgentTeam`](agent_team_contracts::team::AgentTeam) 的实现），
 //! 处理器不复制这些规则。
 
-use agent_plugin_http::{Json, Path};
+use agent_plugin_http::{ApiError, Json, Path};
 use std::sync::Arc;
 
 use agent_team_contracts::team::{
@@ -13,7 +13,7 @@ use agent_team_contracts::team::{
 use axum::body::Body;
 use axum::extract::Extension;
 use axum::http::header;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use context_management_contracts::context::PermissionMode;
 use context_management_contracts::permission_mode_name;
 use core_runtime_services::http_server::RequestPrincipal;
@@ -24,8 +24,8 @@ use core_wire::responses::team as wire;
 use subagent_contracts::CallerContext;
 
 use super::{
-    Generation, authenticated, coordination_error, error_response, internal, permission_denied,
-    read_json, scoped_principal, validation,
+    Generation, authenticated, coordination_error, internal, permission_denied, read_json,
+    scoped_principal, validation,
 };
 
 /// `team.list`：列出团队摘要。
@@ -36,31 +36,28 @@ use super::{
 pub async fn list_teams(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let Some(generation) = generation else {
-        return error_response(super::unavailable());
+        return Err(super::unavailable());
     };
-    let principal = match authenticated(principal) {
-        Ok(principal) => principal,
-        Err(error) => return error_response(error),
-    };
-    if let Err(error) = scoped_scope(&principal) {
-        return error_response(error);
-    }
+    let principal = authenticated(principal)?;
+    scoped_scope(&principal)?;
 
-    match generation.services().team.list_teams(None).await {
-        Ok(summaries) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(
-                summaries
-                    .into_iter()
-                    .map(summary)
-                    .collect::<Vec<wire::TeamSummary>>(),
-            ),
-        )
-            .into_response(),
-        Err(error) => error_response(coordination_error(error)),
-    }
+    let summaries = generation
+        .services()
+        .team
+        .list_teams(None)
+        .await
+        .map_err(coordination_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(
+            summaries
+                .into_iter()
+                .map(summary)
+                .collect::<Vec<wire::TeamSummary>>(),
+        ),
+    ))
 }
 
 /// `team.set_member_modes`：批量切换成员权限模式（全有或全无）。
@@ -69,22 +66,14 @@ pub async fn set_member_modes(
     principal: Option<Extension<RequestPrincipal>>,
     path: Path<TeamSetMemberModesPath>,
     body: Body,
-) -> Response {
+) -> Result<Json<wire::TeamSetMemberModeResponse>, ApiError> {
     let Some(generation) = generation else {
-        return error_response(super::unavailable());
+        return Err(super::unavailable());
     };
-    if let Err(error) = scoped_principal(principal) {
-        return error_response(error);
-    }
-    let body = match read_json::<core_wire::requests::team::TeamSetMemberModesBody>(body).await {
-        Ok(body) => body,
-        Err(error) => return error_response(error),
-    };
+    scoped_principal(principal)?;
+    let body = read_json::<core_wire::requests::team::TeamSetMemberModesBody>(body).await?;
     let team_name = path.0.team_name;
-    let caller = match leader_caller(&generation, &team_name).await {
-        Ok(caller) => caller,
-        Err(error) => return error_response(error),
-    };
+    let caller = leader_caller(&generation, &team_name).await?;
     let request = SetMemberModesRequest {
         team_name,
         changes: body
@@ -99,28 +88,25 @@ pub async fn set_member_modes(
             .collect(),
     };
 
-    match generation
+    let result = generation
         .services()
         .team
         .set_member_modes(&caller, request)
         .await
-    {
-        Ok(result) => Json(wire::TeamSetMemberModeResponse {
-            success: result.success,
-            team_name: result.team_name,
-            updated_count: f64::from(result.updated_count),
-            changes: result
-                .changes
-                .into_iter()
-                .map(|change| wire::TeamSetMemberModeResponseChangesItem {
-                    member_name: change.member_name,
-                    mode: change.mode,
-                })
-                .collect(),
-        })
-        .into_response(),
-        Err(error) => error_response(coordination_error(error)),
-    }
+        .map_err(coordination_error)?;
+    Ok(Json(wire::TeamSetMemberModeResponse {
+        success: result.success,
+        team_name: result.team_name,
+        updated_count: f64::from(result.updated_count),
+        changes: result
+            .changes
+            .into_iter()
+            .map(|change| wire::TeamSetMemberModeResponseChangesItem {
+                member_name: change.member_name,
+                mode: change.mode,
+            })
+            .collect(),
+    }))
 }
 
 /// `team.member.shutdown`：请求一个成员协商关闭。
@@ -128,36 +114,28 @@ pub async fn shutdown_member(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
     path: Path<TeamMemberShutdownPath>,
-) -> Response {
+) -> Result<Json<wire::TeamMemberShutdownResponse>, ApiError> {
     let Some(generation) = generation else {
-        return error_response(super::unavailable());
+        return Err(super::unavailable());
     };
-    if let Err(error) = scoped_principal(principal) {
-        return error_response(error);
-    }
+    scoped_principal(principal)?;
     let TeamMemberShutdownPath {
         team_name,
         member_name,
     } = path.0;
-    let caller = match leader_caller(&generation, &team_name).await {
-        Ok(caller) => caller,
-        Err(error) => return error_response(error),
-    };
+    let caller = leader_caller(&generation, &team_name).await?;
 
-    match generation
+    let result = generation
         .services()
         .team
         .shutdown_member(&caller, &team_name, &member_name)
         .await
-    {
-        Ok(result) => Json(wire::TeamMemberShutdownResponse {
-            team_name: result.team_name,
-            member_name: result.member_name,
-            status: member_status_name(result.status).to_owned(),
-        })
-        .into_response(),
-        Err(error) => error_response(coordination_error(error)),
-    }
+        .map_err(coordination_error)?;
+    Ok(Json(wire::TeamMemberShutdownResponse {
+        team_name: result.team_name,
+        member_name: result.member_name,
+        status: member_status_name(result.status).to_owned(),
+    }))
 }
 
 /// `team.member.terminate`：强制终止一个成员。
@@ -165,36 +143,28 @@ pub async fn terminate_member(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
     path: Path<TeamMemberTerminatePath>,
-) -> Response {
+) -> Result<Json<wire::TeamMemberTerminateResponse>, ApiError> {
     let Some(generation) = generation else {
-        return error_response(super::unavailable());
+        return Err(super::unavailable());
     };
-    if let Err(error) = scoped_principal(principal) {
-        return error_response(error);
-    }
+    scoped_principal(principal)?;
     let TeamMemberTerminatePath {
         team_name,
         member_name,
     } = path.0;
-    let caller = match leader_caller(&generation, &team_name).await {
-        Ok(caller) => caller,
-        Err(error) => return error_response(error),
-    };
+    let caller = leader_caller(&generation, &team_name).await?;
 
-    match generation
+    let result = generation
         .services()
         .team
         .terminate_member(&caller, &team_name, &member_name)
         .await
-    {
-        Ok(result) => Json(wire::TeamMemberTerminateResponse {
-            team_name: result.team_name,
-            member_name: result.member_name,
-            status: member_status_name(result.status).to_owned(),
-        })
-        .into_response(),
-        Err(error) => error_response(coordination_error(error)),
-    }
+        .map_err(coordination_error)?;
+    Ok(Json(wire::TeamMemberTerminateResponse {
+        team_name: result.team_name,
+        member_name: result.member_name,
+        status: member_status_name(result.status).to_owned(),
+    }))
 }
 
 /// `team.sendMessage`：给团队里的一个成员投递一条消息。
@@ -206,22 +176,14 @@ pub async fn send_message(
     principal: Option<Extension<RequestPrincipal>>,
     path: Path<TeamSendMessagePath>,
     body: Body,
-) -> Response {
+) -> Result<Json<wire::TeamMessageResponse>, ApiError> {
     let Some(generation) = generation else {
-        return error_response(super::unavailable());
+        return Err(super::unavailable());
     };
-    if let Err(error) = scoped_principal(principal) {
-        return error_response(error);
-    }
-    let body = match read_json::<core_wire::requests::team::TeamMessageRequest>(body).await {
-        Ok(body) => body,
-        Err(error) => return error_response(error),
-    };
+    scoped_principal(principal)?;
+    let body = read_json::<core_wire::requests::team::TeamMessageRequest>(body).await?;
     let team_name = path.0.team_name;
-    let caller = match leader_caller(&generation, &team_name).await {
-        Ok(caller) => caller,
-        Err(error) => return error_response(error),
-    };
+    let caller = leader_caller(&generation, &team_name).await?;
     let request = SendMessageRequest {
         team_name,
         recipient_name: body.recipient_name,
@@ -230,14 +192,16 @@ pub async fn send_message(
         caller,
     };
 
-    match generation.services().team.send_message(request).await {
-        Ok(result) => Json(wire::TeamMessageResponse {
-            success: core_wire::LiteralBool::<true>,
-            recipient_name: result.recipient_name,
-        })
-        .into_response(),
-        Err(error) => error_response(coordination_error(error)),
-    }
+    let result = generation
+        .services()
+        .team
+        .send_message(request)
+        .await
+        .map_err(coordination_error)?;
+    Ok(Json(wire::TeamMessageResponse {
+        success: core_wire::LiteralBool::<true>,
+        recipient_name: result.recipient_name,
+    }))
 }
 
 /// 从团队档案铸造**宿主侧**的调用方上下文（leader 会话 + leader 代理标识）。
@@ -260,7 +224,7 @@ pub async fn send_message(
 async fn leader_caller(
     generation: &Generation,
     team_name: &str,
-) -> Result<CallerContext, core_wire::ErrorResponse> {
+) -> Result<CallerContext, ApiError> {
     crate::team::validate_team_name(team_name)
         .map_err(|_| validation(crate::team::INVALID_TEAM_NAME))?;
     let manifest = generation
@@ -284,7 +248,7 @@ async fn leader_caller(
 ///
 /// 该路由不接受会话查询参数，插件没有证据把设备身份收窄到它自己用户的会话；
 /// 而"哪些会话属于这个用户"不在本插件的服务面里，宿主中间件才是权威。
-fn scoped_scope(principal: &RequestPrincipal) -> Result<(), core_wire::ErrorResponse> {
+fn scoped_scope(principal: &RequestPrincipal) -> Result<(), ApiError> {
     match principal {
         RequestPrincipal::Device { .. } => {
             Err(permission_denied("a device request cannot list every team"))

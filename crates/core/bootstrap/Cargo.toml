@@ -156,12 +156,10 @@ rusqlite = { version = "0.32" }
 "permission-contracts" = { workspace = true }
 "model-providers-contracts" = { workspace = true }
 "codeagent-plugin-skill-management" = { path = "../plugins/tools-and-extensions/skill-management" }
-"codeagent-plugin-command-management" = { path = "../plugins/tools-and-extensions/command-management" }
 "codeagent-plugin-slash-command" = { path = "../plugins/tools-and-extensions/slash-command" }
 "skill-command-contracts" = { workspace = true }
 "codeagent-extension-assets" = { path = "../../common/extension-assets" }
 "extension-management-contracts" = { workspace = true }
-"codeagent-plugin-skill-tool" = { path = "../plugins/tools-and-extensions/skill-tool" }
 "codeagent-plugin-extension-context" = { path = "../plugins/tools-and-extensions/extension-context" }
 "codeagent-plugin-mcp" = { path = "../plugins/tools-and-extensions/mcp" }
 "mcp-contracts" = { workspace = true }

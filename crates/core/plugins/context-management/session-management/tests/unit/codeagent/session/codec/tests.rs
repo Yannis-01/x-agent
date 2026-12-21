@@ -166,6 +166,61 @@ fn attachment_is_stored_as_metadata_once() {
     assert!(back.blocks().is_empty());
 }
 
+#[test]
+fn metadata_change_attachment_is_not_projected_as_a_message() {
+    let entry = serde_json::json!({
+        "type": "attachment",
+        "subtype": "metadata-change/cwd",
+        "isMute": true,
+        "plugin_name": "session-meta-cwd",
+        "name": "cwd",
+        "value": "/w",
+        "deleted": false,
+        "source": "set",
+        "metadata_projection_revision": 1,
+    });
+    assert!(matches!(project(&entry), Projected::Other));
+}
+
+#[test]
+fn cwd_metadata_reads_only_the_attachment_shape() {
+    let current = serde_json::json!({
+        "type": "attachment",
+        "subtype": "metadata-change/cwd",
+        "isMute": true,
+        "plugin_name": CWD_META_PLUGIN,
+        "name": CWD_META_FIELD,
+        "value": "/after-cd",
+        "deleted": false,
+        "source": "set",
+        "metadata_projection_revision": 1,
+    });
+    assert_eq!(
+        cwd_meta_change(&current),
+        CwdMetaChange::Set(PathBuf::from("/after-cd"))
+    );
+
+    let removed = serde_json::json!({
+        "type": "attachment",
+        "subtype": "metadata-change/cwd",
+        "plugin_name": CWD_META_PLUGIN,
+        "name": CWD_META_FIELD,
+        "value": null,
+        "deleted": true,
+        "source": "delete",
+    });
+    assert_eq!(cwd_meta_change(&removed), CwdMetaChange::Cleared);
+
+    let legacy = serde_json::json!({
+        "type": "system",
+        "subtype": "metadata_changed",
+        "plugin_name": CWD_META_PLUGIN,
+        "name": CWD_META_FIELD,
+        "value": "/old",
+    });
+    assert_eq!(cwd_meta_change(&legacy), CwdMetaChange::NotCwd);
+}
+
 /// 附件的界面片段类型随条目落盘在顶层的 `partKind`，还原后回到消息上；没有片段类型时字段省略。
 #[test]
 fn attachment_keeps_its_part_kind_on_disk() {

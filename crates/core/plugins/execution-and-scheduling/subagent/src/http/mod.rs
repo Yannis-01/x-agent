@@ -14,9 +14,10 @@
 //!
 //! # 信封与鉴权
 //!
-//! 成功响应是 `core-wire` 的传输 DTO（候选是**裸数组**）；失败一律 [`core_wire::ErrorResponse`]，
-//! 错误码限定在 `validation` / `not_found` / `permission_denied` / `internal` / `unavailable`
-//! 五个，状态码由错误码推出，只有"缺身份"的 401 显式覆盖。
+//! 成功响应是 `core-wire` 的传输 DTO（候选是**裸数组**）；失败一律 [`ApiError`] 信封
+//! （`{"error":{"code","error_code","message","details"}}`）：`code` 是 SDK 错误类别，
+//! `error_code` 是 `session.subagent_recovery.*` 稳定原因，`details.cause` 继续带协调层的
+//! 稳定错误码。
 //!
 //! 鉴权由宿主访问中间件完成（令牌与 CSRF 都在那里），处理器只读 [`RequestPrincipal`]：
 //! `Extension<RequestPrincipal>` 缺席是 401。路径参数是父会话标识，插件拿不到"这个父会话属于
@@ -28,17 +29,16 @@
 
 pub mod recovery;
 
-use agent_plugin_http::Path;
+use agent_plugin_http::{ApiError, ApiErrorCode, Path, StatusCode};
 use core_wire::requests::session::{SessionResumeSubagentPath, SessionSubagentRecoveryListPath};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::Extension;
-use axum::response::{IntoResponse, Response};
 use cordis_plugin_sdk::{GenerationCancellation, PluginRunContext};
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
-use core_wire::ErrorResponse;
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use subagent_contracts::SubagentError;
 use subagent_contracts::subagent::Subagent;
 
@@ -138,7 +138,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
 /// 宿主鉴别出的调用者身份；缺席是 401。
 pub(crate) fn authenticated(
     principal: Option<Extension<RequestPrincipal>>,
-) -> Result<RequestPrincipal, ErrorResponse> {
+) -> Result<RequestPrincipal, ApiError> {
     principal
         .map(|Extension(principal)| principal)
         .ok_or_else(unauthenticated)
@@ -151,7 +151,7 @@ pub(crate) fn authenticated(
 /// 的事情。
 pub(crate) fn scoped_principal(
     principal: Option<Extension<RequestPrincipal>>,
-) -> Result<RequestPrincipal, ErrorResponse> {
+) -> Result<RequestPrincipal, ApiError> {
     match authenticated(principal)? {
         RequestPrincipal::Device { .. } => Err(permission_denied(
             "a device request cannot be scoped to the device's sessions on this route",
@@ -161,33 +161,47 @@ pub(crate) fn scoped_principal(
 }
 
 /// 请求未携带宿主鉴别出的调用者身份。
-pub(crate) fn unauthenticated() -> ErrorResponse {
-    ErrorResponse::new("permission_denied", "Bearer token required", false).with_status(401u16)
+pub(crate) fn unauthenticated() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
+    )
+    .expect("401 allows the unauthorized category")
+    .with_error_code("session.subagent_recovery.unauthorized")
 }
 
 /// 调用者身份不允许这个作用域（例如设备身份不带会话）。
-pub(crate) fn permission_denied(detail: &str) -> ErrorResponse {
-    ErrorResponse::new("permission_denied", detail, false)
+pub(crate) fn permission_denied(detail: &str) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, ApiErrorCode::Forbidden, detail)
+        .expect("403 allows the forbidden category")
+        .with_error_code("session.subagent_recovery.permission_denied")
 }
 
 /// 请求本身不合法（入参、路径参数或请求体）。
-pub(crate) fn validation(detail: &str) -> ErrorResponse {
-    ErrorResponse::new("validation", detail, false)
+pub(crate) fn validation(detail: &str) -> ApiError {
+    ApiError::invalid_request("session.subagent_recovery.invalid_request", detail)
 }
 
 /// 所属代次已经退役：不再访问已释放的服务。
-pub(crate) fn unavailable() -> ErrorResponse {
-    ErrorResponse::new("unavailable", "the subagent routes are not serving", false)
+pub(crate) fn unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ApiErrorCode::ServiceUnavailable,
+        "the subagent routes are not serving",
+    )
+    .expect("503 allows service_unavailable")
+    .with_error_code("session.subagent_recovery.unavailable")
 }
 
 /// 把派发层的结构化错误翻译成传输错误信封。
 ///
-/// 错误码只取设计约定的五个；`detail` 是**固定文案**，因为上游原文可能带本机绝对路径（见
-/// `crate::error` 的模块规则），跨出进程的地方只留稳定错误码——这里把它放进
-/// `details.cause`，诊断仍然看得到"到底是哪个变体"。
-pub(crate) fn coordination_error(error: SubagentError) -> ErrorResponse {
+/// `message` 是**固定文案**，因为上游原文可能带本机绝对路径（见 `crate::error` 的模块规则），
+/// 跨出进程的地方只留稳定错误码——这里把领域码放进 `details.cause`，诊断仍然看得到"到底是
+/// 哪个变体"。
+pub(crate) fn coordination_error(error: SubagentError) -> ApiError {
     use SubagentError as Error;
-    let (code, detail) = match &error {
+    let (status, category, code, detail) = match &error {
         // 入参或请求形状不被接受：调用方改入参就能成功。
         Error::MissingField { .. }
         | Error::AgentTypeNotFound { .. }
@@ -195,42 +209,69 @@ pub(crate) fn coordination_error(error: SubagentError) -> ErrorResponse {
         | Error::NestedDepthExceeded { .. }
         | Error::ConcurrencyExceeded { .. }
         | Error::NestedAsyncSubagentNotAllowed
-        | Error::ModelAliasUnresolved { .. } => ("validation", "the request is not acceptable"),
+        | Error::ModelAliasUnresolved { .. } => (
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
+            "session.subagent_recovery.invalid_request",
+            "the request is not acceptable",
+        ),
         // 目标对象不存在。
-        Error::SessionNotFound { .. } | Error::AgentNotFound { .. } => {
-            ("not_found", "the requested resource was not found")
-        }
+        Error::SessionNotFound { .. } | Error::AgentNotFound { .. } => (
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::NotFound,
+            "session.subagent_recovery.not_found",
+            "the requested resource was not found",
+        ),
         // 目标存在但调用方不是它的所有者。
         Error::NotOwner { .. } => (
-            "permission_denied",
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::Forbidden,
+            "session.subagent_recovery.permission_denied",
             "the caller may not perform this operation",
         ),
         // 本宿主暂时提供不了：换时机或换宿主才可能成功。
-        Error::BackgroundUnavailable | Error::CatalogueUnavailable { .. } | Error::Cancelled => {
-            ("unavailable", "the capability is unavailable in this host")
-        }
+        Error::BackgroundUnavailable | Error::CatalogueUnavailable { .. } | Error::Cancelled => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            "session.subagent_recovery.unavailable",
+            "the capability is unavailable in this host",
+        ),
         // 其余（运行、元数据、任务、内部不一致）都是服务端失败。
-        _ => ("internal", "the subagent operation failed"),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::ServerError,
+            "session.subagent_recovery.server_error",
+            "the subagent operation failed",
+        ),
     };
-    let mut response = ErrorResponse::new(code, detail, code == "unavailable");
-    response
-        .details
-        .insert("cause".to_owned(), error.code().to_owned());
-    response
+    ApiError::new(status, category, detail)
+        .expect("the status and category are a valid ApiError pair")
+        .with_error_code(code)
+        .with_details(cause_details(error.code()))
 }
 
-/// 按错误信封自带的状态码生成 HTTP 响应。
-pub(crate) fn error_response(error: ErrorResponse) -> Response {
-    agent_plugin_http::ApiError::from(error).into_response()
+/// 把领域稳定码放进 `details.cause`：调用方按 `error_code` 分流，排障时仍能看到具体变体。
+fn cause_details(code: &str) -> Map<String, Value> {
+    let mut details = Map::new();
+    details.insert("cause".to_owned(), Value::String(code.to_owned()));
+    details
 }
 
-/// 读取并解码 JSON 请求体；超限与解码失败各自给出固定文案的 [`ErrorResponse`]。
+/// 读取并解码 JSON 请求体；超限与解码失败各自给出固定文案的 [`ApiError`]。
 ///
 /// 超限沿用 `session-controller` 的口径：413 而不是 400（请求本身合法，只是太大）。
 /// 解码库的错误文本会回显客户端提交的字段名与内容，因此不转述失败原因。
-pub(crate) async fn read_json<T: DeserializeOwned>(body: Body) -> Result<T, ErrorResponse> {
+pub(crate) async fn read_json<T: DeserializeOwned>(body: Body) -> Result<T, ApiError> {
     let bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
         .await
-        .map_err(|_| validation("request body is too large").with_status(413u16))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ApiErrorCode::InvalidRequest,
+                "request body is too large",
+            )
+            .expect("413 allows the invalid-request category")
+            .with_error_code("session.subagent_recovery.invalid_request")
+        })?;
     serde_json::from_slice(&bytes).map_err(|_| validation("invalid JSON request body"))
 }

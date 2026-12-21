@@ -12,6 +12,7 @@ mod model_events;
 pub use model_events::QueueNotifications;
 pub mod model_port;
 mod model_registry;
+mod output_recovery;
 mod plugin;
 mod prepared_call;
 mod reasoning_policy;

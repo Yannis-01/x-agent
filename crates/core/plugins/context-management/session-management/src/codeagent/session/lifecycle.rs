@@ -43,7 +43,7 @@ use super::registry::{SessionEntry, scope_cwd, workspace_cwd};
 use super::replay::{
     OpKind, OpSpec, ReplayOptions, inline_record, legacy_boundary_op, parse_op, replay_owned,
 };
-use super::session::{Session, map_session_error};
+use super::session::{Session, map_session_error, map_session_write_error};
 use super::view_log::{Op, ViewLog};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
@@ -410,6 +410,7 @@ impl Session {
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
+        self.ensure_exists(session_id).await?;
         let restore_future = self.restore_streaming(
             session_id,
             parent_session_id,
@@ -823,6 +824,7 @@ impl Session {
         session_id: &SessionId,
         reason: SessionCloseReason,
     ) -> Result<CloseReport, SessionError> {
+        self.ensure_exists(session_id).await?;
         let descendants = self.close_order(session_id)?;
         let disposed = self.dispose_in_order(descendants, session_id, reason).await;
         Ok(CloseReport {
@@ -858,6 +860,7 @@ impl Session {
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。载荷带上删除前的父子关系：记录随会话
     /// 一起消失，订阅方只能从这里拿到它。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
+        self.ensure_exists(session_id).await?;
         let response = self.get_session(session_id).await?;
         // 注册表里的条目比查询投影更完整（投影只把「转录落在父会话目录」证明出的形态记成
         // `Parent`）；条目在随后的 `close` 里被移除，先把事实取走。
@@ -913,6 +916,9 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<SessionInfo, ResetMessagesError> {
+        self.ensure_open(session_id)
+            .await
+            .map_err(|error| ResetMessagesError(map_session_write_error(error)))?;
         // 1 取写锁与持久化开关；未登记或已进入销毁流程的会话不等锁，立即拒绝。
         let (write_lock, disable_persistence) = self
             .read_entry(session_id, lock_target)
@@ -1061,12 +1067,12 @@ impl Session {
                         .filter(|cwd| !cwd.is_empty())
                         .map(PathBuf::from);
                 }
+                match cwd_meta_change(&entry) {
+                    CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+                    CwdMetaChange::Cleared => metadata_cwd = None,
+                    CwdMetaChange::NotCwd => {}
+                }
                 if entry.get("type").and_then(Value::as_str) == Some("system") {
-                    match cwd_meta_change(&entry) {
-                        CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
-                        CwdMetaChange::Cleared => metadata_cwd = None,
-                        CwdMetaChange::NotCwd => {}
-                    }
                     if init_timestamp.is_none() && looks_like_init(&entry) {
                         init_timestamp = timestamp_ms(&entry);
                     }
@@ -1478,14 +1484,13 @@ fn restore(
                 .filter(|cwd| !cwd.is_empty())
                 .map(PathBuf::from);
         }
-        // cwd 元数据事实与 init 都是 `type=system` 条目：其他类型不必做这些查找。
+        // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
+        match cwd_meta_change(&entry) {
+            CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+            CwdMetaChange::Cleared => metadata_cwd = None,
+            CwdMetaChange::NotCwd => {}
+        }
         if entry.get("type").and_then(Value::as_str) == Some("system") {
-            // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
-            match cwd_meta_change(&entry) {
-                CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
-                CwdMetaChange::Cleared => metadata_cwd = None,
-                CwdMetaChange::NotCwd => {}
-            }
             if init_timestamp.is_none() && looks_like_init(&entry) {
                 init_timestamp = timestamp_ms(&entry);
             }

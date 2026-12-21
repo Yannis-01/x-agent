@@ -1,7 +1,7 @@
-//! 权限判断的四层编排：系统白名单 → 规则判断 → 权限模式 → 路径安全，返回允许、拒绝或询问。
+//! 权限判断的编排：系统白名单 → 规则判断 → 无路径只读放行 → 权限模式 → 路径安全，返回允许、拒绝或询问。
 use super::{
     check_path_in_working_directory::WorkingDirectories,
-    check_permission_path_safety::check_permission_path_safety,
+    check_permission_path_safety::{check_permission_path_safety, is_cd_git_combination},
     check_system_permission_whitelist::check_system_permission_whitelist, config::PermissionConfig,
     get_permission_check_rules::get_permission_check_rules,
 };
@@ -30,6 +30,7 @@ pub struct EvaluatePermission {
 pub(crate) enum DecisionSource {
     SystemWhitelist,
     Rules,
+    ReadOnlyWithoutPath,
     Mode,
     PathSafety,
 }
@@ -39,6 +40,7 @@ impl DecisionSource {
         match self {
             Self::SystemWhitelist => "system_whitelist",
             Self::Rules => "rules",
+            Self::ReadOnlyWithoutPath => "read_only_without_path",
             Self::Mode => "mode",
             Self::PathSafety => "path_safety",
         }
@@ -217,6 +219,28 @@ impl EvaluatePermission {
                 request: request.clone(),
             });
         }
+        // 没有目标路径的只读调用不访问任何文件，不是文件操作，与当前权限模式无关：
+        // 规则没有拒绝时直接允许，不再交给模式判断。显式的拒绝规则在上面已经生效；
+        // 内置的 cd+git 组合否决是针对命令的拒绝类检查，在这里先于放行执行。
+        if read_only
+            && !has_resolved_file_path(&request)
+            && !cd_git_command_denied(&request, &directories)
+        {
+            let decision = PermissionDecision::Allow {
+                reasons: vec![format!(
+                    "rules: {}; read-only call without a target path is not a file operation",
+                    rule_result.reason
+                )],
+            };
+            return Ok(DecisionSummary {
+                decision: decision.clone(),
+                original_decision: decision,
+                source: DecisionSource::ReadOnlyWithoutPath,
+                rule_vote: eval.rule_outcome,
+                mode_id,
+                request: request.clone(),
+            });
+        }
         // 8. 第 2 步：当前权限模式根据结果 A 做出决策，得到结果 B。
         let mode_result = mode.evaluate_permission_mode(&eval).await?;
         reasons.push(format!("mode: {}", mode_result.reason));
@@ -347,6 +371,7 @@ fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
     use permission_contracts::denial_code;
     match source {
         DecisionSource::SystemWhitelist | DecisionSource::Rules => denial_code::RULE,
+        DecisionSource::ReadOnlyWithoutPath => denial_code::MODE,
         DecisionSource::PathSafety => denial_code::PATH_SAFETY,
         DecisionSource::Mode => {
             let mode_text = reasons
@@ -363,4 +388,23 @@ fn denial_code(source: DecisionSource, reasons: &[String]) -> &'static str {
             }
         }
     }
+}
+
+/// 调用资料里是否带有工具声明的目标路径；没有路径的调用不针对任何文件。
+fn has_resolved_file_path(request: &FrozenToolCall) -> bool {
+    request
+        .input
+        .get("resolvedFilePath")
+        .and_then(Value::as_str)
+        .is_some_and(|path| !path.trim().is_empty())
+}
+
+/// 内置的 cd+git 组合否决：先 cd 到允许目录之外、再执行 git 的命令，在所有模式下都拒绝。
+fn cd_git_command_denied(request: &FrozenToolCall, directories: &WorkingDirectories) -> bool {
+    request.tool_name == "Bash"
+        && request
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| is_cd_git_combination(command, directories))
 }

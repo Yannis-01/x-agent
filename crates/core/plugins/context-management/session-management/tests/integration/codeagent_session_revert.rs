@@ -784,6 +784,22 @@ fn both_rolls_back_files_then_truncates_the_view() {
 }
 
 #[test]
+fn forget_session_clears_pending_revert_marker_and_lock_slot() {
+    let h = harness();
+    h.seed(vec![user("m1"), assistant("m2")]);
+    h.revert("m2", Some(RevertOperation::Both))
+        .expect("both revert succeeds");
+    assert!(h.revert.pending_revert(&h.sid()).is_some());
+
+    h.revert.forget_session(&h.sid());
+
+    assert!(
+        h.revert.pending_revert(&h.sid()).is_none(),
+        "关闭或删除后 pending 标记与锁槽位一并释放"
+    );
+}
+
+#[test]
 fn conversation_skips_file_rollback_but_truncates_and_emits() {
     let h = harness();
     h.seed(vec![user("m1"), assistant("m2")]);

@@ -10,6 +10,9 @@ use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::inference::EffortValue;
 use std::sync::Mutex;
 
+#[path = "output_recovery.rs"]
+mod output_recovery;
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<Option<String>>>);
 

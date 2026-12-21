@@ -116,6 +116,13 @@ impl RangeState {
         state.closed.insert(session_id.clone());
     }
 
+    /// 会话删除后连同关闭墓碑一并移除；关闭事件只移除引用状态，墓碑保留到删除或重建。
+    pub(crate) fn forget(&self, session_id: &SessionId) {
+        let mut state = self.state();
+        state.sessions.remove(session_id);
+        state.closed.remove(session_id);
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.inner
             .lock()

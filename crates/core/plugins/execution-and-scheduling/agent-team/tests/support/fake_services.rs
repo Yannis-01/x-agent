@@ -667,6 +667,8 @@ struct SessionState {
     fork_script: Mutex<ForkScript>,
     /// 会话数据目录根；`None` 时 `get_session_data_dir` 炸在调用点：用例必须显式声明落盘位置。
     data_root: Option<PathBuf>,
+    /// `get_cwd` 的回答；`None` 时返回 `NotFound`，读工作目录的用例必须显式脚本化。
+    cwd: Mutex<Option<PathBuf>>,
 }
 
 /// 会话分叉替身的脚本。
@@ -717,6 +719,11 @@ impl FakeSession {
     /// 按打开顺序返回被打开过的会话标识。
     pub fn opened_sessions(&self) -> Vec<SessionId> {
         self.state.opened.lock().unwrap().clone()
+    }
+
+    /// 脚本化 `get_cwd` 的回答；读工作目录的用例在装配后调用。
+    pub fn script_cwd(&self, cwd: PathBuf) {
+        *self.state.cwd.lock().unwrap() = Some(cwd);
     }
 
     /// 脚本化：之后每次创建都返回 [`SessionError::AlreadyExists`]。
@@ -809,9 +816,14 @@ impl SessionApi for FakeSession {
         })
     }
 
-    /// 同步执行不读工作目录：子会话的目录由创建参数决定。
+    /// 返回脚本化的工作目录；没有脚本化时按会话不存在处理。
     fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
-        unreachable!("sync execution never reads the working directory")
+        self.state
+            .cwd
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(SessionError::NotFound)
     }
 
     /// 回答 `{data_root}/{session_id}`；用例没有声明根目录时炸在调用点。
