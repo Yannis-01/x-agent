@@ -117,7 +117,18 @@ pub fn map_kernel_error(error: KernelError) -> AgentError {
         | KernelErrorCode::ApprovalUnavailable
         | KernelErrorCode::JournalUnavailable
         | KernelErrorCode::ReceiptUnavailable
-        | KernelErrorCode::AuditUnavailable => AgentError::SessionUnavailable,
+        | KernelErrorCode::AuditUnavailable => {
+            // 这些内核错误都表示“本次输入需要的服务或会话暂时不可用”。公开契约把它们折叠成
+            // 同一个稳定错误码，调用方（子代理派发、会话控制器）只能拿到它；上游错误码与诊断
+            // 说明必须在这里留一次，否则“为什么不可用”在日志里没有任何痕迹。
+            tracing::warn!(
+                code = ?error.code,
+                message = %error.message,
+                reason = "kernel_error_mapped",
+                "session_unavailable"
+            );
+            AgentError::SessionUnavailable
+        }
         _ => AgentError::WorkerFaulted,
     }
 }
@@ -747,10 +758,17 @@ impl KernelAgentRuntimeFacade {
         } else {
             None
         };
-        let store = self
-            .adapter
-            .store_service()
-            .ok_or(AgentError::SessionUnavailable)?;
+        // 终态报告要读回已提交事实；只读接缝缺席时报告无法组装，公开契约把它折叠成
+        // 会话不可用，这里留下是哪一次提交。
+        let store = self.adapter.store_service().ok_or_else(|| {
+            tracing::warn!(
+                turn_id = submission.turn_id.as_str(),
+                submission_id = submission.receipt.submission_id.as_str(),
+                reason = "run_store_read_seam_missing",
+                "session_unavailable"
+            );
+            AgentError::SessionUnavailable
+        })?;
         let page = store
             .api
             .history(agent_runtime_contracts::agent_kernel::HistoryQuery {

@@ -50,6 +50,19 @@ impl Service for SessionProfiles {
     const NAME: &'static str = "codeagent.model.session_profiles";
 }
 
+/// Records why a session could not be bound to its model profile and returns the
+/// stable code the runtime folds into "session unavailable".
+///
+/// The binding result only carries an error code: the runtime maps it to
+/// `AgentError::SessionUnavailable`, and callers (subagent dispatch, session
+/// controller) see nothing else. Without this record there is no way to tell a
+/// replaced binding table from a revoked principal or a missing catalog. The
+/// attributes stay identifiers only — never a credential, endpoint or message body.
+fn session_unavailable(session_id: &str, reason: &'static str) -> AgentError {
+    tracing::warn!(session_id, reason, "session_unavailable");
+    AgentError::SessionUnavailable
+}
+
 impl SessionProfiles {
     pub fn new(
         sessions: BTreeSet<String>,
@@ -99,15 +112,23 @@ impl SessionProfiles {
                 Ok(())
             };
         }
-        let identity =
-            (self.lookup)(request.session_id.as_str()).ok_or(AgentError::SessionUnavailable)?;
-        let profile = self
-            .profiles
-            .get(&identity)
-            .ok_or(AgentError::SessionUnavailable)?;
-        if profile.catalog.is_none() || !profile.authorized(super::model_route_principal().as_ref())
-        {
-            return Err(AgentError::SessionUnavailable);
+        let identity = (self.lookup)(request.session_id.as_str()).ok_or_else(|| {
+            session_unavailable(request.session_id.as_str(), "model_profile_lookup_missing")
+        })?;
+        let profile = self.profiles.get(&identity).ok_or_else(|| {
+            session_unavailable(request.session_id.as_str(), "model_profile_unknown")
+        })?;
+        if profile.catalog.is_none() {
+            return Err(session_unavailable(
+                request.session_id.as_str(),
+                "model_profile_catalog_unavailable",
+            ));
+        }
+        if !profile.authorized(super::model_route_principal().as_ref()) {
+            return Err(session_unavailable(
+                request.session_id.as_str(),
+                "model_profile_principal_unauthorized",
+            ));
         }
         if (crate::recovery::current_claim().is_some() || previous.is_some())
             && previous.and_then(|v| v.as_str()) != Some(profile.identity.as_str())
