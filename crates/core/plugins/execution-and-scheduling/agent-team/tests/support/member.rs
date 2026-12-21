@@ -211,6 +211,7 @@ impl MemberHarness {
             joined_at: Utc::now(),
             updated_at: Utc::now(),
             task_id: None,
+            pre_plan_mode: None,
         }
     }
 

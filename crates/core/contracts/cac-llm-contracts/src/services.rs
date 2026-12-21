@@ -1,4 +1,4 @@
-//! Cordis service for per-session model request recording.
+//! Model-domain services for request recording.
 use crate::request_log::{RequestInfo, WrapStream};
 use cordis_rs::Service;
 

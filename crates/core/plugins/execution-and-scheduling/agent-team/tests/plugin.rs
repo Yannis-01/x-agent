@@ -1597,6 +1597,8 @@ fn orphan_manifest(team_name: &str, created_at: chrono::DateTime<Utc>) -> TeamMa
         leader_session: Some(SessionId::from("dead-session")),
         allowed_paths: Vec::new(),
         hidden_terminal_pages: Vec::new(),
+        teammate_default_model: None,
+        teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,
         revision: 0,
         members: Vec::new(),
     }

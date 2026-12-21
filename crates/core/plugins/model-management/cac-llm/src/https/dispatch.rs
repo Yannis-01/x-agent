@@ -292,6 +292,7 @@ impl HttpsModelProvider {
             require_current_route: self.codec.builtin.is_none(),
             has_model_content: self.codec.has_model_content,
             sent: AtomicBool::new(false),
+            json_fallback: AtomicBool::new(false),
         });
         let timers = TimerSet {
             connect: CONNECT_TIMEOUT,
@@ -327,6 +328,15 @@ impl HttpsModelProvider {
                 }
             }
         }
+        let streaming = if transport
+            .json_fallback
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            crate::model_events::report_streaming_fallback();
+            false
+        } else {
+            streaming
+        };
         let decode = DecodeContext {
             streaming,
             capabilities: Arc::new(self.model_capabilities()),
@@ -404,7 +414,8 @@ fn hooked_stream(
                     }
                     None => (std::borrow::Cow::Borrowed(&provider), None),
                 };
-                if attempt > 1 && agent.is_some() {
+                // Hook retries and effort fallback share the same attempt boundary.
+                if attempt > 1 {
                     observe_attempt(AttemptEvent::Start);
                 }
                 let attempt_stream = run_attempt(
@@ -725,6 +736,7 @@ async fn open_attempt(
         }),
         Err((error, rejected)) => {
             let failure = CallFailure::from(error);
+            let category = failure.category;
             let outcome = if let Some(bus) = bus {
                 bus.failed(
                     model,
@@ -754,6 +766,7 @@ async fn open_attempt(
                 }
                 Ok(TerminalOutcome::Done(failure)) => Err(AttemptAction::Finish(failure)),
                 Ok(TerminalOutcome::Retry { request, call }) => {
+                    notify_failed_hook_retry(attempt, category, signal);
                     Err(AttemptAction::Retry { request, call })
                 }
                 Err(failure) => Err(AttemptAction::Finish(failure)),
@@ -806,6 +819,7 @@ async fn settle_attempt(
             }
         }
         Err(mut failure) => {
+            let category = failure.category;
             if failure.status_code.is_none() {
                 failure.status_code = status;
             }
@@ -831,11 +845,25 @@ async fn settle_attempt(
             match outcome {
                 Ok(TerminalOutcome::Done(failure)) => AttemptOutcome::Finish(Err(failure)),
                 Ok(TerminalOutcome::Retry { request, call }) => {
+                    notify_failed_hook_retry(attempt, category, signal);
                     AttemptOutcome::Retry { request, call }
                 }
                 Err(failure) => AttemptOutcome::Finish(Err(failure)),
             }
         }
+    }
+}
+
+// Only retries requested by a failed hook produce a session error.
+fn notify_failed_hook_retry(attempt: u32, category: ErrorCategory, signal: &CancellationToken) {
+    use cac_llm_contracts::request_log::{AttemptEvent, RetryDecision, observe_attempt};
+    if !signal.is_cancelled() {
+        observe_attempt(AttemptEvent::RetryScheduled(RetryDecision {
+            retry_number: attempt,
+            max_retries: MAX_HOOK_RETRIES,
+            delay: std::time::Duration::ZERO,
+            error_category: category,
+        }));
     }
 }
 

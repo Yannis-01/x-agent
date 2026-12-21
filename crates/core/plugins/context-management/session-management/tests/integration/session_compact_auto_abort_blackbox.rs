@@ -19,6 +19,7 @@ use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCo
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
+use codeagent_plugin_session_state::SessionStatePlugin;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::session::{Message, MessageExt, MessageId};
@@ -142,6 +143,7 @@ async fn boot_stack(
     mount(&mut process, CompactPlugin, ()).await;
     mount_ended_recorder(&process.root, ended).await;
     mount(&mut process, CompactAutoPlugin, auto_enabled()).await;
+    mount(&mut process, SessionStatePlugin, ()).await;
     mount_recording_model(&process.root, calls).await;
     mount(&mut process, AgentRuntimePlugin, None).await;
     process.assert_started();

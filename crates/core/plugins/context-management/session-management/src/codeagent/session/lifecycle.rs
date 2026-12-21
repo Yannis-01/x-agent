@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::MessageWriteError;
 use context_management_contracts::session::session::{
     CloseReport, CreateSessionParams, SessionCloseReason, SessionCreatedPayload,
     SessionDeletedPayload, SessionDirectory, SessionRestoreSource, SessionStateRestoredPayload,
@@ -21,22 +22,29 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, OperationKind, ReadParams, TranscriptError, TranscriptTarget,
+    EntryInput, EntryRecord, OperationKind, ReadChunk, ReadDirection, ReadParams, ReadStreamParams,
+    TranscriptError, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
+use futures_util::StreamExt;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::time::UNIX_EPOCH;
 
 use super::codec::{
-    CwdMetaChange, InitInfo, Projected, cwd_meta_change, init_entry, op_entry,
-    permission_mode_name, project,
+    CwdMetaChange, InitInfo, Projected, cwd_meta_change, init_entry, is_legacy_init, op_entry,
+    permission_mode_name, project, project_owned,
 };
 use super::ids::{APP_VERSION, generate_session_id, legacy_message_id};
 use super::message_api::{live_entry, lock_target};
-use super::message_log::{MessageLog, Op};
+use super::message_store::{MessageStore, MessageStoreError, SlotId, SlotKind};
 use super::queries::simplify_verbatim;
 use super::registry::{SessionEntry, scope_cwd, workspace_cwd};
-use super::replay::{ReplayOptions, replay_view};
+use super::replay::{
+    OpKind, OpSpec, ReplayOptions, inline_record, legacy_boundary_op, parse_op, replay_owned,
+};
 use super::session::{Session, map_session_error};
+use super::view_log::{Op, ViewLog};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -151,6 +159,10 @@ impl Session {
         let context = self.new_context(&session_id, workspace, &cwd, parent_session_id);
         let entry = NewSession {
             context,
+            log: ViewLog::new(
+                self.inner.config.swap_dir(&session_id),
+                self.inner.config.swap_ram_budget(),
+            ),
             generation,
             created_at_ms,
             permission_mode,
@@ -398,9 +410,20 @@ impl Session {
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self.read_history(session_id, parent_session_id).await?;
-        let restored = restore(session_id, &records);
-        let entry = self.restored_entry(session_id, restored, &records, cwd, parent_session_id)?;
+        let restore_future = self.restore_streaming(
+            session_id,
+            parent_session_id,
+            self.inner.config.swap_dir(session_id),
+            self.inner.config.swap_ram_budget(),
+        );
+        let restored = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(restore_future))?
+            }
+            _ => restore_future.await?,
+        };
+        let entry = self.restored_entry(session_id, restored, cwd, parent_session_id)?;
+        let created_at_ms = entry.created_at_ms;
         let context = entry.context.clone();
         // 形态取转录 init 记录的 `parentType`；旧转录没有记录时保持未知，不按父会话反推。
         let parent_type = entry.parent_type;
@@ -423,16 +446,22 @@ impl Session {
             .map_err(SessionError::Internal)?;
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
-        let created_at = match self.get_session(session_id).await {
-            Ok(session) => session.info.time.created,
-            Err(_) => {
-                tracing::debug!(
-                    target: super::session::LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error.type = "session_lookup_failed",
-                    "session_restore_created_at_unavailable"
-                );
-                None
+        // 创建时刻已从转录算出，不再为了一个时间戳把全部会话文件重新扫一遍；
+        // 只有确实未知（0）时才回退查询（查询层会尝试摘要里的创建时间）。
+        let created_at = if created_at_ms > 0 {
+            Some(created_at_ms)
+        } else {
+            match self.get_session(session_id).await {
+                Ok(session) => session.info.time.created,
+                Err(_) => {
+                    tracing::debug!(
+                        target: super::session::LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        error.type = "session_lookup_failed",
+                        "session_restore_created_at_unavailable"
+                    );
+                    None
+                }
             }
         };
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
@@ -479,6 +508,7 @@ impl Session {
         parent_session_id: Option<&SessionId>,
     ) -> Result<Vec<EntryRecord>, SessionError> {
         let params = ReadParams::default();
+
         // 父子关系由落点直接给出：给出断言就只认该父会话目录下的那一份文件，扫到别的父目录里的
         // 同名文件反而会把「不属于这个父会话」掩盖掉。
         let target = match parent_session_id {
@@ -497,7 +527,7 @@ impl Session {
         {
             Ok(records) if records.is_empty() => Err(SessionError::NotFound),
             // 模型视图：`compact` op 照常替换它覆盖的区间，恢复出的消息列表与压缩后一致。
-            Ok(records) => Ok(replay_view(&records, &ReplayOptions::default())),
+            Ok(records) => Ok(replay_owned(records, &ReplayOptions::default())),
             Err(TranscriptError::BackendUnavailable { .. }) => Err(SessionError::NotFound),
             Err(error) => Err(map_session_error(error)),
         }
@@ -507,17 +537,18 @@ impl Session {
         &self,
         session_id: &SessionId,
         restored: Restored,
-        records: &[EntryRecord],
         cwd: Option<PathBuf>,
         parent_session_id: Option<&SessionId>,
     ) -> Result<SessionEntry, SessionError> {
         let Restored {
             init,
-            messages: _,
             entry_cwd,
             metadata_cwd,
+            log,
+            dropped_unreadable,
+            created_at_ms,
+            summary,
         } = restored;
-        let (log, dropped_unreadable) = replay_records(records.iter(), session_id);
         // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
         if dropped_unreadable > 0 {
             tracing::debug!(
@@ -538,7 +569,6 @@ impl Session {
         )?;
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
         // 会话"变新"。都没有可靠时间时记 0（未知），不伪造当前时刻。
-        let created_at_ms = restored_created_at(records);
         if created_at_ms == 0 {
             tracing::warn!(
                 target: super::session::LOG_TARGET,
@@ -549,6 +579,7 @@ impl Session {
         Ok(SessionEntry {
             context,
             log,
+            summary,
             generation: next_generation(),
             created_at_ms,
             permission_mode: init
@@ -858,6 +889,7 @@ impl Session {
             .delete_transcript(session_id, true)
             .await
             .map_err(SessionError::Transcript)?;
+        self.remove_swap_dir(session_id);
         self.inner
             .events
             .deleted(
@@ -915,9 +947,14 @@ impl Session {
             .map_err(|failure| ResetMessagesError(failure.error))?;
         // 4
         self.update_locked_entry(session_id, &write_lock, |entry| {
-            entry.log.apply(Op::Rewind { keep: 0 })
+            let result = entry.log.apply(Op::Rewind { keep: 0 });
+            if result.is_ok() {
+                entry.summary = None;
+            }
+            result
         })
-        .map_err(ResetMessagesError)?;
+        .map_err(ResetMessagesError)?
+        .map_err(|error| ResetMessagesError(MessageWriteError::Internal(error.to_string())))?;
         Ok(SessionInfo {
             id: session_id.clone(),
             directory,
@@ -935,55 +972,559 @@ impl Session {
     }
 }
 
-/// 转录投影的结果。
-#[derive(Default)]
+impl Session {
+    /// 冷启动流式重放：单次流式读取 batch，边重放边投影消息到分页存储并统计摘要；不保留整份记录列表。
+    async fn restore_streaming(
+        &self,
+        session_id: &SessionId,
+        parent_session_id: Option<&SessionId>,
+        swap_dir: PathBuf,
+        swap_ram_budget: usize,
+    ) -> Result<Restored, SessionError> {
+        let target = match parent_session_id {
+            Some(parent) => TranscriptTarget::SubSession {
+                session_id: session_id.clone(),
+                parent_session_id: parent.clone(),
+            },
+            None => TranscriptTarget::Session(session_id.clone()),
+        };
+        let params = ReadStreamParams {
+            select: None,
+            key_values: None,
+            range: Default::default(),
+            limit: None,
+            direction: ReadDirection::Forward,
+            skip_file_history_snapshots: false,
+        };
+        let mut stream =
+            self.inner
+                .transcript
+                .api
+                .read_events_stream(&target, params, ReadChunk::Batch(256));
+        let store = Arc::new(MessageStore::new(swap_dir.clone(), swap_ram_budget));
+        let mut replay_log = ViewLog::with_store(Arc::clone(&store));
+        let mut init: Option<InitInfo> = None;
+        let mut entry_cwd: Option<PathBuf> = None;
+        let mut metadata_cwd: Option<PathBuf> = None;
+        let mut dropped_unreadable = 0_u32;
+        let mut first_created_at: Option<u64> = None;
+        let mut first_timestamp: Option<u64> = None;
+        let mut init_timestamp: Option<u64> = None;
+        let mut message_count = 0_u64;
+        let mut first_summary_timestamp: Option<u64> = None;
+        let mut last_summary_timestamp: Option<u64> = None;
+        let mut saw_record = false;
+        let mut pinned_slots: Vec<SlotId> = Vec::new();
+        let mut trailing_metadata_slots: Vec<SlotId> = Vec::new();
+        let mut empty_id_slots: Vec<SlotId> = Vec::new();
+        let mut content_message_index: usize = 0;
+        let mut had_transcript_op = false;
+        let mut empty_trailing_or_pinned = false;
+
+        while let Some(item) = stream.next().await {
+            let batch = match item {
+                Ok(batch) => batch,
+                Err(TranscriptError::BackendError { .. }) if !saw_record => {
+                    // branch 形态的转录不支持流式读取：回退到 read_events 基线拼接路径。
+                    drop(stream);
+                    let records = self.read_history(session_id, parent_session_id).await?;
+                    return restore(session_id, records, swap_dir, swap_ram_budget);
+                }
+                Err(TranscriptError::BackendUnavailable { .. }) => {
+                    return Err(SessionError::NotFound);
+                }
+                Err(error) => return Err(map_session_error(error)),
+            };
+            for record in batch {
+                let entry = record.entry;
+                if entry.get("type").and_then(Value::as_str) == Some("format") {
+                    continue;
+                }
+                saw_record = true;
+                if first_created_at.is_none() {
+                    first_created_at = Some(record.created_at);
+                    first_timestamp = timestamp_ms(&entry);
+                }
+                message_count = message_count.saturating_add(
+                    crate::codeagent::transcript_jsonl::lite::message_count(&entry),
+                );
+                if let Some(ts) =
+                    crate::codeagent::transcript_jsonl::format::entry_timestamp_millis(&entry)
+                {
+                    first_summary_timestamp.get_or_insert(ts);
+                    last_summary_timestamp = Some(ts);
+                }
+                if entry_cwd.is_none() {
+                    entry_cwd = entry
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .filter(|cwd| !cwd.is_empty())
+                        .map(PathBuf::from);
+                }
+                if entry.get("type").and_then(Value::as_str) == Some("system") {
+                    match cwd_meta_change(&entry) {
+                        CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+                        CwdMetaChange::Cleared => metadata_cwd = None,
+                        CwdMetaChange::NotCwd => {}
+                    }
+                    if init_timestamp.is_none() && looks_like_init(&entry) {
+                        init_timestamp = timestamp_ms(&entry);
+                    }
+                }
+                let has_message_body = entry.get("message").is_some();
+                let pinned = is_pinned(&entry);
+                let kind = crate::codeagent::transcript_jsonl::format::record_kind(&entry);
+                if pinned {
+                    match project_owned(entry) {
+                        Projected::Init(info) => {
+                            if init.is_none() {
+                                init = Some(info);
+                            }
+                        }
+                        Projected::Message(message) => {
+                            let slot = u32::try_from(store.slot_count())
+                                .map_err(|_| SessionError::Internal("slot id overflow".into()))?;
+                            if message.head().id.0.is_empty() {
+                                empty_id_slots.push(slot);
+                                empty_trailing_or_pinned = true;
+                            }
+                            store
+                                .insert(&message, SlotKind::Transcript)
+                                .map_err(store_session_error)?;
+                            pinned_slots.push(slot);
+                        }
+                        Projected::Other => {
+                            if has_message_body {
+                                dropped_unreadable += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match kind {
+                    Some(crate::codeagent::transcript_jsonl::format::RecordKind::Branch) => {}
+                    Some(crate::codeagent::transcript_jsonl::format::RecordKind::Message) => {
+                        match project_owned(entry) {
+                            Projected::Init(info) => {
+                                if init.is_none() {
+                                    init = Some(info);
+                                }
+                            }
+                            Projected::Message(mut message) => {
+                                content_message_index = content_message_index.saturating_add(1);
+                                if message.head().id.0.is_empty() {
+                                    let slot = u32::try_from(store.slot_count()).map_err(|_| {
+                                        SessionError::Internal("slot id overflow".into())
+                                    })?;
+                                    empty_id_slots.push(slot);
+                                    message.head_mut().id =
+                                        legacy_message_id(session_id, content_message_index);
+                                }
+                                replay_log
+                                    .replay_append(message)
+                                    .map_err(store_session_error)?;
+                            }
+                            Projected::Other => {
+                                if has_message_body {
+                                    dropped_unreadable += 1;
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::codeagent::transcript_jsonl::format::RecordKind::Metadata) => {
+                        if let Some(spec) = legacy_boundary_op(&entry) {
+                            had_transcript_op = true;
+                            let keep = match spec.anchor.as_deref() {
+                                None => 0,
+                                Some(anchor) => match replay_log
+                                    .uuid_position(anchor)
+                                    .map_err(store_session_error)?
+                                {
+                                    Some(position) => position + 1,
+                                    None => continue,
+                                },
+                            };
+                            replay_log
+                                .apply(Op::Rewind { keep })
+                                .map_err(store_session_error)?;
+                            match project_owned(entry) {
+                                Projected::Init(info) => {
+                                    if init.is_none() {
+                                        init = Some(info);
+                                    }
+                                }
+                                Projected::Message(message) => {
+                                    replay_log
+                                        .replay_append(message)
+                                        .map_err(store_session_error)?;
+                                }
+                                Projected::Other => {
+                                    if has_message_body {
+                                        dropped_unreadable += 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            match project_owned(entry) {
+                                Projected::Init(info) => {
+                                    if init.is_none() {
+                                        init = Some(info);
+                                    }
+                                }
+                                Projected::Message(message) => {
+                                    let slot = u32::try_from(store.slot_count()).map_err(|_| {
+                                        SessionError::Internal("slot id overflow".into())
+                                    })?;
+                                    if message.head().id.0.is_empty() {
+                                        empty_id_slots.push(slot);
+                                        empty_trailing_or_pinned = true;
+                                    }
+                                    store
+                                        .insert(&message, SlotKind::Inline)
+                                        .map_err(store_session_error)?;
+                                    trailing_metadata_slots.push(slot);
+                                }
+                                Projected::Other => {
+                                    if has_message_body {
+                                        dropped_unreadable += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::codeagent::transcript_jsonl::format::RecordKind::Op) => {
+                        had_transcript_op = true;
+                        if let Some(spec) = parse_op(&entry) {
+                            // 与旧 replay::materialize 一致：非法内联条目（缺 uuid、
+                            // 非消息类型、缺 message 载荷）丢弃，不影响其余合法条目。
+                            let messages = spec
+                                .with
+                                .iter()
+                                .filter_map(|value| inline_record(value, 0).ok())
+                                .filter_map(|record| match project_owned(record.entry) {
+                                    Projected::Message(message) => Some(message),
+                                    _ => None,
+                                })
+                                .collect();
+                            apply_transcript_op(&mut replay_log, &spec, messages)
+                                .map_err(store_session_error)?;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        drop(stream);
+        if !saw_record {
+            return Err(SessionError::NotFound);
+        }
+        let mut pinned_slots = pinned_slots;
+        let mut trailing_metadata_slots = trailing_metadata_slots;
+        // 老转录空 id 的消息：无 op 的常见路径已在流式投影时按最终顺序补号；只有发生
+        // transcript op（可能改变最终顺序）或存在 pinned/trailing 空 id 消息时才做一次 O(n) 校正。
+        if !empty_id_slots.is_empty() && (had_transcript_op || empty_trailing_or_pinned) {
+            let empty_set: HashSet<SlotId> = empty_id_slots.into_iter().collect();
+            let mut position: usize = 0;
+            let mut pinned_index = 0usize;
+            while pinned_index < pinned_slots.len() {
+                let slot = pinned_slots[pinned_index];
+                position += 1;
+                if empty_set.contains(&slot) {
+                    let mut message = store.load(slot).map_err(store_session_error)?;
+                    message.head_mut().id = legacy_message_id(session_id, position);
+                    let replacement = store
+                        .insert(&message, SlotKind::Transcript)
+                        .map_err(store_session_error)?;
+                    pinned_slots[pinned_index] = replacement;
+                }
+                pinned_index += 1;
+            }
+            let view_len = replay_log.len();
+            for index in 0..view_len {
+                let slot = replay_log.view_slots()[index];
+                position += 1;
+                if empty_set.contains(&slot) {
+                    let mut message = store.load(slot).map_err(store_session_error)?;
+                    message.head_mut().id = legacy_message_id(session_id, position);
+                    let replacement = store
+                        .insert(&message, SlotKind::Transcript)
+                        .map_err(store_session_error)?;
+                    replay_log
+                        .replace_replay_slot_at(index, replacement)
+                        .map_err(store_session_error)?;
+                }
+            }
+            for slot in trailing_metadata_slots.iter_mut() {
+                position += 1;
+                if empty_set.contains(slot) {
+                    let mut message = store.load(*slot).map_err(store_session_error)?;
+                    message.head_mut().id = legacy_message_id(session_id, position);
+                    let replacement = store
+                        .insert(&message, SlotKind::Transcript)
+                        .map_err(store_session_error)?;
+                    *slot = replacement;
+                }
+            }
+        }
+        let log = replay_log.finish_restored(pinned_slots, trailing_metadata_slots);
+        let created_at_ms = init_timestamp
+            .or_else(|| first_created_at.filter(|value| *value > 0))
+            .or(first_timestamp)
+            .unwrap_or(0);
+        let summary = self
+            .stream_summary(
+                session_id,
+                message_count,
+                first_summary_timestamp,
+                last_summary_timestamp,
+            )
+            .await;
+        Ok(Restored {
+            init,
+            entry_cwd,
+            metadata_cwd,
+            log,
+            dropped_unreadable,
+            created_at_ms,
+            summary,
+        })
+    }
+
+    async fn stream_summary(
+        &self,
+        session_id: &SessionId,
+        message_count: u64,
+        first_timestamp: Option<u64>,
+        last_timestamp: Option<u64>,
+    ) -> Option<TranscriptSummary> {
+        let path = self
+            .inner
+            .transcript
+            .api
+            .get_transcript_path(session_id)
+            .await
+            .ok()
+            .flatten()?;
+        let metadata = std::fs::metadata(&path).ok();
+        let file_size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        let mtime = metadata
+            .as_ref()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let first_prompt = crate::codeagent::transcript_jsonl::lite::head_prompt_for_path(&path);
+        Some(TranscriptSummary {
+            session_id: session_id.clone(),
+            file_size,
+            message_count,
+            first_prompt,
+            created_at: first_timestamp.unwrap_or(mtime),
+            updated_at: last_timestamp.unwrap_or(mtime),
+        })
+    }
+}
+
+fn store_session_error(error: MessageStoreError) -> SessionError {
+    SessionError::Internal(error.to_string())
+}
+
+fn is_pinned(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("system")
+        && entry.get("subtype").and_then(Value::as_str) == Some("init")
+}
+
+fn apply_transcript_op(
+    log: &mut ViewLog,
+    spec: &OpSpec,
+    messages: Vec<Message>,
+) -> Result<(), MessageStoreError> {
+    match spec.kind {
+        OpKind::Insert => {
+            let mut seen = HashSet::new();
+            for message in &messages {
+                let uuid = message.head().uuid.clone();
+                if log.uuid_position(&uuid)?.is_some() || !seen.insert(uuid) {
+                    // 与旧 replay 一致：重复 uuid 的插入操作整体忽略。
+                    return Ok(());
+                }
+            }
+            let at = match spec.anchor.as_deref() {
+                None => log.len(),
+                Some(anchor) => match log.uuid_position(anchor)? {
+                    Some(position) => position,
+                    None => return Ok(()),
+                },
+            };
+            log.apply(Op::Insert { at, messages })?;
+        }
+        OpKind::Delete => {
+            let Some((start, end)) = locate_uuid_range(log, spec)? else {
+                return Ok(());
+            };
+            log.apply(Op::Delete { start, end })?;
+        }
+        OpKind::Replace => {
+            let Some((start, end)) = locate_uuid_range(log, spec)? else {
+                return Ok(());
+            };
+            log.apply(Op::Replace {
+                start,
+                end,
+                with: messages,
+            })?;
+        }
+        OpKind::Rewind => {
+            let keep = match spec.anchor.as_deref() {
+                None => 0,
+                Some(anchor) => match log.uuid_position(anchor)? {
+                    Some(position) => position,
+                    None => return Ok(()),
+                },
+            };
+            log.apply(Op::Rewind { keep })?;
+        }
+        OpKind::Compact => {
+            if spec.to.is_none() {
+                let at = log.len();
+                log.apply(Op::Insert { at, messages })?;
+            } else {
+                let Some((start, end)) = locate_uuid_range(log, spec)? else {
+                    return Ok(());
+                };
+                log.apply(Op::Replace {
+                    start,
+                    end,
+                    with: messages,
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn locate_uuid_range(
+    log: &ViewLog,
+    spec: &OpSpec,
+) -> Result<Option<(usize, usize)>, MessageStoreError> {
+    let Some(from) = spec.from.as_deref() else {
+        return Ok(None);
+    };
+    let Some(to) = spec.to.as_deref() else {
+        return Ok(None);
+    };
+    let Some(start) = log.uuid_position(from)? else {
+        return Ok(None);
+    };
+    let Some(end) = log.uuid_position(to)? else {
+        return Ok(None);
+    };
+    Ok((start <= end).then_some((start, end)))
+}
+
+/// 恢复出的会话状态：身份、工作目录、消息日志与创建时刻，由一次遍历同时得到。
 struct Restored {
     /// 首个 init 条目记录的会话身份。
     init: Option<InitInfo>,
-    /// 可进入会话视图的消息，按文件顺序。
-    messages: Vec<Message>,
     /// 首条带非空顶层 `cwd` 的条目记录的工作目录。
     entry_cwd: Option<PathBuf>,
     /// 转录里最后一次 cwd 元数据事实给出的当前工作目录；`cd` 之后就是新目录。
     metadata_cwd: Option<PathBuf>,
+    /// 按文件顺序恢复出的消息日志。
+    log: ViewLog,
+    /// 带消息体却读不出消息、被丢弃的条目数。
+    dropped_unreadable: u32,
+    /// 转录记录的会话创建时刻（见原 `restored_created_at` 的优先级）。
+    created_at_ms: u64,
+    /// 恢复期顺带算出的转录摘要缓存；分支回退等无法流式统计时为 `None`。
+    summary: Option<TranscriptSummary>,
 }
 
-/// 按修订顺序投影转录条目：首个 `Init` 给出会话身份，`Message` 按序收集（空 `id` 按会话 ID 与
-/// 记录位置补 UUID v4），`Other` 跳过。
-fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
-    let mut restored = Restored::default();
+/// 一条记录是否会被 [`Projected::Init`] 识别（供取创建时刻用，不消耗记录）。
+fn looks_like_init(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("system")
+        && (entry.get("subtype").and_then(Value::as_str) == Some("init") || is_legacy_init(entry))
+}
+
+/// 按修订顺序消费转录条目，一次遍历得到恢复所需的全部状态：
+/// 首个 `Init` 给出会话身份，`Message` 投影后按序进消息日志（空 `id` 按会话 ID 与记录位置补号），
+/// `Other` 跳过；`cwd` 元数据事实按序覆盖；创建时刻按 init 时间戳 → 首条 created_at → 首条时间戳取。
+fn restore(
+    session_id: &SessionId,
+    records: Vec<EntryRecord>,
+    swap_dir: PathBuf,
+    swap_ram_budget: usize,
+) -> Result<Restored, SessionError> {
+    let mut init: Option<InitInfo> = None;
+    let mut entry_cwd: Option<PathBuf> = None;
+    let mut metadata_cwd: Option<PathBuf> = None;
+    let mut log = ViewLog::new(swap_dir, swap_ram_budget);
+    let mut dropped_unreadable = 0_u32;
+    let mut message_index = 0_usize;
+    let mut first_created_at: Option<u64> = None;
+    let mut first_timestamp: Option<u64> = None;
+    let mut init_timestamp: Option<u64> = None;
+
     for record in records {
-        let entry = &record.entry;
-        if restored.entry_cwd.is_none() {
-            restored.entry_cwd = entry
+        let entry = record.entry;
+        if first_created_at.is_none() {
+            first_created_at = Some(record.created_at);
+            first_timestamp = timestamp_ms(&entry);
+        }
+        if entry_cwd.is_none() {
+            entry_cwd = entry
                 .get("cwd")
                 .and_then(Value::as_str)
                 .filter(|cwd| !cwd.is_empty())
                 .map(PathBuf::from);
         }
-        // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
-        match cwd_meta_change(entry) {
-            CwdMetaChange::Set(directory) => restored.metadata_cwd = Some(directory),
-            CwdMetaChange::Cleared => restored.metadata_cwd = None,
-            CwdMetaChange::NotCwd => {}
+        // cwd 元数据事实与 init 都是 `type=system` 条目：其他类型不必做这些查找。
+        if entry.get("type").and_then(Value::as_str) == Some("system") {
+            // cwd 元数据事实按修订顺序覆盖：最后一条决定当前目录，删除则回到记录目录。
+            match cwd_meta_change(&entry) {
+                CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+                CwdMetaChange::Cleared => metadata_cwd = None,
+                CwdMetaChange::NotCwd => {}
+            }
+            if init_timestamp.is_none() && looks_like_init(&entry) {
+                init_timestamp = timestamp_ms(&entry);
+            }
         }
-        match project(entry) {
+        let has_message_body = entry.get("message").is_some();
+        match project_owned(entry) {
             Projected::Init(info) => {
-                if restored.init.is_none() {
-                    restored.init = Some(info);
+                if init.is_none() {
+                    init = Some(info);
                 }
             }
             Projected::Message(mut message) => {
+                message_index += 1;
                 if message.head().id.0.is_empty() {
-                    message.head_mut().id =
-                        legacy_message_id(session_id, restored.messages.len() + 1);
+                    message.head_mut().id = legacy_message_id(session_id, message_index);
                 }
-                restored.messages.push(message);
+                log.apply(Op::Append(vec![message]))
+                    .map_err(|error| SessionError::Internal(error.to_string()))?;
             }
-            Projected::Other => {}
+            Projected::Other => {
+                if has_message_body {
+                    dropped_unreadable += 1;
+                }
+            }
         }
     }
-    restored
+    let created_at_ms = init_timestamp
+        .or_else(|| first_created_at.filter(|value| *value > 0))
+        .or(first_timestamp)
+        .unwrap_or(0);
+    Ok(Restored {
+        init,
+        entry_cwd,
+        metadata_cwd,
+        log,
+        dropped_unreadable,
+        created_at_ms,
+        summary: None,
+    })
 }
 
 /// 按记录逐条重放成消息日志：消息记录追加一条消息，init 与其他记录不产生消息、也不占修订。
@@ -993,8 +1534,10 @@ fn restore(session_id: &SessionId, records: &[EntryRecord]) -> Restored {
 pub(super) fn replay_records<'a>(
     records: impl IntoIterator<Item = &'a EntryRecord>,
     session_id: &SessionId,
-) -> (MessageLog, u32) {
-    let mut log = MessageLog::new();
+    swap_dir: PathBuf,
+    swap_ram_budget: usize,
+) -> Result<(ViewLog, u32), MessageStoreError> {
+    let mut log = ViewLog::new(swap_dir, swap_ram_budget);
     let mut message_index = 0;
     let mut dropped_unreadable = 0_u32;
     for record in records {
@@ -1004,7 +1547,7 @@ pub(super) fn replay_records<'a>(
                 if message.head().id.0.is_empty() {
                     message.head_mut().id = legacy_message_id(session_id, message_index);
                 }
-                log.apply(Op::Append(vec![message]));
+                log.apply(Op::Append(vec![message]))?;
             }
             // init 条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，恢复时若
             // 替它占号，同一数字重开前后会指向不同快照。
@@ -1018,39 +1561,11 @@ pub(super) fn replay_records<'a>(
             }
         }
     }
-    (log, dropped_unreadable)
+    Ok((log, dropped_unreadable))
 }
 
 pub(super) fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
-
-/// 恢复会话的原始创建时间（epoch 毫秒）。
-///
-/// 取值优先级：
-/// 1. init 条目的 `timestamp`：那是创建会话时写下的时间戳，最接近"会话创建时刻"；
-/// 2. 首条条目由后端记录的 `EntryRecord::created_at`（该会话第一条落盘条目的写入时刻）；
-/// 3. 首条条目自带的 ISO 8601 `timestamp`（外部/旧转录没有 init 时）。
-///
-/// 都不可用时返回 `0`，表示"未知"——调用方不得用恢复时刻顶替；查询层沿用既有约定把 `0`
-/// 原样作为 `created` 返回（未知），而不是伪造一个看起来合理的创建时间。
-fn restored_created_at(records: &[EntryRecord]) -> u64 {
-    records
-        .iter()
-        .find(|record| matches!(project(&record.entry), Projected::Init(_)))
-        .and_then(|record| timestamp_ms(&record.entry))
-        .or_else(|| {
-            records
-                .first()
-                .map(|record| record.created_at)
-                .filter(|created| *created > 0)
-        })
-        .or_else(|| {
-            records
-                .first()
-                .and_then(|record| timestamp_ms(&record.entry))
-        })
-        .unwrap_or(0)
 }
 
 /// 条目顶层 `timestamp`（ISO 8601）换算成 epoch 毫秒；缺失或无法解析时 `None`。
@@ -1152,6 +1667,7 @@ fn expand_home(path: PathBuf, home: Option<&Path>) -> Result<PathBuf, SessionErr
 /// 新建会话的已解析参数（校验、销毁旧会话、解析 cwd 之后）。
 struct NewSession {
     context: SessionContext,
+    log: ViewLog,
     generation: u64,
     created_at_ms: u64,
     permission_mode: PermissionMode,
@@ -1163,7 +1679,8 @@ impl NewSession {
     fn into_entry(self) -> SessionEntry {
         SessionEntry {
             context: self.context,
-            log: MessageLog::new(),
+            log: self.log,
+            summary: None,
             generation: self.generation,
             created_at_ms: self.created_at_ms,
             permission_mode: self.permission_mode,

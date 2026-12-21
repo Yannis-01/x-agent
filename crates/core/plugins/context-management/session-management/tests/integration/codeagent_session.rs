@@ -19,10 +19,10 @@ use std::time::Duration;
 use codeagent_plugin_session_management::codeagent::session::codec::{init_entry, message_entry};
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
 use codeagent_plugin_session_management::codeagent::session::ids::APP_VERSION;
-use codeagent_plugin_session_management::codeagent::session::message_log::revision_id;
 use codeagent_plugin_session_management::codeagent::session::search::{
     NoRanker, SearchCandidate, SearchRanker,
 };
+use codeagent_plugin_session_management::codeagent::session::view_log::revision_id;
 use codeagent_plugin_session_management::codeagent::session::{Clock, Random, Session};
 use codeagent_plugin_session_management::codeagent::transcript::entry_value;
 use context_management_contracts::BoxFuture;
@@ -4803,4 +4803,65 @@ async fn deleting_a_view_projection_copy_removes_the_persisted_original() {
         ["a", "c"],
         "重放转录后原文也不能回来"
     );
+}
+
+/// 关闭/删除会话时必须回收该会话的 swap 实例目录；重新打开后会创建新的实例目录。
+#[tokio::test]
+async fn close_and_delete_cleanup_session_swap_instances() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "a").await;
+    let swap_base = h._dir.path().join("swap").join(sid.as_str());
+    assert!(swap_base.exists(), "open/create 应为会话建立 swap 实例目录");
+
+    h.session.close_session(&sid, None).await.unwrap();
+    assert!(!swap_base.exists(), "关闭会话后不应残留 swap 实例目录");
+
+    h.session.open_session(&sid, None, None).await.unwrap();
+    assert!(swap_base.exists(), "重新打开应创建新的 swap 实例目录");
+    h.session.delete_session(&sid).await.unwrap();
+    assert!(!swap_base.exists(), "删除会话后不应残留 swap 实例目录");
+}
+
+/// 异常 op 条目：非法内联条目丢弃，重复 uuid 的 insert 整体忽略，视图保持与旧 replay 一致。
+#[tokio::test]
+async fn restore_op_drops_malformed_inline_entries_and_rejects_duplicate_insert() {
+    let h = harness();
+    let sid = SessionId::from("op-edge");
+    let bad_missing_uuid = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": "missing uuid"}
+    });
+    let bad_type = serde_json::json!({
+        "type": "bogus",
+        "uuid": "bogus-uuid",
+        "message": {"role": "user", "content": "bad type"}
+    });
+    let replace = serde_json::json!({
+        "type": "operation",
+        "subtype": "replace",
+        "from": "b-uuid",
+        "to": "b-uuid",
+        "with": [bad_missing_uuid, bad_type]
+    });
+    let duplicate_insert = serde_json::json!({
+        "type": "operation",
+        "subtype": "insert",
+        "anchor": "a-uuid",
+        "with": [envelope_entry(&sid, "a", "dup")]
+    });
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", PermissionMode::Default, None),
+            envelope_entry(&sid, "a", "a"),
+            envelope_entry(&sid, "b", "b"),
+            envelope_entry(&sid, "c", "c"),
+            replace,
+            duplicate_insert,
+        ],
+    );
+    h.session.open_session(&sid, None, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "c"]);
 }

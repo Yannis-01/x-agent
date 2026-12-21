@@ -279,23 +279,29 @@ fn an_unknown_teammate_mode_is_rejected_before_the_team_is_written() {
 }
 
 #[tokio::test]
-async fn creating_a_team_with_an_explicit_split_mode_denies_member_creation() {
+async fn creating_a_team_with_an_explicit_split_mode_is_rejected() {
     let teams = CoordinatorHarness::new();
     let [create, _delete, _teammate, _message] = team_definitions(&teams);
 
-    create
+    // 成员宿主未接通：建队时就给出可操作拒绝，不能先写一份 `tmux` 档案。
+    let output = create
         .execute(named_execution(
             "TeamCreate",
             json!({ "name": TEAM, "teammate_mode": "tmux" }),
         ))
         .await
-        .expect("the team itself is created");
-    // 成员宿主未接通：派生必须给出可操作拒绝，而不是把成员写成 tmux 却跑在进程内。
-    let error = teams
-        .create_member("explorer", "explore the repository")
-        .await
-        .expect_err("no split-pane member host in this build");
-    assert_eq!(error.code(), "unsupported_runtime");
+        .expect("a denied tool call still returns a body result");
+    let ToolBodyOutput::Denied {
+        code: Some(code), ..
+    } = output
+    else {
+        panic!("a split-pane team is denied: {output:?}");
+    };
+    assert_eq!(code, "unsupported_runtime");
+    assert!(
+        !teams.paths().manifest_path(TEAM).exists(),
+        "the refused team must not leave an archive behind"
+    );
 }
 
 #[tokio::test]

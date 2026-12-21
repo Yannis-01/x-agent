@@ -11,7 +11,8 @@ use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilitySt
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{
     AgentTeam, CompletionStatus, CreateTeamRequest, Identity, IdleReason, MemberModeChange,
-    MemberStatus, RuntimeLocation, SetMemberModesRequest, StructuredMessage, TeamRole,
+    MemberModel, MemberStatus, RuntimeLocation, SetMemberModesRequest, StructuredMessage,
+    TeamBackend, TeamRole,
 };
 use codeagent_plugin_agent_team::team::MemberLifecycle;
 use core_contracts::{AgentId, SessionId};
@@ -56,6 +57,12 @@ async fn creating_a_team_writes_an_archive_and_refuses_a_second_team() {
     let manifest = harness.manifest(TEAM).await;
     assert_eq!(manifest.revision, 0);
     assert_eq!(manifest.leader_session, Some(session.clone()));
+    assert_eq!(
+        manifest.teammate_backend,
+        TeamBackend::InProcess,
+        "the hostless auto mode snapshots in-process"
+    );
+    assert_eq!(manifest.teammate_default_model, None);
     assert!(manifest.members.is_empty());
     assert!(
         harness.paths().manifest_path(TEAM).exists(),
@@ -80,6 +87,83 @@ async fn creating_a_team_writes_an_archive_and_refuses_a_second_team() {
         matches!(error, AgentTeamError::TeamExists { ref team_name } if team_name == TEAM),
         "the existing team is named in the error: {error:?}"
     );
+}
+
+/// 强制计划的成员：会话模式先记 `plan`，请求的模式存放在 `pre_plan_mode`，批准后才有机会切回。
+#[tokio::test]
+async fn a_force_plan_member_snapshots_the_requested_mode_as_pre_plan_mode() {
+    let harness = CoordinatorHarness::new();
+    harness.create_team(TEAM, None).await.expect("a team");
+
+    let mut request = harness.member_request("planner", "draft a plan first");
+    request.force_plan = true;
+    request.permission_mode = Some("acceptEdits".to_owned());
+    harness
+        .bound()
+        .create_member(request)
+        .await
+        .expect("a force-plan member is spawned");
+
+    let member = harness.member("planner").await;
+    assert!(member.force_plan);
+    assert_eq!(member.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(member.pre_plan_mode.as_deref(), Some("acceptEdits"));
+}
+
+/// 不强制计划的成员不占 `pre_plan_mode`，请求的模式直接生效。
+#[tokio::test]
+async fn a_member_without_force_plan_keeps_the_requested_mode() {
+    let harness = CoordinatorHarness::new();
+    harness.create_team(TEAM, None).await.expect("a team");
+
+    let mut request = harness.member_request("explorer", "map the crate");
+    request.permission_mode = Some("acceptEdits".to_owned());
+    harness
+        .bound()
+        .create_member(request)
+        .await
+        .expect("a member is spawned");
+
+    let member = harness.member("explorer").await;
+    assert!(!member.force_plan);
+    assert_eq!(member.permission_mode.as_deref(), Some("acceptEdits"));
+    assert_eq!(member.pre_plan_mode, None);
+}
+
+/// 派生模型优先级：调用参数覆盖团队快照，两者都没有时为 `None`。
+#[tokio::test]
+async fn an_explicit_member_model_overrides_the_team_snapshot() {
+    let harness = CoordinatorHarness::new();
+    harness.create_team(TEAM, None).await.expect("a team");
+
+    let mut manifest = harness.manifest(TEAM).await;
+    manifest.teammate_default_model = Some(MemberModel::Inherit);
+    harness
+        .archive()
+        .save(manifest, 0)
+        .await
+        .expect("the team snapshot is updated");
+
+    harness
+        .create_member("from-snapshot", "use the team default")
+        .await
+        .expect("a member is spawned");
+    let snapshot_member = harness.member("from-snapshot").await;
+    assert_eq!(snapshot_member.model, Some(MemberModel::Inherit));
+
+    let explicit = MemberModel::Specific {
+        provider: "openai".to_owned(),
+        model: "gpt-5".to_owned(),
+        reasoning_effort: Some("high".to_owned()),
+    };
+    let mut request = harness.member_request("explicit", "use the request model");
+    request.model = Some(explicit.clone());
+    harness
+        .bound()
+        .create_member(request)
+        .await
+        .expect("a member is spawned");
+    assert_eq!(harness.member("explicit").await.model, Some(explicit));
 }
 
 #[tokio::test]
@@ -121,22 +205,18 @@ async fn a_team_name_that_is_not_one_path_segment_is_refused() {
 }
 
 #[tokio::test]
-async fn an_explicit_split_mode_is_refused_before_a_member_row_is_written() {
+async fn an_explicit_split_mode_is_refused_before_the_team_is_written() {
     let harness = CoordinatorHarness::new();
-    // 建队时请求 tmux 分屏；这一版没有成员宿主，派生必须给出可操作的拒绝。
-    harness
+    // 建队时请求 tmux 分屏；这一版没有成员宿主，建队必须给出可操作的拒绝，不能先写一份
+    // `tmux` 档案、等到派生成员时才失败。
+    let error = harness
         .bound()
         .create_team(CreateTeamRequest {
             teammate_mode: Some(RuntimeLocation::Tmux),
             ..harness.request(TEAM, None)
         })
         .await
-        .expect("the team itself is created");
-
-    let error = harness
-        .create_member("explorer", "explore the repository")
-        .await
-        .expect_err("a split-pane member cannot be hosted in this build");
+        .expect_err("a split-pane backend cannot be hosted in this build");
 
     match &error {
         AgentTeamError::UnsupportedRuntime { location, hint } => {
@@ -150,8 +230,8 @@ async fn an_explicit_split_mode_is_refused_before_a_member_row_is_written() {
         other => panic!("unexpected error: {other:?}"),
     }
     assert!(
-        harness.manifest(TEAM).await.members.is_empty(),
-        "the refused spawn must not leave a roster row behind"
+        !harness.paths().manifest_path(TEAM).exists(),
+        "the refused team must not leave an archive behind"
     );
 }
 

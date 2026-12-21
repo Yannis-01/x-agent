@@ -229,7 +229,8 @@ pub(crate) async fn read_config_patch(
         .await
         .map_err(|_| patch_too_large())?;
     // SDK 类型校验已声明字段。设置解析器另行检查重复键并保留原始数字及插件扩展。
-    serde_json::from_slice::<ConfigPatch>(&bytes).map_err(|_| invalid_request())?;
+    agent_plugin_http::Json::<ConfigPatch>::decode(&bytes, "config.invalid_request")
+        .map_err(IntoResponse::into_response)?;
     let document =
         document::parse_flag(std::str::from_utf8(&bytes).map_err(|_| invalid_request())?)
             .map_err(|_| invalid_request())?;

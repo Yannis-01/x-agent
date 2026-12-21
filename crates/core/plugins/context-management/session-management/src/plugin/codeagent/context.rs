@@ -290,11 +290,15 @@ fn register_session_usage(
     sessions: &Arc<SessionService>,
 ) -> Result<(), ResourceError> {
     let sessions = Arc::clone(sessions);
+    let lookup = context
+        .service_snapshot::<crate::plugin::codeagent::session::SessionDirectoryLookup>()
+        .ok();
     context.on(Listener::<SessionInfoGetEvent>::around(
         move |_ctx, mut body: serde_json::Value, next| {
             let sessions = Arc::clone(&sessions);
+            let lookup = lookup.clone();
             Box::pin(async move {
-                fill_session_usage(&sessions, &mut body);
+                fill_session_usage(&sessions, lookup.as_ref(), &mut body);
                 next.run(body).await
             })
         },
@@ -304,7 +308,11 @@ fn register_session_usage(
 }
 
 /// 把累计用量写进会话响应体；响应体没有 `id` 或读不到消息时不做任何事。
-fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
+fn fill_session_usage(
+    sessions: &SessionService,
+    lookup: Option<&Arc<crate::plugin::codeagent::session::SessionDirectoryLookup>>,
+    body: &mut serde_json::Value,
+) {
     if body.get("tokens").is_some() {
         return;
     }
@@ -315,6 +323,20 @@ fn fill_session_usage(sessions: &SessionService, body: &mut serde_json::Value) {
     else {
         return;
     };
+    if let Some(lookup) = lookup {
+        match lookup.session_usage_totals(&session_id) {
+            Ok(Some(tokens)) => body["tokens"] = tokens,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    error = ?error,
+                    "session_usage_unavailable"
+                );
+            }
+        }
+        return;
+    }
     match sessions.api.get_session_messages(&session_id, None) {
         Ok(view) => {
             if let Some(tokens) =

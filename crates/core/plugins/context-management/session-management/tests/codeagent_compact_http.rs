@@ -278,6 +278,18 @@ async fn summarize_errors_use_the_shared_api_error_envelope() {
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
             .unwrap();
+        let missing_model = Request::post(format!("/api/{version}/session/missing/summarize"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"providerID":"provider"}"#))
+            .unwrap();
+        let invalid = router.clone().oneshot(missing_model).await.unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let bytes = invalid.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["error"]["details"]["validation_errors"][0]["path"][0], "modelID",
+            "{error}"
+        );
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{version}");
         let body = response.into_body().collect().await.unwrap().to_bytes();

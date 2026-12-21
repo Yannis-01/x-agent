@@ -162,6 +162,14 @@ impl SessionDirectoryLookup {
     pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
         self.0.inner.archive_gate.clone()
     }
+
+    /// 会话累计 usage（避免经由 get_session 触发整份消息物化的 token 统计）。
+    pub(crate) fn session_usage_totals(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<serde_json::Value>, SessionError> {
+        self.0.session_usage_totals(session_id)
+    }
 }
 
 impl Plugin for SessionPlugin {
@@ -246,6 +254,7 @@ impl Plugin for SessionPlugin {
             config.clone(),
             (*pending).clone(),
         );
+        session.cleanup_swap_root();
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let route_sessions = session.clone();
@@ -260,6 +269,7 @@ impl Plugin for SessionPlugin {
         ))))?;
         let active = Arc::new(ActiveSessionService::default());
         ctx.provide(Arc::clone(&active))?;
+        let local_session = session.clone();
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
@@ -276,6 +286,7 @@ impl Plugin for SessionPlugin {
                 &ctx,
                 &registrar,
                 Arc::clone(&sessions),
+                local_session,
                 Arc::clone(&active),
                 Arc::clone(&transcript),
                 settings,

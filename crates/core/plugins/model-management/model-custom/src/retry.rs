@@ -181,6 +181,13 @@ impl RetryAdapter {
                     yield terminal;
                     return;
                 };
+                if let Some(error_category) = retry_reason.filter(|_| !context.is_cancelled()) {
+                    observe_attempt(AttemptEvent::RetryScheduled(
+                        cac_llm_contracts::request_log::RetryDecision {
+                            retry_number: retries + 1, max_retries, delay: wait, error_category,
+                        },
+                    ));
+                }
                 if retry_reason == Some(ErrorCategory::Timeout) {
                     observe_attempt(AttemptEvent::RetryTimeout);
                 }

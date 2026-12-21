@@ -239,6 +239,8 @@ fn manifest(
         leader_session: leader_session.map(SessionId::from),
         allowed_paths: Vec::new(),
         hidden_terminal_pages: Vec::new(),
+        teammate_default_model: None,
+        teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,
         revision: 1,
         members,
     }
@@ -263,6 +265,7 @@ fn member(name: &str, status: MemberStatus) -> Member {
         joined_at: stamp,
         updated_at: stamp,
         task_id: None,
+        pre_plan_mode: None,
     }
 }
 

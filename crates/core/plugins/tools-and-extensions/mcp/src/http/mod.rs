@@ -18,7 +18,9 @@
 //! 接受；`workspace` 无法解析成目录，带了就拒绝。按客户端给出的其他目录读写
 //! 配置不在本次交付内。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+};
 
 /// MCP 接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
@@ -98,11 +100,10 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
 use axum::{
     body::Bytes,
     extract::Extension,
-    http::{HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use extension_management_contracts::requests::mcp::{
     McpAddBody, McpAddQuery, McpAddRequestConfigScope, McpConfig, McpConfigHttp, McpConfigSse,
     McpConfigStdio, McpConnectPath, McpConnectQuery, McpDisconnectPath, McpDisconnectQuery,
@@ -119,20 +120,9 @@ use mcp_contracts::{
 };
 use std::{collections::BTreeMap, io};
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    ApiError::bearer_required().into_response()
 }
 
 /// 读端点接受任何已鉴别的调用者：启动器，或者带 read 作用域的设备令牌。
@@ -146,34 +136,77 @@ fn require_write(principal: Option<RequestPrincipal>) -> Result<(), Response> {
 }
 
 fn mcp_error(error: McpError) -> Response {
-    let (status, code, retryable) = match error.kind() {
-        McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, "validation", false),
-        McpErrorKind::NotFound => (StatusCode::NOT_FOUND, "not_found", false),
-        McpErrorKind::Conflict => (StatusCode::CONFLICT, "conflict", false),
-        McpErrorKind::Unsupported => (StatusCode::BAD_REQUEST, "unsupported", false),
-        McpErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "permission_denied", false),
-        McpErrorKind::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", true),
-        McpErrorKind::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal", true),
-        McpErrorKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout", true),
+    if let McpError::NotFound(name) = &error {
+        return ApiError::not_found("mcp.not_found", format!("MCP server {name} not found"))
+            .into_response();
+    }
+    let (status, code) = match error.kind() {
+        McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        McpErrorKind::NotFound => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
+        McpErrorKind::Conflict => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        McpErrorKind::Unsupported => (StatusCode::BAD_REQUEST, ApiErrorCode::UnsupportedFeature),
+        McpErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden),
+        McpErrorKind::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
+        McpErrorKind::Internal => (StatusCode::INTERNAL_SERVER_ERROR, ApiErrorCode::ServerError),
+        McpErrorKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, ApiErrorCode::GatewayTimeout),
         McpErrorKind::Cancelled => (
-            StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
-            "cancelled",
-            false,
+            StatusCode::from_u16(499).expect("valid cancellation status"),
+            ApiErrorCode::ClientClosed,
         ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), retryable).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, error.to_string())
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code(format!("mcp.{}", code.as_str()))
         .into_response()
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("validation", message, false)),
+    ApiError::invalid_request("mcp.invalid_request", message).into_response()
+}
+
+// The untagged union cannot report which branch failed. Only inspect rejected
+// bodies, and never include credentials or arbitrary input in the message.
+fn add_validation(body: &[u8]) -> Response {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(body) else {
+        return validation("Invalid JSON request body");
+    };
+    let required: &[&str] = match fields.get("source").and_then(serde_json::Value::as_str) {
+        Some("market") => &["mcpId"],
+        Some("config") => &["name", "config"],
+        _ => {
+            return ApiError::validation_error(
+                "mcp.invalid_request",
+                "source",
+                "Invalid discriminator value",
+                &["market", "config"],
+            )
+            .into_response();
+        }
+    };
+    let missing: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|name| !fields.contains_key(*name))
+        .collect();
+    if missing.is_empty() {
+        return validation("Invalid MCP configuration");
+    }
+    let issues = missing
+        .iter()
+        .map(|name| serde_json::json!({"path": [name], "message": "Required"}))
+        .collect();
+    ApiError::invalid_request(
+        "mcp.invalid_request",
+        format!("Required: {}", missing.join(", ")),
     )
-        .into_response()
+    .with_details(serde_json::Map::from_iter([(
+        "validation_errors".into(),
+        serde_json::Value::Array(issues),
+    )]))
+    .into_response()
 }
 
 /// 处理过程可能直接以 HTTP 响应结束。响应占用的空间较大，装箱后传递。
@@ -447,9 +480,9 @@ impl HttpState {
             return *rejected;
         }
         self.follow_directory(query.directory.as_deref()).await;
-        let request = match parse_body::<McpAddBody>(&body) {
+        let request = match serde_json::from_slice::<McpAddBody>(&body) {
             Ok(request) => request,
-            Err(rejected) => return *rejected,
+            Err(_) => return add_validation(&body),
         };
         let request = match request {
             McpAddBody::Market(_) => {

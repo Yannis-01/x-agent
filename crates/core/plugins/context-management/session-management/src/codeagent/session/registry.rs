@@ -10,17 +10,20 @@ use std::sync::Arc;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::{ParentType, SessionContext};
+use context_management_contracts::transcript::TranscriptSummary;
 use core_contracts::SessionId;
 use tokio::sync::Mutex;
 
-use super::message_log::MessageLog;
+use super::view_log::ViewLog;
 
 /// 一个已登记会话在内存中的全部状态。
 pub(crate) struct SessionEntry {
     /// 会话上下文。
     pub context: SessionContext,
     /// 消息操作日志。
-    pub log: MessageLog,
+    pub log: ViewLog,
+    /// 最近一次恢复得到的转录摘要缓存：已登记会话的 get_session / hook 直接使用，避免整份扫描。
+    pub summary: Option<TranscriptSummary>,
     /// 代次：每次登记分配一个新的代次，同一会话 ID 重新登记后代次不同。
     pub generation: u64,
     /// 会话的创建时刻（epoch 毫秒）：新建时取首次时钟读数，恢复时取转录记录的原始创建时间；

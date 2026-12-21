@@ -680,6 +680,14 @@ fn agent_failed_envelope_translates_to_session_error() {
     );
     let adapted = runtime::session_error(&event).unwrap().unwrap();
     let (sdk_type, properties) = adapted.into_parts();
+    // 模型重试与运行时终态共用 SDK 名称，注册表仍须把新旧终态都交给运行时。
+    for name in ["agent-runtime/agent.failed", "session.error"] {
+        let mut record = event.clone();
+        record.r#type = name.into();
+        let (kind, data) = adapt_public_event(&record).unwrap();
+        assert_eq!(kind, sdk_type);
+        assert_eq!(data, properties);
+    }
     assert_eq!(sdk_type, "session.error");
     assert_eq!(
         properties,

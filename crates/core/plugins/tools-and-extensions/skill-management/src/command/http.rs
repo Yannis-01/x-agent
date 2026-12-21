@@ -18,14 +18,15 @@
 //! 这些接口在命令目录未挂载时仍然对外声明并返回 503。声明与技能接口的
 //! 声明合在同一份 [`crate::HTTP_ROUTES`] 里，排在技能接口之后。
 
-use agent_plugin_http::{HttpRegistrar, Json, Method, Path, Query, RequestDirectory};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+};
 use axum::{
     extract::Extension,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::command::{
     CommandDeletePath, CommandDeleteQuery, CommandDeleteQueryScope, CommandDetailPath,
     CommandDetailQuery, CommandDetailQueryScope, CommandListAllQuery, CommandListQuery,
@@ -36,43 +37,37 @@ use core_wire::responses::command::{
 };
 use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
 use skill_command_contracts::{
-    CommandCatalogService, CommandSummary, CompatSource, ExtensionError, ExtensionScope,
+    CommandCatalogService, CommandDefinition, CompatSource, ExtensionError, ExtensionScope,
     PluginScope, RunContext,
 };
 use std::{io, path::PathBuf, sync::Arc};
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    ApiError::bearer_required().into_response()
 }
 
 fn extension_error(error: ExtensionError) -> Response {
     let (status, code) = match &error {
-        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
         ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
-            (StatusCode::FORBIDDEN, "permission_denied")
+            (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden)
         }
-        ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
-        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        ExtensionError::Locked(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        ExtensionError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
         // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
-        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
+        ExtensionError::Unsupported(_) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            ApiErrorCode::UnsupportedFeature,
+        ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, error.to_string())
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code(format!("command.{}", code.as_str()))
         .into_response()
 }
 
@@ -116,8 +111,10 @@ fn source_of(scope: ExtensionScope) -> CommandInfoSource {
     }
 }
 
-/// 把目录摘要投影为线协议形状。文件型的 `.md` 资产是提示词类命令。
-fn info(summary: &CommandSummary) -> CommandInfo {
+/// 把一条命令投影为线协议形状。文件型的 `.md` 资产是提示词类命令，它的
+/// 正文放在 `template` 里，与契约和重构前的清单一致。
+fn info(definition: &CommandDefinition) -> CommandInfo {
+    let summary = &definition.summary;
     let policy = &summary.fields.policy;
     CommandInfo {
         name: summary.name.clone(),
@@ -127,7 +124,7 @@ fn info(summary: &CommandSummary) -> CommandInfo {
         model: policy.model.clone(),
         source: Some(source_of(summary.scope)),
         field_type: Some(CommandInfoType::Prompt),
-        template: None,
+        template: Some(definition.content.clone()),
         scope: Some(scope_of(summary.scope)),
         // 在分叉的子代理中执行的命令就是作为子任务执行的命令。
         subtask: Some(policy.context == RunContext::Fork),
@@ -149,13 +146,14 @@ fn is_local(scope: ExtensionScope) -> bool {
 }
 
 /// 在阻塞线程池上读取工作目录下的命令列表：目录扫描是文件系统操作。
+/// 返回完整内容，每一条都带有正文，清单接口要把正文放进 `template`。
 async fn list_at(
     service: &CommandCatalogService,
     directory: &std::path::Path,
-) -> Result<Vec<CommandSummary>, ExtensionError> {
+) -> Result<Vec<CommandDefinition>, ExtensionError> {
     let service = service.clone();
     let directory = directory.to_path_buf();
-    tokio::task::spawn_blocking(move || service.list_at(Some(&directory)))
+    tokio::task::spawn_blocking(move || service.definitions_at(Some(&directory)))
         .await
         .unwrap_or_else(|error| Err(ExtensionError::Unavailable(error.to_string())))
 }
@@ -323,7 +321,7 @@ async fn list(
     let list_all = query.list_all.unwrap_or(false);
     let items: Vec<CommandInfo> = commands
         .iter()
-        .filter(|command| list_all || is_local(command.scope))
+        .filter(|command| list_all || is_local(command.summary.scope))
         .map(info)
         .collect();
     Json(items).into_response()
@@ -343,7 +341,7 @@ async fn list_all(
     };
     let items: Vec<CommandInfo> = commands
         .iter()
-        .filter(|command| is_local(command.scope))
+        .filter(|command| is_local(command.summary.scope))
         .map(info)
         .collect();
     Json(CommandAllResponse {
@@ -359,13 +357,13 @@ fn detail(
     request: &RequestDirectory,
     name: &str,
 ) -> Response {
-    // 设计只返回元数据；正文在命令运行时才加载。
+    // `get_at` 已经带回正文，随摘要一起放在 `template` 里返回。
     let directory = request.as_path();
     let command = match service.get_at(name, Some(directory)) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
-    Json(info(&command.summary)).into_response()
+    Json(info(&command)).into_response()
 }
 
 fn delete(
@@ -441,6 +439,17 @@ fn detail_v2(
     .into_response()
 }
 
+// The v2 command deletion contract uses the session domain for missing commands.
+fn delete_error(error: ExtensionError) -> Response {
+    match error {
+        ExtensionError::NotFound(name) => {
+            ApiError::not_found("session.not_found", format!("Command \"{name}\" not found"))
+                .into_response()
+        }
+        other => extension_error(other),
+    }
+}
+
 /// `DELETE /api/v2/command/{commandId}`：v2 的删除。与 v1 一样由目录使用
 /// 磁盘上的原生路径删除；回执里带上被删除文件的位置。
 fn delete_v2(
@@ -457,10 +466,10 @@ fn delete_v2(
     });
     let command = match service.get_at(&path.command_id, Some(&directory)) {
         Ok(value) => value,
-        Err(error) => return extension_error(error),
+        Err(error) => return delete_error(error),
     };
     if wanted.is_some_and(|scope| scope != command.summary.scope) {
-        return extension_error(ExtensionError::NotFound(path.command_id.clone()));
+        return delete_error(ExtensionError::NotFound(path.command_id.clone()));
     }
     // 给出作用域时只删除该作用域里的那一份，不回退到另一个作用域的副本。
     match service.remove_at(
@@ -473,7 +482,7 @@ fn delete_v2(
         })
         .into_response(),
         // 目录里已经没有这个命令：如实报告未删除，不回执成功。
-        Ok(false) => extension_error(ExtensionError::NotFound(path.command_id.clone())),
-        Err(error) => extension_error(error),
+        Ok(false) => delete_error(ExtensionError::NotFound(path.command_id.clone())),
+        Err(error) => delete_error(error),
     }
 }

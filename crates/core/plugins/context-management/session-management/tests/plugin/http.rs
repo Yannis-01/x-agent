@@ -611,8 +611,8 @@ async fn mount_with_backend() -> (
     )
     .await;
     assert!(
-        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2_usize).await,
-        "the session plugin did not register its endpoints twice"
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin did not register its endpoints"
     );
     (dir, routes, runtime, backend)
 }
@@ -748,7 +748,7 @@ async fn messages_apply_role_filter_and_cursor_pagination() {
 }
 
 #[tokio::test]
-async fn messages_validate_directory_and_workspace_bindings() {
+async fn messages_ignore_directory_and_workspace_bindings() {
     let (dir, routes, runtime) = mount().await;
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -769,30 +769,21 @@ async fn messages_validate_directory_and_workspace_bindings() {
         .session_id;
     let path = format!("/api/v1/session/{id}/message");
     let directory = percent_encode(&work.to_string_lossy());
-
-    let (status, body) = call(
-        &routes,
-        MESSAGES,
-        &format!("{path}?directory={directory}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200_u16, "{body}");
-
-    let (status, body) = call(&routes, MESSAGES, &format!("{path}?workspace=ws-1"), None).await;
-    assert_eq!(status, 200_u16, "{body}");
-
     let other = percent_encode(&dir.path().join("other").to_string_lossy());
-    for query in [
+    let (_, baseline) = call(&routes, MESSAGES, &path, None).await;
+    let queries = [
+        format!("directory={directory}"),
         format!("directory={other}"),
         "directory=relative/path".to_owned(),
         format!("directory={directory}&workspace=ws-1"),
+        "workspace=ws-1".to_owned(),
         "workspace=ws-other".to_owned(),
         "workspace=+".to_owned(),
-    ] {
+    ];
+    for query in queries {
         let (status, body) = call(&routes, MESSAGES, &format!("{path}?{query}"), None).await;
-        assert_eq!(status, 400_u16, "{query}: {body}");
-        assert_error(&body, "invalid_request", "session.invalid_request");
+        assert_eq!(status, 200_u16, "{query}: {body}");
+        assert_eq!(body, baseline, "{query}: {body}");
     }
 }
 

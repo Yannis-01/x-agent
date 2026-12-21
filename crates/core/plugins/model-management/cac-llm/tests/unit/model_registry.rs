@@ -195,7 +195,10 @@ fn role_resolution_respects_scope_and_prefers_the_sessions_provider() {
             .is_none()
     );
     assert_eq!(
-        runtime.role_model(Some(&scope), None, Small).unwrap().model_id,
+        runtime
+            .role_model(Some(&scope), None, Small)
+            .unwrap()
+            .model_id,
         "first-alternate"
     );
     assert_eq!(target(Deep).model_id, "second-alternate");
@@ -963,4 +966,133 @@ fn catalog_refresh_waits_until_an_admitted_selection_write_has_committed() {
         let _registration = refreshing.join().unwrap();
         assert!(runtime.resolve(&extra).is_none());
     });
+}
+
+#[tokio::test]
+async fn catalog_notification_tracks_visible_changes_and_ignores_equivalent_refreshes() {
+    use crate::CacLlmPlugin;
+    use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Runtime};
+    use model_access_contracts::services::LlmRuntime;
+    use model_providers_contracts::events::{CatalogModelUpdatedEvent, CatalogUpdatedEvent};
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = runtime.context();
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let (edits, mut edited) = tokio::sync::mpsc::unbounded_channel();
+    let _listener = host
+        .inject(
+            "test.catalog-listener",
+            InjectSpec::none(),
+            move |ctx: cordis_plugin_sdk::PluginRunContext| {
+                let send = send.clone();
+                let edits = edits.clone();
+                ctx.on(Listener::<CatalogModelUpdatedEvent>::sync(move |_, event| {
+                    let _ = edits.send(event.properties.clone());
+                    Ok(())
+                })
+                .options(ListenerOptions::global()))
+                    .unwrap();
+                ctx.on(Listener::<CatalogUpdatedEvent>::sync(move |_, event| {
+                    let _ = send.send(event.properties.clone());
+                    Ok(())
+                })
+                .options(ListenerOptions::global()))
+                    .unwrap();
+                async { Ok::<_, std::io::Error>(()) }
+            },
+        )
+        .await
+        .unwrap();
+    let _catalog = host.plugin(CacLlmPlugin, model()).await.unwrap();
+    let catalog = host.get::<LlmRuntime>().unwrap();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let handle = catalog
+        .call(|catalog, _| catalog.register_adapter(provider(), adapters(1, &dispatches)))
+        .unwrap()
+        .unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.changed_provider_ids, ["fixture"]);
+
+    handle
+        .update_catalog(provider(), adapters(1, &dispatches))
+        .unwrap();
+    let mut renamed = provider();
+    renamed.name = "Renamed".into();
+    handle
+        .update_catalog(renamed, adapters(1, &dispatches))
+        .unwrap();
+
+    let second = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.changed_provider_ids, ["fixture"]);
+    let mut handles = vec![handle];
+    // A deployment edit changes only the model. Preserve the provider's name.
+    let mut provider = provider();
+    provider.name = "Renamed".into();
+    provider.models.push("extra".into());
+    let mut routes = adapters(1, &dispatches);
+    routes.insert("extra".into(), routes["model"].clone());
+    catalog
+        .call(|catalog, _| {
+            catalog.replace_registered_adapters_with_default(
+                &mut handles,
+                vec![(provider, routes)],
+                &[],
+                Some(model()),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let edit = tokio::time::timeout(Duration::from_secs(2), edited.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(edit.revision, 3);
+    assert_eq!(edit.provider_id, "fixture");
+    assert_eq!(edit.model_id, "extra");
+    assert!(edit.capabilities.is_some());
+    let mut remaining = self::provider();
+    remaining.name = "Renamed".into();
+    handles[0]
+        .update_catalog(remaining, adapters(1, &dispatches))
+        .unwrap();
+    let removed = tokio::time::timeout(Duration::from_secs(2), edited.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.revision, 4);
+    assert_eq!(removed.model_id, "extra");
+    assert!(removed.capabilities.is_none());
+    assert!(receive.try_recv().is_err());
+
+}
+
+#[test]
+fn single_model_change_uses_effective_capabilities_and_excludes_batch_edits() {
+    use core_contracts::ModelCapabilities;
+    let provider = provider();
+    let mut caps = BTreeMap::from([("model".to_string(), ModelCapabilities::default())]);
+    let snapshot = |caps| {
+        (
+            BTreeMap::from([("fixture".into(), (provider.clone(), caps))]),
+            None,
+        )
+    };
+    let before = snapshot(caps.clone());
+    assert_eq!(super::single_model_change(&before, &before), None);
+    caps.get_mut("model").unwrap().context_window = Some(2048);
+    assert_eq!(
+        super::single_model_change(&before, &snapshot(caps.clone())),
+        Some(("fixture".into(), "model".into()))
+    );
+    caps.insert("another".into(), ModelCapabilities::default());
+    assert_eq!(super::single_model_change(&before, &snapshot(caps)), None);
 }

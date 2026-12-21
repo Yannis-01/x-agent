@@ -276,6 +276,43 @@ async fn last_user_prompt(
         .to_owned()
 }
 
+/// 读会话里最后一条 assistant 消息的纯文本，供 Stop / StopFailure 注入
+/// `last_assistant_message`（3.x 语义：末尾找 assistant，text 块 `\n` 拼接后 trim）。
+///
+/// 读不到（服务缺席、会话关闭、没有 assistant 消息或只有工具调用）时返回 None，
+/// Hook 收到的字段为 JSON null。
+async fn last_assistant_message(
+    sessions: Option<&cordis_plugin_sdk::ServiceRef<SessionService>>,
+    session_id: &str,
+) -> Option<String> {
+    let sessions = sessions?;
+    let sid = context_management_contracts::SessionId::from(session_id.to_owned());
+    let view = sessions
+        .call_async(move |sessions, _| async move {
+            sessions.api.get_session_messages(&sid, None)
+        })
+        .await;
+    let view = view.ok()?.ok()?;
+    view.messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant(conversation) => {
+                let text = conversation
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        MessageBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            _ => None,
+        })
+}
 /// 同一个 Run 只触发一次 UserPromptSubmit。
 ///
 /// 两个入口（`loop.prompt` 与 `loop.lifecycle` 的 BeforeLoopStart）可能同时收到同一次
@@ -461,7 +498,17 @@ pub(super) fn register(
                     let (name, extra) = match hook.stage {
                         LoopLifecycleStage::BeforeLoopStart => ("SubagentStart", json!({})),
                         LoopLifecycleStage::BeforeLoopEnd => {
-                            ("SubagentStop", json!({ "stop_hook_active": false }))
+                            // 本轮模型输出就是子代理的最终回复；空串按 3.x 语义给 null。
+                            let model_response = &hook.payload.turn.model_response;
+                            let last_message = (!model_response.trim().is_empty())
+                                .then(|| model_response.trim().to_owned());
+                            (
+                                "SubagentStop",
+                                json!({
+                                    "stop_hook_active": false,
+                                    "last_assistant_message": last_message,
+                                }),
+                            )
                         }
                         _ => return next.run(hook).await,
                     };
@@ -623,25 +670,31 @@ pub(super) fn register(
 
     // StopFailure：Run 结算为失败时通知；复用 agent.completed，过滤 Failed。
     let stop_failure = engine.clone();
+    let stop_failure_sessions = sessions.clone();
     ctx.on(
         Listener::<AgentCompletedEvent>::observer(move |_, envelope| {
             let engine = stop_failure.clone();
+            let sessions = stop_failure_sessions.clone();
             async move {
                 let payload = &envelope.properties;
                 if payload.outcome != LoopOutcome::Failed {
                     return Ok(());
                 }
+                let session_id = payload.identity.session_id.to_string();
+                let last_message =
+                    last_assistant_message(sessions.as_ref(), &session_id).await;
                 let req = session_request(
                     &engine,
                     "StopFailure",
-                    payload.identity.session_id.to_string(),
+                    session_id,
                     if let Some(error) = payload.errors.first() {
                         json!({
                             "error": stop_failure_error(error.reason),
                             "error_details": error.message,
+                            "last_assistant_message": last_message,
                         })
                     } else {
-                        json!({ "error": "unknown" })
+                        json!({ "error": "unknown", "last_assistant_message": last_message })
                     },
                 );
                 let _batch = super::event_result(&engine, req).await;
@@ -682,13 +735,17 @@ pub(super) fn register(
     // 内核只在正常停止时派发续推（出错直接进终态），`error` 恒为空；保留这个判断是
     // 防御性的：万一内核以后在出错轮次也派发，这里仍按旧语义把出错轮次交给重试决策。
     let stop = engine.clone();
+    let stop_sessions = sessions.clone();
     ctx.on(Listener::<LoopContinuationWaterfall>::around(
         move |_, input: LoopContinuationInput, next| {
             let engine = stop.clone();
+            let sessions = stop_sessions.clone();
             Box::pin(async move {
                 if input.error.is_some() {
                     return next.run(input).await;
                 }
+                let last_message =
+                    last_assistant_message(sessions.as_ref(), input.session_id.as_str()).await;
                 let req = session_request(
                     &engine,
                     "Stop",
@@ -697,6 +754,7 @@ pub(super) fn register(
                         "stop_hook_active": engine.0.stop_hook_active(input.session_id.as_str()),
                         "turn_count": input.turn_count,
                         "tool_call_count": input.tool_call_count,
+                        "last_assistant_message": last_message,
                     }),
                 );
                 let batch = super::event_result(&engine, req).await;

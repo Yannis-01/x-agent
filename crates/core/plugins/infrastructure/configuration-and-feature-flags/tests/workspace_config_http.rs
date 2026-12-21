@@ -283,6 +283,33 @@ async fn rejects_protected_or_invalid_fields_without_committing_the_valid_half()
 }
 
 #[tokio::test]
+async fn invalid_temperature_reports_the_expected_type_without_persisting() {
+    let fixture = Fixture::start().await;
+    let (status, body) = fixture
+        .patch(
+            "/api/v1/config",
+            json!({"temperature":"secret-value"}),
+            Some(RequestPrincipal::Launcher),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["details"]["validation_errors"][0]["path"][0], "temperature",
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected number"),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("secret-value"));
+    assert!(!fixture.project.join(".cac").exists());
+}
+
+#[tokio::test]
 async fn malformed_companion_file_prevents_writing_the_other_family() {
     let fixture = Fixture::start().await;
     let malformed = fixture.project.join(".cac.json");

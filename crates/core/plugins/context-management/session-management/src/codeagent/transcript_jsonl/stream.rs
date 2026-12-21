@@ -25,12 +25,10 @@ use context_management_contracts::transcript::transcript::{
     TranscriptError,
 };
 use core_contracts::SessionId;
-use tokio::sync::mpsc;
-use tokio::task::spawn_blocking;
 
 use super::format::{
     BranchHead, FORMAT_VERSION, RecordKind, branch_head, entry_type, format_version, parse_record,
-    record_kind, scan_line_tags,
+    record_kind, scan_line_tags, scan_line_type_prefix,
 };
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -38,16 +36,15 @@ const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 /// 单次文件读取的字节上限：正向的 `BufReader` 容量、反向的块大小（与整体加载的流式路径一致）。
 pub(super) const READ_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// 生产者与消费者之间最多排队的批次数：消费方最多落后两个批次，内存上界因此与转录大小无关。
-const CHANNEL_CAPACITY: usize = 2;
-
 /// 内部修订号缺失时的哨兵：`parse_record` 原样返回它，用来判断这一行是否带行内修订号。
 const MISSING_REVISION: Revision = Revision::MAX;
 
 /// 解析后的流项：成功的一批条目，或一个终止流的中途错误。
 type BatchItem = Result<Vec<EntryRecord>, TranscriptError>;
 
-/// 在阻塞线程上启动生产者，并把有界通道包装成条目流；消费方丢弃流时生产者随之退出。
+/// 惰性拉取式流：每次 poll 在当前线程同步读取/解析一个批次，不在生产者与消费者之间
+/// 跨线程搬运 `Value`（跨线程大量分配/释放会放大 Windows 堆占用）；内存仍只驻留一个读块、
+/// 一条待解析行与一个批次。调用方如需避免阻塞异步运行时，应在外层阻塞任务/线程轮询。
 pub(super) fn spawn(
     path: PathBuf,
     session_id: SessionId,
@@ -55,64 +52,104 @@ pub(super) fn spawn(
     chunk: ReadChunk,
     reject_branch: bool,
 ) -> BoxEntryStream<'static> {
-    let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
-    spawn_blocking(move || produce(path, session_id, params, chunk, reject_branch, sender));
-    Box::pin(futures_util::stream::unfold(
-        receiver,
-        |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
-    ))
-}
+    enum State {
+        Start {
+            path: PathBuf,
+            session_id: SessionId,
+            params: ReadStreamParams,
+            chunk: ReadChunk,
+            reject_branch: bool,
+        },
+        Iter(Box<dyn Iterator<Item = BatchItem> + Send>),
+        Done,
+    }
 
-/// 阻塞线程上的生产者：打开文件，按方向逐批解析并发送；发送失败（消费方已丢弃流）即退出。
-fn produce(
-    path: PathBuf,
-    session_id: SessionId,
-    params: ReadStreamParams,
-    chunk: ReadChunk,
-    reject_branch: bool,
-    sender: mpsc::Sender<BatchItem>,
-) {
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
-        Err(error) => {
-            let _ = sender.blocking_send(Err(io_error(&session_id, error)));
-            return;
-        }
-    };
-    let plan = StreamPlan::new(params, chunk);
-    match plan.direction {
-        ReadDirection::Forward => {
-            let reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-            let batches = ForwardBatches::new(reader, path, session_id, plan, reject_branch);
-            for batch in batches {
-                if sender.blocking_send(batch).is_err() {
-                    return;
-                }
-            }
-        }
-        ReadDirection::Backward => {
-            let len = match file.metadata() {
-                Ok(metadata) => metadata.len(),
-                Err(error) => {
-                    let _ = sender.blocking_send(Err(io_error(&session_id, error)));
-                    return;
-                }
-            };
-            match BackwardBatches::new(file, len, path, session_id, plan, reject_branch) {
-                Ok(batches) => {
-                    for batch in batches {
-                        if sender.blocking_send(batch).is_err() {
-                            return;
-                        }
+    struct LazyStream {
+        state: State,
+    }
+
+    impl LazyStream {
+        fn next_batch(&mut self) -> Option<BatchItem> {
+            loop {
+                match &mut self.state {
+                    State::Start {
+                        path,
+                        session_id,
+                        params,
+                        chunk,
+                        reject_branch,
+                    } => {
+                        let path = path.clone();
+                        let session_id = session_id.clone();
+                        let params = params.clone();
+                        let chunk = *chunk;
+                        let reject_branch = *reject_branch;
+                        self.state = State::Done;
+                        let file = match File::open(&path) {
+                            Ok(file) => file,
+                            Err(error) if error.kind() == ErrorKind::NotFound => return None,
+                            Err(error) => return Some(Err(io_error(&session_id, error))),
+                        };
+                        let plan = StreamPlan::new(params, chunk);
+                        let iterator: Box<dyn Iterator<Item = BatchItem> + Send> =
+                            match plan.direction {
+                                ReadDirection::Forward => {
+                                    let reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+                                    Box::new(ForwardBatches::new(
+                                        reader,
+                                        path,
+                                        session_id,
+                                        plan,
+                                        reject_branch,
+                                    ))
+                                }
+                                ReadDirection::Backward => {
+                                    let len = match file.metadata() {
+                                        Ok(metadata) => metadata.len(),
+                                        Err(error) => {
+                                            return Some(Err(io_error(&session_id, error)));
+                                        }
+                                    };
+                                    match BackwardBatches::new(
+                                        file,
+                                        len,
+                                        path,
+                                        session_id,
+                                        plan,
+                                        reject_branch,
+                                    ) {
+                                        Ok(batches) => Box::new(batches),
+                                        Err(error) => return Some(Err(error)),
+                                    }
+                                }
+                            };
+                        self.state = State::Iter(iterator);
                     }
-                }
-                Err(error) => {
-                    let _ = sender.blocking_send(Err(error));
+                    State::Iter(iterator) => match iterator.next() {
+                        Some(batch) => return Some(batch),
+                        None => {
+                            self.state = State::Done;
+                            return None;
+                        }
+                    },
+                    State::Done => return None,
                 }
             }
         }
     }
+
+    Box::pin(futures_util::stream::unfold(
+        LazyStream {
+            state: State::Start {
+                path,
+                session_id,
+                params,
+                chunk,
+                reject_branch,
+            },
+        },
+        |mut stream| async move { stream.next_batch().map(|item| (item, stream)) },
+    ))
 }
 
 /// 逐条判定的流式读取计划：过滤、区间、条数上限与分块。
@@ -183,22 +220,37 @@ impl StreamPlan {
     ///
     /// 旧格式没有行内修订号，修订号按已解析条数编号：跳过一行会让后续编号错位，因此
     /// 只有带顶层行内修订号的行才走这条捷径；分支指针、旧格式与无法判别的行交给完整解析。
-    fn skips_before_parsing(&self, line: &[u8]) -> bool {
+    /// `modern` 为真表示本文件已确认是现代格式（首条可解析记录带行内修订号），此时只需看行首
+    /// 的 `type` / `subtype` 就能判定，不必扫完整行。
+    fn skips_before_parsing(&self, line: &[u8], modern: bool) -> bool {
         if self.select.is_none() && !self.skip_snapshots {
             return false;
         }
-        let Some(tags) = scan_line_tags(line) else {
-            return false;
+        let entry_type = if modern {
+            match scan_line_type_prefix(line) {
+                Some(kind) => kind,
+                None => {
+                    let Some(tags) = scan_line_tags(line) else {
+                        return false;
+                    };
+                    tags.entry_type
+                }
+            }
+        } else {
+            let Some(tags) = scan_line_tags(line) else {
+                return false;
+            };
+            if !tags.has_inline_revision {
+                return false;
+            }
+            tags.entry_type
         };
-        if !tags.has_inline_revision {
-            return false;
-        }
-        if self.skip_snapshots && tags.entry_type == Some(EntryType::FileHistorySnapshot) {
+        if self.skip_snapshots && entry_type == Some(EntryType::FileHistorySnapshot) {
             return true;
         }
         self.select
             .as_ref()
-            .is_some_and(|types| !tags.entry_type.is_some_and(|kind| types.contains(&kind)))
+            .is_some_and(|types| !entry_type.is_some_and(|kind| types.contains(&kind)))
     }
 
     /// 收一条已通过过滤的记录；满批时返回该批，由调用方交给消费者。
@@ -239,6 +291,8 @@ struct ForwardBatches<R> {
     parsed: Revision,
     branch_pointer: bool,
     first_record_checked: bool,
+    /// 文件是否为现代格式（首条非分支记录带行内修订号）：确认后 select 预判只看行首。
+    modern: Option<bool>,
     done: bool,
 }
 
@@ -260,6 +314,7 @@ impl<R: BufRead> ForwardBatches<R> {
             parsed: 0,
             branch_pointer: false,
             first_record_checked: false,
+            modern: None,
             done: false,
         }
     }
@@ -302,7 +357,11 @@ impl<R: BufRead> Iterator for ForwardBatches<R> {
             }
             let line = strip_line_end(&self.line);
             // 首条可解析记录必须先完整解析（格式版本与分支指针判定），通过后才按顶层类别早退。
-            if self.first_record_checked && self.plan.skips_before_parsing(line) {
+            if self.first_record_checked
+                && self
+                    .plan
+                    .skips_before_parsing(line, self.modern == Some(true))
+            {
                 continue;
             }
             // 分支指针不占修订号：首条是 branch 时，后续无行内修订号的行按记录数减一编号。
@@ -314,6 +373,10 @@ impl<R: BufRead> Iterator for ForwardBatches<R> {
             let Some(record) = parse_record(line, fallback) else {
                 continue;
             };
+            if self.modern.is_none() && record_kind(&record.entry) != Some(RecordKind::Branch) {
+                self.modern =
+                    Some(scan_line_tags(line).is_some_and(|tags| tags.has_inline_revision));
+            }
             if !self.first_record_checked {
                 self.first_record_checked = true;
                 let format = format_version(&record.entry);
@@ -366,6 +429,8 @@ struct BackwardBatches<R> {
     first_block: bool,
     /// 旧格式（没有行内修订号）预扫描得到的记录总数；现代文件为 `None`。
     total_records: Option<Revision>,
+    /// 文件是否为现代格式（首条记录带行内修订号或是分支指针）：确认后预判只看行首。
+    modern: bool,
     /// 已切好、待解析的行（从右往左）。
     lines: std::vec::IntoIter<Vec<u8>>,
     done: bool,
@@ -391,6 +456,7 @@ impl<R: Read + Seek> BackwardBatches<R> {
             right_is_line: false,
             first_block: true,
             total_records: None,
+            modern: false,
             lines: Vec::new().into_iter(),
             done: len == 0,
         };
@@ -422,6 +488,7 @@ impl<R: Read + Seek> BackwardBatches<R> {
             let mut buffered = BufReader::new(&mut this.reader);
             this.total_records = Some(count_records(&mut buffered, &this.session_id)?);
         }
+        this.modern = head.branch.is_some() || !head.legacy;
         this.reader
             .seek(SeekFrom::Start(0))
             .map_err(|error| io_error(&this.session_id, error))?;
@@ -496,7 +563,7 @@ impl<R: Read + Seek> Iterator for BackwardBatches<R> {
                 return self.plan.flush().map(Ok);
             }
             if let Some(line) = self.lines.next() {
-                if self.plan.skips_before_parsing(&line) {
+                if self.plan.skips_before_parsing(&line, self.modern) {
                     continue;
                 }
                 let Some(mut record) = parse_record(&line, MISSING_REVISION) else {

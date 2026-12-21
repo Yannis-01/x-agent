@@ -393,5 +393,5 @@ async fn the_reload_slash_command_reloads_through_the_registry() {
     )
     .await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "validation", "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
 }

@@ -940,3 +940,117 @@ async fn only_a_matching_initial_session_call_can_use_the_hosts_fixed_model() {
     assert!(prepared.complete(call(1)).await.is_ok());
     assert_eq!(sends.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn failed_discovery_distinguishes_missing_selection_from_no_usable_catalog() {
+    use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, PluginRunContext, Runtime};
+    use model_providers_contracts::events::{
+        CatalogEmptyEvent, SessionModelPermissionLostEvent, SessionModelPermissionRestoredEvent,
+    };
+    use model_providers_contracts::model_defaults::{
+        ModelCallDefaultsFuture, ModelCallDefaultsReader,
+    };
+    struct Failed;
+    impl ModelCallDefaultsReader for Failed {
+        fn catalog_fetch_failed(&self, _: Option<&ModelRouteScope>) -> bool {
+            true
+        }
+        fn get<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: Option<&'a ModelRouteScope>,
+            _: &'a core_contracts::ModelAdapterIdentity,
+        ) -> ModelCallDefaultsFuture<'a> {
+            Box::pin(async { Ok(Default::default()) })
+        }
+    }
+    let bus = Runtime::new(tokio::runtime::Handle::current());
+    let host = bus.context();
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut context) = tokio::sync::mpsc::unbounded_channel();
+    let _plugin = host
+        .inject(
+            "test.discovery-events",
+            InjectSpec::none(),
+            move |ctx: PluginRunContext| {
+                ctx.provide(Arc::new(ModelCallDefaults(Arc::new(Failed))))
+                    .unwrap();
+                macro_rules! listen {
+                    ($event:ty,$name:literal) => {{
+                        let send = send.clone();
+                        ctx.on(Listener::<$event>::sync(move |_, _| {
+                            send.send($name).unwrap();
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()))
+                            .unwrap();
+                    }};
+                }
+                listen!(CatalogEmptyEvent, "empty");
+                listen!(SessionModelPermissionLostEvent, "lost");
+                listen!(SessionModelPermissionRestoredEvent, "restored");
+                tx.send(ctx).unwrap();
+                async { Ok::<_, std::io::Error>(()) }
+            },
+        )
+        .await
+        .unwrap();
+    let notifications =
+        crate::model_events::ModelNotifications::new(context.recv().await.unwrap()).unwrap();
+    let selected = ModelRef {
+        provider_id: Some("test".into()),
+        model_id: "selected".into(),
+    };
+    let empty = crate::model_catalog(selected.clone(), vec![], BTreeMap::new());
+    let cached = |id: &str| {
+        let model = ModelRef {
+            model_id: id.into(),
+            ..selected.clone()
+        };
+        let adapter: Arc<dyn ModelAdapter> = Arc::new(FakeModel {
+            sends: Arc::new(AtomicUsize::new(0)),
+            capabilities: ModelCapabilities::default(),
+            profile: None,
+        });
+        crate::model_catalog(
+            model.clone(),
+            vec![ModelProviderInfo {
+                id: "test".into(),
+                name: "test".into(),
+                models: vec![id.into()],
+                default_model: id.into(),
+            }],
+            BTreeMap::from([(model, adapter)]),
+        )
+    };
+    let other = cached("another");
+    let restored = cached("selected");
+    let mut call = runtime(&empty).context;
+    call.session_id = Some("discovery".into());
+    for (catalog, usable, expected) in [
+        (&empty, false, Some("empty")),
+        (&empty, false, None),
+        (&other, false, Some("lost")),
+        (&empty, false, Some("empty")),
+        (&restored, true, Some("restored")),
+        (&restored, true, None),
+        (&empty, false, Some("empty")),
+    ] {
+        let scoped = ScopedModelRuntime::for_catalog(catalog, None, None, call.clone(), CODECS)
+            .with_call_defaults(Some(host.get::<ModelCallDefaults>().unwrap()))
+            .with_events(notifications.clone());
+        let options = PrepareCallOptions {
+            target: Some(ModelTargetOptions {
+                route: selected.provider_id.clone(),
+                model_id: Some(selected.model_id.clone()),
+            }),
+            controls: None,
+        };
+        let result = SessionModelFallback::Selected(selected.clone())
+            .scope(&call, scoped.prepare_call(Some(options), None))
+            .await;
+        assert_eq!(result.is_ok(), usable);
+        assert_eq!(events.try_recv().ok(), expected);
+        assert!(events.try_recv().is_err());
+    }
+}

@@ -212,3 +212,36 @@ async fn optional_json_allows_absence_and_still_validates_supplied_input() {
         serde_json::from_slice(&to_bytes(invalid.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(error["error"]["error_code"], "probe.invalid_request");
 }
+
+#[tokio::test]
+async fn reload_reports_invalid_types_before_dispatch() {
+    let router = codeagent_plugin_http_server::server_lifecycle::routes::<()>(
+        None,
+        |_| true,
+        |_| panic!("invalid reload published an event"),
+    )
+    .into_router();
+    for version in ["v1", "v2"] {
+        for (types, expected) in [(json!([]), ">=1"), (json!(["unknown"]), "Invalid option")] {
+            let request = Request::post(format!("/api/{version}/server/reload"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"types": types}).to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"]["details"]["validation_errors"][0]["path"][0], "types",
+                "{body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected),
+                "{body}"
+            );
+        }
+    }
+}

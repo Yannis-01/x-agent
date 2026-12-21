@@ -56,9 +56,10 @@ use uuid::Uuid;
 
 use super::codec::{message_entry, op_entry};
 use super::ids::generate_message_id;
-use super::message_log::{MessageLog, Op, revision_id, revision_number};
+use super::message_store::MessageStoreError;
 use super::registry::SessionEntry;
 use super::session::{Session, map_write_error, registry_poisoned_write};
+use super::view_log::{Op, ViewLog, revision_id, revision_number};
 use crate::codeagent::transcript::{entry_value, with_entry_envelope};
 
 /// 日志 target。
@@ -125,15 +126,23 @@ impl Session {
         self.with_entry(session_id, |entry| match revision {
             None => Ok(MessageView {
                 revision: revision_id(entry.log.revision()),
-                messages: entry.log.view().to_vec(),
+                messages: entry
+                    .log
+                    .materialize()
+                    .map_err(|error| SessionError::Internal(error.to_string()))?,
             }),
-            Some(revision) => revision_number(revision)
-                .and_then(|number| entry.log.view_at(number))
-                .ok_or_else(|| unknown_revision(revision))
-                .map(|messages| MessageView {
+            Some(revision) => {
+                let number = revision_number(revision).ok_or_else(|| unknown_revision(revision))?;
+                let messages = entry
+                    .log
+                    .materialize_at(number)
+                    .map_err(|error| SessionError::Internal(error.to_string()))?
+                    .ok_or_else(|| unknown_revision(revision))?;
+                Ok(MessageView {
                     revision: revision.clone(),
                     messages,
-                }),
+                })
+            }
         })?
     }
 
@@ -263,9 +272,13 @@ impl Session {
                     let committed = committed_messages(&op, failure.landed, &persisted);
                     let _ = self.update_locked_entry(session_id, &write_lock, |entry| {
                         if committed.is_empty() {
-                            entry.log.revision()
+                            Ok(entry.log.revision())
                         } else {
-                            entry.log.apply(Op::Append(committed))
+                            let result = entry.log.apply(Op::Append(committed));
+                            if result.is_ok() {
+                                entry.summary = None;
+                            }
+                            result
                         }
                     });
                     tracing::warn!(
@@ -281,8 +294,15 @@ impl Session {
         };
         // ⑥
         let revision = self
-            .update_locked_entry(session_id, &write_lock, |entry| entry.log.apply(op))
-            .map_err(wrap)?;
+            .update_locked_entry(session_id, &write_lock, |entry| {
+                let result = entry.log.apply(op);
+                if result.is_ok() {
+                    entry.summary = None;
+                }
+                result
+            })
+            .map_err(wrap)?
+            .map_err(|error| wrap(MessageWriteError::Internal(error.to_string())))?;
         // 视图已更新，此时发布消息事件：订阅方读到的视图包含这次写入的结果。`is_mute` 的消息
         // 不让上层感知：它们既不产生 `session-management/message/created`，被移除时也不产生
         // `session-management/message/removed`。
@@ -396,9 +416,9 @@ impl Session {
         range: MessageRange,
         mut messages: Vec<Message>,
     ) -> Result<WritePlan, ReplaceMessageError> {
-        let view = entry.log.view();
-        let (start, end) =
-            locate_range(&entry.log, &range).ok_or(ReplaceMessageError::InvalidRange(range))?;
+        let (start, end) = locate_range(&entry.log, &range)
+            .map_err(plan_store_error::<ReplaceMessageError>)?
+            .ok_or(ReplaceMessageError::InvalidRange(range))?;
         validate(&messages).map_err(ReplaceMessageError::InvalidMessage)?;
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
@@ -418,7 +438,11 @@ impl Session {
         // 生效——空替换表示删除区间，仍要写操作条目。
         let view_only =
             !messages.is_empty() && messages.iter().all(|message| !message.head().is_persist);
-        let entries = match persisted_bounds(view, start, end) {
+        let entries = match entry
+            .log
+            .persisted_bounds(start, end)
+            .map_err(plan_store_error::<ReplaceMessageError>)?
+        {
             _ if view_only => Vec::new(),
             Some((from, to)) => vec![op_entry(
                 kind,
@@ -433,7 +457,10 @@ impl Session {
                 OperationKind::Insert,
                 None,
                 None,
-                next_persisted(view, end + 1),
+                entry
+                    .log
+                    .next_persisted(end + 1)
+                    .map_err(plan_store_error::<ReplaceMessageError>)?,
                 inline,
                 &cwd,
                 &now,
@@ -466,12 +493,12 @@ impl Session {
         before_message_id: Option<MessageId>,
         mut messages: Vec<Message>,
     ) -> Result<WritePlan, InsertMessageError> {
-        let view = entry.log.view();
         let at = match before_message_id {
-            None => view.len(),
+            None => entry.log.len(),
             Some(before) => entry
                 .log
                 .position(&before)
+                .map_err(plan_store_error::<InsertMessageError>)?
                 .ok_or(InsertMessageError::AnchorNotFound(before))?,
         };
         validate(&messages).map_err(InsertMessageError::InvalidMessage)?;
@@ -486,7 +513,10 @@ impl Session {
                 OperationKind::Insert,
                 None,
                 None,
-                next_persisted(view, at),
+                entry
+                    .log
+                    .next_persisted(at)
+                    .map_err(plan_store_error::<InsertMessageError>)?,
                 inline,
                 &cwd,
                 &now,
@@ -512,12 +542,16 @@ impl Session {
         entry: &SessionEntry,
         range: MessageRange,
     ) -> Result<WritePlan, DeleteMessageError> {
-        let view = entry.log.view();
-        let (start, end) =
-            locate_range(&entry.log, &range).ok_or(DeleteMessageError::InvalidRange(range))?;
+        let (start, end) = locate_range(&entry.log, &range)
+            .map_err(plan_store_error::<DeleteMessageError>)?
+            .ok_or(DeleteMessageError::InvalidRange(range))?;
         let (_, now) = self.now();
         let cwd = entry.workspace_cwd().to_path_buf();
-        let entries = match persisted_bounds(view, start, end) {
+        let entries = match entry
+            .log
+            .persisted_bounds(start, end)
+            .map_err(plan_store_error::<DeleteMessageError>)?
+        {
             Some((from, to)) => vec![op_entry(
                 OperationKind::Delete,
                 Some(from),
@@ -529,7 +563,13 @@ impl Session {
             )],
             None => Vec::new(),
         };
-        let removed = view[start..=end].iter().map(removed_payload).collect();
+        let removed = entry
+            .log
+            .messages_in_range(start, end)
+            .map_err(plan_store_error::<DeleteMessageError>)?
+            .iter()
+            .map(removed_payload)
+            .collect();
         Ok(WritePlan {
             entries,
             op: Op::Delete { start, end },
@@ -547,12 +587,12 @@ impl Session {
         entry: &SessionEntry,
         message_id: Option<MessageId>,
     ) -> Result<WritePlan, RewindMessageError> {
-        let view = entry.log.view();
         let keep = match &message_id {
             None => 0,
             Some(message_id) => entry
                 .log
                 .position(message_id)
+                .map_err(plan_store_error::<RewindMessageError>)?
                 .ok_or(RewindMessageError::AnchorNotFound(message_id.clone()))?,
         };
         let (_, now) = self.now();
@@ -567,7 +607,11 @@ impl Session {
                 &cwd,
                 &now,
             )],
-            Some(_) => match next_persisted(view, keep) {
+            Some(_) => match entry
+                .log
+                .next_persisted(keep)
+                .map_err(plan_store_error::<RewindMessageError>)?
+            {
                 Some(anchor) => vec![op_entry(
                     OperationKind::Rewind,
                     None,
@@ -580,7 +624,17 @@ impl Session {
                 None => Vec::new(),
             },
         };
-        let removed = view[keep..].iter().map(removed_payload).collect();
+        let removed = if keep < entry.log.len() {
+            entry
+                .log
+                .messages_in_range(keep, entry.log.len() - 1)
+                .map_err(plan_store_error::<RewindMessageError>)?
+                .iter()
+                .map(removed_payload)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(WritePlan {
             entries,
             op: Op::Rewind { keep },
@@ -669,42 +723,54 @@ fn inline_entries(messages: &[Message], cwd: &Path, session_id: &SessionId) -> V
         .collect()
 }
 
-/// 视图 `[start, end]` 内第一条与最后一条持久化消息的 uuid；区间里没有持久化消息时为 `None`。
-fn persisted_bounds(view: &[Message], start: usize, end: usize) -> Option<(String, String)> {
-    let from = view[start..=end].iter().find_map(anchor_uuid)?;
-    let to = view[start..=end].iter().rev().find_map(anchor_uuid)?;
-    Some((from, to))
+/// 视图操作定位闭区间 `[range.start, range.end]`。同一条消息可能占连续多行，终点取最后一次出现。
+fn locate_range(
+    log: &ViewLog,
+    range: &MessageRange,
+) -> Result<Option<(usize, usize)>, MessageStoreError> {
+    let Some(start) = log.position(&range.start)? else {
+        return Ok(None);
+    };
+    let Some(end) = log.last_position(&range.end)? else {
+        return Ok(None);
+    };
+    Ok((start <= end).then_some((start, end)))
 }
 
-/// `from` 起第一条持久化消息的 uuid；没有时为 `None`（盘上表示「追加到末尾」）。
-fn next_persisted(view: &[Message], from: usize) -> Option<String> {
-    view[from..].iter().find_map(anchor_uuid)
+fn plan_store_error<E>(error: MessageStoreError) -> E
+where
+    E: FromStorePlanError,
+{
+    E::from_store_error(error)
 }
 
-/// 编辑锚点指向的消息 uuid：持久化消息用自身，视图投影副本用元数据里记录的原消息 uuid。
-///
-/// 投影把旧工具结果换成 `is_persist == false` 的副本（不写替换操作、原文留在转录里），副本在
-/// [`context_management_contracts::ORIGINAL_UUID_META`] 里记住原条目 uuid。锚点解析到这里时
-/// 还原成原条目，删除/回退/插入才能真正作用在持久化历史上，而不是被跳过后留下可重放的原文。
-fn anchor_uuid(message: &Message) -> Option<String> {
-    let head = message.head();
-    if head.is_persist {
-        return Some(head.uuid.clone());
+/// 各写入计划错误类型都把分页存储错误映射到 `Write(Internal(...))`。
+trait FromStorePlanError {
+    fn from_store_error(error: MessageStoreError) -> Self;
+}
+
+impl FromStorePlanError for ReplaceMessageError {
+    fn from_store_error(error: MessageStoreError) -> Self {
+        Self::Write(MessageWriteError::Internal(error.to_string()))
     }
-    head.meta
-        .get(context_management_contracts::ORIGINAL_UUID_META)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
-/// 定位闭区间 `[range.start, range.end]`：两端都要在当前视图里，且起点不晚于终点。
-///
-/// 同一条消息可能占连续多行（一次模型回复的每个内容块各一行、共用消息标识），所以终点取它
-/// 最后一次出现的位置：按标识删掉一条消息时，它的每一行都要一起删掉。
-fn locate_range(log: &MessageLog, range: &MessageRange) -> Option<(usize, usize)> {
-    let start = log.position(&range.start)?;
-    let end = log.last_position(&range.end)?;
-    (start <= end).then_some((start, end))
+impl FromStorePlanError for InsertMessageError {
+    fn from_store_error(error: MessageStoreError) -> Self {
+        Self::Write(MessageWriteError::Internal(error.to_string()))
+    }
+}
+
+impl FromStorePlanError for DeleteMessageError {
+    fn from_store_error(error: MessageStoreError) -> Self {
+        Self::Write(MessageWriteError::Internal(error.to_string()))
+    }
+}
+
+impl FromStorePlanError for RewindMessageError {
+    fn from_store_error(error: MessageStoreError) -> Self {
+        Self::Write(MessageWriteError::Internal(error.to_string()))
+    }
 }
 
 /// 会话是否正是 `write_lock` 串行化的那个（写锁随条目一起创建，重新登记就会换一把）。

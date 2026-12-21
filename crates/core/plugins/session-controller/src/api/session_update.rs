@@ -63,6 +63,13 @@ pub fn register(
                 let sessions = Arc::clone(&sessions);
                 let context = context.clone();
                 async move {
+                    if let Some(mode) = body
+                        .get("permission_mode")
+                        .and_then(serde_json::Value::as_str)
+                        && context_management_contracts::parse_permission_mode(mode).is_none()
+                    {
+                        return Err(super::session::invalid_permission_mode());
+                    }
                     let request = if prefix == "/api/v2" {
                         let model_only = body.as_object().is_some_and(|fields| fields.len() == 1);
                         let patch: SessionUpdateV2 = serde_json::from_value(body)
@@ -282,7 +289,7 @@ fn permission_mode_text(mode: &PermissionModeInput) -> Result<String, ApiError> 
     serde_json::to_value(mode)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))
+        .ok_or_else(super::session::invalid_permission_mode)
 }
 
 fn invalid_request(message: &str) -> ApiError {

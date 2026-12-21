@@ -1,3 +1,4 @@
+pub mod sessions;
 mod service_snapshot;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use context_management_contracts::transcript::empty_entry_stream;

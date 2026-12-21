@@ -138,6 +138,54 @@ fn the_hook_changes_a_description_removes_a_command_and_adds_commands() {
     assert!(service.remove_at("greet", None, None).is_err());
 }
 
+/// 问题 #79：带正文的清单（`definitions_at`）与摘要清单走同一套规则——名称和
+/// 顺序相同，钩子对描述、删除和新增的修改同样生效，并且每一项都带着正文。
+#[test]
+fn the_listing_with_bodies_follows_the_same_rules_as_the_summary_listing() {
+    let (_user, catalog, service) = two_commands();
+    catalog
+        .apply_hook_definitions(&[
+            kept("build", "Build the project"),
+            added("/greet", "Greet someone", "Hello $ARGUMENTS"),
+            added("ship", "", "Ship the project."),
+        ])
+        .unwrap();
+
+    let summaries = service.list().unwrap();
+    let definitions = service.definitions_at(None).unwrap();
+    let summary_names: Vec<&str> = summaries
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    let definition_names: Vec<&str> = definitions
+        .iter()
+        .map(|command| command.summary.name.as_str())
+        .collect();
+    assert_eq!(definition_names, ["build", "greet", "ship"]);
+    assert_eq!(definition_names, summary_names);
+
+    // An existing command keeps its body and takes the changed description.
+    let build = definitions
+        .iter()
+        .find(|command| command.summary.name == "build")
+        .unwrap();
+    assert_eq!(build.summary.description, "Build the project");
+    assert_eq!(build.content, "Run the build.");
+    // A command the hook removed is not listed with a body either.
+    assert!(
+        definitions
+            .iter()
+            .all(|command| command.summary.name != "deploy")
+    );
+    // A command the hook added carries the body the hook gave.
+    let greet = definitions
+        .iter()
+        .find(|command| command.summary.name == "greet")
+        .unwrap();
+    assert_eq!(greet.content, "Hello $ARGUMENTS");
+    assert_eq!(greet.summary.path, "hook:greet");
+}
+
 #[test]
 fn an_added_command_never_replaces_a_command_that_exists() {
     let (_user, catalog, service) = two_commands();

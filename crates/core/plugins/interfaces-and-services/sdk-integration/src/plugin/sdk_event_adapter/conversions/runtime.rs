@@ -274,6 +274,12 @@ fn session_completed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>
 /// 这条记录没有 wire 形态，读侧跳过（重试也不可能得到不同的结果）。途中出过、但已被
 /// 响应式压缩恢复的错误不属于这里：运行结束没有成功才补这条事件。
 fn session_error(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
+    // A historical model retry used the same SDK name as a terminal runtime error.
+    if event.r#type == "session.error"
+        && event.properties.get("kind").and_then(|v| v.as_str()) == Some("model_retry_scheduled")
+    {
+        return super::model::session_retry(event);
+    }
     if !from_agent_runtime(event) {
         return Ok(None);
     }

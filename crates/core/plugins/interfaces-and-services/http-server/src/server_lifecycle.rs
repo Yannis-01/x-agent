@@ -1,7 +1,7 @@
 //! HTTP forwarding for server lifecycle operations. Handlers only validate,
 //! dispatch Cordis events, collect participant results, and map status codes.
 
-use agent_plugin_http::{Json, Query};
+use agent_plugin_http::{ApiError, Json, Query};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -174,11 +174,13 @@ pub(crate) async fn reload(
     }
     let mut requested = body.types.unwrap_or_else(|| ALL_RELOAD_TYPES.to_vec());
     if requested.is_empty() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "types must be non-empty",
-        );
+        return ApiError::validation_error(
+            "server.invalid_request",
+            "types",
+            "types must contain >=1 item",
+            &[],
+        )
+        .into_response();
     }
     requested.sort_by_key(|value| ALL_RELOAD_TYPES.iter().position(|item| item == value));
     requested.dedup();

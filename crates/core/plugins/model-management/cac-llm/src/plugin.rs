@@ -168,12 +168,20 @@ fn publish_runtime(
     context: &PluginRunContext,
     runtime: ModelRegistry,
 ) -> Result<(), ResourceError> {
-    let runtime = Arc::new(runtime);
+    let runtime = Arc::new(runtime.with_events(context.clone()));
     let retired = runtime.clone();
     context.defer_sync("retire model runtime", move || {
         retired.retire();
         Ok::<_, Infallible>(())
     })?;
+    let publisher = context.clone();
+    context.provide(Arc::new(
+        model_access_contracts::services::ThinkingNotifications(Arc::new(
+            move |session, previous, enabled| {
+                crate::model_events::thinking_saved(&publisher, session, previous, enabled)
+            },
+        )),
+    ))?;
     context.provide(Arc::new(LlmRuntime::new(runtime)))?;
     Ok(())
 }
@@ -186,6 +194,7 @@ mod factory;
 pub use factory::Factory;
 mod model_port;
 pub use model_port::ModelPortPlugin;
+mod public_events;
 mod request_log;
 mod runtime;
 pub use request_log::LlmRequestPlugin;

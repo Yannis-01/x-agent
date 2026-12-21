@@ -225,14 +225,14 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
             "/api/v1/config/providers",
             "wrong",
             StatusCode::UNAUTHORIZED,
-            "permission_denied",
+            "unauthorized",
         ),
         (
             Method::GET,
             "/api/v2/config/providers",
             "wrong",
             StatusCode::UNAUTHORIZED,
-            "permission_denied",
+            "unauthorized",
         ),
         (
             Method::GET,
@@ -267,14 +267,14 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
             "/api/v1/status",
             scoped.expose_secret(),
             StatusCode::UNAUTHORIZED,
-            "permission_denied",
+            "unauthorized",
         ),
         (
             Method::GET,
             "/api/v2/config/providers/extra",
             scoped.expose_secret(),
             StatusCode::UNAUTHORIZED,
-            "permission_denied",
+            "unauthorized",
         ),
         (
             Method::POST,
@@ -302,7 +302,7 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
             "/api/v1/model-providers/p/credential/extra",
             scoped_write.expose_secret(),
             StatusCode::UNAUTHORIZED,
-            "permission_denied",
+            "unauthorized",
         ),
     ] {
         let request = axum::http::Request::builder()
@@ -316,7 +316,12 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
         assert_eq!(response.status(), expected, "{path}");
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["code"], code);
+        if expected == StatusCode::UNAUTHORIZED {
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["error_code"], "auth.invalid_request");
+        } else {
+            assert_eq!(body["code"], code);
+        }
     }
 }
 

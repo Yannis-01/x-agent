@@ -89,6 +89,60 @@ async fn verify_lifecycle() {
         .unwrap();
     assert_eq!(custom.ready().await.unwrap().state, FiberState::Active);
     assert!(context.get::<CustomModels>().is_ok());
+    use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, PluginRunContext};
+    use model_access_contracts::events::ThinkingChangedEvent;
+    use model_access_contracts::services::ThinkingNotifications;
+    use model_providers_contracts::events::ProviderAccountAddedEvent;
+    use model_providers_contracts::services::{ProviderAccountNotifications, ProviderAccounts};
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let _subscriber = context
+        .inject(
+            "test.model-settings",
+            InjectSpec::none(),
+            move |plugin: PluginRunContext| {
+                let accounts = send.clone();
+                let thinking = send.clone();
+                plugin
+                    .on(
+                        Listener::<ProviderAccountAddedEvent>::sync(move |_, event| {
+                            accounts.send(event.properties.account_id.clone()).unwrap();
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()),
+                    )
+                    .unwrap();
+                plugin
+                    .on(Listener::<ThinkingChangedEvent>::sync(move |_, event| {
+                        thinking.send(event.session_id.clone().unwrap()).unwrap();
+                        Ok(())
+                    })
+                    .options(ListenerOptions::global()))
+                    .unwrap();
+                async { Ok::<_, std::io::Error>(()) }
+            },
+        )
+        .await
+        .unwrap();
+    context
+        .get::<ProviderAccountNotifications>()
+        .unwrap()
+        .call(|notices, _| {
+            let saved = ProviderAccounts {
+                bindings: [("account".into(), Some(2))].into(),
+                active: None,
+            };
+            (notices.0)("volcano", &ProviderAccounts::default(), &saved);
+        })
+        .unwrap();
+    context
+        .get::<ThinkingNotifications>()
+        .unwrap()
+        .call(|notices, _| {
+            (notices.0)(&"session".into(), false, true);
+        })
+        .unwrap();
+    assert_eq!(seen.try_recv().unwrap(), "account");
+    assert_eq!(seen.try_recv().unwrap(), "session");
     let models = context.get::<LlmRuntime>().unwrap();
     assert_eq!(
         models
