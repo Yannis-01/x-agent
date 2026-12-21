@@ -2,8 +2,8 @@
 //! 挂载 [`SessionMetaCwdPlugin`]，经 `SessionMetaCwdService` 调用 `cd`，断言：
 //! - `inject` 声明的依赖被解析、`apply` 把服务发布到当前代次；
 //! - `cd` 完成后经 `ctx.emit` 发布 `session-management/session/cwd_change`；
-//! - `workspace_management` 提供的信任判定在这里生效：未受信任且没有声明 `trust=true` 时返回
-//!   `NotTrusted`；
+//! - `workspace_management` 提供的信任读写在这里生效：显式 `trust=false` 且未受信任时返回
+//!   `NotTrusted`，`trust=true` 登记信任并把响应里的 `trusted` 置真；
 //! - 缺少依赖时插件不激活。
 
 #[path = "../support/session_meta_cwd.rs"]
@@ -259,12 +259,6 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
             .await
             .unwrap(),
     );
-    // 目标目录已受信任：不需要声明 `trust=true`，结果里的 trusted 为真。
-    ctx.service_snapshot::<WorkspaceService>()
-        .unwrap()
-        .set_trust(&to, true)
-        .await
-        .unwrap();
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
             .await
@@ -281,13 +275,21 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
     let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
     let change = service
         .api
-        .set_cwd(&session_id, to.clone(), true)
+        .set_cwd(&session_id, to.clone(), Some(true))
         .await
         .unwrap();
 
     assert_eq!(change.previous_directory, from);
     assert_eq!(change.directory, to);
-    assert!(change.trusted);
+    assert!(change.trusted, "trust=true 登记信任后响应 trusted 为真");
+    assert!(
+        ctx.service_snapshot::<WorkspaceService>()
+            .unwrap()
+            .is_trusted(&to)
+            .await
+            .unwrap(),
+        "trust=true 应把目标目录写入全局信任状态"
+    );
     assert_eq!(session.cwd_of(&session_id), Some(to.clone()));
     assert_eq!(
         transcript.relocations(),
@@ -369,7 +371,7 @@ async fn cd_awaits_sync_change_subscribers_and_ignores_their_failures() {
     let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
     let change = service
         .api
-        .set_cwd(&session_id, to.clone(), true)
+        .set_cwd(&session_id, to.clone(), Some(true))
         .await
         .unwrap();
     assert!(done.load(Ordering::SeqCst), "cd 必须等到同步刷新订阅者完成");
@@ -457,7 +459,7 @@ async fn a_rejected_scope_rebind_fails_cd_and_allows_retry() {
     let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
     let error = service
         .api
-        .set_cwd(&session_id, to.clone(), true)
+        .set_cwd(&session_id, to.clone(), Some(true))
         .await
         .unwrap_err();
     assert!(matches!(error, CwdError::Migration(_)), "实得 {error:?}");
@@ -480,7 +482,7 @@ async fn a_rejected_scope_rebind_fails_cd_and_allows_retry() {
     drop(reject);
     let change = service
         .api
-        .set_cwd(&session_id, to.clone(), true)
+        .set_cwd(&session_id, to.clone(), Some(true))
         .await
         .unwrap();
     assert_eq!(change.directory, to);
@@ -620,8 +622,8 @@ async fn session_meta_create_records_the_current_directory() {
     }
 }
 
-/// 装配层把 `workspace_management` 的信任判定带进业务实现：未受信任的目录不带声明时经已发布的
-/// 服务返回 `NotTrusted`，会话目录保持不变。
+/// 装配层把 `workspace_management` 的信任判定带进业务实现：信任来源缺席时显式拒绝未受信任
+/// 目录、未声明信任时放行但 `trusted` 为假。
 #[tokio::test]
 async fn an_untrusted_directory_is_rejected_through_the_published_service() {
     let root = tempfile::tempdir().unwrap();
@@ -667,13 +669,21 @@ async fn an_untrusted_directory_is_rejected_through_the_published_service() {
     let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
     let error = service
         .api
-        .set_cwd(&session_id, to.clone(), false)
+        .set_cwd(&session_id, to.clone(), Some(false))
         .await
         .unwrap_err();
 
-    assert_eq!(error, CwdError::NotTrusted(to));
+    assert_eq!(error, CwdError::NotTrusted(to.clone()));
     assert_eq!(session.cwd_of(&session_id), Some(from), "被拦下时目录不变");
     assert!(transcript.flush_calls().is_empty(), "被拦下时不得 flush");
+
+    let change = service
+        .api
+        .set_cwd(&session_id, to.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(change.directory, to);
+    assert!(!change.trusted, "缺少信任来源时 trusted 为 false");
 
     for fiber in fibers {
         let _ = fiber.dispose().await;

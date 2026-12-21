@@ -807,8 +807,8 @@ struct Host {
 ///
 /// - 会话 ID 为 [`MISSING_SESSION`] 时一律 `NotFound`；
 /// - `cd` 的目标目录含 `not-a-directory` → `InvalidDirectory`；
-/// - `cd` 未置 `trust` 且目录含 `untrusted` → `NotTrusted`；
-/// - 其余按成功返回：`cd` 的会话目录就是目标目录，返回的 `trusted` 为真。
+/// - `cd` 显式 `trust=false` 且目录含 `untrusted` → `NotTrusted`；
+/// - 其余按成功返回：`cd` 的会话目录就是目标目录，未经 `trust=true` 的未受信任目录 `trusted` 为假。
 struct FakeCwd;
 
 impl SessionMetaCwdApi for FakeCwd {
@@ -816,7 +816,7 @@ impl SessionMetaCwdApi for FakeCwd {
         &'a self,
         session_id: &'a SessionId,
         target_dir: std::path::PathBuf,
-        trust: bool,
+        trust: Option<bool>,
     ) -> BoxFuture<'a, Result<CwdChange, CwdError>> {
         Box::pin(async move {
             if session_id.as_str() == MISSING_SESSION {
@@ -826,15 +826,15 @@ impl SessionMetaCwdApi for FakeCwd {
             if target.contains("not-a-directory") {
                 return Err(CwdError::InvalidDirectory(target_dir));
             }
-            if !trust && target.contains("untrusted") {
+            if trust == Some(false) && target.contains("untrusted") {
                 return Err(CwdError::NotTrusted(target_dir));
             }
+            let trusted = trust == Some(true) || !target.contains("untrusted");
             Ok(CwdChange {
                 session: session_response(session_id, target_dir.clone()),
                 previous_directory: std::path::PathBuf::from("/previous-directory"),
                 directory: target_dir,
-                // 目标目录要么已受信任，要么本次由 `trust=true` 登记，两种情况都算受信任。
-                trusted: true,
+                trusted,
             })
         })
     }
@@ -2778,7 +2778,7 @@ fn assert_no_null(value: &serde_json::Value, path: &str) {
     }
 }
 
-/// 契约里的 `trust` 可省略：不置 `trust` 时目录必须已受信任，未受信任返回 403。
+/// 显式 `trust=false` 且目录未受信任时返回 403。
 #[tokio::test]
 async fn cd_refuses_an_untrusted_directory() {
     let host = start().await;
@@ -2793,11 +2793,31 @@ async fn cd_refuses_an_untrusted_directory() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         body_json(response).await["error"]["error_code"],
-        "session.not_trusted"
+        "workspace.not_trusted"
     );
 }
 
-/// `trust=true` 跳过信任校验，响应报告目录已受信任。
+/// `trust` 缺省时不拦截（保持向后兼容），响应如实报告未受信任。
+#[tokio::test]
+async fn cd_allows_an_untrusted_directory_without_a_trust_declaration() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            CD_PATH,
+            r#"{"directory":"/work/untrusted"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let change: core_wire::responses::session::SessionCdResponse =
+        serde_json::from_value(body_json(response).await)
+            .expect("body matches the session cd contract");
+    assert!(!change.trusted);
+    assert_eq!(change.directory, "/work/untrusted");
+}
+
+/// `trust=true` 登记信任并继续，响应报告目录已受信任。
 #[tokio::test]
 async fn cd_trusts_the_directory_when_asked() {
     let host = start().await;
