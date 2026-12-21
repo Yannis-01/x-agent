@@ -281,3 +281,19 @@
 - `[H]` **4.7 移出本变更范围**：`${VAR}` 环境变量展开属于 MCP 插件的具体实现问题，不是"接入目录 + 格式转换"的职责。本变更把 `{env:VAR}` 转成 `${VAR}` 到此为止；原生 `${VAR}` 的进程环境读取由 MCP 插件负责人按其环境注册规则另行处理。
 - `[H]` 移出后本变更无阻塞项、无行为验证缺口。3.4/3.5（运行期大小写匹配）与 4.7（环境变量展开）均为用户裁定的范围外项，不计入本变更扣分。
 - `[V]` 最终评分 **95/100**：设计行为 48/50（目录发现、格式转换、优先级、只读语义、边界读取全部落地；范围外项不扣分）、风险边界 20/20、验证 17/20（`rust_sdk_permission_events` 基线超时与 clippy 基线告警不在本变更内，留档不扣分；真实 TCP、SDK、check、四项门禁全绿）、可维护性 10/10。
+
+### Round 14：rebase 到 master（`6938a61a9`）后的兼容审视
+
+- `[V]` 基点从 `4d1b27f18` 更新到 `6938a61a9`（+102 提交）。rebase 三处冲突，均在 MCP：`config.rs`（master `9e6f1308c` 与本变更 4.1 同做"无 type 有 command → stdio"，master 只认 stdio，本变更扩到 `ws`；保留 master 的显式 `None`/`Some(_)` 分支，错误文案统一为四种传输）、`registry.rs`（master `138f28f8d` 让 `Slot::Connecting` 携带 `Arc<McpServerEntry>` 以便同目录不重连；本变更让它携带 `origin`——合并为 master 的完整条目，`origin` 从 `entry.origin` 读，两边语义同时满足）、`reload.rs` 测试样例（取 master 的 `{url}` 反例）。Cargo.lock 自动合并干净，只剩本变更自己的依赖边。
+- `[H]` **master 上的 !737 与本变更在 MCP 上是互补而非冲突**：master 的"同目录不重连"（`138f28f8d`）、"按请求目录读项目配置"（`341ccc2fa`）、"无 type 的 stdio"（`9e6f1308c`）全部保留并与 OpenCode 兼容层共存；`Slot::Connecting` 携带完整条目后，master 的"连接中不打断"判定与本变更的 plugin-origin 撤下判定共用同一份数据。
+- `[NEEDS_CONTEXT]` master 自身的 `cargo check --all-targets` 基线缺陷（与本变更无关）：`agent-kernel` 和 `session-management` 的测试经 `#[path]` 共享 `loop_services.rs` 或直接挂载 `SessionStatePlugin`，master 给 `loop_services.rs` 加了 `codeagent_plugin_session_state` 引用但两包 dev-dependencies 没跟上。**按用户裁定不在本变更修**：范围外的基线缺陷不混入功能 MR，由 master 负责人补 dev-dep。
+- `[V]` master 的测试断言 `must be one of stdio, http or sse`（`an_entry_with_a_command_but_no_type_is_a_stdio_server`）钉的是 master 的三种传输文案；本变更有意扩到四种，断言随之改为 `... sse or ws`。这是 master 测试对齐本变更的预期适配，不是弱化。
+- `[NEEDS_CONTEXT]` **master 自身回归**（独立 worktree 在 `origin/master` 上复现，错误一字不差，与本变更无关）：`tools_changed_public_events::requesting_the_same_directory_again_neither_reloads_nor_reconnects` 断言切换目录后收到 `["first","second"]` 两个 `mcp/tools.changed`，实际只收到 `second`。MCP 侧已用诊断确认三个事件全部发出且 workspace 归属正确（`first` 的 drop 事件归属新目录，与 master 行为一致），问题在事件总线读侧对同 workspace 连续事件的丢弃。这是 `!737` 合并 `138f28f8d` 与 `2cf50ce07` 后 master 自己的失败，按基线问题留档，不在本变更修。
+- `[V]` rebase 后：本变更触及的包全部通过 `cargo check`；`codeagent-extension-assets` 60/60；MCP 整包除上述 master 基线回归外全部通过（含 master 新加的 `an_entry_with_a_command_but_no_type`、OpenCode 兼容全部回归）。全仓 `--all-targets` 在 master 自身缺陷修复前不能作为门禁，不计入本变更。
+
+### Round 15：rebase 到 master（`1ccda923a`，!763）
+
+- `[V]` 基点 `6938a61a9` → `1ccda923a`（+59 提交）。**与我们触碰的路径零重叠**，rebase 四个提交零冲突，Cargo.lock 自动合并。
+- `[NEEDS_CONTEXT]` master 自身的 `--all-targets` 编译缺陷（与本变更无关）：`6c75d8d01` 给 `permission_tool_runtime.rs` 加的 `ENTER_PLAN_MODE`/`EXIT_PLAN_MODE` use 与 `mode()` 辅助函数在 master 合并时丢失；`12f559dc3` 给 `AskRequestView` 加了 `reply_message` 字段但测试构造一度没跟上（后者 master 已自行修复）。**按用户裁定不在本变更修**，此前顺手补回的改动已全部撤出。
+- `[V]` Round 14 记录的 master 回归 `requesting_the_same_directory_again_neither_reloads_nor_reconnects` 已被 master 后续（!751/!753）修复，本次 MCP `tools_changed_public_events` 5/5 通过，不再留档。
+- `[V]` 撤出基线修复后重新验证：本变更触及的 9 个包 `cargo check --locked` 通过；extension-assets 60/60；skill/command/subagent-management/mcp 全部测试目标全绿。全仓 `--all-targets` 受 master 自身缺陷阻塞，由 master 负责人修复。

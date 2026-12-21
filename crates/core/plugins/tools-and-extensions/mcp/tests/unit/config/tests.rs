@@ -181,7 +181,7 @@ fn an_entry_with_a_command_but_no_type_is_a_stdio_server() {
     // 既没有 `type` 也没有 `command` 时无法确定传输方式，仍然报告为配置有误。
     let error = parse_server(&json!({ "url": "http://127.0.0.1:1/mcp" })).unwrap_err();
     assert!(
-        error.contains("must be one of stdio, http or sse"),
+        error.contains("must be one of stdio, http, sse or ws"),
         "{error}"
     );
 }
