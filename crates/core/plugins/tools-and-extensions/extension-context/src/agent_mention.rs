@@ -30,6 +30,7 @@ use context_management_contracts::session::MessageExt as _;
 use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::{AgentId, SessionId};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Mutex;
 use subagent_contracts::SubagentError;
 use subagent_contracts::subagent::{
@@ -266,13 +267,14 @@ pub fn request(text: &str, catalog: &SubagentCatalogService) -> Request {
 /// 为这次请求里用户指定的子代理派发（如果还没有派发过）。返回是否发起了派发。
 ///
 /// `messages` 是这个会话当前的消息；最后一条用户消息里恰好指定了一个可以派发的子代理、
-/// 并且给出了任务时才派发。
+/// 并且给出了任务时才派发。`directory` 是这个会话的工作目录，子代理在同一个目录里工作。
 pub async fn invoke_for<D: Dispatcher + ?Sized>(
     messages: &[Message],
     session: &str,
     catalogue: &SubagentCatalogService,
     dispatcher: &D,
     invocations: &Invocations,
+    directory: Option<&Path>,
 ) -> bool {
     let Some((message, text)) = last_user_input(messages) else {
         return false;
@@ -283,7 +285,7 @@ pub async fn invoke_for<D: Dispatcher + ?Sized>(
         _ => return false,
     };
     let name = invocation.name.clone();
-    let outcome = invoke(dispatcher, session, &invocation).await;
+    let outcome = invoke(dispatcher, session, &invocation, directory).await;
     invocations.record(session, &message, name, outcome);
     true
 }
@@ -292,10 +294,15 @@ pub async fn invoke_for<D: Dispatcher + ?Sized>(
 ///
 /// 发起调用的代理是会话本身的主代理，与会话控制器提交输入时的表示一致。运行方式不指定，
 /// 由派发模块按定义决定。
+///
+/// 工作目录必须随请求一起交给派发模块。派发模块不指定目录时建的子会话落在服务进程的
+/// 工作目录里，不会跟随发起调用的会话；TUI 共用的服务进程在它自己的数据目录里运行，
+/// 那里不是用户打开的项目，子代理就会去探索别处的代码仓（问题 #92）。
 pub async fn invoke<D: Dispatcher + ?Sized>(
     dispatcher: &D,
     session: &str,
     invocation: &Invocation,
+    directory: Option<&Path>,
 ) -> Outcome {
     let caller = CallerContext {
         session_id: SessionId::new(session),
@@ -307,6 +314,7 @@ pub async fn invoke<D: Dispatcher + ?Sized>(
         task_prompt: invocation.task.clone(),
         agent_type: Some(invocation.name.clone()),
         run_mode: None,
+        cwd: directory.map(Path::to_path_buf),
         ..Default::default()
     };
     match dispatcher.dispatch(input, caller).await {
@@ -331,17 +339,27 @@ pub async fn invoke<D: Dispatcher + ?Sized>(
 /// 返回 `None`。
 ///
 /// 先为还没有派发的子代理发起派发，再根据记录写出文字。`dispatcher` 为 `None` 表示派发
-/// 服务没有挂载：这时无法直接派发，文字退回到提醒模型调用派发工具。
+/// 服务没有挂载：这时无法直接派发，文字退回到提醒模型调用派发工具。`directory` 是这个
+/// 会话的工作目录，读不到时为 `None`，派发模块会让子会话落在服务进程的工作目录里。
 pub async fn attachment<D: Dispatcher + ?Sized>(
     messages: &[Message],
     session: &str,
     catalog: &SubagentCatalogService,
     dispatcher: Option<&D>,
     invocations: &Invocations,
+    directory: Option<&Path>,
 ) -> Option<String> {
     let (message, text) = last_user_input(messages)?;
     if let Some(dispatcher) = dispatcher {
-        invoke_for(messages, session, catalog, dispatcher, invocations).await;
+        invoke_for(
+            messages,
+            session,
+            catalog,
+            dispatcher,
+            invocations,
+            directory,
+        )
+        .await;
     }
     Some(match request(&text, catalog) {
         Request::Unrelated => return None,

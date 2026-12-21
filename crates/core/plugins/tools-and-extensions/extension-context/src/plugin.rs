@@ -697,12 +697,15 @@ async fn mention_note(
         .flatten();
     // 用户这次的输入在组装请求之前已经写进会话。
     let view = sessions.api.get_session_messages(session_id, None).ok()?;
+    // 子代理在发起调用的会话的工作目录里工作；目录随派发请求交给派发模块。
+    let directory = sessions.api.get_cwd(session_id).ok();
     crate::agent_mention::attachment(
         &view.messages,
         session,
         catalogue,
         dispatch.as_ref().map(|service| service.subagent.as_ref()),
         invocations,
+        directory.as_deref(),
     )
     .await
 }
