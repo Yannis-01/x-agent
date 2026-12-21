@@ -339,10 +339,9 @@ fn runtime_log_writer() -> tracing_appender::rolling::RollingFileAppender {
 /// 该域的日志不进标准错误（SDK 启动器会把 stderr 原样转到客户端界面），
 /// 只写 `./logs/context-management.log`。
 fn is_context_management_log(metadata: &tracing::Metadata<'_>) -> bool {
-    const PREFIXES: [&str; 6] = [
-        "codeagent_memory",     // memory-management
-        "codeagent_session",    // session-management: session / session_meta / session_meta_title …
-        "codeagent_compact",    // session-management: compact / compact_auto / compact_llm
+    const PREFIXES: [&str; 5] = [
+        "codeagent_session", // session-management: session / session_meta / session_meta_title …
+        "codeagent_compact", // session-management: compact / compact_auto / compact_llm
         "codeagent_context", // session-management: context / context_prompt / context_token_meter / context_attachments
         "codeagent_transcript", // session-management: transcript / transcript_jsonl
         "codeagent_storage", // session-management: storage

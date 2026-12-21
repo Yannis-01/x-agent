@@ -89,10 +89,6 @@ impl WasiOnline {
 impl WasiSnapshot {
     fn probe_policy_active(&self) -> bool {
         self.tools.policy_active()
-            && self
-                .memory
-                .as_deref()
-                .is_none_or(crate::wasi_memory::WasiMemory::policy_active)
     }
 
     pub(super) async fn recover_health(&self) -> WasiProbeOutcome {

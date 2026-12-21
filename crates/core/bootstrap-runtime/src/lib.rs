@@ -24,7 +24,6 @@ mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
-mod memory_ranker;
 /// v1 持久 Turn 引擎已从 `agent-runtime` 删除；宿主仍需要的类型与服务由这里的 mock 提供。
 pub mod mock_runtime;
 mod model_http;
@@ -40,10 +39,8 @@ pub use codeagent_plugin_extension_management::{install_local_plugin, revoke_loc
 mod plugin_inventory;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
-mod wasi_memory;
 mod wasi_tool;
 pub use plugin_inventory::InstalledPluginInventory;
-pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
 pub use core_assembly as assembly_plan;
@@ -82,7 +79,6 @@ pub use status_observation::{
 mod text_tool_wire;
 pub mod turn_runner;
 mod turns;
-mod worker_memory;
 mod worker_provider;
 mod worker_route;
 mod worker_stateful;

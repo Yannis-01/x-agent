@@ -14,21 +14,18 @@ use crate::{
     ServerState, VerifiedWorkerTextTool, WasiTextCatalog, WasiTextGateway, WorkerTextGateway,
     approval::renewal::Renewal,
     compose_fingerprints,
-    memory_ranker::MemoryRanker,
     model_inference::{BoundTurnRuntime, bound_loopback_provider},
     service::{
         plugin_admin_runtime::PluginAdminRuntime,
-        wasi_memory::combined_fingerprint,
         wasi_online::{WasiOnline, WasiSnapshot},
     },
     turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, reject_scheduled},
-    worker_memory::VerifiedWorkerMemory,
 };
 use agent_runtime_contracts::TurnProviderBinding;
 use codeagent_plugin_model_providers::LoopbackModelService;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};
-use std::{io, sync::Arc};
+use std::io;
 use tokio::sync::watch;
 
 pub(crate) struct OnlineDispatch<G> {
@@ -39,7 +36,6 @@ pub(crate) struct OnlineDispatch<G> {
     pub(crate) wasi: Option<WasiOnline>,
     pub(crate) gated_operations: Vec<TextOperation>,
     pub(crate) checkpoint_key: Option<CheckpointSealKey>,
-    pub(crate) memory_ranker: Option<MemoryRanker>,
     pub(crate) settings: SchedulerSettings,
 }
 
@@ -72,16 +68,7 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
             .base_provider
             .clone()
             .with_text_tools(wasi.tools.operations().collect());
-        let (worker, worker_memory) = match worker {
-            Some(WorkerSelection::Tool(tool)) => (Some(tool), None),
-            Some(WorkerSelection::Memory(memory)) => {
-                (None, Some(MemoryRanker::Worker(Arc::new(memory))))
-            }
-            None => (None, None),
-        };
-        let memory = worker_memory
-            .or_else(|| wasi.memory.map(MemoryRanker::Wasi))
-            .or_else(|| self.memory_ranker.clone());
+        let worker = worker.map(|WorkerSelection::Tool(tool)| tool);
         DispatchSnapshot {
             provider: snapshot_provider(
                 &base,
@@ -90,11 +77,9 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
                     .map(|worker| (worker.operation(), worker.fingerprint())),
                 self.base_fingerprint,
                 wasi.tools.fingerprint(),
-                memory.as_ref().map(MemoryRanker::package_digest),
             ),
             worker,
             wasi_tools: wasi.tools,
-            memory,
         }
     }
 
@@ -148,7 +133,6 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
         provider: &'a P,
         gateway: &'a T,
         observer: Option<&'a TextObservation>,
-        memory: Option<MemoryRanker>,
     ) -> Result<TurnRunner<'a, P, T>, TurnRunnerError> {
         let mut runner = state.turn_runner(provider, gateway)?;
         if let Some(observer) = observer {
@@ -156,12 +140,6 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
         }
         if let Some(key) = &self.checkpoint_key {
             runner = runner.with_checkpoint_key(key);
-        }
-        if self.settings.memory_retrieval_enabled {
-            runner = runner.with_memory_retrieval();
-            if let Some(ranker) = memory {
-                runner = runner.with_memory_ranker(ranker);
-            }
         }
         Ok(runner)
     }
@@ -187,18 +165,12 @@ impl<G: KernelTextGateway> OnlineDispatch<G> {
 #[derive(Clone)]
 enum WorkerSelection {
     Tool(VerifiedWorkerTextTool),
-    Memory(VerifiedWorkerMemory),
 }
 
 impl WorkerSelection {
     fn candidates(runtime: &PluginAdminRuntime) -> (Option<Self>, Option<Self>) {
-        if runtime.is_memory() {
-            let (current, previous) = runtime.memory_candidates();
-            (current.map(Self::Memory), previous.map(Self::Memory))
-        } else {
-            let (current, previous) = runtime.text_tool_candidates();
-            (current.map(Self::Tool), previous.map(Self::Tool))
-        }
+        let (current, previous) = runtime.text_tool_candidates();
+        (current.map(Self::Tool), previous.map(Self::Tool))
     }
 }
 
@@ -226,7 +198,6 @@ fn snapshot_provider(
     worker: Option<(TextOperation, [u8; 32])>,
     static_tools: Option<[u8; 32]>,
     wasi_tools: Option<[u8; 32]>,
-    memory: Option<[u8; 32]>,
 ) -> LoopbackModelService {
     let mut provider = base.clone();
     if let Some((operation, _)) = worker {
@@ -236,7 +207,7 @@ fn snapshot_provider(
         wasi_tools,
         compose_fingerprints(static_tools, worker.map(|(_, digest)| digest)),
     );
-    provider.with_dispatch_fingerprint(combined_fingerprint(tool, memory))
+    provider.with_dispatch_fingerprint(tool)
 }
 
 impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
@@ -280,16 +251,10 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .map(|identity| TextObservation::new(store.clone(), identity));
         let provider = bound_loopback_provider(&snapshot.provider);
         let runtime = BoundTurnRuntime::new(&provider, state);
-        self.runner(
-            state,
-            &snapshot.provider,
-            &gateway,
-            observer.as_ref(),
-            snapshot.memory,
-        )?
-        .with_model_runtime(&runtime)
-        .execute(state, turn, context, approval, shutdown)
-        .await
+        self.runner(state, &snapshot.provider, &gateway, observer.as_ref())?
+            .with_model_runtime(&runtime)
+            .execute(state, turn, context, approval, shutdown)
+            .await
     }
 
     async fn renew(
@@ -307,7 +272,7 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .select(pinned.as_ref(), true)
             .ok_or(TurnRunnerError::PinnedRouteUnavailable)?;
         let gateway = self.gateway(snapshot.worker, snapshot.wasi_tools);
-        self.runner(state, &snapshot.provider, &gateway, None, snapshot.memory)?
+        self.runner(state, &snapshot.provider, &gateway, None)?
             .renew(state, command, limits, shutdown)
             .await
     }
@@ -317,7 +282,6 @@ struct DispatchSnapshot {
     provider: LoopbackModelService,
     worker: Option<VerifiedWorkerTextTool>,
     wasi_tools: WasiTextCatalog,
-    memory: Option<MemoryRanker>,
 }
 
 impl DispatchSnapshot {

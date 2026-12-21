@@ -43,7 +43,6 @@ use background_jobs_contracts::services::FileMaintenanceService;
 use codeagent_plugin_environment_management::EnvironmentProvider;
 use codeagent_plugin_execution_plans::goal::service::GoalServiceHandle;
 use codeagent_plugin_extension_management::PluginManagerService;
-use codeagent_plugin_memory_management::MemoryService;
 use codeagent_plugin_permission::contracts::services::permission::{
     AdditionalDirectoriesService, SessionPermissionModeService,
 };
@@ -410,7 +409,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(service::<WorkerHostService>(Batch::Domain));
     plan.push(service::<ExecutorService>(Batch::Domain));
     plan.push(service::<WasiHostService>(Batch::Domain));
-    plan.push(service::<MemoryService>(Batch::Domain));
 
     // 默认装配锚点的最后两项：声明式 Hooks 与设备凭据。
     plan.push(service::<CodeAgentHooksService>(Batch::Domain));

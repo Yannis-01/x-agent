@@ -58,7 +58,7 @@
 | `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽与逻辑插件清单 |
 | CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 通过默认分支的 git 依赖引入 |
 | `crates/core/plugins/execution-and-scheduling/` | Agent 执行与后台任务 | [agent-runtime](../crates/core/plugins/execution-and-scheduling/agent-runtime/src)、[background-jobs](../crates/core/plugins/execution-and-scheduling/background-jobs/src)、[后台任务设计](execution-and-scheduling/background-jobs-design.md) | Agent 循环、应用协调、恢复与任务调度 |
-| `crates/core/plugins/context-management/` | 会话、存储与记忆 | [session-management](../crates/core/plugins/context-management/session-management/src)、[memory-management](../crates/core/plugins/context-management/memory-management/src) | 会话状态、SQLite 持久化及检索 |
+| `crates/core/plugins/context-management/` | 会话与存储 | [session-management](../crates/core/plugins/context-management/session-management/src) | 会话状态与 SQLite 持久化 |
 | `crates/core/plugins/model-management/` | 模型实现与服务发布 | [model-providers](../crates/core/plugins/model-management/model-providers/src)、[model-access](../crates/core/plugins/model-management/model-access/src) | 请求编码、响应解码、流处理与 Provider 服务 |
 | `crates/core/plugins/tools-and-extensions/` | 工具与扩展管理 | [tool-runtime](../crates/core/plugins/tools-and-extensions/tool-runtime/src)、[extension-management](../crates/core/plugins/tools-and-extensions/extension-management/src) | 工具目录、网关、包校验与管理 |
 | `crates/core/plugins/agent-permissions-and-security/` | 审批与安全 | [authorization-and-approval](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src)、[security-checks](../crates/core/plugins/agent-permissions-and-security/security-checks/src) | 调用授权、审批及安全检查 |
@@ -113,7 +113,7 @@ logical_plugins = ["tool_execution"]
 
 ### 2.2 当前工具扩展限制
 
-当前公共调用契约中的 [TextOperation](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src/model.rs) 只有 `Uppercase`、`CountCharacters`、`SaveArtifact` 三种操作。[TextToolCatalog](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin/text_catalog.rs) 为这些操作提供模型描述，生产模型接线见 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs)。
+当前公共调用契约中的 [TextOperation](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src/model.rs) 只有 `Uppercase`、`CountCharacters`、`SaveArtifact` 三种操作。[TextToolCatalog](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin/text_catalog.rs) 为这些操作提供模型描述，生产模型接线见 [loopback.rs](../crates/core/bootstrap-runtime/src/service/loopback.rs)。
 
 普通 `ToolCatalog` 的注册和生命周期测试可以验证目录能力；生产模型使用的固定工具目录和实际执行路由需要另外接入。因此，新增 grep、读文件或 Shell 工具时，需要检查调用契约、模型描述与解码、执行路由、权限及必要的持久记录，不能只增加一个注册项。
 
@@ -138,7 +138,7 @@ Worker 和 WASI 使用应用约定的协议，不能直接调用进程内全部 
 3. 内置插件沿用 L2 的描述符与工厂，由 bootstrap 的默认装配选择实现；产品宿主通过 `HostAssembly` 追加自己的插件，再把发布的服务连接到实际消费者。
 4. 用 `tests/plugin.rs` 验证启动、失败清理、旧引用和排空，用 `tests/contract.rs` 验证逻辑归属。
 
-例如，工具目录的业务适配见[工具插件](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin.rs)，模型适配见[模型插件](../crates/core/plugins/model-management/model-providers/src/plugin.rs)。默认装配的执行入口为 [runtime_plugins.rs](../crates/core/bootstrap/src/service/runtime_plugins.rs)；产品宿主从 `HostAssembly` 进入同一套装配计划。模型与工具路由还需核对 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs) 及对应 Worker/WASI 接线。
+例如，工具目录的业务适配见[工具插件](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin.rs)，模型适配见[模型插件](../crates/core/plugins/model-management/model-providers/src/plugin.rs)。默认装配的执行入口为 [runtime_plugins.rs](../crates/core/bootstrap/src/service/runtime_plugins.rs)；产品宿主从 `HostAssembly` 进入同一套装配计划。模型与工具路由还需核对 [loopback.rs](../crates/core/bootstrap-runtime/src/service/loopback.rs) 及对应 Worker/WASI 接线。
 
 ### 3.3 调用与关停验收
 

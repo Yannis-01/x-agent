@@ -18,7 +18,6 @@ fn worker_provider_keeps_a_single_read_only_model_route() {
     assert!(options.model_provider.is_none());
     assert!(parse(&["--model-address", "127.0.0.1:9000", "--model", "other"]).is_err());
     assert!(parse(&["--wasm-text-tool", "uppercase=example.tool@1.0.0"]).is_err());
-    assert!(parse(&["--wasm-memory", "example.memory@1.0.0"]).is_err());
     assert!(parse(&["--worker", &pin]).is_err());
 }
 

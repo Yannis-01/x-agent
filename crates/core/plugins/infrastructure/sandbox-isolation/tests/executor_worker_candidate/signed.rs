@@ -149,50 +149,6 @@ async fn revoked_verified_worker_never_enters_windows_process_creation() {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn worker_memory_mode_rejects_a_different_signed_memory_capability_before_staging() {
-    use codeagent_plugin_sandbox_isolation::executor::{
-        RunningWorker, WorkerInvocationMode, WorkerProcessError,
-    };
-
-    // 夹具的签名能力类型为 memory，名称刻意不是 memory.rank。
-    let artifact_name = if cfg!(windows) {
-        "worker.exe"
-    } else {
-        "worker"
-    };
-    let package = sign_worker(
-        fixture_manifest(PLUGIN, NEW),
-        artifact_name,
-        b"must not be staged",
-        false,
-    );
-    let directory = tempfile::tempdir().unwrap();
-    let staging = directory.path().join("not-a-staging-directory");
-    std::fs::write(&staging, b"staging sentinel").unwrap();
-    let error = RunningWorker::launch_verified(
-        &codeagent_plugin_sandbox_isolation::worker_host::standalone_worker_host(),
-        &mut PluginRouter::default(),
-        &package,
-        &staging,
-        ReadOnlyFixture,
-        |_| {},
-        &ConfigManager::new().current(),
-        None,
-        async { Ok(()) },
-        (),
-        Some(WorkerInvocationMode::MemoryRanker),
-    )
-    .err()
-    .expect("不同签名能力不能激活记忆排序");
-    assert!(
-        matches!(error, WorkerProcessError::UnsupportedPermissions),
-        "{error:?}"
-    );
-    assert_eq!(std::fs::read(&staging).unwrap(), b"staging sentinel");
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-#[tokio::test]
 async fn missing_required_service_is_rejected_before_isolated_process_preparation() {
     use codeagent_plugin_extension_management::{DependencyError, ServiceRequirement};
     use codeagent_plugin_sandbox_isolation::executor::{RunningWorker, WorkerProcessError};

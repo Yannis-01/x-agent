@@ -60,7 +60,6 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
 |---|---|---|---|
 | `context-management` | `session_management` | `codeagent-plugin-session-management` | MVP |
-| `context-management` | `memory_management` | `codeagent-plugin-memory-management` | MVP |
 | `context-management` | `context_assembly` | `—` | 仅预留契约 |
 | `model-management` | `model_providers` | `codeagent-plugin-model-providers` | MVP，企业仓库拆分待办 |
 | `model-management` | `model_access` | `codeagent-plugin-model-access` | MVP，单 Provider 服务发布，企业仓库拆分待办 |

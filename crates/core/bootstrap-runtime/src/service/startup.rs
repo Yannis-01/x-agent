@@ -955,7 +955,6 @@ impl LocalService {
                     plugin_inventory,
                     installed_worker: None,
                     plugin_admin: None,
-                    wasi_memory: None,
                     wasi_online: None,
                     checkpoint_key: None,
                     deletion_fence,

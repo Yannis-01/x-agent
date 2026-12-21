@@ -63,7 +63,6 @@ members = [
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration",
-    "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
     "crates/core/plugins/execution-and-scheduling/subagent",
     "crates/core/plugins/execution-and-scheduling/agent-team",

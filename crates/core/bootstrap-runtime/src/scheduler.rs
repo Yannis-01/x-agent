@@ -7,7 +7,6 @@ use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState,
     approval::renewal::QueuedRenewal,
-    memory_ranker::MemoryRanker,
     model_inference::BoundTurnRuntime,
     observability::{self, component::ObservedProvider},
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
@@ -53,7 +52,6 @@ pub(crate) struct ExecutionHostState {
 pub struct SchedulerSettings {
     limits: KernelLimits,
     drain_timeout: Duration,
-    memory_retrieval_enabled: bool,
 }
 
 impl From<&Runtime> for SchedulerSettings {
@@ -67,7 +65,6 @@ impl From<&Runtime> for SchedulerSettings {
         Self {
             limits,
             drain_timeout: Duration::from_secs(runtime.maintenance_drain_timeout_seconds.min(60)),
-            memory_retrieval_enabled: runtime.memory_retrieval_enabled,
         }
     }
 }
@@ -80,7 +77,6 @@ pub struct TurnScheduler<P, G> {
     provider_ready: Option<fn(&P) -> bool>,
     gateway: G,
     checkpoint_key: Option<CheckpointSealKey>,
-    memory_ranker: Option<Arc<crate::wasi_memory::WasiMemory>>,
     model_route: Option<model_access_contracts::services::ModelProviderService>,
 }
 
@@ -91,7 +87,6 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
             provider_ready: None,
             gateway,
             checkpoint_key: None,
-            memory_ranker: None,
             model_route: None,
         }
     }
@@ -112,14 +107,6 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         model_route: Option<model_access_contracts::services::ModelProviderService>,
     ) -> Self {
         self.model_route = model_route;
-        self
-    }
-
-    pub(crate) fn with_memory_ranker(
-        mut self,
-        ranker: Arc<crate::wasi_memory::WasiMemory>,
-    ) -> Self {
-        self.memory_ranker = Some(ranker);
         self
     }
 
@@ -166,8 +153,6 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
             gateway: &self.gateway,
             observer: model_observer.as_ref(),
             checkpoint_key: self.checkpoint_key.as_ref(),
-            memory_retrieval_enabled: settings.memory_retrieval_enabled,
-            memory_ranker: self.memory_ranker.clone().map(MemoryRanker::Wasi),
             model_runtime: model_runtime.as_ref(),
         };
         supervise(
@@ -195,7 +180,6 @@ pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
         catalog: &catalog,
         gateway: &gateway,
         checkpoint_key: checkpoint_key.as_ref(),
-        memory_retrieval_enabled: settings.memory_retrieval_enabled,
     };
     supervise(
         state,
