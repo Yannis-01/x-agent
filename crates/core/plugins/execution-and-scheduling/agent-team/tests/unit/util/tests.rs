@@ -17,7 +17,7 @@ fn truncate_tail_keeps_the_tail_and_counts_chars() {
 }
 
 #[test]
-fn permission_mode_maps_snake_case_names_and_rejects_unknown() {
+fn permission_mode_maps_api_and_snake_case_names_and_rejects_unknown() {
     assert_eq!(
         permission_mode(Some("default")),
         Some(PermissionMode::Default)
@@ -33,6 +33,19 @@ fn permission_mode_maps_snake_case_names_and_rejects_unknown() {
     );
     assert_eq!(
         permission_mode(Some("bypass_permissions")),
+        Some(PermissionMode::BypassPermissions)
+    );
+    // 接口层用 camelCase；两套写法必须落到同一个模式，否则成员会话会退回默认模式。
+    assert_eq!(
+        permission_mode(Some("acceptEdits")),
+        Some(PermissionMode::AcceptEdits)
+    );
+    assert_eq!(
+        permission_mode(Some("dontAsk")),
+        Some(PermissionMode::DontAsk)
+    );
+    assert_eq!(
+        permission_mode(Some("bypassPermissions")),
         Some(PermissionMode::BypassPermissions)
     );
     assert_eq!(permission_mode(Some("auto")), Some(PermissionMode::Auto));

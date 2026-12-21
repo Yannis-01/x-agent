@@ -195,6 +195,10 @@ use chrono::{DateTime, Utc};
 use context_management_contracts::session::CreateSessionParams;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::{
+    QuerySessionPermissionMode, SessionModeSwitch, SessionPermissionModeQueryService,
+    SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
+};
 use serde_json::Value;
 use subagent_contracts::BoxFuture;
 use subagent_contracts::ports::{
@@ -461,8 +465,22 @@ impl LifecycleLayer {
                 task_runtime,
                 events,
                 leader_options: Mutex::new(BTreeMap::new()),
+                permission_modes: Mutex::new(None),
             }),
         }
+    }
+
+    /// 提供计划模式所需的权限服务；只有两项都在场时才启用“先建请求模式、再切到 plan”的流程。
+    pub fn set_permission_modes(
+        &self,
+        query: Option<Arc<SessionPermissionModeQueryService>>,
+        switch: Option<Arc<SessionPermissionModeSwitchService>>,
+    ) {
+        let modes = match (query, switch) {
+            (Some(query), Some(switch)) => Some(PermissionModes { query, switch }),
+            _ => None,
+        };
+        *lock(&self.inner.permission_modes) = modes;
     }
 
     /// 由协调器按**团队名**提供 leader 的冻结 `AgentOptions`（唤醒 leader 的唯一来路）。
@@ -549,6 +567,17 @@ struct LifecycleInner {
     events: TeamEventSink,
     /// 按团队名索引的 leader 冻结选项；没有条目的团队结算不唤醒。
     leader_options: Mutex<BTreeMap<String, AgentOptions>>,
+    /// 计划模式所需的权限模式查询与切换服务；缺任一项时 `force_plan` 退回直接以 `plan` 建会话。
+    permission_modes: Mutex<Option<PermissionModes>>,
+}
+
+/// 进入计划模式并记录“进入前模式”所需的两项权限服务。
+#[derive(Clone)]
+struct PermissionModes {
+    /// 查询当前会话模式；首次查询会建立权限插件的会话记录。
+    query: Arc<SessionPermissionModeQueryService>,
+    /// 切换到目标模式；从已有记录切换到 `plan` 时记录进入前模式。
+    switch: Arc<SessionPermissionModeSwitchService>,
 }
 
 impl LifecycleInner {
@@ -586,17 +615,50 @@ impl LifecycleInner {
         //    `initial_task` 有意不参与（成员与 leader 共用目录；初始任务走本轮的 prompt.text），
         //    见模块文档。
         let session_id = SessionId::from(member.member_agent_id.as_str());
+        // 强制计划：先以“进入计划前的模式”建会话，再切到 plan。权限插件在从已有记录切到 plan 时
+        // 会保存 pre_plan_mode，成员批准 ExitPlanMode 后才能恢复到这个模式。直接以 plan 建会话会
+        // 让权限插件的 pre_plan_mode 为空，批准后只能退回 default。
+        let permission_modes = if member.force_plan {
+            lock(&self.permission_modes).clone()
+        } else {
+            None
+        };
+        let initial_mode = if permission_modes.is_some() {
+            member
+                .pre_plan_mode
+                .as_deref()
+                .or(member.permission_mode.as_deref())
+        } else {
+            member.permission_mode.as_deref()
+        };
         self.session
             .api
             .create_session(CreateSessionParams {
                 session_id: Some(session_id.clone()),
                 parent_session_id: Some(caller_session),
                 agent: Some(TEAMMATE_AGENT.to_owned()),
-                permission_mode: permission_mode(member.permission_mode.as_deref()),
+                permission_mode: permission_mode(initial_mode),
                 ..CreateSessionParams::default()
             })
             .await
             .map_err(|error| crate::error::session_error(&member.member_agent_id, error))?;
+        if let Some(modes) = permission_modes {
+            // 第一次查询建立该会话的权限记录（从创建会话时指定的模式开始），随后这次切换才会把
+            // “进入计划前的模式”写进 pre_plan_mode。
+            modes
+                .query
+                .get_session_permission_mode(session_id.as_str().to_owned())
+                .await
+                .map_err(|_| plan_mode_error())?;
+            modes
+                .switch
+                .switch_session_permission_mode(SessionModeSwitch {
+                    session: session_id.as_str().to_owned(),
+                    mode: "plan".to_owned(),
+                })
+                .await
+                .map_err(|_| plan_mode_error())?;
+        }
         // 4. 归属指针：先有档案、后写指针（见身份层模块文档）。失败时会话已经建好，尽力撤掉指针，
         //    不让"指针在、成员没跑起来"的半成品留在会话上。
         if let Err(error) = self
@@ -1699,4 +1761,11 @@ fn run_request(
     let mut request = RunAgentRequest::new(session_id, prompt, agent_options);
     request.steer = Some(true);
     request
+}
+
+/// 成员会话无法进入计划模式时的固定错误；上游细节不进入调用方载荷。
+fn plan_mode_error() -> AgentTeamError {
+    AgentTeamError::Internal {
+        detail: "the member session could not enter plan mode".to_owned(),
+    }
 }

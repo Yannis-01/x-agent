@@ -37,9 +37,9 @@ pub(crate) fn permission_mode(name: Option<&str>) -> Option<PermissionMode> {
     let mode = match name {
         "default" => PermissionMode::Default,
         "plan" => PermissionMode::Plan,
-        "accept_edits" => PermissionMode::AcceptEdits,
-        "dont_ask" => PermissionMode::DontAsk,
-        "bypass_permissions" => PermissionMode::BypassPermissions,
+        "acceptEdits" | "accept_edits" => PermissionMode::AcceptEdits,
+        "dontAsk" | "dont_ask" => PermissionMode::DontAsk,
+        "bypassPermissions" | "bypass_permissions" => PermissionMode::BypassPermissions,
         "auto" => PermissionMode::Auto,
         other => {
             tracing::warn!(
