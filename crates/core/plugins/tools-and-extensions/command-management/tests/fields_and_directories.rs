@@ -1,5 +1,6 @@
 //! 命令的策略字段、按工作目录扫描、逐级向上的项目目录和来源的作用域。
 
+use codeagent_extension_assets::CompatFlags;
 use codeagent_plugin_command_management::{
     CommandCatalog, CommandConfig, FileSystemCommandProvider,
 };
@@ -331,4 +332,156 @@ fn scope_decides_between_providers_and_priority_breaks_ties() {
             .len(),
         1
     );
+}
+
+/// OpenCode commands convert positional indices and dispatch metadata, while disabled flags avoid
+/// compatibility discovery entirely.
+#[test]
+fn it_loads_and_converts_opencode_commands_only_when_enabled() {
+    let root = TempDir::new().unwrap();
+    write_command(
+        &root.path().join(".opencode/commands"),
+        "team/release.md",
+        "description: Release\nagent: Reviewer\nmodel: provider/model-x\nvariant: thinking\n",
+        "Ship $1, keep $0 and $2x.",
+    );
+    let flags = Arc::new(CompatFlags::default());
+    let config = CommandConfig::new(root.path().join("user"), root.path().join(".cac/commands"));
+    let catalogue = CommandCatalog::load_with_compat(&config, flags.clone()).unwrap();
+    assert!(catalogue.get_at("team:release", Some(root.path())).is_err());
+
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let command = catalogue.get_at("team:release", Some(root.path())).unwrap();
+    assert_eq!(command.content, "Ship $0, keep $0 and $2x.");
+    assert_eq!(
+        command.summary.fields.policy.agent.as_deref(),
+        Some("Reviewer")
+    );
+    assert_eq!(
+        command.summary.fields.policy.model.as_deref(),
+        Some("model-x")
+    );
+    assert_eq!(
+        command.summary.fields.policy.effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(command.summary.fields.policy.context, RunContext::Fork);
+    assert!(matches!(
+        catalogue.remove_at(
+            "team:release",
+            Some(ExtensionScope::Compat(
+                skill_command_contracts::CompatSource::OpenCode
+            )),
+            Some(root.path())
+        ),
+        Err(ExtensionError::Unsupported(_))
+    ));
+}
+
+/// Inline JSONC commands resolve file templates relative to their config and preserve first-wins
+/// ordering over later compatibility files.
+#[test]
+fn it_loads_inline_opencode_commands_with_relative_file_templates() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("prompt.md"), "Run $1.").unwrap();
+    fs::write(
+        root.path().join("opencode.jsonc"),
+        r#"{
+          // inline command
+          "command": {
+            "deploy": {
+              "description": "Deploy",
+              "template": {"file": "./prompt.md"},
+              "agent": "Reviewer",
+              "model": "provider/model-y"
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let config = CommandConfig::new("", root.path().join(".cac/commands"));
+    let catalogue = CommandCatalog::load_with_compat(&config, flags).unwrap();
+
+    let command = catalogue.get_at("deploy", Some(root.path())).unwrap();
+    assert_eq!(command.content, "Run $0.");
+    assert_eq!(
+        command.summary.fields.policy.agent.as_deref(),
+        Some("Reviewer")
+    );
+    assert_eq!(
+        command.summary.fields.policy.model.as_deref(),
+        Some("model-y")
+    );
+    assert_eq!(command.summary.fields.policy.context, RunContext::Fork);
+    assert!(
+        command
+            .summary
+            .path
+            .ends_with("opencode.jsonc#command.deploy")
+    );
+}
+
+/// Claude and `.agents` commands recurse through Markdown files, derive `SKILL.md` names from the
+/// parent directory, and preserve Claude-over-agents source precedence.
+#[test]
+fn it_loads_recursive_claude_and_agents_commands() {
+    let root = TempDir::new().unwrap();
+    write_command(
+        &root.path().join(".claude/commands"),
+        "team/SKILL.MD",
+        "description: Team command\n",
+        "Claude wins.",
+    );
+    write_command(
+        &root.path().join(".agents/commands"),
+        "team/SKILL.md",
+        "description: Team command\n",
+        "Agents loses.",
+    );
+    write_command(
+        &root.path().join(".claude/commands"),
+        "ops/fix.MD",
+        "description: Fix\n",
+        "Fix it.",
+    );
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"claudeCompat": true, "agentsCompat": true}));
+    let config = CommandConfig::new("", root.path().join(".cac/commands"));
+    let catalogue = CommandCatalog::load_with_compat(&config, flags).unwrap();
+
+    assert_eq!(
+        catalogue.get_at("team", Some(root.path())).unwrap().content,
+        "Claude wins."
+    );
+    assert_eq!(
+        catalogue
+            .get_at("ops:fix", Some(root.path()))
+            .unwrap()
+            .content,
+        "Fix it."
+    );
+}
+
+/// A shadowed or later inline command cannot consume earlier templates' budget.
+#[test]
+fn sdv_inline_command_templates_share_one_document_budget() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("prompt.txt"), "x".repeat(768)).unwrap();
+    fs::write(
+        root.path().join("opencode.json"),
+        r#"{"command":{
+            "a":{"template":{"file":"prompt.txt"}},
+            "b":{"template":{"file":"prompt.txt"}}
+        }}"#,
+    )
+    .unwrap();
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let mut config = CommandConfig::new("", root.path().join(".cac/commands"));
+    config.max_file_bytes = 1024;
+    let catalogue = CommandCatalog::load_with_compat(&config, flags).unwrap();
+    assert!(catalogue.get_at("a", Some(root.path())).is_ok());
+    assert!(catalogue.get_at("b", Some(root.path())).is_err());
 }

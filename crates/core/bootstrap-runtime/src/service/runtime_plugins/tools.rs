@@ -101,8 +101,10 @@ pub(super) async fn mount(
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
+    asset_data_dir: &Path,
     storage: Option<Arc<storage_contracts::services::StorageService>>,
     flag_settings_path: Option<&Path>,
+    mcp_startup: codeagent_plugin_mcp::McpStartup,
     recovery: Option<&crate::service::execution_recovery::Journal>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
@@ -133,7 +135,9 @@ pub(super) async fn mount(
         cwd,
         Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
     )
-    .with_tool_scope(scope.clone());
+    .with_tool_scope(scope.clone())
+    .with_asset_data_dir(asset_data_dir)
+    .with_startup(mcp_startup);
     let mcp_config = match recovery {
         Some(journal) => journal.bind_receipts(mcp_config),
         None => mcp_config,

@@ -1,4 +1,4 @@
-//! `server.reload` 在子代理定义插件上的行为：重新扫描用户级和项目级的定义
+//! `server.reload` 在子代理定义插件上的行为：重新扫描用户级、附加和项目级的定义
 //! 目录，并报告没能加载的定义文件。
 
 use codeagent_plugin_subagent_management::{
@@ -14,7 +14,11 @@ use subagent_management_contracts::{AgentSource, SubagentCatalogService};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-const FILE_SOURCES: [AgentSource; 2] = [AgentSource::Project, AgentSource::User];
+const FILE_SOURCES: [AgentSource; 3] = [
+    AgentSource::Project,
+    AgentSource::Additional,
+    AgentSource::User,
+];
 
 fn write_agent(root: &Path, file: &str, name: &str) {
     std::fs::write(

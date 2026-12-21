@@ -239,6 +239,7 @@ fn detail(status: &mcp_contracts::McpServerStatus) -> McpStatusDetail {
             mcp_contracts::McpTransport::Stdio => McpStatusDetailTransport::Stdio,
             mcp_contracts::McpTransport::Http => McpStatusDetailTransport::Http,
             mcp_contracts::McpTransport::Sse => McpStatusDetailTransport::Sse,
+            mcp_contracts::McpTransport::Ws => McpStatusDetailTransport::Ws,
         }),
         scope: Some(status.scope.as_str().to_owned()),
         tool_count: Some(status.tools.len() as f64),
@@ -259,9 +260,9 @@ fn detail(status: &mcp_contracts::McpServerStatus) -> McpStatusDetail {
             .map(|authenticated| McpStatusDetailAuth {
                 authenticated: Some(authenticated),
             }),
-        // 配置原文、来源和文件路径由后续版本补充；这里只报告位置。
+        // Do not include raw configuration: it can carry credentials.
         config: None,
-        source: None,
+        source: status.origin.map(|origin| origin.as_str().to_owned()),
         config_path: status.config_path.clone(),
     }
 }
@@ -527,6 +528,7 @@ impl HttpState {
             McpRemoveQueryScope::Local => McpScope::Local,
             McpRemoveQueryScope::Project => McpScope::Project,
             McpRemoveQueryScope::User => McpScope::User,
+            McpRemoveQueryScope::OpenCode => McpScope::OpenCode,
         });
         match self.service.remove(&path.name, scope).await {
             Ok(_) => Json(DeleteResponse {

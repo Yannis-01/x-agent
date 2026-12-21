@@ -35,11 +35,11 @@ mod command_host;
 mod process;
 #[cfg(feature = "acp")]
 pub use process::main_with_tui_acp;
+#[cfg(test)]
+use process::run_main;
 pub use process::{
     main_with_commands, main_with_feature_flag_provider, main_with_tui, main_with_tui_build,
 };
-#[cfg(test)]
-use process::run_main;
 #[path = "cli/flag_file.rs"]
 mod flag_file;
 #[path = "cli/headless.rs"]
@@ -98,7 +98,7 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--inspector <port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--mcp-config <JSON-or-path>]... [--strict-mcp-config] [--bind <loopback:port>] [--inspector <port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 /// Selected inspector port for this process; zero keeps the inspector disabled.
 static INSPECTOR_PORT: AtomicU16 = AtomicU16::new(0);
@@ -213,6 +213,7 @@ struct CommandOptions {
 struct Options {
     data_dir: PathBuf,
     settings: launch_settings::LaunchSettings,
+    mcp_startup: codeagent_plugin_mcp::McpStartup,
     /// `--acp`：把装配好的服务接到 IDE 的 stdio NDJSON（ACP 协议端）。
     acp: bool,
     #[cfg(feature = "acp")]
@@ -238,6 +239,7 @@ struct Options {
 
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
     let mut data_dir = None;
+    let mut mcp_startup = codeagent_plugin_mcp::McpStartup::default();
     let mut bind = DEFAULT_BIND.parse().expect("valid default address");
     let mut inspector = inspector_addr();
     let mut bind_explicit = false;
@@ -257,6 +259,20 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--data-dir") => data_dir = args.next().map(PathBuf::from),
+            Some("--strict-mcp-config") => mcp_startup.set_strict(),
+            Some("--mcp-config") => {
+                let input = args
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--mcp-config requires JSON or a file path",
+                        )
+                    })?;
+                let (document, directory) = read_mcp_config(&input)?;
+                mcp_startup.add_document(&document, directory.as_deref())?;
+            }
             Some("--acp") => {
                 if !cfg!(feature = "acp") {
                     return Err(io::Error::other("ACP is disabled in this build"));
@@ -456,6 +472,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         acp_credentials: Default::default(),
         data_dir,
         settings: Default::default(),
+        mcp_startup,
         acp,
         bind,
         inspector,
@@ -472,6 +489,45 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         token: None,
     }))
 }
+
+fn read_mcp_config(input: &std::ffi::OsStr) -> io::Result<(String, Option<PathBuf>)> {
+    use std::io::Read as _;
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid MCP configuration input",
+        )
+    };
+    if let Some(text) = input
+        .to_str()
+        .filter(|value| value.trim_start().starts_with('{'))
+    {
+        return if text.len() as u64 <= MAX_BYTES {
+            Ok((text.to_owned(), None))
+        } else {
+            Err(invalid())
+        };
+    }
+    let path = std::path::Path::new(input);
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(invalid());
+    }
+    let file = std::fs::File::open(path).map_err(|_| invalid())?;
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| invalid())?;
+    if text.len() as u64 > MAX_BYTES {
+        Err(invalid())
+    } else {
+        Ok((text, path.parent().map(std::path::Path::to_path_buf)))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/cli/tests/mcp_config.rs"]
+mod mcp_config_tests;
 
 fn parse_worker_binding(flag: &str, value: &str) -> io::Result<WorkerBinding> {
     Ok(match flag {
@@ -623,7 +679,7 @@ fn print_usage(sdk_mode: bool) {
         println!("{USAGE}");
         #[cfg(feature = "acp")]
         println!(
-            "codeagent (--acp | acp) [--permission-mode <mode>] [--allow-dangerously-skip-permissions] [--add-dir <dir>]... [--plugin-dir <dir>]... [--disabled-mcp-servers <list>] [--appId <id>] [--apiKey <key>]"
+            "codeagent (--acp | acp) [--permission-mode <mode>] [--allow-dangerously-skip-permissions] [--add-dir <dir>]... [--plugin-dir <dir>]... [--disabled-mcp-servers <list>] [--mcp-config <JSON-or-path>]... [--strict-mcp-config] [--appId <id>] [--apiKey <key>]"
         );
     }
     println!("{}", sdk_serve::USAGE);
@@ -655,6 +711,7 @@ async fn run_service(
         acp_credentials,
         data_dir,
         settings,
+        mcp_startup,
         acp,
         bind,
         inspector,
@@ -679,6 +736,12 @@ async fn run_service(
         settings
     };
     let sdk_mode = sdk.is_some();
+    if mcp_startup.is_active() && (resident_mode || managed_service) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MCP launch flags require a private Core instance",
+        ));
+    }
     let mut bind = bind;
     if resident_mode || managed_service {
         let status = codeagent_plugin_updates_and_operations::shared_host::status(&data_dir)?;
@@ -963,6 +1026,7 @@ async fn run_service(
         .with_acp_session_root(acp.then(|| session_root.clone()))
         .with_package_trust(trust)
         .with_cli_settings(settings.startup, settings.path)
+        .with_mcp_startup(mcp_startup)
         .with_launch(headless::launch_mode(headless.is_some()))
         .with_inspector_port(inspector.map(|addr| addr.port()));
     if let Some(feature_flags) = feature_flags {
@@ -1128,10 +1192,7 @@ async fn run_service(
 /// Pass arguments without the executable name. The caller owns diagnostics and
 /// process exit handling for returned I/O errors. This entry does not select
 /// an implicit TUI for empty arguments.
-pub async fn dispatch(
-    args: impl IntoIterator<Item = OsString>,
-    version: &str,
-) -> io::Result<u8> {
+pub async fn dispatch(args: impl IntoIterator<Item = OsString>, version: &str) -> io::Result<u8> {
     let args = extract_inspector(args.into_iter().collect())?;
     if let Some(args) = host_command::arguments(&args) {
         let args = args.to_vec();
@@ -1189,6 +1250,8 @@ fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
                     | "resident-run"
                     | "--disable-update"
                     | "--data-dir"
+                    | "--mcp-config"
+                    | "--strict-mcp-config"
                     | "--bind"
                     | "--profile"
                     | "--model-address"

@@ -221,6 +221,11 @@ impl Session {
         // ④ 只移除本次标记的那个会话：flush 期间条目被移除或换成同一 ID 的新会话时不动注册表，
         //    也不发射 `closed`。注册表锁中毒时条目留在表里，但此后的任何读写都因中毒失败，
         //    销毁流程照常收尾。
+        // 关闭事件的 `cwd` 是关闭时的当前工作目录：必须在移除条目前读取，移除后查不到。
+        let cwd = self
+            .with_entry(session_id, |entry| entry.context.workspace.cwd.clone())
+            .ok()
+            .flatten();
         if !self.remove_disposed_entry(session_id, &write_lock) {
             return false;
         }
@@ -229,10 +234,6 @@ impl Session {
         self.inner.pending.forget(session_id);
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
         // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
-        let cwd = self
-            .get_workspace(session_id)
-            .ok()
-            .and_then(|workspace| workspace.cwd);
         self.inner.events.closed(
             session_id,
             SessionClosedPayload {

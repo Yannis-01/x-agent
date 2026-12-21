@@ -78,6 +78,7 @@ pub mod location;
 pub mod mailbox;
 pub mod members;
 pub mod mode;
+pub(crate) mod plan;
 pub mod probe;
 pub mod recovery;
 pub mod shutdown;

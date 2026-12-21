@@ -1,4 +1,4 @@
-//! `server.reload` 的订阅者：重载子代理定义时重新扫描用户级和项目级目录，
+//! `server.reload` 的订阅者：重载子代理定义时重新扫描用户级、附加和项目级目录，
 //! 并报告扫描结果。
 //!
 //! 文件型来源在每次查询时都重新扫描，定义文件的增删改不需要重载就能看到。
@@ -11,8 +11,13 @@ use core_runtime_services::server_lifecycle::{ReloadPartResult, ReloadRequested,
 use std::sync::Arc;
 use subagent_management_contracts::{AgentCatalogError, AgentSource, SubagentCatalogService};
 
-/// 重载时统计的来源：项目级和用户级的定义目录。
-const FILE_SOURCES: [AgentSource; 2] = [AgentSource::Project, AgentSource::User];
+/// 重载时统计的来源：项目级、附加和用户级定义目录。
+const FILE_SOURCES: [AgentSource; 4] = [
+    AgentSource::Project,
+    AgentSource::Additional,
+    AgentSource::User,
+    AgentSource::Local,
+];
 
 /// 注册子代理定义重载的监听；监听句柄由插件代次持有，退役时随上下文撤销。
 pub(crate) fn mount(

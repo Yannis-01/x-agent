@@ -55,6 +55,13 @@ fn skill_config(user: &Path, project: &Path, state: Option<&Path>) -> SkillConfi
     }
 }
 
+#[test]
+fn data_directory_owns_the_user_skill_root() {
+    let data_dir = Path::new("/custom/config");
+    let config = SkillConfig::for_data_dir(data_dir);
+    assert_eq!(config.user_root, data_dir.join("skills"));
+}
+
 #[tokio::test]
 async fn skill_catalog_lists_loads_and_persists_enable_state() {
     isolate_usage_dir();

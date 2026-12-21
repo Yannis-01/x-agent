@@ -94,6 +94,15 @@ fn a_missing_description_falls_back_to_the_name() {
     );
 }
 
+/// Literal newline escapes in descriptions are restored for display and delegation hints.
+#[test]
+fn description_literal_newlines_are_unescaped() {
+    assert_eq!(
+        definition("name: reviewer\ndescription: First\\nSecond", PROMPT).description,
+        "First\nSecond"
+    );
+}
+
 #[test]
 fn an_empty_body_makes_the_definition_invalid() {
     for body in ["", "   \n\n", "\n\t\n"] {
@@ -181,6 +190,28 @@ fn valid_behaviour_fields_are_carried() {
     assert!(config.background);
     assert_eq!(config.isolation, Some(AgentIsolation::Worktree));
     assert_eq!(config.model.as_deref(), Some("inherit"));
+}
+
+/// UT for legacy tool names in agent policy fields.
+///
+/// # Brief
+/// - Parse legacy names from both allowed and disallowed agent fields.
+/// - Map only the tool prefix and preserve a parenthesized rule suffix.
+#[test]
+fn ut_legacy_agent_tool_names_are_normalized() {
+    let agent = definition(
+        "name: reviewer\ntools: [Task, KillShell]\ndisallowedTools: [AgentOutputTool, Task(prompt:*)]",
+        PROMPT,
+    );
+
+    assert_eq!(
+        agent.config.tools.as_deref(),
+        Some(&["Agent".to_owned(), "TaskStop".to_owned()][..])
+    );
+    assert_eq!(
+        agent.config.disallowed_tools,
+        ["TaskOutput", "Agent(prompt:*)"]
+    );
 }
 
 #[test]

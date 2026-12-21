@@ -18,11 +18,11 @@ use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
 use cordis_plugin_sdk::Context;
 use mcp_contracts::{
     ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpCapabilities,
-    McpContent, McpElicitation, McpError, McpFuture, McpReadResult, McpRemovedServer,
-    McpResourceInfo, McpScope, McpServerEntry, McpServerState, McpServerStatus, McpServerSummary,
-    McpService, McpStdioLauncher, McpToolHookError, McpToolHookExecutor, McpToolHookFuture,
-    McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult, ToolsChanged,
-    ToolsChangedEvent,
+    McpConfigOrigin, McpContent, McpElicitation, McpError, McpFuture, McpReadResult,
+    McpRemovedServer, McpResourceInfo, McpScope, McpServerEntry, McpServerState, McpServerStatus,
+    McpServerSummary, McpService, McpStdioLauncher, McpToolHookError, McpToolHookExecutor,
+    McpToolHookFuture, McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult,
+    ToolsChanged, ToolsChangedEvent,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
@@ -72,6 +72,7 @@ enum Command {
     Add(McpAddRequest, Reply<bool>),
     Remove(String, Option<McpScope>, Reply<McpRemovedServer>),
     Connect(String, Reply<McpServerStatus>),
+    ConnectPlugin(String, Reply<McpServerStatus>),
     Disconnect(String, Reply<McpServerStatus>),
     DisconnectAll(Reply<usize>),
     /// 重新读取配置，让作用域内的连接与配置一致。回复这次重载的安排，由
@@ -189,6 +190,7 @@ impl Connected {
 
 enum Slot {
     /// 正在为这份配置建立连接，登记任务的代号用于识别过期的连接结果。
+    /// 携带完整条目：既用于识别同一份配置的重复重载，也保留来源归属。
     Connecting(u64, Arc<McpServerEntry>),
     Connected(Arc<Connected>),
     Failed(String),
@@ -497,7 +499,7 @@ impl Actor {
                 return;
             }
         };
-        let merged = config::merge(&loaded.sources);
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
         for entry in merged.servers.into_values() {
             if matches!(decision::decide(&entry, &loaded.policy), Verdict::Connect) {
                 self.start_connect(entry, None);
@@ -520,6 +522,9 @@ impl Actor {
                 self.reply(reply, removed);
             }
             Command::Connect(name, reply) => self.request_connect(name, reply).await,
+            Command::ConnectPlugin(name, reply) => {
+                self.request_plugin_connection(name, reply).await
+            }
             Command::Disconnect(name, reply) => {
                 let status = self.disconnect(&name).await;
                 self.reply(reply, status);
@@ -739,6 +744,15 @@ impl Actor {
                         return;
                     }
                 };
+                // Identical refreshes must not briefly publish two registrations
+                // while the previous tool set is retired by the tool runtime.
+                if connected
+                    .registered
+                    .lock()
+                    .is_ok_and(|current| same_tools(&current.tools, &tools))
+                {
+                    return;
+                }
                 let registered = tools::register(
                     Arc::clone(&self.runtime),
                     Arc::clone(&self.discovery),
@@ -782,7 +796,7 @@ impl Actor {
 
     async fn statuses(&self) -> Result<Vec<McpServerStatus>, McpError> {
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
         let mut statuses: Vec<McpServerStatus> = merged
             .servers
             .values()
@@ -797,6 +811,7 @@ impl Actor {
                     state: McpServerState::Failed,
                     error: Some(format!("invalid configuration: {}", invalid.reason)),
                     scope: invalid.scope,
+                    origin: invalid.origin,
                     transport: None,
                     config_path: invalid.config_path.clone(),
                     tools: Vec::new(),
@@ -810,7 +825,7 @@ impl Actor {
 
     async fn status_of(&self, name: &str) -> Result<McpServerStatus, McpError> {
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
         let Some(entry) = merged.servers.get(name) else {
             return Err(McpError::NotFound(name.to_owned()));
         };
@@ -872,6 +887,7 @@ impl Actor {
             state,
             error,
             scope: entry.scope,
+            origin: entry.origin,
             transport: Some(entry.transport.transport()),
             config_path: entry.config_path.clone(),
             tools,
@@ -882,11 +898,7 @@ impl Actor {
 
     /// 启用一台服务器并开始连接它。连接完成后由调用方收到它的状态。
     async fn request_connect(&mut self, name: String, reply: Reply<McpServerStatus>) {
-        if let Err(error) = self.enable(&name).await {
-            self.reply(reply, Err(error));
-            return;
-        }
-        let entry = match self.entry(&name).await {
+        let entry = match self.enable(&name).await {
             Ok(entry) => entry,
             Err(error) => {
                 self.reply(reply, Err(error));
@@ -900,17 +912,60 @@ impl Actor {
         self.start_connect(entry, Some(reply));
     }
 
+    /// Registration is not user approval. Only connect the registered origin
+    /// if it survived precedence/deduplication and existing policy allows it.
+    async fn request_plugin_connection(&mut self, name: String, reply: Reply<McpServerStatus>) {
+        let loaded = match self.store.load().await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.reply(reply, Err(error));
+                return;
+            }
+        };
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
+        let Some(entry) = merged
+            .servers
+            .get(&name)
+            .filter(|entry| entry.origin == Some(McpConfigOrigin::Plugin))
+        else {
+            self.reply(
+                reply,
+                Ok(McpServerStatus {
+                    name,
+                    state: McpServerState::Disabled,
+                    scope: McpScope::Dynamic,
+                    origin: Some(McpConfigOrigin::Plugin),
+                    error: Some(
+                        "plugin MCP registration is hidden by source precedence".to_owned(),
+                    ),
+                    transport: None,
+                    config_path: None,
+                    tools: Vec::new(),
+                    authenticated: None,
+                    capabilities: McpCapabilities::default(),
+                }),
+            );
+            return;
+        };
+        let verdict = decision::decide(entry, &loaded.policy);
+        if verdict == Verdict::Connect && !entry.needs_auth {
+            self.start_connect(entry.clone(), Some(reply));
+        } else {
+            self.reply(reply, Ok(self.status(entry, verdict)));
+        }
+    }
+
     /// 用户显式连接一台服务器意味着启用它：停用的从停用列表里移除，等待审批的
     /// 记为已批准。策略拒绝的服务器不能通过这一步启用。
-    async fn enable(&mut self, name: &str) -> Result<(), McpError> {
+    async fn enable(&mut self, name: &str) -> Result<McpServerEntry, McpError> {
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
         let Some(entry) = merged.servers.get(name) else {
             return Err(McpError::NotFound(name.to_owned()));
         };
         let mut lists: Vec<(ListKey, BTreeSet<String>)> = Vec::new();
         match decision::decide(entry, &loaded.policy) {
-            Verdict::Connect => return Ok(()),
+            Verdict::Connect => return Ok(entry.clone()),
             Verdict::Denied(reason) => return Err(McpError::PermissionDenied(reason)),
             Verdict::Pending => {
                 let mut approved = loaded.policy.approved_project.clone();
@@ -934,17 +989,11 @@ impl Actor {
                 .set_list(WritableScope::Local, key, &values)
                 .await?;
         }
-        Ok(())
-    }
-
-    async fn entry(&self, name: &str) -> Result<McpServerEntry, McpError> {
+        // Updating settings awaits I/O. Do not connect a replacement that
+        // appeared under the same name, or a server that is now policy-denied.
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
-        merged
-            .servers
-            .get(name)
-            .cloned()
-            .ok_or_else(|| McpError::NotFound(name.to_owned()))
+        let mut merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
+        decision::after_enable(entry, merged.servers.remove(name), &loaded.policy)
     }
 
     fn start_connect(&mut self, entry: McpServerEntry, reply: Option<Reply<McpServerStatus>>) {
@@ -1066,7 +1115,7 @@ impl Actor {
     /// 后续事件时才产生。
     async fn reload(&mut self, scopes: ReloadScopes) -> Result<Reloaded, McpError> {
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
         let mut reloaded = Reloaded {
             kept: 0,
             pending: Vec::new(),
@@ -1199,49 +1248,118 @@ impl Actor {
         name: &str,
         scope: Option<McpScope>,
     ) -> Result<McpRemovedServer, McpError> {
+        if scope == Some(McpScope::Dynamic) && self.store.remove_plugin_registration(name) {
+            let plugin_slot = match self.slots.get(name) {
+                Some(Slot::Connecting(_, connecting)) => {
+                    connecting.origin == Some(McpConfigOrigin::Plugin)
+                }
+                Some(Slot::Connected(connected)) => {
+                    connected.entry.origin == Some(McpConfigOrigin::Plugin)
+                }
+                _ => false,
+            };
+            if plugin_slot {
+                self.drop_server(name);
+            }
+            return Ok(McpRemovedServer {
+                name: name.to_owned(),
+                scope: McpScope::Dynamic,
+                config_path: None,
+            });
+        }
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
-        // 指定了作用域时只看那个来源；没有指定时移除生效的那一个。
-        let removed = match scope {
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
+        let from_source = |source: &config::SourceServers| McpRemovedServer {
+            name: name.to_owned(),
+            scope: source.scope,
+            config_path: source.config_path.clone(),
+        };
+        // OpenCode is an origin selector. Stored entries keep their actual project/user scope.
+        let selected = match scope {
+            Some(McpScope::OpenCode) => loaded
+                .compat_sources
+                .iter()
+                .find(|source| source.servers.contains_key(name))
+                .map(|source| (from_source(source), true)),
             Some(scope) => loaded
                 .sources
                 .iter()
-                .find(|source| source.scope == scope)
-                .and_then(|source| {
-                    source.servers.contains_key(name).then(|| McpRemovedServer {
-                        name: name.to_owned(),
-                        scope,
-                        config_path: source.config_path.clone(),
-                    })
+                .rev()
+                .find(|source| source.scope == scope && source.servers.contains_key(name))
+                .map(|source| (from_source(source), false))
+                .or_else(|| {
+                    loaded
+                        .compat_sources
+                        .iter()
+                        .find(|source| source.scope == scope && source.servers.contains_key(name))
+                        .map(|source| (from_source(source), true))
                 }),
             None => merged
                 .servers
                 .get(name)
-                .map(|entry| McpRemovedServer {
-                    name: entry.name.clone(),
-                    scope: entry.scope,
-                    config_path: entry.config_path.clone(),
+                .map(|entry| {
+                    let removed = McpRemovedServer {
+                        name: entry.name.clone(),
+                        scope: entry.scope,
+                        config_path: entry.config_path.clone(),
+                    };
+                    let compat = entry.origin == Some(McpConfigOrigin::OpenCode);
+                    (removed, compat)
                 })
                 .or_else(|| {
-                    merged.invalid.get(name).map(|invalid| McpRemovedServer {
-                        name: name.to_owned(),
-                        scope: invalid.scope,
-                        config_path: invalid.config_path.clone(),
+                    merged.invalid.get(name).map(|invalid| {
+                        let removed = McpRemovedServer {
+                            name: name.to_owned(),
+                            scope: invalid.scope,
+                            config_path: invalid.config_path.clone(),
+                        };
+                        let compat = invalid.origin == Some(McpConfigOrigin::OpenCode);
+                        (removed, compat)
                     })
                 }),
         }
         .ok_or_else(|| McpError::NotFound(name.to_owned()))?;
-        match removed.scope {
-            McpScope::Dynamic => self.store.remove_dynamic(name),
-            McpScope::Enterprise | McpScope::Additional => {
-                return Err(McpError::Unsupported(format!(
-                    "MCP servers in scope \"{}\" cannot be removed here",
-                    removed.scope.as_str()
-                )));
+        let (removed, is_compat) = selected;
+        if is_compat {
+            if merged
+                .servers
+                .get(name)
+                .is_some_and(|entry| entry.origin != Some(McpConfigOrigin::OpenCode))
+            {
+                return Err(McpError::Conflict("a native MCP server uses this name; the compatibility entry is already shadowed".to_owned()));
             }
-            _ => {
-                let writable = WritableScope::try_from(removed.scope)?;
-                self.store.set_server(writable, name, None).await?;
+            let mut disabled = loaded.policy.disabled.clone();
+            disabled.insert(name.to_owned());
+            self.store
+                .set_list(
+                    WritableScope::Local,
+                    ListKey::Disabled,
+                    &disabled.into_iter().collect::<Vec<_>>(),
+                )
+                .await?;
+        } else {
+            match removed.scope {
+                McpScope::Dynamic => {
+                    if merged
+                        .servers
+                        .get(name)
+                        .is_some_and(|entry| entry.origin == Some(McpConfigOrigin::Plugin))
+                    {
+                        self.store.remove_plugin_registration(name);
+                    } else {
+                        self.store.remove_dynamic(name);
+                    }
+                }
+                McpScope::OpenCode | McpScope::Enterprise | McpScope::Additional => {
+                    return Err(McpError::Unsupported(format!(
+                        "MCP servers in scope \"{}\" cannot be removed here",
+                        removed.scope.as_str()
+                    )));
+                }
+                _ => {
+                    let writable = WritableScope::try_from(removed.scope)?;
+                    self.store.set_server(writable, name, None).await?;
+                }
             }
         }
         self.drop_server(name);
@@ -1252,7 +1370,7 @@ impl Actor {
     /// 已拒绝，其余记入停用列表。
     async fn disconnect(&mut self, name: &str) -> Result<McpServerStatus, McpError> {
         let loaded = self.store.load().await?;
-        let merged = config::merge(&loaded.sources);
+        let merged = config::merge_with_compat(&loaded.sources, &loaded.compat_sources);
         let entry = merged
             .servers
             .get(name)
@@ -1301,7 +1419,8 @@ fn authenticated(entry: &McpServerEntry) -> Option<bool> {
     match &entry.transport {
         mcp_contracts::McpTransportConfig::Stdio { .. } => None,
         mcp_contracts::McpTransportConfig::Http { headers, .. }
-        | mcp_contracts::McpTransportConfig::Sse { headers, .. } => Some(
+        | mcp_contracts::McpTransportConfig::Sse { headers, .. }
+        | mcp_contracts::McpTransportConfig::Ws { headers, .. } => Some(
             headers
                 .keys()
                 .any(|name| name.eq_ignore_ascii_case("authorization")),
@@ -1375,9 +1494,15 @@ impl McpBackend for Registry {
 
     fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome> {
         let name = request.name.clone();
+        let plugin = !request.persist && crate::store::plugin_registration(&name);
         Box::pin(async move {
             let existed = self.request(|reply| Command::Add(request, reply)).await?;
-            let status = self.connect(&name).await?;
+            let status = if plugin {
+                self.request(move |reply| Command::ConnectPlugin(name, reply))
+                    .await?
+            } else {
+                self.connect(&name).await?
+            };
             Ok(McpAddOutcome { status, existed })
         })
     }

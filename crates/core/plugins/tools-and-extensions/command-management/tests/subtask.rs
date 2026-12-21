@@ -102,7 +102,7 @@ fn context(session: Option<&'static str>) -> SlashCommandContext<'static> {
 #[tokio::test]
 async fn a_forked_command_hands_its_rendered_body_to_a_subagent() {
     let mounted = mount(
-        "context: fork\nagent: code-reviewer\n",
+        "context: fork\nagent: code-reviewer\nmodel: model-x\n",
         Ok(Handover::Started {
             agent_id: "agent-1".to_owned(),
         }),
@@ -129,6 +129,7 @@ async fn a_forked_command_hands_its_rendered_body_to_a_subagent() {
                 description: "release description".to_owned(),
                 prompt: "Ship it.".to_owned(),
                 agent_type: Some("code-reviewer".to_owned()),
+                model: Some("model-x".to_owned()),
             }
         )]
     );

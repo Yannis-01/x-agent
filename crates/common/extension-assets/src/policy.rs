@@ -402,7 +402,10 @@ fn list_field(frontmatter: &Frontmatter, key: &str, report: &mut FieldReport) ->
         return Vec::new();
     };
     match string_list(value) {
-        Ok(items) => items,
+        Ok(items) => items
+            .into_iter()
+            .map(|item| crate::compat::normalize_legacy_tool_rule(&item))
+            .collect(),
         Err(()) => {
             report.push(
                 key,

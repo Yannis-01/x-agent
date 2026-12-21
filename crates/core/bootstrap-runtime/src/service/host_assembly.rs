@@ -25,6 +25,7 @@ pub struct HostAssembly {
     session_root: Option<PathBuf>,
     settings: StartupSettings,
     flag_settings_path: Option<PathBuf>,
+    mcp_startup: codeagent_plugin_mcp::McpStartup,
     package_trust: Option<TrustedKeyRing>,
     feature_flags: Option<FeatureFlagStartupFactory>,
     policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
@@ -46,6 +47,7 @@ impl Default for HostAssembly {
             session_root: None,
             settings: StartupSettings::default(),
             flag_settings_path: None,
+            mcp_startup: Default::default(),
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -88,6 +90,12 @@ impl HostAssembly {
     ) -> Self {
         self.settings = settings;
         self.flag_settings_path = flag_settings_path;
+        self
+    }
+
+    /// Supply invocation-local MCP configuration without modifying global settings.
+    pub fn with_mcp_startup(mut self, startup: codeagent_plugin_mcp::McpStartup) -> Self {
+        self.mcp_startup = startup;
         self
     }
 
@@ -204,6 +212,7 @@ impl HostAssembly {
             session_root: self.session_root,
             settings: self.settings,
             flag_settings_path: self.flag_settings_path,
+            mcp_startup: self.mcp_startup,
             package_trust: self.package_trust,
             feature_flags: self.feature_flags,
             policy_rules: self.policy_rules,
@@ -265,6 +274,7 @@ pub(super) struct HostAssemblyParts {
     pub(super) session_root: Option<PathBuf>,
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
+    pub(super) mcp_startup: codeagent_plugin_mcp::McpStartup,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,

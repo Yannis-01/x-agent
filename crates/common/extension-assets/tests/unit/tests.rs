@@ -210,3 +210,36 @@ fn reading_a_file_stops_at_the_size_limit() {
         Err(AssetError::Io(_))
     ));
 }
+
+/// UT for retrying a problematic top-level scalar without changing its value.
+#[test]
+fn ut_retries_problematic_unquoted_frontmatter_scalars() {
+    let parsed =
+        crate::parse_frontmatter("---\ndescription: https://example.test/a: b\n---\nbody\n")
+            .unwrap();
+    assert_eq!(
+        parsed.text("description"),
+        Some("https://example.test/a: b")
+    );
+}
+
+/// UT for preserving comments, nested YAML and quoted scalars during retry.
+#[test]
+fn ut_frontmatter_retry_only_quotes_problematic_top_level_values() {
+    let parsed = crate::parse_frontmatter(
+        "---\nname: reviewer\ndescription: value: with colon # keep comment\nnested:\n  key: \"value: nested\"\nquoted: \"already: quoted\"\n---\nbody\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.text("description"), Some("value: with colon"));
+    assert_eq!(parsed.text("quoted"), Some("already: quoted"));
+    let nested = parsed
+        .values
+        .get("nested")
+        .and_then(serde_yaml::Value::as_mapping);
+    assert_eq!(
+        nested
+            .and_then(|mapping| mapping.get(serde_yaml::Value::String("key".to_owned())))
+            .and_then(serde_yaml::Value::as_str),
+        Some("value: nested")
+    );
+}
