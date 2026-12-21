@@ -12,8 +12,7 @@ use context_management_contracts::transcript::transcript::{
 };
 use context_management_contracts::transcript::{
     EntryTypeExt, MessagePartExt, PartKindExt, ProviderEntryInputExt, SessionInitEntryInputExt,
-    SystemEntryInputExt, SystemMessageExt, UsagePayloadExt, UserContentExt, UserEntryInputExt,
-    UserMessageExt,
+    SystemEntryInputExt, UsagePayloadExt, UserContentExt, UserEntryInputExt, UserMessageExt,
 };
 use serde_json::json;
 

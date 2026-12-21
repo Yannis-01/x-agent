@@ -28,6 +28,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeService, LoopStage, LoopStageNotification,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::file_backup::DiffStats;
 use context_management_contracts::session::service::session_revert::{
     MessageRemovedEvent, SessionRevertedEvent,
 };
@@ -193,7 +194,7 @@ impl Plugin for SessionRevertPlugin {
 }
 
 /// 注册 `POST /api/v{1,2}/session/{session_id}/revert`：body 为 `SessionRevertRequest`，
-/// 响应为 `{ session, revert: { messageID, operation, diff, removedMessageIDs } }`。
+/// 响应为契约的 `Session`（`revert` 嵌套在会话对象内）。
 fn register_http(
     ctx: &PluginRunContext,
     http: &HttpRegistrar,
@@ -228,16 +229,18 @@ async fn revert_endpoint(
     if revert.is_busy(&session_id) {
         return Err(busy_error());
     }
+    let part_id = body.part_id.clone();
     let result = revert
         .revert_session(SessionRevertParams {
             session_id,
             message_id: context_management_contracts::session::MessageId(body.message_id),
             part_id: body.part_id.map(CheckpointId::from),
             operation: Some(operation_from_request(body.operation)),
+            feedback: body.feedback,
         })
         .await
         .map_err(revert_error)?;
-    Ok(Json(revert_response(&result)))
+    Ok(Json(revert_response(&result, part_id.as_deref())))
 }
 
 /// 忙会话的 HTTP 错误：409 conflict。
@@ -250,36 +253,45 @@ fn busy_error() -> ApiError {
     .unwrap_or_else(|_| ApiError::internal("session is busy"))
 }
 
-/// 回退结果的响应投影。
-fn revert_response(result: &RevertResult) -> serde_json::Value {
-    serde_json::json!({
-        "session": super::session_view::session_json(&result.session),
-        "revert": revert_info_response(&result.revert),
-    })
+/// 回退结果的响应投影：契约响应是 `Session`，回退详情放在会话对象的 `revert` 字段。
+fn revert_response(result: &RevertResult, part_id: Option<&str>) -> serde_json::Value {
+    let mut session = super::session_view::session_json(&result.session);
+    session["revert"] = revert_info_response(&result.revert, part_id);
+    session
 }
 
-/// 回退详情的响应投影；`diff` 没有文件变更时为 `null`。
-fn revert_info_response(info: &RevertInfo) -> serde_json::Value {
-    serde_json::json!({
+/// 契约 `Session.revert` 的投影；可选字段没有值时省略，符合契约的 `present` 解析。
+fn revert_info_response(info: &RevertInfo, part_id: Option<&str>) -> serde_json::Value {
+    let mut value = serde_json::json!({
         "messageID": info.message_id.0,
         "operation": operation_wire_name(info.operation),
-        "diff": info.diff.as_ref().map(|stats| {
-            serde_json::json!({
-                "filesChanged": stats
-                    .files_changed
-                    .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<String>>(),
-                "insertions": stats.insertions,
-                "deletions": stats.deletions,
-            })
-        }),
-        "removedMessageIDs": info
+        "removedMessageIds": info
             .removed_message_ids
             .iter()
             .map(|message_id| message_id.0.as_str())
             .collect::<Vec<&str>>(),
+    });
+    if let Some(part_id) = part_id.filter(|id| !id.is_empty()) {
+        value["partID"] = serde_json::json!(part_id);
+    }
+    if let Some(diff) = info.diff.as_ref() {
+        value["diff"] = serde_json::json!(diff_wire_text(diff));
+    }
+    value
+}
+
+/// 契约的 `revert.diff` 是字符串；把文件变更统计序列化为 JSON 字符串，保留结构化统计。
+fn diff_wire_text(stats: &DiffStats) -> String {
+    serde_json::json!({
+        "filesChanged": stats
+            .files_changed
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<String>>(),
+        "insertions": stats.insertions,
+        "deletions": stats.deletions,
     })
+    .to_string()
 }
 
 /// 对外 API 的 operation 名称（与 `SessionRevertRequestOperation` 的 serde 名一致）。

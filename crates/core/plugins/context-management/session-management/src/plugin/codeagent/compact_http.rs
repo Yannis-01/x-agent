@@ -105,7 +105,6 @@ async fn summarize(
     body: SessionSummarizeBody,
 ) -> Result<SessionSummarizeResponse, ApiError> {
     let request = summarize_request(body);
-    let trigger = request.trigger;
     let direction = request.direction;
     let session_id = SessionId::from(session_id);
     let committed = compact
@@ -143,11 +142,11 @@ async fn summarize(
         result: SessionSummarizeResponseResult::Ok,
         reason: None,
         summary_text: Some(Some(summary)),
-        pre_tokens: None,
+        pre_tokens: Some(Some(committed.pre_tokens as f64)),
         post_tokens: None,
         auto_compact_threshold: None,
-        trigger: Some(Some(response_trigger(trigger))),
-        messages_summarized: None,
+        trigger: Some(Some(response_trigger(committed.trigger))),
+        messages_summarized: Some(Some(committed.messages_summarized as f64)),
         user_context: None,
         direction: direction.map(|value| Some(response_direction(value))),
         compression_count: None,

@@ -106,3 +106,75 @@ async fn publication_outside_the_dedup_window_expires() {
     assert_eq!(error.code, KernelErrorCode::PublishWindowExpired);
     assert_eq!(journal.position(), before);
 }
+
+
+/// 静默会话（不落盘）的持久事件不写公开日记。
+#[tokio::test]
+async fn silent_session_publishes_no_durable_facts() {
+    use codeagent_plugin_agent_kernel::r#loop::{LoopHostContext, LoopHostContexts};
+    use codeagent_plugin_agent_kernel::HostContextRegistry;
+    use core_contracts::agent_kernel::RunId;
+    use core_contracts::{SessionId, TurnId};
+
+    let journal = temp_journal();
+    let contexts = Arc::new(HostContextRegistry::default());
+    let turn_id = TurnId::new("turn-1");
+    let run_id = RunId::new("run-1");
+    contexts.register(
+        LoopHostContext {
+            session_id: SessionId::from("silent-child"),
+            run_id: run_id.clone(),
+            workspace: Some("ws-1".into()),
+            agent_context: Arc::default(),
+        },
+        turn_id.clone(),
+    );
+    let sink = sink(Arc::clone(&journal), real_clock())
+        .with_contexts(Some(contexts))
+        .with_silent_sessions(Some(Arc::new(|session: &str| session == "silent-child")));
+
+    let receipt = sink
+        .publish_durable(durable_event("session.completed", "fact-1", 1))
+        .await
+        .unwrap();
+    // Suppress：静默会话拿不到任何 journal 身份。
+    assert!(receipt.journal_identity.is_none());
+    assert!(receipt.journal_fact_id.is_none());
+    assert!(receipt.cursor.is_none());
+    assert_eq!(journal.position(), 0, "no durable fact is written");
+}
+
+/// 普通会话不受静默开关影响：持久事实照旧落账。
+#[tokio::test]
+async fn public_session_keeps_its_durable_facts() {
+    use codeagent_plugin_agent_kernel::r#loop::{LoopHostContext, LoopHostContexts};
+    use codeagent_plugin_agent_kernel::HostContextRegistry;
+    use core_contracts::agent_kernel::RunId;
+    use core_contracts::{SessionId, TurnId};
+
+    let journal = temp_journal();
+    let contexts = Arc::new(HostContextRegistry::default());
+    let turn_id = TurnId::new("turn-1");
+    let run_id = RunId::new("run-1");
+    contexts.register(
+        LoopHostContext {
+            session_id: SessionId::from("public-child"),
+            run_id: run_id.clone(),
+            workspace: Some("ws-1".into()),
+            agent_context: Arc::default(),
+        },
+        turn_id.clone(),
+    );
+    let sink = sink(Arc::clone(&journal), real_clock())
+        .with_contexts(Some(contexts))
+        .with_silent_sessions(Some(Arc::new(|_session: &str| false)));
+
+    let receipt = sink
+        .publish_durable(durable_event("session.completed", "fact-1", 1))
+        .await
+        .unwrap();
+    assert!(receipt.journal_identity.is_some());
+    assert!(receipt.journal_fact_id.is_some());
+    assert!(receipt.cursor.is_some());
+    assert_eq!(journal.position(), 1);
+}

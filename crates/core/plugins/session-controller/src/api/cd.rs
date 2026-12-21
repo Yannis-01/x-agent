@@ -9,7 +9,7 @@
 
 use super::{cwd_error, path_text};
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
-use context_management_contracts::session::service::{SessionInfoGetEvent, SessionMetaCwdService};
+use context_management_contracts::session::service::SessionMetaCwdService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_wire::requests::session::SessionCdBody;
@@ -61,33 +61,15 @@ async fn cd(
         .set_cwd(&session_id, directory, trust)
         .await
         .map_err(cwd_error)?;
-    let session =
-        dispatch_info_get_waterfall(root, super::session::session_json(&change.session)).await;
+    let session = super::session::dispatch_info_get_waterfall(
+        root,
+        super::session::session_json(&change.session),
+    )
+    .await;
     Ok(Json(json!({
         "session": session,
         "previousDirectory": path_text(&change.previous_directory),
         "directory": path_text(&change.directory),
         "trusted": change.trusted,
     })))
-}
-
-/// 派发 `post/session/get` waterfall：补齐 `gitBranch` 等会话对象上的领域字段。
-///
-/// 与 GET 会话端点一致，没有订阅方时原样返回；分发失败只记日志，不影响已完成的目录切换。
-async fn dispatch_info_get_waterfall(root: &Context, body: Value) -> Value {
-    let terminal_body = body.clone();
-    match root
-        .waterfall::<SessionInfoGetEvent, _, _>(body, move |body| async move { Ok(body) })
-        .await
-    {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::warn!(
-                target: "codeagent_session_controller",
-                error = ?error,
-                "session_cd_info_get_waterfall_failed"
-            );
-            terminal_body
-        }
-    }
 }

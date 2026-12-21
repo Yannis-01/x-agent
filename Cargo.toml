@@ -37,6 +37,7 @@ members = [
     "crates/core/contracts/cac-llm-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/goal-contracts",
+    "crates/core/contracts/workflow-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
     "crates/core/contracts/plugin-management-contracts",
@@ -191,6 +192,7 @@ agent-team-contracts = { path = "crates/core/contracts/agent-team-contracts" }
 task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 goal-contracts = { path = "crates/core/contracts/goal-contracts" }
+workflow-contracts = { path = "crates/core/contracts/workflow-contracts" }
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 tool-deferred-discovery-contracts = { path = "crates/core/contracts/tool-deferred-discovery-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }

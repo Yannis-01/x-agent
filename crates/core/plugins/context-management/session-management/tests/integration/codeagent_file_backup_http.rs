@@ -690,6 +690,45 @@ async fn turn_diffs_keep_the_original_turn_number_after_a_read_only_turn() {
     }
 }
 
+#[tokio::test]
+async fn turn_diffs_filter_by_inclusive_turn_range() {
+    let mut messages = sample_messages();
+    messages.insert(0, support::user_message("m0", "read the note"));
+    let mounted = mount_with_messages(true, messages).await;
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    let file = mounted.dir.path().join("note.txt");
+    std::fs::write(&file, "alpha\ngamma\n").unwrap();
+    mounted
+        .runtime
+        .context()
+        .emit::<PostToolUseHook>(post_tool_use(&mounted.session(), &file))
+        .expect("emit post tool use");
+    wait_for_effects(&mounted.history, 1).await;
+
+    for query in ["from=2", "from=2&to=2", "to=2"] {
+        let uri = format!("/api/v2/session/{SESSION}/turn-diffs?{query}");
+        let (status, body) = get(&mounted.routes, route(TURN_DIFFS_V2), &uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        assert_eq!(body.as_array().unwrap().len(), 1, "{uri}: {body}");
+        assert_eq!(body[0]["turnIndex"], 2.0, "{uri}: {body}");
+    }
+    for query in ["to=1", "from=3"] {
+        let uri = format!("/api/v2/session/{SESSION}/turn-diffs?{query}");
+        let (status, body) = get(&mounted.routes, route(TURN_DIFFS_V2), &uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        assert_eq!(body, serde_json::json!([]), "{uri}: {body}");
+    }
+    for query in ["from=0", "to=0", "from=3&to=2"] {
+        let uri = format!("/api/v2/session/{SESSION}/turn-diffs?{query}");
+        let (status, body) = get(&mounted.routes, route(TURN_DIFFS_V2), &uri).await;
+        assert_eq!(status, 400, "{uri}: {body}");
+        assert_eq!(
+            body["error"]["error_code"], "session.invalid_request",
+            "{uri}: {body}"
+        );
+    }
+}
+
 /// 检查点与恢复都是空操作：文件历史已经是逐条落库的事实，两者只要求成功返回。
 #[tokio::test]
 async fn checkpoint_and_restore_are_noops_on_the_registered_service() {

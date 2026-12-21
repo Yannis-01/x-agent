@@ -139,7 +139,7 @@ impl Fixture {
         .unwrap();
         let bindings = ["uppercase", "count_characters"]
             .map(|op| WasiTextBinding::parse(&format!("{op}={PLUGIN}@1.0.0")).unwrap());
-        service.configure_wasi(&bindings, None).await.unwrap();
+        service.configure_wasi(&bindings).await.unwrap();
         let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
         let provider =
             LoopbackModelProvider::new(listener.local_addr().unwrap(), "wasi-circuit", None)

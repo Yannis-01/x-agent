@@ -101,6 +101,7 @@ fn the_plugin_declares_its_dependencies() {
         .inject(&ExecutionPlansConfig {
             tool_authority: Arc::new(tool_execution_contracts::ToolAuthority::new()),
             evaluator: None,
+            workflow: None,
         })
         .entries();
     // 八个依赖都在声明里：四个必需的构成 goal 的工作面，四个可选的各自只影响一个入口或一项能力。

@@ -1,90 +1,28 @@
-//! 验证记忆插件在 SQLite Service 就绪后发布具备 FTS5 检索能力的服务。
+//! Plugin lifecycle, service slot and factory ownership tests.
 
-use codeagent_plugin_memory_management::{
-    MemoryRetrieval, MemorySearchLimits, MemoryService, MemoryWrite, SqliteMemory,
-    SqliteMemoryPlugin,
-};
-use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_contracts::CallContext;
-use std::time::{Duration, Instant};
-use tokio::{runtime::Handle, time::timeout};
-
-#[tokio::test]
-async fn memory_requires_sqlite_and_searches_the_committed_scope() {
-    let runtime = Runtime::new(Handle::current());
-    let context = runtime.context();
-    let memory_fiber = context
-        .spawn(PreparedPlugin::prepare(SqliteMemoryPlugin, ()).unwrap())
-        .await
-        .unwrap();
-    assert!(context.get::<MemoryService>().is_err());
-
-    let store = SqliteStore::open_in_memory().unwrap();
-    let writer = SqliteMemory::new(store.clone());
-    let now = "2026-11-24T00:00:00Z";
-    store.create_workspace("w", "u", "w", "p", now).unwrap();
-    let prior_revision = memory_fiber.state().revision;
-    let storage_fiber = context
-        .spawn(PreparedPlugin::prepare(SqliteStoragePlugin, store).unwrap())
-        .await
-        .unwrap();
-    let memory = timeout(Duration::from_secs(5), async {
-        let mut revision = prior_revision;
-        loop {
-            if let Ok(memory) = context.get::<MemoryService>() {
-                break memory;
-            }
-            revision = memory_fiber.wait_state(revision).await.unwrap().revision;
-        }
-    })
-    .await
-    .unwrap();
-
-    let mut call = CallContext::new(
-        "request".into(),
-        "trace".into(),
-        Instant::now() + Duration::from_secs(5),
-        "u".into(),
-    );
-    call.workspace_id = Some("w".into());
-    writer
-        .insert(
-            &call,
-            MemoryWrite {
-                document_id: "memory",
-                source_type: "session_summary",
-                content: "Café",
-                content_digest: "digest",
-                schema_version: "v1",
-                now,
-            },
-        )
-        .unwrap();
-    let hits = memory
-        .call(|memory, _| {
-            memory.search(
-                &call,
-                "CAFE",
-                MemorySearchLimits {
-                    max_results: 1,
-                    max_snippet_bytes: 100,
-                },
-            )
-        })
-        .unwrap()
-        .unwrap();
-    assert_eq!(hits[0].reference_id, "memory");
-
-    let prior_revision = memory_fiber.state().revision;
-    storage_fiber.dispose().await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        let mut revision = prior_revision;
-        while context.get::<MemoryService>().is_ok() {
-            revision = memory_fiber.wait_state(revision).await.unwrap().revision;
-        }
-    })
-    .await
-    .unwrap();
-    memory_fiber.dispose().await.unwrap();
-}
+#[path = "plugin/memory_agents.rs"]
+mod memory_agents;
+#[path = "plugin/memory_auto_experience.rs"]
+mod memory_auto_experience;
+#[path = "plugin/memory_auto_workspace.rs"]
+mod memory_auto_workspace;
+#[path = "plugin/memory_dream.rs"]
+mod memory_dream;
+#[path = "plugin/memory_eliminate.rs"]
+mod memory_eliminate;
+#[path = "plugin/memory_experience.rs"]
+mod memory_experience;
+#[path = "plugin/memory_global.rs"]
+mod memory_global;
+#[path = "plugin/memory_index.rs"]
+mod memory_index;
+#[path = "plugin/memory_index_fts5.rs"]
+mod memory_index_fts5;
+#[path = "plugin/memory_migration.rs"]
+mod memory_migration;
+#[path = "plugin/memory_rules.rs"]
+mod memory_rules;
+#[path = "plugin/memory_stats.rs"]
+mod memory_stats;
+#[path = "plugin/memory_workspace.rs"]
+mod memory_workspace;

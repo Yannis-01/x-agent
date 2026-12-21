@@ -50,6 +50,10 @@ impl Publisher {
                     tracing::warn!(target: LOG_TARGET, "public_envelope_session_unbound");
                     return Ok(());
                 };
+                // 静默会话只存在于进程内：它的事件不进入公开日志，也不推给任何客户端。
+                if !binding.visibility().is_public() {
+                    return Ok(());
+                }
                 envelope.workspace = binding.origin().workspace.clone();
                 binding
             }

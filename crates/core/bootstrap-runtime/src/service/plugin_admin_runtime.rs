@@ -4,7 +4,7 @@ use super::{
     access::detached_writes::{DetachedWritePermit, DetachedWrites},
     worker_startup::{WorkerBinding, WorkerLauncher},
 };
-use crate::{VerifiedWorkerProvider, VerifiedWorkerTextTool, worker_memory::VerifiedWorkerMemory};
+use crate::{VerifiedWorkerProvider, VerifiedWorkerTextTool};
 use codeagent_plugin_extension_management::{
     ActivationError, PluginActivation, PluginManagerService, PluginPackagePin, PluginRouter,
 };
@@ -155,7 +155,6 @@ impl PluginAdminStatus {
 pub(super) enum OnlineWorkerCapability {
     Text(VerifiedWorkerTextTool),
     Provider(VerifiedWorkerProvider),
-    Memory(VerifiedWorkerMemory),
 }
 
 impl OnlineWorkerCapability {
@@ -163,7 +162,6 @@ impl OnlineWorkerCapability {
         match self {
             Self::Text(tool) => tool.has_leases(),
             Self::Provider(provider) => provider.has_leases(),
-            Self::Memory(ranker) => ranker.has_leases(),
         }
     }
 
@@ -171,7 +169,6 @@ impl OnlineWorkerCapability {
         match self {
             Self::Text(tool) => tool.is_ready(),
             Self::Provider(provider) => provider.is_ready(),
-            Self::Memory(ranker) => ranker.is_ready(),
         }
     }
 }
@@ -189,7 +186,6 @@ pub(crate) struct PluginAdminRuntime {
     manager: Arc<PluginManagerService>,
     operation: Option<crate::mock_runtime::agent_loop::TextOperation>,
     provider: bool,
-    memory: bool,
     plugin_id: String,
     mutation: PluginAdminMutation,
     sqlite: SqliteStore,
@@ -204,7 +200,6 @@ impl PluginAdminRuntime {
         let plugin_id = binding.plugin_id().to_owned();
         let operation = binding.operation();
         let provider = binding.is_provider();
-        let memory = binding.is_memory();
         let manager = launcher.manager();
         let routes = Arc::new(SyncMutex::new(PublishedWorkerRoutes::default()));
         let state =
@@ -215,7 +210,6 @@ impl PluginAdminRuntime {
             manager,
             operation,
             provider,
-            memory,
             plugin_id,
             mutation: PluginAdminMutation::default(),
             sqlite: store,
@@ -312,7 +306,7 @@ impl PluginAdminRuntime {
     ) {
         self.candidates(|capability| match capability {
             OnlineWorkerCapability::Text(tool) => Some(tool.clone()),
-            OnlineWorkerCapability::Provider(_) | OnlineWorkerCapability::Memory(_) => None,
+            OnlineWorkerCapability::Provider(_) => None,
         })
     }
 
@@ -324,25 +318,12 @@ impl PluginAdminRuntime {
     ) {
         self.candidates(|capability| match capability {
             OnlineWorkerCapability::Provider(provider) => Some(provider.clone()),
-            OnlineWorkerCapability::Text(_) | OnlineWorkerCapability::Memory(_) => None,
-        })
-    }
-
-    pub(crate) fn memory_candidates(
-        &self,
-    ) -> (Option<VerifiedWorkerMemory>, Option<VerifiedWorkerMemory>) {
-        self.candidates(|capability| match capability {
-            OnlineWorkerCapability::Memory(ranker) => Some(ranker.clone()),
-            OnlineWorkerCapability::Text(_) | OnlineWorkerCapability::Provider(_) => None,
+            OnlineWorkerCapability::Text(_) => None,
         })
     }
 
     pub(crate) fn is_provider(&self) -> bool {
         self.provider
-    }
-
-    pub(crate) fn is_memory(&self) -> bool {
-        self.memory
     }
 
     pub(crate) fn text_tool_operation(

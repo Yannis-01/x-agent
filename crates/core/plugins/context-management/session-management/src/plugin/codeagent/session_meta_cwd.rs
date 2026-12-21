@@ -3,15 +3,15 @@
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明 `SessionService` / `TranscriptService` /
-//! `SessionMetaService` / `PendingInits` 依赖 → `apply` 订阅创建钩子与 `session-management/message/created` 并提供
+//! `SessionMetaService` 依赖 → `apply` 订阅创建钩子与 `session-management/message/created` 并提供
 //! 服务实例；调用方只依赖契约层即可按 `SessionMetaCwdService::NAME` 解析。
 //!
 //! 工作目录记录的两个写入时机：
 //! - `session-management/session-meta/create`（由 `session-management/session/created` 触发，只有新建会话才会发布）：把会话当前的工作
-//!   目录写入 session-meta。会话还没有落盘时跳过——记账写入不制造会话文件；
-//! - `session-management/message/created`：会话落盘后的第一条消息补写上面被跳过的记录（按值比对，值没变什么都不写）。
+//!   目录写入 session-meta（待落盘时由 transcript 内存缓冲，不制造会话文件）；
+//! - `session-management/message/created`：会话落盘后的第一条消息按值比对确认记录存在（值没变什么都不写）。
 //!
-//! `cd` 成功后同样写入新目录；会话还没有落盘时这次记账也跳过，交给第一条消息补写。
+//! `cd` 成功后同样写入新目录；待落盘时由 transcript 内存缓冲，随首条 user 消息落盘。
 //!
 //! 事件出口：`cd` 完成后经 Cordis 事件总线适配层用 `ctx.emit::<SessionCwdChangeEvent>` 发布
 //! `session-management/session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
@@ -67,7 +67,6 @@ use crate::codeagent::event_envelope::envelope_for;
 use crate::codeagent::session_meta_cwd::{
     CwdEventSink, CwdScopeSwitch, SessionMetaCwd, SystemClock,
 };
-use crate::codeagent::transcript::PendingInits;
 use crate::codeagent::workspace_trust::DirectoryTrust;
 
 /// 日志 target。
@@ -102,14 +101,13 @@ impl Plugin for SessionMetaCwdPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta、会话是否
-        // 已落盘经 pending-init，都不可缺席。信任判定由 workspace_management 提供；它缺席时按未受
+        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta，都不可缺席。
+        // 信任判定由 workspace_management 提供；它缺席时按未受
         // 信任处理，插件不因此不激活。
         InjectSpec::none()
             .require::<SessionService>()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
-            .require::<PendingInits>()
             .optional::<WorkspaceService>()
             .optional::<EventScopesService>()
     }
@@ -122,7 +120,6 @@ impl Plugin for SessionMetaCwdPlugin {
         let session = ctx.service_snapshot::<SessionService>()?;
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
-        let pending = ctx.service_snapshot::<PendingInits>()?;
         let trust = ctx
             .service_snapshot::<WorkspaceService>()
             .ok()
@@ -135,7 +132,6 @@ impl Plugin for SessionMetaCwdPlugin {
             session,
             transcript,
             meta,
-            (*pending).clone(),
             Arc::new(CordisCwdEventSink {
                 ctx: ctx.context().clone(),
             }),
@@ -157,7 +153,7 @@ impl Plugin for SessionMetaCwdPlugin {
                 }
             },
         ))?;
-        // 会话落盘后的第一条消息补写创建时被跳过的 cwd 记录（按值比对，值没变什么都不写）。
+        // 会话落盘后的第一条消息按值比对确认 cwd 记录存在（值没变什么都不写）。
         let materialized = cwd.clone();
         ctx.on(Listener::<MessageCreatedEvent>::new(
             move |_ctx, envelope: EventEnvelope<MessageCreatedPayload>| {
@@ -212,14 +208,23 @@ impl CwdScopeSwitch for CordisScopeSwitch {
             return Ok(());
         };
         let previous = binding.origin().workspace.clone();
+        // 改绑保持可见性：静默会话 `cd` 之后仍然静默。
+        let visibility = binding.visibility();
         scopes.release_session(session, generation);
-        if let Err(error) = scopes.bind_session(session, &directory.to_string_lossy(), generation) {
+        if let Err(error) = scopes.bind_session(
+            session,
+            &directory.to_string_lossy(),
+            generation,
+            visibility,
+        ) {
             let Some(previous) = previous.as_deref() else {
                 return Err(format!(
                     "session workspace rebind failed and the original workspace is unknown: {error}"
                 ));
             };
-            if let Err(restore_error) = scopes.bind_session(session, previous, generation) {
+            if let Err(restore_error) =
+                scopes.bind_session(session, previous, generation, visibility)
+            {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session,

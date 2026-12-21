@@ -276,7 +276,7 @@ async fn executing_with_invalid_arguments_fails_before_any_dispatch() {
 }
 
 #[tokio::test]
-async fn a_failing_dispatch_is_denied_without_leaking_the_upstream_detail() {
+async fn a_failing_dispatch_is_denied_with_the_stable_cause_and_without_the_detail() {
     let harness = Harness::new();
     harness.runtime.fail_run(AgentError::WorkerFaulted);
     let definition = agent_definition(&harness);
@@ -291,16 +291,16 @@ async fn a_failing_dispatch_is_denied_without_leaking_the_upstream_detail() {
         panic!("a failed dispatch is denied, not produced");
     };
 
+    // 类别码保持稳定，原因码说明具体是哪一步：`AgentError::code` 是上游承诺的稳定标识。
     assert_eq!(code.as_deref(), Some("runtime"));
-    assert_eq!(reason, "the agent run failed");
-    // 上游原文（可能含本机路径）永远不进入工具载荷。
-    assert!(
-        !reason.contains("agent.runtime"),
-        "the upstream code is not part of the payload: {reason}"
+    assert_eq!(
+        reason,
+        "the agent run failed (agent.runtime.worker_faulted)"
     );
+    // 上游原文（可能含本机路径、提示词）仍然不进入工具载荷。
     assert!(
-        !reason.contains("worker_faulted"),
-        "the upstream detail is not part of the payload: {reason}"
+        !reason.contains("detail") && !reason.contains("WorkerFaulted"),
+        "the free-form upstream text is not part of the payload: {reason}"
     );
 }
 

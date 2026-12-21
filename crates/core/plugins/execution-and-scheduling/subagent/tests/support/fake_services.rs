@@ -652,6 +652,9 @@ pub struct FakeSession {
     state: Arc<SessionState>,
 }
 
+/// 父会话的当前工作目录：替身默认回答这份目录，子会话因此有确定的继承目标。
+const DEFAULT_PARENT_CWD: &str = "/parent-session";
+
 /// 替身的共享状态。
 #[derive(Default)]
 struct SessionState {
@@ -669,6 +672,8 @@ struct SessionState {
     fork_script: Mutex<ForkScript>,
     /// 会话数据目录根；`None` 时 `get_session_data_dir` 炸在调用点：用例必须显式声明落盘位置。
     data_root: Option<PathBuf>,
+    /// 父会话的当前工作目录；`None` 时用 [`DEFAULT_PARENT_CWD`]。
+    parent_cwd: Mutex<Option<PathBuf>>,
 }
 
 /// 会话分叉替身的脚本。
@@ -696,6 +701,21 @@ impl FakeSession {
     /// 构造一个默认允许创建、打开与分叉的替身。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 脚本化父会话的当前工作目录：子会话默认继承它。
+    pub fn script_parent_cwd(&self, path: impl Into<PathBuf>) {
+        *self.state.parent_cwd.lock().unwrap() = Some(path.into());
+    }
+
+    /// 父会话的当前工作目录；没有脚本化时是 [`DEFAULT_PARENT_CWD`]。
+    fn parent_cwd(&self) -> PathBuf {
+        self.state
+            .parent_cwd
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PARENT_CWD))
     }
 
     /// 构造一个把会话数据目录回答成 `{data_root}/{session_id}` 的替身。
@@ -811,9 +831,9 @@ impl SessionApi for FakeSession {
         })
     }
 
-    /// 同步执行不读工作目录：子会话的目录由创建参数决定。
+    /// 回答父会话的当前工作目录：子会话建会话时据此继承目录（问题 #92）。
     fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
-        unreachable!("sync execution never reads the working directory")
+        Ok(self.parent_cwd())
     }
 
     /// 回答 `{data_root}/{session_id}`；用例没有声明根目录时炸在调用点。

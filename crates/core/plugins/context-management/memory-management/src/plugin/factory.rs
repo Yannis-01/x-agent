@@ -1,18 +1,25 @@
 //! The logical owner is stable while its Cordis components retain their service names.
-use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
+use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
+
+/// Factory and ownership guard for one mounted plugin generation.
 pub struct Factory;
+
+/// Handle to one mounted generation.
 pub struct Activation {
     handle: FiberHandle,
 }
+
 impl Factory {
+    /// This plugin's catalog descriptor.
     pub fn descriptor(
         &self,
     ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
         crate::DESCRIPTOR
     }
-    /// Reject accidental cross-L2 assembly. This is a wiring check, not an authorization credential.
+
+    /// Mount a component after checking it belongs to this logical plugin.
     pub async fn activate<P: Plugin>(
         &self,
         context: &Context,
@@ -36,10 +43,14 @@ impl Factory {
         Ok(Activation { handle })
     }
 }
+
 impl Activation {
+    /// The mounted fiber handle.
     pub fn fiber(&self) -> &FiberHandle {
         &self.handle
     }
+
+    /// Dispose the mounted generation.
     pub async fn deactivate(self) -> io::Result<DisposeReport> {
         self.handle.dispose().await.map_err(io::Error::other)
     }

@@ -83,7 +83,7 @@ struct ListQuery {
 }
 
 /// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
-/// 各注册一次，处理相同。
+/// 各注册一次，处理相同；activate 只存在于 v2 契约，因此只注册 v2。
 ///
 /// `root` 是根访问视图：删除时用它解析 `session-archive` 是否在场。
 pub(crate) fn register(
@@ -99,7 +99,6 @@ pub(crate) fn register(
         let collection = format!("{prefix}/session");
         let by_id = format!("{prefix}/session/{{session_id}}");
         let message_path = format!("{prefix}/session/{{session_id}}/message");
-        let activate_path = format!("{prefix}/session/{{session_id}}/activate");
         http.register(ctx, Method::GET, &collection, {
             let sessions = Arc::clone(&sessions);
             let active = Arc::clone(&active);
@@ -149,18 +148,19 @@ pub(crate) fn register(
                 async move { delete(&sessions, &active, &root, session_id).await }
             }
         })?;
-        http.register(ctx, Method::POST, &activate_path, {
+    }
+    let activate_path = "/api/v2/session/{session_id}/activate";
+    http.register(ctx, Method::POST, activate_path, {
+        let sessions = Arc::clone(&sessions);
+        let active = Arc::clone(&active);
+        let root = root.clone();
+        move |Path(session_id): Path<String>| {
             let sessions = Arc::clone(&sessions);
             let active = Arc::clone(&active);
             let root = root.clone();
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                let active = Arc::clone(&active);
-                let root = root.clone();
-                async move { activate(&sessions, &active, &root, session_id).await }
-            }
-        })?;
-    }
+            async move { activate(&sessions, &active, &root, session_id).await }
+        }
+    })?;
     Ok(())
 }
 

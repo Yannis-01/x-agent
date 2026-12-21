@@ -25,7 +25,7 @@
 //!
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
-//!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
+//!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话当前的工作目录。
 //!
 //! **1.1 隔离工作副本**：计划请求隔离时，先确认宿主提供这项能力（缺席就在建会话**之前**拒绝），
 //! 子会话建好之后为它建立副本；副本路径写进子会话元数据，运行收场（成功或失败）后收尾。
@@ -72,11 +72,12 @@
 //! `Display`。
 //!
 //! `detail` 是上游原文，按 `crate::error` 的模块规则只留在进程内错误对象里，不得进入工具
-//! 载荷、SSE 正文或日志属性。
+//! 载荷、SSE 正文或日志属性；`cause` 是另一条通道：只由稳定标识组成（上游 `AgentError::code`
+//! 与循环失败的枚举名），随工具拒绝文案交给调用方，说明这次失败具体卡在哪一步。
 //!
 //! 失败投影发生时，本层补一条 WARN 诊断日志（[`log_dispatch_failure`]）：字段只有标识、
-//! 稳定错误码与 [`failure_labels`] 提取的枚举名。调用方拿到的固定文案不含原因，这条日志是
-//! 运维在 Agent Runtime 滚动日志里定位「子代理为什么失败」的唯一入口。
+//! 稳定错误码与 [`failure_labels`] 提取的枚举名。调用方看到的是固定文案加稳定原因码；完整原因
+//! 仍要从这条日志与 agent-runtime 滚动日志里查。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -96,6 +97,7 @@ use subagent_contracts::subagent::{
     BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SubagentStatus, SyncResult,
 };
 
+use crate::subagent::execution::failure;
 use crate::subagent::execution::isolation;
 use crate::subagent::execution::task::cancel::cancel_hook;
 use crate::subagent::execution::task::progress::SubagentProgress;
@@ -372,10 +374,12 @@ pub(crate) fn project(
     let SubmissionReport {
         outcome, errors, ..
     } = report;
+    // 可外传的原因在报告所有权被投影消费之前提取：同一份报告只在这里翻译一次。
+    let cause = failure::report_cause(&outcome, &errors);
     match outcome {
-        SubmissionOutcome::Executed(run) => project_executed(plan, run, duration_ms),
+        SubmissionOutcome::Executed(run) => project_executed(plan, run, duration_ms, cause),
         SubmissionOutcome::CancelledBeforeStart => Err(SubagentError::Cancelled),
-        SubmissionOutcome::NotProcessed(reason) => project_not_processed(reason, &errors),
+        SubmissionOutcome::NotProcessed(reason) => project_not_processed(reason, &errors, cause),
     }
 }
 
@@ -384,6 +388,7 @@ fn project_executed(
     plan: &DispatchPlan,
     report: RunReport,
     duration_ms: u64,
+    cause: Option<String>,
 ) -> Result<DispatchResult, SubagentError> {
     let RunReport {
         outcome,
@@ -406,6 +411,7 @@ fn project_executed(
         detail: errors
             .first()
             .map_or_else(|| format!("{outcome:?}"), ToString::to_string),
+        cause,
     })
 }
 
@@ -415,6 +421,7 @@ fn project_executed(
 fn project_not_processed(
     reason: NotProcessedReason,
     errors: &[AgentError],
+    cause: Option<String>,
 ) -> Result<DispatchResult, SubagentError> {
     match reason {
         NotProcessedReason::Closing => Err(SubagentError::Cancelled),
@@ -425,14 +432,17 @@ fn project_not_processed(
             detail: loop_errors
                 .first()
                 .map_or_else(|| "the previous run failed".to_owned(), ToString::to_string),
+            cause,
         }),
         // 前一次运行失败时报告里带的是 `LoopError`，而“输入未开始执行”的两个原因会把上游
         // `AgentError` 放在报告顶层；只追加稳定 `code()`，不带上游自由文本与本机路径。
         NotProcessedReason::StartFailed => Err(SubagentError::Runtime {
             detail: with_error_code("the run failed to start", errors),
+            cause,
         }),
         NotProcessedReason::Faulted => Err(SubagentError::Runtime {
             detail: with_error_code("the agent instance faulted", errors),
+            cause,
         }),
     }
 }
@@ -445,43 +455,13 @@ fn with_error_code(message: &str, errors: &[AgentError]) -> String {
     }
 }
 
-/// 投影会返回失败时，从提交报告提取稳定的失败分类，供失败日志使用。
+/// 失败日志的两个字段：分类与原因码同源于 [`failure::labels`]。
 ///
-/// - 执行以失败或中断收场：取首条 Loop 错误的 `ErrorPhase`/`LoopErrorReason` 枚举名——与
-///   [`project`] 的 `detail` 取首条的理由一致：它是阻止这次运行的直接原因；
-/// - 输入未处理：`Failed` 取前一运行的首条 Loop 错误；`StartFailed`/`Faulted` 取报告顶层
-///   首条 `AgentError` 的稳定错误码。
-///
-/// `LoopError::message` 与错误码以外的上游原文按模块规则不进日志；没有结构化原因（例如
-/// 失败但未记录任何 Loop 错误）时对应项为 `None`。取消与关闭中的运行时不是失败，不在这里
-/// 分类。
+/// 日志字段是“阶段枚举名 + 原因枚举名（或上游错误码）”：`LoopError::message` 与错误码以外的
+/// 上游原文按模块规则不进日志；没有结构化原因（例如失败但未记录任何 Loop 错误）时对应项为
+/// `None`。取消与关闭中的运行时不是失败，不在这里分类。
 fn failure_labels(report: &SubmissionReport) -> (Option<String>, Option<String>) {
-    let loop_error = match &report.outcome {
-        // 执行以失败或中断收场：Loop 错误按发生顺序取首条。
-        SubmissionOutcome::Executed(run)
-            if matches!(run.outcome, LoopOutcome::Failed | LoopOutcome::Interrupted) =>
-        {
-            run.errors.first()
-        }
-        // 前一运行失败导致输入未处理：取那次运行的首条 Loop 错误。
-        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed { errors, .. }) => {
-            errors.first()
-        }
-        // 输入没有开始执行：报告顶层错误给出稳定的上游错误码。
-        SubmissionOutcome::NotProcessed(
-            NotProcessedReason::StartFailed | NotProcessedReason::Faulted,
-        ) => {
-            return (
-                None,
-                report.errors.first().map(|error| error.code().to_owned()),
-            );
-        }
-        _ => return (None, None),
-    };
-    (
-        loop_error.map(|error| format!("{:?}", error.phase)),
-        loop_error.map(|error| format!("{:?}", error.reason)),
-    )
+    failure::labels(&report.outcome, &report.errors)
 }
 
 /// 子代理派发失败的诊断日志：固定句子加标识、稳定错误码与枚举名。

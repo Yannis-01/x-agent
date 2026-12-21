@@ -5,8 +5,10 @@
 //! `#[path]`。
 
 use serde_json::json;
+use subagent_contracts::SubagentError;
 
 use super::*;
+use crate::tools::{denial_reason, denial_reason_for};
 
 /// 载荷解析：必填字段缺失、未知字段、以及两个布尔路由字段的类型。
 #[test]
@@ -199,5 +201,40 @@ fn ut_each_error_code_keeps_its_own_reason() {
         denial_reason(""),
         "the request could not be completed",
         "an empty code is treated as unknown"
+    );
+}
+
+/// 有可外传原因时，拒绝文案在固定句子之后追加原因码；没有原因时保持原句。
+#[test]
+fn a_cause_is_appended_to_the_fixed_sentence() {
+    let with_cause = SubagentError::Runtime {
+        detail: "C:\\secret\\path".to_owned(),
+        cause: Some("agent.runtime.session_create_failed".to_owned()),
+    };
+    assert_eq!(
+        denial_reason_for(&with_cause),
+        "the agent run failed (agent.runtime.session_create_failed)"
+    );
+    assert!(
+        !denial_reason_for(&with_cause).contains("secret"),
+        "the detail never reaches the reason"
+    );
+
+    let without_cause = SubagentError::Runtime {
+        detail: "upstream".to_owned(),
+        cause: None,
+    };
+    assert_eq!(
+        denial_reason_for(&without_cause),
+        denial_reason(without_cause.code()),
+        "no cause keeps the fixed sentence"
+    );
+
+    // 没有原因字段的变体保持原句：原因只加在 runtime/task 两类上。
+    assert_eq!(
+        denial_reason_for(&SubagentError::AgentNotFound {
+            agent_id: "agent-1".to_owned(),
+        }),
+        "the subagent was not found"
     );
 }

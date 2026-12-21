@@ -58,7 +58,10 @@ pub fn build_session_facts_tags(
 ) -> BTreeMap<String, String> {
     let mut tags = BTreeMap::new();
     if let Some(directory) = directory {
-        tags.insert(session_facts_tags::DIRECTORY.to_owned(), directory.to_owned());
+        tags.insert(
+            session_facts_tags::DIRECTORY.to_owned(),
+            directory.to_owned(),
+        );
     }
     if let Some(created_at) = created_at_ms {
         tags.insert(

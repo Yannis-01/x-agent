@@ -129,22 +129,6 @@ impl VerifiedWorkerRoute {
         Ok(permit)
     }
 
-    /// 只读请求和并发撤销共用发布锁，连接检查完成后可并行调用同一 Worker。
-    pub(crate) fn try_read_dispatch_permit(
-        &self,
-        ctx: &CallContext,
-    ) -> Result<std::fs::File, ErrorCategory> {
-        self.validate(ctx)?;
-        let permit = self.fence.try_read_dispatch_permit()?;
-        if !self.is_ready() {
-            return Err(ErrorCategory::Unavailable);
-        }
-        self.policy.validate(&self.identity, ctx)?;
-        self.manager
-            .select_route(|| permit)
-            .map_err(|_| ErrorCategory::Unavailable)
-    }
-
     /// 事务提交依据已派发的签名身份，Worker 回复后不再依赖进程就绪状态。
     pub(crate) fn try_state_publication_permit(&self) -> Result<std::fs::File, ErrorCategory> {
         self.fence.try_publication_permit()

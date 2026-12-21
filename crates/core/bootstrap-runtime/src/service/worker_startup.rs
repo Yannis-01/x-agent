@@ -9,9 +9,8 @@ use super::{
 };
 use crate::mock_runtime::agent_loop::{TextOperation, TextProviderIdentity};
 use crate::{
-    VerifiedWorkerProvider, VerifiedWorkerTextTool, memory_ranker,
+    VerifiedWorkerProvider, VerifiedWorkerTextTool,
     side_effects::WorkerArtifactDriver,
-    worker_memory::VerifiedWorkerMemory,
     worker_route::{VerifiedWorkerRoute, WorkerRoutePolicy},
     worker_stateful::{PluginStateGate, StatefulToolContext},
     worker_text_tool::capability,
@@ -50,7 +49,6 @@ enum WorkerSelection {
     Control,
     Text(TextOperation),
     Provider,
-    Memory,
     ArtifactExecutor,
 }
 
@@ -60,7 +58,6 @@ impl WorkerSelection {
             Self::Control => WorkerDependencyRole::Control,
             Self::Text(_) => WorkerDependencyRole::TextTool,
             Self::Provider => WorkerDependencyRole::ModelProvider,
-            Self::Memory => WorkerDependencyRole::MemoryRanker,
             Self::ArtifactExecutor => WorkerDependencyRole::ArtifactExecutor,
         }
     }
@@ -71,7 +68,6 @@ impl WorkerSelection {
             Self::Text(operation) => capabilities == [capability(operation)],
             Self::Provider => matches!(capabilities, [capability]
                 if capability.capability_type == "provider" && capability.service_version == 1),
-            Self::Memory => capabilities == [memory_ranker::capability()],
             Self::ArtifactExecutor => matches!(capabilities, [capability]
                 if capability.capability_type == "executor"
                     && capability.name == "executor.save_note"
@@ -112,9 +108,6 @@ impl WorkerBinding {
             && manifest.permissions == PermissionSet::default()
             && self.selection.matches(&manifest.capabilities)
             && (!self.hydrate || manifest.state_migration != StateMigration::None)
-            && (!self.is_memory()
-                || (manifest.replace_policy == ReplacePolicy::Allowlisted
-                    && manifest.state_migration == StateMigration::None))
     }
 
     pub(super) fn pin(&self) -> PluginPackagePin {
@@ -136,7 +129,7 @@ impl WorkerBinding {
         if !self.hydrate
             && matches!(
                 self.selection,
-                WorkerSelection::Text(_) | WorkerSelection::Provider | WorkerSelection::Memory
+                WorkerSelection::Text(_) | WorkerSelection::Provider
             )
         {
             WorkerRoutePolicy::ReadOnly(policy.clone())
@@ -192,9 +185,6 @@ impl WorkerBinding {
                     })?,
                 ))
             }
-            WorkerSelection::Memory => {
-                OnlineWorkerCapability::Memory(VerifiedWorkerMemory::new(route))
-            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -238,17 +228,6 @@ impl WorkerBinding {
 
     pub fn is_provider(&self) -> bool {
         matches!(self.selection, WorkerSelection::Provider)
-    }
-
-    /// 原生记忆排序只接受精确签名包的受管一元能力。
-    pub fn parse_memory(value: &str) -> io::Result<Self> {
-        let mut binding = Self::parse(value)?;
-        binding.selection = WorkerSelection::Memory;
-        Ok(binding)
-    }
-
-    pub fn is_memory(&self) -> bool {
-        matches!(self.selection, WorkerSelection::Memory)
     }
 
     /// 仅允许显式固定的无宿主权限 Worker 进入附件执行适配层。
@@ -324,10 +303,7 @@ impl LocalService {
                 "a Worker is already configured for this service instance",
             ));
         }
-        if matches!(binding.selection, WorkerSelection::Control)
-            || binding.is_stateful_text()
-            || binding.is_memory()
-        {
+        if matches!(binding.selection, WorkerSelection::Control) || binding.is_stateful_text() {
             return self.attach_installed_online_worker(binding, profile).await;
         }
         self.attach_fixed_worker(binding, profile).await
@@ -373,14 +349,6 @@ impl LocalService {
                 "Worker binding does not support online management",
             ));
         }
-        if binding.is_memory()
-            && (!self.runtime_profile.memory_retrieval_enabled || self.has_wasi_memory_binding())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Worker Memory requires enabled retrieval and a single memory binding",
-            ));
-        }
         self.reject_wasi_worker_conflict(
             binding.plugin_id(),
             binding.operation(),
@@ -421,12 +389,6 @@ impl LocalService {
         self.plugin_admin
             .as_ref()
             .is_some_and(PluginAdminRuntime::is_provider)
-    }
-
-    pub(crate) fn has_online_worker_memory(&self) -> bool {
-        self.plugin_admin
-            .as_ref()
-            .is_some_and(PluginAdminRuntime::is_memory)
     }
 
     pub(super) fn configured_worker_identity(&self) -> Option<(&str, Option<TextOperation>, bool)> {
@@ -560,7 +522,7 @@ impl LocalService {
                         WorkerSelection::ArtifactExecutor => {
                             (None, None, Some(WorkerArtifactDriver::new(route)))
                         }
-                        WorkerSelection::Control | WorkerSelection::Memory => {
+                        WorkerSelection::Control => {
                             unreachable!("only fixed business bindings are prepared here")
                         }
                     }
@@ -865,7 +827,6 @@ impl WorkerLauncher {
                                 WorkerSelection::Provider => {
                                     Some(WorkerInvocationMode::ModelProvider)
                                 }
-                                WorkerSelection::Memory => Some(WorkerInvocationMode::MemoryRanker),
                                 WorkerSelection::ArtifactExecutor => {
                                     Some(WorkerInvocationMode::ArtifactExecutor)
                                 }
@@ -1014,7 +975,3 @@ fn launch_error(error: WorkerProcessError) -> io::Error {
 #[cfg(test)]
 #[path = "../../tests/unit/service/worker_startup/tests/binding.rs"]
 mod binding_tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/service/worker_startup/tests/memory.rs"]
-mod memory_tests;
