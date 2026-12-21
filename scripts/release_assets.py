@@ -186,6 +186,15 @@ def validate_layout(names, target, *, tui=False, format_version=1, contents=None
         files = set(names)
         if format_version != 1 or not binaries <= files:
             raise ReleaseError("TUI archives require the product entry and the independent TUI")
+        # Desktop packages feed the platform installers, which copy every
+        # member next to the product. The bundled ripgrep is therefore allowed
+        # here too, under the same rule as a service archive.
+        ripgrep = ripgrep_name(target)
+        if ripgrep in files:
+            shipped = vendored_ripgrep(target)
+            if shipped is None or contents is None or contents.get(ripgrep) != shipped:
+                raise ReleaseError("the bundled ripgrep does not match the vendored copy for this target")
+            binaries = binaries | {ripgrep}
         if any(name not in binaries and not resource_name(name) for name in files):
             raise ReleaseError("unexpected entries in TUI archive")
         return

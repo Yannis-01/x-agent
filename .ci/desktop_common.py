@@ -32,8 +32,10 @@ from release_assets import (  # noqa: E402
     TUI_REVISION,
     ReleaseError,
     package,
+    ripgrep_name,
     tui_executable_names,
     valid_release_version,
+    vendored_ripgrep,
 )
 from release_build import cargo_artifacts, command_output  # noqa: E402
 
@@ -379,6 +381,12 @@ def package_desktop_zip(
     output.parent.mkdir(parents=True, exist_ok=True)
     output.unlink(missing_ok=True)
     assets: dict[str, Path] = {entry: core_bin, body: tui_bin}
+    # The platform installers copy every member of this package next to the
+    # product, so Glob and Grep get the ripgrep built for this target.
+    ripgrep = vendored_ripgrep(target)
+    if ripgrep is None:
+        raise ReleaseError(f"the vendored ripgrep for {target} is missing from vendor/ripgrep")
+    assets[ripgrep_name(target)] = ripgrep
     if sidecar_assets:
         assets.update(sidecar_assets)
     metadata: dict[str, object] = {

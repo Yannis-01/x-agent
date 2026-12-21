@@ -444,5 +444,47 @@ class LinuxInstallerBuildTests(unittest.TestCase):
             self.assertEqual(leftover_tmps, [])
 
 
+class BundledRipgrepInstallerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = load_linux_builder()
+
+    def test_stage_linux_payload_keeps_the_ripgrep_shipped_in_the_desktop_zip(self) -> None:
+        # The installer copies every desktop-zip member next to the product and
+        # records bin/ members as executable, which the vendored ripgrep needs.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import release_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / "root"
+            profile_dir = fake_root / "profiles/custom"
+            (profile_dir / "plugins").mkdir(parents=True)
+            (profile_dir / "installer-profile.json").write_text(json.dumps({"profile_id": "custom"}), encoding="utf-8")
+            ripgrep = release_assets.vendored_ripgrep("x86_64-unknown-linux-gnu")
+            self.assertIsNotNone(ripgrep)
+            desktop_zip = tmp_path / "codeagent-2.4.0-linux-x64.zip"
+            with zipfile.ZipFile(desktop_zip, "w") as zf:
+                zf.writestr("bin/codeagent", b"#!/bin/sh\necho core\n")
+                zf.writestr("bin/tui/codeagent-tui", b"#!/bin/sh\necho tui\n")
+                zf.writestr("bin/rg", ripgrep)
+
+            payload_dir = tmp_path / "payload"
+            self.mod.stage_linux_payload(
+                installer_root=fake_root,
+                profile="custom",
+                version="2.4.0",
+                desktop_zip=desktop_zip,
+                core_bin=None,
+                tui_bin=None,
+                payload_dir=payload_dir,
+            )
+
+            with zipfile.ZipFile(payload_dir / "core.zip", "r") as zf:
+                info = zf.getinfo("bin/rg")
+                self.assertEqual(zf.read("bin/rg"), ripgrep)
+                self.assertEqual(stat.S_IMODE(info.external_attr >> 16), 0o755)
+
+
 if __name__ == "__main__":
     unittest.main()
