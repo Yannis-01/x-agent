@@ -39,9 +39,8 @@ fn explicit_uuid_is_kept() {
 
 #[test]
 fn duplicate_uuid_returns_the_original_revision() {
-    let mut state = IdentityState {
-        recorded: [("dup".to_owned(), 7u64)].into_iter().collect(),
-    };
+    let mut state = IdentityState::default();
+    state.insert("dup", 7);
     let outcome = assign_identity(
         &mut state,
         json!({"type": "user", "uuid": "dup", "timestamp": "2026-01-01T00:00:00Z"}),
@@ -97,6 +96,6 @@ fn state_is_rebuilt_from_records_with_first_revision_winning() {
         },
     ];
     let state = identity_state_from_records(&records);
-    assert_eq!(state.recorded.get("a"), Some(&3));
-    assert_eq!(state.recorded.get("b"), Some(&6));
+    assert_eq!(state.get("a"), Some(3));
+    assert_eq!(state.get("b"), Some(6));
 }

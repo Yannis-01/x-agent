@@ -5,6 +5,7 @@ use super::config::{
 use super::propagate::propagate_worktree_assets;
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, MetaValue, SetSessionMetaParams,
@@ -180,7 +181,15 @@ impl SessionWorktreeManager {
             .sessions()
             .ok_or_else(|| WorktreeError::Io("session service unavailable".into()))?;
         match sessions.api.session_exists(session_id).await {
-            Ok(true) => Ok(()),
+            Ok(true) => sessions
+                .api
+                .open_session(session_id, None, None)
+                .await
+                .map(|_| ())
+                .map_err(|error| match error {
+                    SessionError::NotFound => WorktreeError::SessionNotFound,
+                    other => WorktreeError::Io(format!("session restore failed: {other:?}")),
+                }),
             Ok(false) => Err(WorktreeError::SessionNotFound),
             Err(error) => Err(WorktreeError::Io(format!(
                 "session existence check failed: {error:?}"

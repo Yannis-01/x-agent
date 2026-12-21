@@ -1,4 +1,4 @@
-//! 已签名的文本和记忆组件不得从新 Policy 代借用授权。
+//! 已签名的文本组件不得从新 Policy 代借用授权。
 
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
@@ -6,7 +6,6 @@ use crate::tests::wasi_component::signed_configured_wasi_fixture;
 use crate::{
     InstalledPluginInventory, install_local_plugin,
     service::critical_policy::{PolicyPlugin, PolicyService},
-    wasi_memory::WasiMemory,
 };
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_extension_management::{
@@ -17,11 +16,9 @@ use codeagent_plugin_sandbox_isolation::wasm_host::WasmLimits;
 use cordis_rs::Service;
 use core_contracts::PluginId;
 use ed25519_dalek::SigningKey;
-use external_wire::worker::InvokeRequest;
 use std::sync::Mutex;
 
 const TEXT: &str = "fixture.policy-text";
-const MEMORY: &str = "fixture.policy-memory";
 
 #[tokio::test]
 async fn retired_policy_generation_blocks_signed_wasi_calls_and_probes() {
@@ -35,10 +32,7 @@ async fn retired_policy_generation_blocks_signed_wasi_calls_and_probes() {
                 .to_bytes(),
         )
         .unwrap();
-    for (id, role, capability, reply) in [
-        (TEXT, "tool", "uppercase", "wasi result"),
-        (MEMORY, "memory", "memory.rank", r#"{"indices":[1,0]}"#),
-    ] {
+    for (id, role, capability, reply) in [(TEXT, "tool", "uppercase", "wasi result")] {
         let path = data.path().join(format!("{id}.zip"));
         std::fs::write(
             &path,
@@ -88,8 +82,6 @@ async fn retired_policy_generation_blocks_signed_wasi_calls_and_probes() {
     )
     .unwrap();
     let tool = catalog.tool_for(TextOperation::Uppercase).unwrap();
-    let (memory_package, memory_fence) = verified_package(&inventory, MEMORY, manager);
-    let memory = WasiMemory::load_with_host(&host, &memory_package, memory_fence, policy).unwrap();
     let call = TextToolCall {
         call_id: "test-call".into(),
         operation: TextOperation::Uppercase,
@@ -99,19 +91,11 @@ async fn retired_policy_generation_blocks_signed_wasi_calls_and_probes() {
         tool.invoke(&call, None, caller()).await,
         Ok(TextToolOutcome::Completed(output)) if output == "wasi result"
     ));
-    assert!(matches!(
-        memory.rank(&caller(), memory_request(), 2, WasiCallKind::Business),
-        Ok(indices) if indices == [1, 0]
-    ));
     let mut wrong_version = caller();
     wrong_version.plugin_version = Some("2.0.0".into());
     assert!(matches!(
         tool.invoke(&call, None, wrong_version.clone()).await,
         Err(ErrorCategory::PermissionDenied)
-    ));
-    assert!(matches!(
-        memory.rank(&wrong_version, memory_request(), 2, WasiCallKind::Business,),
-        Err(WasiCallError::Deferred(ErrorCategory::PermissionDenied))
     ));
 
     assert!(runtime.unmount(&policy_id).await.unwrap());
@@ -130,26 +114,8 @@ async fn retired_policy_generation_blocks_signed_wasi_calls_and_probes() {
         tool.probe(&call, caller()).await,
         WasiProbeOutcome::Deferred
     );
-    for kind in [
-        WasiCallKind::Business,
-        WasiCallKind::Probe(WasiProbeExecution::default()),
-    ] {
-        assert!(matches!(
-            memory.rank(&caller(), memory_request(), 2, kind),
-            Err(WasiCallError::Deferred(ErrorCategory::Unavailable))
-        ));
-    }
     assert_eq!(
         catalog
-            .package_health()
-            .unwrap()
-            .report(Instant::now())
-            .unwrap()
-            .samples,
-        1
-    );
-    assert_eq!(
-        memory
             .package_health()
             .unwrap()
             .report(Instant::now())
@@ -181,13 +147,4 @@ fn caller() -> CallContext {
     context.turn_id = Some("test-turn".into());
     context.workspace_id = Some("test-workspace".into());
     context
-}
-
-fn memory_request() -> InvokeRequest {
-    InvokeRequest {
-        request_id: "rank-request".into(),
-        capability: "memory.rank".into(),
-        input: br#"{"query":"wasi","snippets":["first","second"]}"#.to_vec(),
-        ..Default::default()
-    }
 }

@@ -1,10 +1,8 @@
 //! 问答 HTTP 协议层的内部回归。
 
-use super::{QuestionQuery, QuestionRoutes};
-use axum::{
-    extract::{Extension, Query},
-    http::StatusCode,
-};
+use super::{QuestionListQuery, QuestionRoutes};
+use agent_plugin_http::Query;
+use axum::{extract::Extension, http::StatusCode};
 use cordis_plugin_sdk::Runtime;
 use core_runtime_services::http_server::RequestPrincipal;
 
@@ -20,7 +18,10 @@ async fn a_missing_question_service_answers_unavailable() {
     let response = routes
         .list(
             Some(Extension(RequestPrincipal::Launcher)),
-            Ok(Query(QuestionQuery::default())),
+            Query(QuestionListQuery {
+                directory: None,
+                workspace: None,
+            }),
         )
         .await;
 
@@ -29,5 +30,8 @@ async fn a_missing_question_service_answers_unavailable() {
         .await
         .expect("read the body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is JSON");
-    assert_eq!(body["code"], serde_json::json!("unavailable"));
+    assert_eq!(
+        body["error"]["error_code"],
+        serde_json::json!("unavailable")
+    );
 }

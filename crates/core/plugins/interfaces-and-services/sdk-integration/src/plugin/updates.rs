@@ -1,9 +1,9 @@
 //! SDK 接入层对产品更新 Facade 的 HTTP 投影。
 
+use agent_plugin_http::{Json, Query};
 use axum::{
-    Json,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -12,7 +12,6 @@ use axum::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
 use core_runtime_services::edge::UpdateRoutesService;
-use core_wire::ErrorResponse;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use serde::de::DeserializeOwned;
 use std::{convert::Infallible, future::ready, io, sync::Arc};
@@ -173,7 +172,7 @@ fn wire_package(package: domain::ReleasePackage) -> wire::ReleasePackage {
 async fn download(State(state): State<RoutesState>, request: Request) -> Response {
     let request: wire::DownloadRequest = match read_json(request, &state).await {
         Ok(request) => request,
-        Err(status) => return request_error(status),
+        Err(response) => return response,
     };
     let events = state.facade.map_or_else(unconfigured_stream, |facade| {
         facade.download_update(domain::DownloadInput {
@@ -201,7 +200,7 @@ async fn download(State(state): State<RoutesState>, request: Request) -> Respons
 async fn prepare(State(state): State<RoutesState>, request: Request) -> Response {
     let request = match read_apply_request(request, &state).await {
         Ok(request) => request,
-        Err(status) => return request_error(status),
+        Err(response) => return response,
     };
     let applying = request.is_some();
     let events = state
@@ -243,7 +242,7 @@ async fn prepare(State(state): State<RoutesState>, request: Request) -> Response
 async fn install(State(state): State<RoutesState>, request: Request) -> Response {
     let request: wire::InstallRequest = match read_json(request, &state).await {
         Ok(request) => request,
-        Err(status) => return request_error(status),
+        Err(response) => return response,
     };
     let Some(facade) = state.facade else {
         return update_error(domain::UpdateError::Unconfigured);
@@ -326,37 +325,41 @@ fn sse<T>(
 async fn read_json<T: DeserializeOwned>(
     request: Request,
     state: &RoutesState,
-) -> Result<T, StatusCode> {
+) -> Result<T, Response> {
     let mut shutdown = state.shutdown.subscribe();
     let result = tokio::select! {
         biased;
-        _ = shutdown.wait_for(|stopped| *stopped) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        _ = shutdown.wait_for(|stopped| *stopped) => return Err(request_error(StatusCode::SERVICE_UNAVAILABLE)),
         result = Json::<T>::from_request(request, &()) => result,
     };
     result
         .map(|Json(input)| input)
-        .map_err(|error| match error.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })
+        .map_err(|response| ([(header::CACHE_CONTROL, "no-store")], response).into_response())
 }
 
 async fn read_apply_request(
     request: Request,
     state: &RoutesState,
-) -> Result<Option<wire::ApplyRequest>, StatusCode> {
+) -> Result<Option<wire::ApplyRequest>, Response> {
     let headers = request.headers().clone();
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
     let mut shutdown = state.shutdown.subscribe();
     let bytes = tokio::select! {
         biased;
-        _ = shutdown.wait_for(|stopped| *stopped) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        result = Bytes::from_request(request, &()) => result.map_err(|error| error.status())?,
+        _ = shutdown.wait_for(|stopped| *stopped) => return Err(request_error(StatusCode::SERVICE_UNAVAILABLE)),
+        result = Bytes::from_request(request, &()) => result.map_err(|error| request_error(error.status()))?,
     };
     if bytes.is_empty() {
         return Ok(None);
     }
     let mut request = Request::new(Body::from(bytes));
     *request.headers_mut() = headers;
+    if let Some(route) = route {
+        request.extensions_mut().insert(route);
+    }
     let body: wire::ApplyRequest = read_json(request, state).await?;
     if body.offer_id.len() != 64
         || !body
@@ -364,7 +367,7 @@ async fn read_apply_request(
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(request_error(StatusCode::BAD_REQUEST));
     }
     Ok(Some(body))
 }
@@ -398,7 +401,7 @@ fn problem(status: StatusCode, code: &str, message: &str, retryable: bool) -> Re
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, message, retryable).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, message).with_retryable(retryable),
     )
         .into_response()
 }

@@ -1,6 +1,6 @@
 use crate::{
     CodecRegistry, ScopedModelRuntime, agent_model_config::AgentModelConfigs,
-    inference::SessionDefault,
+    inference::SessionDefault, model_events::ModelNotifications,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cac_llm_contracts::services::RequestLog;
@@ -90,10 +90,12 @@ impl Plugin for FixedCatalogRuntimePlugin {
         InjectSpec::none()
             .optional::<SessionProfiles>()
             .optional::<RequestLog>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
         install_hooks(&context)?;
+        let events = install_notifications(&context).await?;
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog: self.0.clone(),
@@ -105,6 +107,7 @@ impl Plugin for FixedCatalogRuntimePlugin {
                 session_models: None,
                 call_defaults: None,
                 generation: context.cancellation(),
+                events,
             })))
             .map_err(io::Error::other)?;
         Ok(())
@@ -133,10 +136,12 @@ impl Plugin for LlmRuntimePlugin {
             .optional::<TranscriptModelSelector>()
             .optional::<ModelCallDefaults>()
             .optional::<RequestLog>()
+            .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
         install_hooks(&context)?;
+        let events = install_notifications(&context).await?;
         let catalog = context.service_snapshot().map_err(io::Error::other)?;
         let selector = context.service_snapshot().ok();
         let session_models = context.get::<TranscriptModelSelector>().ok();
@@ -152,10 +157,16 @@ impl Plugin for LlmRuntimePlugin {
                 session_models,
                 call_defaults,
                 generation: context.cancellation(),
+                events,
             })))
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+async fn install_notifications(context: &PluginRunContext) -> io::Result<ModelNotifications> {
+    super::public_events::register(context).await?;
+    ModelNotifications::new(context.clone())
 }
 
 /// 把本代次的 Cordis 根上下文登记为模型 hook 入口，退役时清除。
@@ -173,6 +184,7 @@ fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
 /// 两种目录入口共用同一套监听逻辑。每个插件代次独立持有配置，监听器不改写用户输入。
 fn listen_for_agent_models(context: &PluginRunContext) -> io::Result<Arc<AgentModelConfigs>> {
     let configs = Arc::new(AgentModelConfigs::default());
+    listen_for_output_recovery(context, &configs)?;
     let pending = configs.clone();
     context
         .on(Listener::<ev::AgentLoopStartEvent>::sync(move |_, event| {
@@ -217,6 +229,60 @@ fn listen_for_agent_models(context: &PluginRunContext) -> io::Result<Arc<AgentMo
     Ok(configs)
 }
 
+fn listen_for_output_recovery(
+    context: &PluginRunContext,
+    configs: &Arc<AgentModelConfigs>,
+) -> io::Result<()> {
+    let requests = configs.clone();
+    context
+        .on(
+            Listener::<ev::LoopLlmRequestPreWaterfall>::around(move |_, args, next| {
+                let recovery = requests
+                    .active(&args.session_id, &args.run_id)
+                    .and_then(|c| c.recovery);
+                let turn = args.turn_id.clone();
+                Box::pin(async move {
+                    let mut output = next.run(args).await?;
+                    if !output.abort
+                        && output.error.is_none()
+                        && let (Some(recovery), Some(request)) = (recovery, &mut output.request)
+                    {
+                        recovery.begin(turn, request);
+                    }
+                    Ok(output)
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    let continuations = configs.clone();
+    context
+        .on(
+            Listener::<ev::LoopContinuationWaterfall>::around(move |_, input, next| {
+                let continuations = continuations.clone();
+                Box::pin(async move {
+                    let downstream = next.run(input.clone()).await?;
+                    if !downstream.is_continue
+                        && input.turn.succeeded
+                        && input.error.is_none()
+                        && input.tool_call_count == 0
+                        && input.turn.tools_submitted == 0
+                        && let Some(recovery) = continuations
+                            .active(&input.session_id, &input.run_id)
+                            .and_then(|c| c.recovery)
+                        && let Some(decision) = recovery.continuation(&input.turn.turn_id)
+                    {
+                        return Ok(decision);
+                    }
+                    Ok(downstream)
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
 struct CatalogBinder {
     session_default: SessionDefault,
     catalog: Option<Arc<LlmRuntime>>,
@@ -227,6 +293,7 @@ struct CatalogBinder {
     session_models: Option<ServiceRef<TranscriptModelSelector>>,
     call_defaults: Option<ServiceRef<ModelCallDefaults>>,
     generation: GenerationCancellation,
+    events: crate::model_events::ModelNotifications,
 }
 
 impl LlmRuntimeBinder for CatalogBinder {
@@ -265,7 +332,8 @@ impl LlmRuntimeBinder for CatalogBinder {
                     CodecRegistry::https_builtins(),
                 )
                 .with_agent_models(&self.agent_models)
-                .with_request_log(self.request_log.clone()),
+                .with_request_log(self.request_log.clone())
+                .with_events(self.events.clone()),
             ));
         }
         Ok(Box::new(
@@ -282,7 +350,8 @@ impl LlmRuntimeBinder for CatalogBinder {
             )
             .with_agent_models(&self.agent_models)
             .with_call_defaults(self.call_defaults.clone())
-            .with_request_log(self.request_log.clone()),
+            .with_request_log(self.request_log.clone())
+            .with_events(self.events.clone()),
         ))
     }
 }

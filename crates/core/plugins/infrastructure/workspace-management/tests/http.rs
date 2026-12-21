@@ -169,6 +169,10 @@ async fn invalid_workspace_requests_yield_the_error_envelope() {
         .await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["error_code"], "workspace.invalid_directory");
+        assert_eq!(
+            body["error"]["details"]["validation_errors"][0]["path"][0],
+            "cwd"
+        );
     }
 
     let (status, body) = send(

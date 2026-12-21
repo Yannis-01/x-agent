@@ -1,12 +1,11 @@
 //! 一次性引导码的兑换与签发。
 
 use super::BrowserState;
+use agent_plugin_http::Json;
 use axum::{
-    Json,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_wire::ErrorResponse;
 use identity_and_credentials_contracts::identity::{
     BROWSER_NONCE_TTL, CredentialError, IssuedBrowserNonce, IssuedToken, MAX_TOKEN_TTL, TokenScope,
 };
@@ -122,9 +121,8 @@ pub(crate) async fn redeem(
         });
         match issued {
             Ok(Ok(Some(token))) => {
-                let csrf_token = credentials.call(|credentials, _| {
-                    credentials.browser_csrf_proof(token.expose_secret())
-                });
+                let csrf_token = credentials
+                    .call(|credentials, _| credentials.browser_csrf_proof(token.expose_secret()));
                 match csrf_token {
                     Ok(csrf_token) => Redeemed::Session(BrowserSession {
                         token: token.expose_secret().to_owned(),
@@ -269,38 +267,12 @@ pub fn csrf_matches(devices: Option<&DeviceCredentials>, headers: &HeaderMap) ->
         && devices.is_some_and(|credentials| credentials.verify_browser_csrf(token, proof))
 }
 
-/// 与宿主写接口一致的 JSON 请求体：解码失败返回 400 `validation`。
-pub(crate) struct WriteJson<T>(pub(crate) T);
-
-impl<S: Send + Sync, T: serde::de::DeserializeOwned> axum::extract::FromRequest<S> for WriteJson<T> {
-    type Rejection = (StatusCode, Json<ErrorResponse>);
-
-    async fn from_request(
-        request: axum::extract::Request,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let Json(value) = Json::<T>::from_request(request, state).await.map_err(|error| {
-            let status = match error.status() {
-                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                status => status,
-            };
-            (
-                status,
-                Json(
-                    ErrorResponse::new("validation", "invalid JSON request body", false)
-                        .with_status(status),
-                ),
-            )
-        })?;
-        Ok(Self(value))
-    }
-}
-
 fn error(status: StatusCode, code: &str, detail: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status.is_server_error()),
     )
         .into_response()
 }

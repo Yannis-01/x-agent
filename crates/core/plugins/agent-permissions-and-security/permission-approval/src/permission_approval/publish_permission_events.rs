@@ -64,7 +64,7 @@ fn reply(choice: Option<ReplyChoice>) -> Option<PermissionReply> {
     }
 }
 
-/// 事件的对外路由会话：子代理发起的按继承树根节点，根节点自己发起的保持原会话。
+/// 事件的对外路由会话：子代理发起的按身份里的主会话，根代理自己发起的保持原会话。
 /// 没有原始会话的询问没有对外接收者，返回 `None`，调用方不发事件。
 fn routing_session(view: &AskRequestView) -> Option<String> {
     let origin = view.scope.session.as_deref()?;

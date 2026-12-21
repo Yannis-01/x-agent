@@ -85,6 +85,7 @@ impl McpBackend for RecordingMcp {
                     state: McpServerState::Connected,
                     error: None,
                     scope: McpScope::Dynamic,
+                    origin: None,
                     transport: Some(McpTransport::Stdio),
                     config_path: None,
                     tools: Vec::new(),

@@ -22,17 +22,25 @@ pub async fn with_device_admission<F: std::future::Future>(
     ADMISSION.scope(device, future).await
 }
 
+/// 调用宿主恢复端口；未注册恢复服务时按「无需持久化边界」放行。
+///
+/// 端口取不到、服务调用代次失效与恢复 API 自身失败都会折叠成
+/// [`AgentError::SessionUnavailable`]；三种原因只能靠这里的日志区分，因此每次都带上
+/// 会话归属与稳定原因。
 fn with_api<T>(
     ctx: &PluginRunContext,
+    session_id: &SessionId,
     f: impl FnOnce(&dyn AgentRecoveryApi) -> Result<T, RecoveryError>,
 ) -> Result<Option<T>, AgentError> {
     let Ok(port) = ctx.get::<AgentRecoveryService>() else {
         return Ok(None);
     };
     port.call(|s, _| f(s.api.as_ref()))
-        .map_err(|_| AgentError::SessionUnavailable)?
+        .map_err(|error| {
+            session_unavailable_caused(session_id, "recovery_service_call_failed", &error)
+        })?
         .map(Some)
-        .map_err(|_| AgentError::SessionUnavailable)
+        .map_err(|error| session_unavailable_caused(session_id, "recovery_api_failed", &error))
 }
 
 pub(super) fn admit(
@@ -64,13 +72,17 @@ pub(super) fn admit(
             }
             _ => false,
         };
-    let result = with_api(ctx, |api| {
+    let result = with_api(ctx, &request.session_id, |api| {
         session_state_contracts::with_queue_admission(muted, || {
             api.admit(&request, sub, workspace.as_deref(), resumable, claim)
         })
     })?;
     if claim.is_some() && result.is_none() {
-        return Err(AgentError::SessionUnavailable);
+        // 带着恢复键来却没有可恢复的执行边界：恢复台账与运行时状态不一致。
+        return Err(session_unavailable(
+            &request.session_id,
+            "recovery_claim_missing",
+        ));
     }
     Ok(())
 }
@@ -82,7 +94,7 @@ pub(crate) fn checkpoint(
     run: Option<&RunId>,
     phase: RecoveryPhase,
 ) -> Result<(), AgentError> {
-    with_api(ctx, |api| {
+    with_api(ctx, session, |api| {
         if let Some(key) = api.owned(session, sub)? {
             let receipt = api.apply(RecoveryOperation::Checkpoint {
                 key,
@@ -104,7 +116,7 @@ pub(crate) fn tool(
     call: &str,
     evidence: ToolEvidence,
 ) -> Result<(), AgentError> {
-    with_api(ctx, |api| {
+    with_api(ctx, &input.session_id, |api| {
         if let Some(key) = api.owned(&input.session_id, &input.submission_id)? {
             api.apply(RecoveryOperation::Reconcile {
                 key,
@@ -122,7 +134,7 @@ pub(crate) fn attempt(
     ctx: &PluginRunContext,
     input: &LoopInput,
 ) -> Result<Option<u64>, AgentError> {
-    Ok(with_api(ctx, |api| {
+    Ok(with_api(ctx, &input.session_id, |api| {
         api.owned(&input.session_id, &input.submission_id)
     })?
     .flatten()
@@ -149,7 +161,7 @@ pub(crate) async fn model_permit(
     loop {
         let cancelled = input.cancellation.is_cancelled();
         let phase = with_turn_boundary(TurnBoundary::Dispatch, || {
-            with_api(ctx, |api| {
+            with_api(ctx, &input.session_id, |api| {
                 let key = api
                     .owned(&input.session_id, &input.submission_id)?
                     .filter(|k| k.attempt == expected)
@@ -166,7 +178,10 @@ pub(crate) async fn model_permit(
                 Ok(receipt.phase)
             })
         })?
-        .ok_or(AgentError::SessionUnavailable)?;
+        .ok_or_else(|| {
+            // 认领了恢复键却查不到执行边界：恢复台账与运行时状态不一致。
+            session_unavailable(&input.session_id, "recovery_claim_missing")
+        })?;
         match phase {
             RecoveryPhase::Running if !cancelled => return Ok(ModelPermit::Dispatch),
             RecoveryPhase::Queued => return Ok(ModelPermit::Suspended),
@@ -174,7 +189,17 @@ pub(crate) async fn model_permit(
             RecoveryPhase::Waiting => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await
             }
-            _ => return Err(AgentError::SessionUnavailable),
+            other => {
+                // 未预期的恢复阶段说明台账与运行时对同一 Run 的判断不一致，不能按可继续执行处理。
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    session_id = input.session_id.as_str(),
+                    reason = "recovery_phase_unexpected",
+                    phase = ?other,
+                    "session_unavailable"
+                );
+                return Err(AgentError::SessionUnavailable);
+            }
         }
     }
 }
@@ -192,7 +217,7 @@ pub(crate) fn approval_transition(
         RecoveryPhase::Running
     };
     let result = with_turn_boundary(boundary, || {
-        with_api(plugin, |api| {
+        with_api(plugin, &expected.session_id, |api| {
             let receipt = api.apply(RecoveryOperation::Checkpoint {
                 key: expected.clone(),
                 run_id: Some(run.clone()),

@@ -547,7 +547,7 @@ goal 自身需要的契约改动（`ThreadGoal.revision` 等）见 第 5 章。
 | `src/v2/runtime/instance.rs` | `RunStage::Continuing`；`request_abort` 增加该分支；`begin_run` 接受带来源的输入 | E2、E3 |
 | `src/v2/runtime/worker.rs` | `settle_run` 改为三段；构造 `LoopInput` 时带上来源和限额 | E1、E2、E3、E4 |
 | `src/v2/loop_runtime/engine.rs` | `lifecycle_waterfall` 填入两个用量字段；`turn_end` 之后处理 `loop.notice` | E5、E6 |
-| `src/v2/loop_runtime/session_append_invoke.rs` | 按 `InputOrigin` 写入用户输入；新增通知消息的写入 | E3、E6 |
+| `src/v2/loop_runtime/session/settlement.rs` | 按 `InputOrigin` 写入用户输入；新增通知消息的写入 | E3、E6 |
 | `src/v2/loop_runtime/handle.rs` | 创建上下文时使用 `LoopInput.limits`；同时去掉引擎级的限额（`LoopEngine::with_limits`），Loop 只读取输入里的限额（见 2.5.2 节） | E4 |
 
 #### 2.8.3 需要补字段的其他位置
@@ -1940,7 +1940,7 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 
 #### 8.2.5 判断是哪一种会话
 
-`PreContextPayload` 里没有实例信息。可用的字段是 `query_source`：上下文组装时，`query_source` 的值是 `subagent` 或 `main`（`agent-runtime/src/v2/loop_runtime/context_assembly_invoke.rs:24-28`）。
+`PreContextPayload` 里没有实例信息。可用的字段是 `query_source`：上下文组装时，`query_source` 的值是 `subagent` 或 `main`（`agent-runtime/src/v2/loop_runtime/phases/context_assembly.rs:24-28`）。
 
 | `query_source` | 结论 |
 |---|---|
@@ -2587,6 +2587,17 @@ goal 的测试用契约级的假服务，不依赖真实的 Runtime、会话和�
 | 暂停请求未通过验证 | 目标回到 `active` |
 | 无人值守，剩余轮数用完 | 不续推 |
 | 无人值守，有剩余轮数 | 续推决定带上下放的限额 |
+
+#### 11.3.1.1 完整产品链路 E2E
+
+除了使用契约级假服务的插件测试，`apps/server/tests/goal_end_to_end.rs` 还覆盖完整产品装配：
+
+- 通过 HTTP `POST /api/v2/session/{sessionID}/goal` 创建目标并启动真实 Agent Runtime；
+- 本地回环的 Chat Completions 模型先返回 `update_goal(complete)` 工具调用，真实工具运行时写入完成后，第二轮模型请求拿到工具结果；
+- Run 结算时由真实 `ModelGoalEvaluator` 发起无工具模型请求，评估器返回 `satisfied`；
+- 断言 Goal 最终为 `complete`、`turnsEvaluated = 1`、`latestEvaluation.result = satisfied`，并检查 SSE 的 `session.status`（busy → idle）与 `session.goal.updated` 事件以及会话历史里的 `update_goal` 完成记录。
+
+模型只指向测试内启动的 `127.0.0.1` fake Chat Completions server，不请求外部真实模型。回归测试 `first_usage_accounting_for_a_run_keeps_its_completion_declaration` 固定“同一 Run 先声明完成、后首次核算用量”的顺序，防止 `add_usage` 误清完成声明导致评估器被跳过。
 
 #### 11.3.2 其他
 

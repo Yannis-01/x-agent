@@ -14,6 +14,7 @@ logical_plugins = ["execution_plans"]
 agent-plugin-http = { path = "../../../../common/plugin-http" }
 agent-runtime-contracts = { workspace = true }
 axum = "0.8"
+boa_engine = "0.22"
 context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
@@ -31,6 +32,9 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 tool-execution-contracts = { workspace = true }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
+workflow-contracts = { workspace = true }
+task-jobs-contracts = { workspace = true }
+subagent-contracts = { workspace = true }
 
 [dev-dependencies]
 codeagent-plugin-session-state = { path = "../../session-state" }
@@ -39,3 +43,67 @@ codeagent-plugin-cac-llm = { path = "../../model-management/cac-llm" }
 codeagent-plugin-model-providers = { path = "../../model-management/model-providers" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "workflow_acceptance"
+path = "../workflow/tests/workflow_acceptance.rs"
+[[test]]
+name = "workflow_admission"
+path = "../workflow/tests/workflow_admission.rs"
+[[test]]
+name = "workflow_contract"
+path = "../workflow/tests/workflow_contract.rs"
+[[test]]
+name = "workflow_discovery"
+path = "../workflow/tests/workflow_discovery.rs"
+[[test]]
+name = "workflow_execute"
+path = "../workflow/tests/workflow_execute.rs"
+[[test]]
+name = "workflow_gate"
+path = "../workflow/tests/workflow_gate.rs"
+[[test]]
+name = "workflow_http"
+path = "../workflow/tests/workflow_http.rs"
+[[test]]
+name = "workflow_layout"
+path = "../workflow/tests/workflow_layout.rs"
+[[test]]
+name = "workflow_nested"
+path = "../workflow/tests/workflow_nested.rs"
+[[test]]
+name = "workflow_phases"
+path = "../workflow/tests/workflow_phases.rs"
+[[test]]
+name = "workflow_progress"
+path = "../workflow/tests/workflow_progress.rs"
+[[test]]
+name = "workflow_resume"
+path = "../workflow/tests/workflow_resume.rs"
+[[test]]
+name = "workflow_run"
+path = "../workflow/tests/workflow_run.rs"
+[[test]]
+name = "workflow_runner"
+path = "../workflow/tests/workflow_runner.rs"
+[[test]]
+name = "workflow_schema"
+path = "../workflow/tests/workflow_schema.rs"
+[[test]]
+name = "workflow_service"
+path = "../workflow/tests/workflow_service.rs"
+[[test]]
+name = "workflow_subagent_dispatch"
+path = "../workflow/tests/workflow_subagent_dispatch.rs"
+[[test]]
+name = "workflow_subworkflow"
+path = "../workflow/tests/workflow_subworkflow.rs"
+[[test]]
+name = "workflow_task_jobs"
+path = "../workflow/tests/workflow_task_jobs.rs"
+[[test]]
+name = "workflow_tool"
+path = "../workflow/tests/workflow_tool.rs"
+[[test]]
+name = "workflow_views"
+path = "../workflow/tests/workflow_views.rs"

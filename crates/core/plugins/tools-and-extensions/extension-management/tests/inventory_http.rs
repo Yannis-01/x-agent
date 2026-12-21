@@ -103,8 +103,11 @@ async fn inventory_route_requires_an_authenticated_identity() {
         Some("Bearer")
     );
     let body = body_json(response).await;
-    assert_eq!(body["code"], "permission_denied", "{body}");
-    assert_eq!(body["status"], StatusCode::UNAUTHORIZED.as_u16(), "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+    assert_eq!(
+        body["error"]["error_code"], "auth.invalid_request",
+        "{body}"
+    );
 }
 
 #[tokio::test]

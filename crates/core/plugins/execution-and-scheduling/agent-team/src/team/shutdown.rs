@@ -74,12 +74,13 @@ use subagent_contracts::ports::{CancelOrigin, TaskError, TaskRuntimePort};
 use uuid::Uuid;
 
 use super::archive::TeamArchive;
-use super::events::{TERMINATED_REASON, TeamEventSink};
+use super::events::{NORMAL_EXIT_REASON, TERMINATED_REASON, TeamEventSink};
 use super::identity::IdentityResolver;
 use super::lifecycle::{remove_member, write_member_status};
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::MemberLedger;
+use super::state::{MemberTrigger, transition};
 
 /// 邮箱里 leader 的收件人名：关闭请求的发送者名与 leader 的邮箱目录都用它。
 const LEADER_MAILBOX: &str = "leader";
@@ -189,8 +190,9 @@ impl ShutdownCoordinator {
             self.refuse_cancelled()?;
             let manifest = self.archive.load(team_name).await?;
             let member = find_member(&manifest, team_name, member_name)?;
-            if member.status != MemberStatus::Running {
-                // 幂等：不在运行中就没有可关闭的轮次，也不再写第二条请求。
+            let change = transition(Some(member.status), MemberTrigger::CloseRequested);
+            if change.next != Some(MemberStatus::ShutdownRequested) || !change.changed {
+                // 幂等：已在关闭中或状态不允许关闭时，不再写第二条请求。
                 return Ok(operation_result(
                     team_name,
                     member_name,
@@ -249,6 +251,52 @@ impl ShutdownCoordinator {
         })
     }
 
+    /// 系统接受关闭：空闲且没有在途轮次时收尾为 `normal_exit`；仍有在途轮次时保持
+    /// `shutdown_requested`，等结算后再调用一次。
+    ///
+    /// 接受是系统处理，不由模型决定；模型只能通过 [`ShutdownCoordinator::handle_close_rejection`]
+    /// 拒绝。名册不在 `shutdown_requested` 时幂等返回当前状态，不重复收尾。
+    pub fn handle_close_accept<'a>(
+        &'a self,
+        team_name: &'a str,
+        member_name: &'a str,
+    ) -> BoxFuture<'a, Result<MemberOperationResult, AgentTeamError>> {
+        Box::pin(async move {
+            self.refuse_cancelled()?;
+            let manifest = self.archive.load(team_name).await?;
+            let member = find_member(&manifest, team_name, member_name)?;
+            if member.status != MemberStatus::ShutdownRequested {
+                return Ok(operation_result(
+                    team_name,
+                    member_name,
+                    operation_status(member.status),
+                ));
+            }
+            let running = {
+                let ledger = lock(&self.ledger);
+                ledger.running_rounds(team_name, member_name)
+            };
+            if running > 0 {
+                // 不中断在途工具调用：保持 shutdown_requested，结算路径完成后再接受。
+                return Ok(operation_result(
+                    team_name,
+                    member_name,
+                    MemberOperationStatus::ShutdownRequested,
+                ));
+            }
+            // 状态机只允许 shutdown_requested + CloseAccepted 走向"移出名册"。
+            if transition(Some(member.status), MemberTrigger::CloseAccepted)
+                .next
+                .is_some()
+            {
+                return Err(AgentTeamError::Internal {
+                    detail: "the member could not leave the roster on close acceptance".to_owned(),
+                });
+            }
+            self.terminate_with_reason(team_name, member_name, NORMAL_EXIT_REASON)
+                .await
+        })
+    }
     /// 成员拒绝关闭：名册 CAS 回 `Running`，并把拒绝原因写回 leader 邮箱。
     ///
     /// 前置校验：`reason` 不能为空（全空白也算空）——没有原因的拒绝无法让 leader 判断下一步，

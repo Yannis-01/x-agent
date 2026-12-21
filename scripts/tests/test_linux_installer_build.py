@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -402,6 +403,87 @@ class LinuxInstallerBuildTests(unittest.TestCase):
                     f"bash sourced activation failed: {bash_smoke.stderr}\n{bash_smoke.stdout}",
                 )
                 self.assertIn(f"ACTIVATED:{install_target.as_posix()}", bash_smoke.stdout)
+
+    def test_concurrent_linux_installer_builds_into_shared_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "shared-dist"
+            cli_bin = tmp_path / "codeagent-installer-cli"
+            cli_bin.write_bytes(b"ELF_CLI_CONCURRENT")
+
+            zips = {}
+            for plat in ("linux-x64", "linux-arm64"):
+                zpath = tmp_path / f"codeagent-2.4.0-{plat}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr("bin/codeagent", f"core-{plat}".encode())
+                    zf.writestr("bin/tui/codeagent-tui", f"tui-{plat}".encode())
+                    zf.writestr("release.json", json.dumps({"version": "2.4.0"}))
+                zips[plat] = zpath
+
+            def build_one(plat: str):
+                return self.mod.build_linux_installer(
+                    target_platform=plat,
+                    desktop_zip=zips[plat],
+                    cli_bin=cli_bin,
+                    skip_cargo_build=True,
+                    profile="external",
+                    output_dir=out_dir,
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = dict(zip(("linux-x64", "linux-arm64"), pool.map(build_one, ("linux-x64", "linux-arm64"))))
+
+            for plat, (run_path, digest, install_sh) in results.items():
+                self.assertTrue(run_path.is_file(), plat)
+                self.assertEqual(hashlib.sha256(run_path.read_bytes()).hexdigest(), digest)
+                sha_text = (out_dir / f"{run_path.name}.sha256").read_text(encoding="ascii")
+                self.assertEqual(sha_text, f"{digest}  {run_path.name}\n")
+                self.assertTrue(install_sh.is_file())
+
+            leftover_tmps = [p.name for p in out_dir.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftover_tmps, [])
+
+
+class BundledRipgrepInstallerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = load_linux_builder()
+
+    def test_stage_linux_payload_keeps_the_ripgrep_shipped_in_the_desktop_zip(self) -> None:
+        # The installer copies every desktop-zip member next to the product and
+        # records bin/ members as executable, which the vendored ripgrep needs.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import release_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / "root"
+            profile_dir = fake_root / "profiles/custom"
+            (profile_dir / "plugins").mkdir(parents=True)
+            (profile_dir / "installer-profile.json").write_text(json.dumps({"profile_id": "custom"}), encoding="utf-8")
+            ripgrep = release_assets.vendored_ripgrep("x86_64-unknown-linux-gnu")
+            self.assertIsNotNone(ripgrep)
+            desktop_zip = tmp_path / "codeagent-2.4.0-linux-x64.zip"
+            with zipfile.ZipFile(desktop_zip, "w") as zf:
+                zf.writestr("bin/codeagent", b"#!/bin/sh\necho core\n")
+                zf.writestr("bin/tui/codeagent-tui", b"#!/bin/sh\necho tui\n")
+                zf.writestr("bin/rg", ripgrep)
+
+            payload_dir = tmp_path / "payload"
+            self.mod.stage_linux_payload(
+                installer_root=fake_root,
+                profile="custom",
+                version="2.4.0",
+                desktop_zip=desktop_zip,
+                core_bin=None,
+                tui_bin=None,
+                payload_dir=payload_dir,
+            )
+
+            with zipfile.ZipFile(payload_dir / "core.zip", "r") as zf:
+                info = zf.getinfo("bin/rg")
+                self.assertEqual(zf.read("bin/rg"), ripgrep)
+                self.assertEqual(stat.S_IMODE(info.external_attr >> 16), 0o755)
 
 
 if __name__ == "__main__":

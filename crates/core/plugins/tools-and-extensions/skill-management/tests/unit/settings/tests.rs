@@ -86,3 +86,35 @@ fn inline_commands_stay_off_until_the_setting_turns_them_on() {
     }));
     assert!(!invalid.inline_shell);
 }
+
+/// UT for the compatibility field declaration.
+///
+/// # Brief
+/// - Build the declaration contributed by the skill plugin.
+/// - Verify the shared owner, user-only scope, and absence of injected defaults.
+#[test]
+fn ut_compatibility_fields_are_user_only_without_defaults() {
+    use configuration_and_feature_flags_contracts::settings::WritableSource;
+
+    let registration = crate::settings::compatibility_field_registration();
+    assert_eq!(registration.owner, "compatibility_assets");
+    let fields = registration
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field.path.as_str(),
+                field.writable.as_deref(),
+                field.default.as_ref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        [
+            ("opencodeCompat", Some(&[WritableSource::User][..]), None),
+            ("claudeCompat", Some(&[WritableSource::User][..]), None),
+            ("agentsCompat", Some(&[WritableSource::User][..]), None),
+        ]
+    );
+}

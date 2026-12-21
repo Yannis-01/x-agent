@@ -1,5 +1,6 @@
 //! 技能的可见性状态、调用控制字段、按工作目录扫描、命名空间和来源锁定。
 
+use codeagent_extension_assets::CompatFlags;
 use codeagent_plugin_skill_management::{FileSystemSkillProvider, SkillCatalog, SkillConfig};
 use skill_command_contracts::{
     Caller, ExtensionError, ExtensionScope, PluginScope, RunContext, Shell, SkillCatalogBackend,
@@ -18,6 +19,28 @@ fn write_skill(root: &Path, name: &str, frontmatter: &str, body: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
+fn symlink_directory(original: &Path, link: &Path) {
+    std::os::unix::fs::symlink(original, link).unwrap();
+}
+
+#[cfg(windows)]
+fn symlink_directory(original: &Path, link: &Path) {
+    let status = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& { param($Link, $Target) New-Item -ItemType Junction -Path $Link -Target $Target | Out-Null }",
+        ])
+        .arg(link)
+        .arg(original)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn new_catalogue(user: &Path, project: &Path, state: &Path) -> SkillCatalog {
     SkillCatalog::load(&SkillConfig {
         user_root: user.to_owned(),
@@ -25,6 +48,8 @@ fn new_catalogue(user: &Path, project: &Path, state: &Path) -> SkillCatalog {
         additional_root: None,
         state_path: Some(state.to_owned()),
         max_file_bytes: 64 * 1024,
+        tool: None,
+        commands: None,
     })
     .unwrap()
 }
@@ -417,4 +442,267 @@ fn a_fixed_provider_still_answers_the_directory_aware_methods() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "anywhere");
     assert_eq!(listed[0].scope, ExtensionScope::User);
+}
+
+/// OpenCode skill directories are plural-first, `SKILL.md` suppresses sibling Markdown files, and
+/// tool objects are split into allowed and denied canonical Core names.
+#[test]
+fn it_loads_opencode_skills_with_directory_and_tool_compatibility() {
+    let root = TempDir::new().unwrap();
+    let plural = root.path().join(".opencode/skills/review");
+    fs::create_dir_all(&plural).unwrap();
+    fs::write(
+        plural.join("SKILL.md"),
+        "---\nname: review\ndescription: Review\ntools: {bash: true, write: false}\n---\nPlural bundle.\n",
+    )
+    .unwrap();
+    fs::write(
+        plural.join("ignored.md"),
+        "---\nname: ignored\n---\nMust not load.\n",
+    )
+    .unwrap();
+    let singular = root.path().join(".opencode/skill/review");
+    fs::create_dir_all(&singular).unwrap();
+    fs::write(
+        singular.join("SKILL.md"),
+        "---\nname: review\n---\nSingular loses.\n",
+    )
+    .unwrap();
+
+    let flags = Arc::new(CompatFlags::default());
+    let config = SkillConfig::new("", root.path().join(".cac/skills"));
+    let catalogue = SkillCatalog::load_with_compat(&config, flags.clone()).unwrap();
+    assert!(catalogue.get_at("review", Some(root.path())).is_err());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+
+    let definition = catalogue.get_at("review", Some(root.path())).unwrap();
+    assert_eq!(definition.content, "Plural bundle.");
+    assert_eq!(definition.summary.fields.policy.allowed_tools, ["Bash"]);
+    assert_eq!(definition.summary.fields.policy.disallowed_tools, ["Write"]);
+    assert!(catalogue.get_at("ignored", Some(root.path())).is_err());
+    assert!(matches!(
+        catalogue.remove_in_scope_at(
+            "review",
+            ExtensionScope::Compat(skill_command_contracts::CompatSource::OpenCode),
+            Some(root.path())
+        ),
+        Err(ExtensionError::Unsupported(_))
+    ));
+}
+
+/// SDV for OpenCode skill tool-object conversion.
+///
+/// # Brief
+/// - Load empty and all-false OpenCode tool objects through the public catalog.
+/// - Preserve wildcard access while retaining explicit false entries as denials.
+#[test]
+fn sdv_opencode_skill_tool_objects_keep_wildcard_semantics_when_no_tool_is_enabled() {
+    let root = TempDir::new().unwrap();
+    let skills = root.path().join(".opencode/skills");
+    for (name, tools) in [("empty", "{}"), ("denied", "{bash: false}")] {
+        let directory = skills.join(name);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name}\ntools: {tools}\n---\nBody.\n"),
+        )
+        .unwrap();
+    }
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let config = SkillConfig::new(root.path().join("user"), root.path().join(".cac/skills"));
+    let catalog = SkillCatalog::load_with_compat(&config, flags).unwrap();
+
+    let empty = catalog.get_at("empty", Some(root.path())).unwrap();
+    assert_eq!(empty.summary.fields.policy.allowed_tools, ["*"]);
+    assert!(empty.summary.fields.policy.disallowed_tools.is_empty());
+    let denied = catalog.get_at("denied", Some(root.path())).unwrap();
+    assert_eq!(denied.summary.fields.policy.allowed_tools, ["*"]);
+    assert_eq!(denied.summary.fields.policy.disallowed_tools, ["Bash"]);
+}
+
+/// SDV for source-specific skill discovery through directory links.
+///
+/// # Brief
+/// - Point native and Claude skill entries at bundles outside their selected scan roots.
+/// - Resolve both required follow-link sources and reject an OpenCode directory link.
+#[test]
+fn sdv_skill_scans_apply_source_specific_directory_link_rules() {
+    let root = TempDir::new().unwrap();
+    let native = root.path().join("external/native-linked");
+    write_skill(
+        native.parent().unwrap(),
+        "native-linked",
+        "description: Native linked skill\n",
+        "Native link.",
+    );
+    let claude = root.path().join("external/claude-linked");
+    write_skill(
+        claude.parent().unwrap(),
+        "claude-linked",
+        "description: Claude linked skill\n",
+        "Claude link.",
+    );
+    let opencode = root.path().join("external/opencode-linked");
+    write_skill(
+        opencode.parent().unwrap(),
+        "opencode-linked",
+        "description: OpenCode linked skill\n",
+        "OpenCode link.",
+    );
+    let native_root = root.path().join(".cac/skills");
+    let claude_root = root.path().join(".claude/skills");
+    let opencode_root = root.path().join(".opencode/skills");
+    fs::create_dir_all(&native_root).unwrap();
+    fs::create_dir_all(&claude_root).unwrap();
+    fs::create_dir_all(&opencode_root).unwrap();
+    symlink_directory(&native, &native_root.join("native-linked"));
+    symlink_directory(&claude, &claude_root.join("claude-linked"));
+    symlink_directory(&opencode, &opencode_root.join("opencode-linked"));
+
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({
+        "claudeCompat": true,
+        "opencodeCompat": true
+    }));
+    let config = SkillConfig::new(root.path().join("user"), root.path().join(".cac/skills"));
+    let catalog = SkillCatalog::load_with_compat(&config, flags).unwrap();
+
+    assert_eq!(
+        catalog
+            .get_at("native-linked", Some(root.path()))
+            .unwrap()
+            .content,
+        "Native link."
+    );
+    assert_eq!(
+        catalog
+            .get_at("claude-linked", Some(root.path()))
+            .unwrap()
+            .content,
+        "Claude link."
+    );
+    assert!(
+        catalog
+            .get_at("opencode-linked", Some(root.path()))
+            .is_err()
+    );
+}
+
+/// Claude and `.agents` only recognize recursive `SKILL.md` bundles, and Claude wins a shared
+/// compatibility name because source precedence is deterministic.
+#[test]
+fn it_loads_only_skill_bundles_from_claude_and_agents() {
+    let root = TempDir::new().unwrap();
+    for (directory, body) in [
+        (".claude/skills/shared", "Claude wins."),
+        (".agents/skills/shared", "Agents loses."),
+    ] {
+        fs::create_dir_all(root.path().join(directory)).unwrap();
+        fs::write(
+            root.path().join(directory).join("SKILL.md"),
+            format!("---\nname: shared\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.path().join(".claude/skills/loose.md"),
+        "---\nname: loose\n---\nIgnored.\n",
+    )
+    .unwrap();
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"claudeCompat": true, "agentsCompat": true}));
+    let config = SkillConfig::new("", root.path().join(".cac/skills"));
+    let catalogue = SkillCatalog::load_with_compat(&config, flags).unwrap();
+
+    assert_eq!(
+        catalogue
+            .get_at("shared", Some(root.path()))
+            .unwrap()
+            .content,
+        "Claude wins."
+    );
+    assert!(catalogue.get_at("loose", Some(root.path())).is_err());
+}
+
+/// Within one compatibility root, the later modified file wins a duplicate frontmatter name.
+#[test]
+fn it_uses_the_later_modified_skill_within_one_compat_root() {
+    let root = TempDir::new().unwrap();
+    let skills = root.path().join(".opencode/skills");
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(
+        skills.join("first.md"),
+        "---\nname: duplicate\n---\nOlder.\n",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        skills.join("second.md"),
+        "---\nname: duplicate\n---\nNewer.\n",
+    )
+    .unwrap();
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let config = SkillConfig::new("", root.path().join(".cac/skills"));
+    let catalogue = SkillCatalog::load_with_compat(&config, flags).unwrap();
+
+    assert_eq!(
+        catalogue
+            .get_at("duplicate", Some(root.path()))
+            .unwrap()
+            .content,
+        "Newer."
+    );
+}
+
+/// Skill reads include native ancestors and CWD-local assets without changing the delete target.
+#[test]
+fn discovers_native_ancestor_and_current_local_skill() {
+    let workspace = TempDir::new().unwrap();
+    let root = workspace.path();
+    let cwd = root.join("nested");
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let ancestors = root.join(".cac/skills");
+    write_skill(
+        &ancestors,
+        "inherited",
+        "description: Project skill\n",
+        "Project.",
+    );
+    write_skill(
+        &cwd.join(".cac/local/skills"),
+        "personal",
+        "description: Local skill\n",
+        "Local.",
+    );
+    write_skill(
+        &root.join(".cac/local/skills"),
+        "not-visible",
+        "description: Parent local\n",
+        "Hidden.",
+    );
+    let catalog = new_catalogue(
+        &root.join("user"),
+        &cwd.join(".cac/skills"),
+        &root.join("state.json"),
+    );
+    let skills = catalog.list_at(Some(&cwd)).unwrap();
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill.name == "inherited" && skill.scope == ExtensionScope::Project)
+    );
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill.name == "personal" && skill.scope == ExtensionScope::Local)
+    );
+    assert!(!skills.iter().any(|skill| skill.name == "not-visible"));
+    assert!(
+        catalog
+            .remove_in_scope_at("inherited", ExtensionScope::Project, Some(&cwd))
+            .is_err()
+    );
+    assert!(ancestors.join("inherited/SKILL.md").is_file());
 }

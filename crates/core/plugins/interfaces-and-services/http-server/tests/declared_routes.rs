@@ -108,10 +108,13 @@ async fn declared_routes_answer_503_until_the_plugin_registers() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(response).await;
-    assert_eq!(body["code"], "unavailable");
-    assert_eq!(body["detail"], "declared plain route is not mounted");
-    assert_eq!(body["retryable"], true);
-    assert_eq!(body["status"], 503);
+    assert_eq!(body["error"]["error_code"], "unavailable");
+    assert_eq!(
+        body["error"]["message"],
+        "declared plain route is not mounted"
+    );
+    assert_eq!(body["error"]["details"]["retryable"], true);
+    assert_eq!(body["error"]["code"], "service_unavailable");
 
     let response = app
         .clone()
@@ -121,10 +124,10 @@ async fn declared_routes_answer_503_until_the_plugin_registers() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(response).await;
     assert_eq!(
-        body["detail"],
+        body["error"]["message"],
         "declared parameterized route is not mounted"
     );
-    assert_eq!(body["retryable"], true);
+    assert_eq!(body["error"]["details"]["retryable"], true);
 
     // Undeclared paths keep the host's ordinary 404.
     let response = app

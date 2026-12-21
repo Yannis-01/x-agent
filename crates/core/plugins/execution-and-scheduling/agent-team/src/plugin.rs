@@ -56,6 +56,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use agent_task_jobs_adapter::TaskJobsRuntime;
 use agent_team_contracts::AgentTeamService;
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
@@ -70,7 +71,7 @@ use core_runtime_services::lifecycle::LaunchContextService;
 use core_runtime_services::public_events::PublicEventMappingService;
 use fs_contracts::FileSystemService;
 use permission_contracts::{
-    PendingPermissionAsksService, SessionPermissionModeQueryService,
+    EditPermissionRulesService, PendingPermissionAsksService, SessionPermissionModeQueryService,
     SessionPermissionModeSwitchService,
 };
 use storage_contracts::StorageService;
@@ -147,7 +148,9 @@ impl Plugin for AgentTeamPlugin {
             .optional::<SessionPermissionModeSwitchService>()
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
+            .optional::<EditPermissionRulesService>()
             .optional::<FeatureFlagSdk>()
+            .optional::<SettingsProvider>()
             // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
             .optional::<PublicEventMappingService>()
             .optional::<LaunchContextService>()
@@ -176,7 +179,9 @@ impl Plugin for AgentTeamPlugin {
         let _permission_switch = optional::<SessionPermissionModeSwitchService>(&context);
         let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
+        let permission_rules = optional::<EditPermissionRulesService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
+        let settings = optional::<SettingsProvider>(&context);
 
         // 2. 一次代次的取消令牌：团队三层、成员台账与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
@@ -240,7 +245,7 @@ impl Plugin for AgentTeamPlugin {
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             agent_runtime.clone(),
-            session,
+            session.clone(),
             archive.clone(),
             mailbox.clone(),
             identity.clone(),
@@ -277,6 +282,9 @@ impl Plugin for AgentTeamPlugin {
                 attachments: attachments.clone(),
                 team_context: team_context.clone(),
                 runtime: agent_runtime,
+                session,
+                settings,
+                permission_rules,
                 paths,
             },
             cache.clone(),
@@ -285,6 +293,10 @@ impl Plugin for AgentTeamPlugin {
             Arc::<TeamCoordinator>::clone(&team);
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn agent_team_contracts::team::AgentTeam> = Arc::clone(&team_port);
+        // 计划退出拦截：团队成员调 ExitPlanMode 时改成 Ask，由权限插件走审批。
+        if crate::team::plan::register(&context, Arc::clone(&team_port)).is_err() {
+            tracing::warn!("the plan exit listener could not be registered");
+        }
         // HTTP 层还要一份团队端口：工具定义会拿走 `team_port` 的最后一份，路由需要自己的克隆。
         let http_team = Arc::clone(&team_port);
 
@@ -512,14 +524,14 @@ fn optional<S: Service>(context: &PluginRunContext) -> Option<Arc<S>> {
 ///   默认能力；静默关闭会让"没配开关"变成"功能消失"）。
 fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
     match flags {
-        Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, true),
+        Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, false),
         None => {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 feature = TEAM_FEATURE,
-                "the feature flag service is absent; the team tools are registered as if the feature were on"
+                "the feature flag service is absent; the team tools stay off"
             );
-            true
+            false
         }
     }
 }

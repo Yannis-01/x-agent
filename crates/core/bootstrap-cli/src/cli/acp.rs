@@ -51,6 +51,12 @@ pub fn local_acp_kernel(
 }
 
 impl AcpKernel for HostKernel {
+    fn supports_image_prompts(&self) -> bool {
+        self.transport.supports_image_prompts()
+    }
+    fn supports_mcp_sse(&self) -> bool {
+        self.transport.supports_mcp_sse()
+    }
     fn command<'a>(
         &'a self,
         request: core_runtime_services::acp::AcpCommand<'a>,

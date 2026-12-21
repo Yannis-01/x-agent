@@ -255,6 +255,15 @@ impl SessionStatusline {
         session_id: &SessionId,
         request: StatusLineRequest,
     ) -> Result<(StatusLineRequest, PathBuf), StatuslineError> {
+        match self.sessions.api.session_exists(session_id).await {
+            Ok(true) => {}
+            _ => return Err(StatuslineError::NotFound),
+        }
+        self.sessions
+            .api
+            .open_session(session_id, None, None)
+            .await
+            .map_err(|_| StatuslineError::NotFound)?;
         let session = self
             .sessions
             .api

@@ -233,18 +233,31 @@ where
             return Err(AgentError::RuntimeClosed);
         }
         normalize_request(&mut request)?;
+        // 会话标识先于模型档案绑定取出：绑定失败时它同时是诊断日志的归属。
+        let session_id = request.session_id.clone();
         use core_runtime_services::llm::profiles::{PROFILE_IDENTITY, SessionProfiles};
         match self.ctx.get::<SessionProfiles>() {
             Ok(views) => views
                 .call(|v, _| v.bind_request(&mut request))
-                .map_err(|_| AgentError::SessionUnavailable)??,
+                .map_err(|error| {
+                    session_unavailable_caused(
+                        &session_id,
+                        "model_profile_service_call_failed",
+                        &error,
+                    )
+                })??,
             Err(
                 cordis_plugin_sdk::ServiceLookupError::Missing { .. }
                 | cordis_plugin_sdk::ServiceLookupError::Undeclared { .. },
             ) if !request.agent_options.extras.contains_key(PROFILE_IDENTITY) => {}
-            Err(_) => return Err(AgentError::SessionUnavailable),
+            Err(error) => {
+                return Err(session_unavailable_caused(
+                    &session_id,
+                    "model_profile_service_unavailable",
+                    &error,
+                ));
+            }
         }
-        let session_id = request.session_id.clone();
         let (agent_instance, needs_session) = match registry::acquire_instance(
             &self.instance_directory,
             &session_id,
@@ -498,19 +511,33 @@ where
 }
 
 /// 经上下文插件取得会话的上下文；会话尚未创建时由上下文插件创建。
+///
+/// 上下文服务取不到、或它的调用代次已失效，都属于「新实例无法准备会话」：公开契约把它们
+/// 折叠成 [`AgentError::SessionUnavailable`]，因此这里必须先留下上游失败。会话上下文本身
+/// 加载失败是另一类原因，保留 `SessionLoadFailed`。
 async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result<(), AgentError> {
-    let service = ctx
-        .get::<ContextService>()
-        .map_err(|_| AgentError::SessionUnavailable)?;
-    service
+    let service = ctx.get::<ContextService>().map_err(|error| {
+        session_unavailable_caused(&session_id, "context_service_unavailable", &error)
+    })?;
+    let session = session_id.clone();
+    let prepared = service
         .call_async(
-            |service, _| async move { session_context(service.api.as_ref(), &session_id).await },
+            |service, _| async move { session_context(service.api.as_ref(), &session).await },
         )
         .await
-        .map_err(|_| AgentError::SessionUnavailable)?
-        // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
-        .map(|_| ())
-        .map_err(|_| AgentError::SessionLoadFailed)
+        .map_err(|error| {
+            session_unavailable_caused(&session_id, "context_service_call_failed", &error)
+        })?;
+    // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
+    prepared.map(|_| ()).map_err(|error| {
+        tracing::warn!(
+            target: crate::LOG_TARGET,
+            session_id = session_id.as_str(),
+            error = ?error,
+            "session_context_load_failed"
+        );
+        AgentError::SessionLoadFailed
+    })
 }
 
 /// 拒绝会让实例无法受理或无法结算的零值配置。

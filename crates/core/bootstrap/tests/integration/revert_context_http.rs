@@ -17,6 +17,7 @@ use core_bootstrap::LocalService;
 use core_contracts::{AgentId, CallContext, PluginId, SessionId, ToolCallId};
 use core_wire::responses::session::MessageWithPartsArrayWithCursor;
 use core_wire::responses::session::MessageWithPartsInfo;
+use core_wire::responses::session::SessionRevertResponse200;
 use serde_json::{Value, json};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -271,6 +272,66 @@ async fn wait_for_turn_diffs(address: SocketAddr, session_id: &str) -> Value {
     panic!("turn diff was not recorded before timeout");
 }
 
+/// 契约的 `revert.diff` 是字符串；测试里解析它承载的文件变更统计。
+fn revert_diff(reverted: &Value) -> Value {
+    let diff = reverted["revert"]["diff"]
+        .as_str()
+        .unwrap_or_else(|| panic!("revert diff must be a contract string: {reverted}"));
+    serde_json::from_str(diff).unwrap_or_else(|error| {
+        panic!("revert diff must carry DiffStats JSON ({error}): {reverted}")
+    })
+}
+
+/// 真实 HTTP 黑盒：`session.revert` 按契约返回 `Session`（`SessionRevertResponse200`），
+/// 回退详情嵌套在会话对象的 `revert` 字段中。
+#[tokio::test]
+async fn revert_http_response_matches_the_session_contract() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server, probe) = start(directory.path()).await;
+
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    let session_id = SessionId::from(SESSION_ID);
+    append(&probe, &session_id, "u1", Message::User, "first").await;
+    append(&probe, &session_id, "a1", Message::Assistant, "answer 1").await;
+    append(&probe, &session_id, "u2", Message::User, "second").await;
+    append(&probe, &session_id, "a2", Message::Assistant, "answer 2").await;
+
+    let (status, reverted) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session/{SESSION_ID}/revert"),
+        Some(json!({ "messageID": "u2", "operation": "conversation" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{reverted}");
+    let decoded: SessionRevertResponse200 = serde_json::from_value(reverted.clone())
+        .unwrap_or_else(|error| {
+            panic!("revert response must decode as Session: {error}: {reverted}")
+        });
+    assert_eq!(decoded.id, SESSION_ID);
+    assert!(
+        reverted.get("session").is_none(),
+        "revert response must not be a wrapper: {reverted}"
+    );
+    let revert = decoded.revert.expect("session carries revert details");
+    assert_eq!(revert.message_id, "u2");
+    assert_eq!(revert.operation.as_deref(), Some("conversation"));
+    assert_eq!(
+        revert.removed_message_ids,
+        Some(vec!["u2".to_owned(), "a2".to_owned()])
+    );
+
+    stop_server(stop, server).await;
+}
+
 #[tokio::test]
 async fn revert_keeps_context_before_the_target_and_allows_new_messages() {
     let directory = tempfile::tempdir().unwrap();
@@ -302,9 +363,9 @@ async fn revert_keeps_context_before_the_target_and_allows_new_messages() {
     )
     .await;
     assert_eq!(status, 200, "{reverted}");
-    let removed = reverted["revert"]["removedMessageIDs"]
+    let removed = reverted["revert"]["removedMessageIds"]
         .as_array()
-        .expect("revert response carries removedMessageIDs");
+        .expect("revert response carries removedMessageIds");
     assert_eq!(
         removed,
         &vec![json!("u2"), json!("a2")],
@@ -474,7 +535,7 @@ async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
         "回退恢复编辑前文件内容: {reverted}"
     );
     assert_eq!(
-        reverted["revert"]["removedMessageIDs"],
+        reverted["revert"]["removedMessageIds"],
         json!(["a1"]),
         "{reverted}"
     );
@@ -954,11 +1015,11 @@ async fn real_write_turns_and_revert_deletes_created_file() {
         "另一个文件不受影响: {reverted}"
     );
     assert_eq!(
-        reverted["revert"]["diff"]["filesChanged"],
+        revert_diff(&reverted)["filesChanged"],
         json!([world.to_string_lossy()]),
         "{reverted}"
     );
-    assert_eq!(reverted["revert"]["diff"]["deletions"], 1.0, "{reverted}");
+    assert_eq!(revert_diff(&reverted)["deletions"], 1.0, "{reverted}");
 
     // 备份文件：已回退记录的备份被删掉，另一轮的备份仍在。
     let backup_dir = data
@@ -1000,11 +1061,11 @@ async fn real_write_turns_and_revert_deletes_created_file() {
     .await;
     assert_eq!(status, 200, "重复回退幂等返回: {reverted_again}");
     assert!(
-        reverted_again["revert"]["diff"].is_null(),
+        reverted_again["revert"].get("diff").is_none(),
         "已回退的变更不再产生 diff: {reverted_again}"
     );
     assert!(
-        reverted_again["revert"]["removedMessageIDs"]
+        reverted_again["revert"]["removedMessageIds"]
             .as_array()
             .is_some_and(Vec::is_empty),
         "code 回退不报告被移除消息: {reverted_again}"
@@ -1045,7 +1106,7 @@ async fn real_write_turns_and_revert_deletes_created_file() {
     assert_eq!(status, 200, "{reverted_both}");
     assert!(!hello.exists(), "回退删除第一个新建文件: {reverted_both}");
     assert_eq!(
-        reverted_both["revert"]["diff"]["filesChanged"],
+        revert_diff(&reverted_both)["filesChanged"],
         json!([hello.to_string_lossy()]),
         "{reverted_both}"
     );

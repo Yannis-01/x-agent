@@ -191,15 +191,14 @@ codeagent service-install --data-dir <绝对路径> [--release-root <发行安�
     [--worker-text-tool <操作=插件ID@版本#包摘要> | --worker-stream-text-tool <操作=插件ID@版本#包摘要>]
     [--worker-stateful <插件ID@版本#包摘要> | --worker-stateful-text-tool <操作=插件ID@版本#包摘要>]
     [--worker-executor <插件ID@版本#包摘要>]
-    [--worker-memory <插件ID@版本#包摘要>]
-    [--wasm-text-tool <操作=插件ID@版本>]... [--wasm-memory <插件ID@版本>]
+    [--wasm-text-tool <操作=插件ID@版本>]...
 codeagent service-start --data-dir <绝对路径>
 codeagent service-status --data-dir <绝对路径>
 codeagent service-stop --data-dir <绝对路径>
 codeagent service-uninstall --data-dir <绝对路径>
 ```
 
-原生 Worker 选项互斥。Worker Provider 自身提供模型，Worker Executor 需要回环模型和启用产物工具的 Profile。WASI Memory 和 Worker Memory 均要求回环模型及启用记忆检索的 Profile。同一部署选择一个记忆排序插件，可同时使用插件 ID 不同的 WASI 文本工具。Worker Memory 使用已安装的受管白名单签名包，由精确版本和 ZIP SHA-256 确定首启选版。
+原生 Worker 选项互斥。Worker Provider 自身提供模型，Worker Executor 需要回环模型和启用产物工具的 Profile。
 
 安装将当前服务端程序注册到 Windows 任务计划程序、macOS LaunchAgent 或 Linux 用户级 systemd。卸载先停止服务，再移除平台注册，保留数据目录以及用于历史审批的检查点根密钥。状态查询返回当前注册、实例锁占用以及最近一次持久状态。Windows 通过当前用户的受保护命名事件发出排空请求，macOS 由 LaunchAgent 发出终止信号。Linux 使用 `KillMode=mixed`，先将 SIGTERM 发送给主进程，由服务先排空 Turn 再停 Worker。systemd 的 90 秒停止上限覆盖服务最多 60 秒的 Turn 排空窗口，并给状态收束留出时间。持续阻塞时，超时后由 systemd 强制收束控制组。
 
@@ -542,7 +541,7 @@ TUI 登录后检查更新，随后每 5 分钟查新。使用 `/update` 打开�
 
 ### 独立 TUI 安装包
 
-桌面包包含 Core 原生程序 `bin/codeagent` 和独立 TUI `bin/tui/codeagent-tui`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的两个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。
+桌面包包含 Core 原生程序 `bin/codeagent`、独立 TUI `bin/tui/codeagent-tui` 和目标平台对应的 ripgrep `bin/rg`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的这三个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。Windows 和 Linux 安装包由桌面包生成，安装器把桌面包的全部成员解压到安装目录，因此 ripgrep 位于主程序旁的 `bin/rg`。使用 `-CoreBin` 和 `-TuiBin` 直接指定两个可执行文件构建 Windows 安装包时，脚本从仓库的 `vendor/ripgrep/x64-win32/` 取 ripgrep 一并放入。
 
 Jenkins 将 `codeagent`、`codeagent-plugin-pack`、`codeagent-updater` 和 `codeagent-launcher` 平铺在各平台的工件目录。专用服务发行包的 Core 入口为 `bin/codeagent`。桌面包使用下面的 `--tui-workspace` 命令单独构建。
 

@@ -17,7 +17,6 @@ use agent_plugin_http::{ApiError, ApiErrorCode};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use axum::{
-    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -120,10 +119,7 @@ fn problem(code: &str, detail: &str, retryable: bool) -> ErrorResponse {
 
 /// 按错误响应自带的状态码生成 HTTP 响应。
 pub fn error_response(error: Box<ErrorResponse>) -> Response {
-    // `ErrorResponse` 只会产生合法的 HTTP 状态码；越界值说明契约类型被误用。
-    let status =
-        StatusCode::from_u16(error.status).expect("ErrorResponse carries a valid HTTP status");
-    (status, Json(error)).into_response()
+    agent_plugin_http::ApiError::from(*error).into_response()
 }
 
 /// 读取并解码 JSON 请求体；超过 `limit` 或无法解码时返回固定文案的 `ErrorResponse`。
@@ -189,9 +185,12 @@ fn agent_error(error: AgentError) -> Box<ErrorResponse> {
 /// 迁移失败 500。失败细节可能带本机路径，不回显给调用方。
 pub(super) fn cwd_error(error: CwdError) -> ApiError {
     match error {
-        CwdError::InvalidDirectory(_) => {
-            ApiError::invalid_request("session.invalid_request", "directory is not accessible")
-        }
+        CwdError::InvalidDirectory(_) => ApiError::validation_error(
+            "session.invalid_request",
+            "directory",
+            "Directory was not found or is not accessible",
+            &[],
+        ),
         CwdError::NotTrusted(_) => ApiError::new(
             StatusCode::FORBIDDEN,
             ApiErrorCode::Forbidden,
@@ -199,7 +198,7 @@ pub(super) fn cwd_error(error: CwdError) -> ApiError {
         )
         .unwrap_or_else(|_| ApiError::internal("directory is not trusted"))
         .with_error_code("session.not_trusted"),
-        CwdError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        CwdError::NotFound => ApiError::not_found("session.not_found", "Session not found"),
         CwdError::Migration(_) => ApiError::internal("directory migration failed")
             .with_error_code("session.migration_failed"),
     }

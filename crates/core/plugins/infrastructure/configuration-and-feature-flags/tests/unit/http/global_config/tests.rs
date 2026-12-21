@@ -68,31 +68,32 @@ fn user_layer_nulls_mask_inherited_values() {
 }
 
 #[test]
-fn mcp_entries_keep_transport_fields_and_stringify_runtime_scalars() {
-    let mut fields = serde_json::json!({
+fn server_entries_retain_plugin_fields_and_json_types() {
+    let document = serde_json::json!({
         "mcpServers": {
             "local": {
-                "type": "stdio",
-                "command": "example",
-                "env": { "PORT": 8080, "DEBUG": true, "MODE": "01" },
-                "enabled": false,
-                "timeout": 5000
-            }
+                "type": "stdio", "command": "example",
+                "env": {"PORT": 8080, "DEBUG": true, "MODE": "01"},
+                "enabled": false, "timeout": 5000
+            },
+            "remote": {"type": "streamableHttp", "marketName": "memory", "oauth": {}}
         }
-    })
-    .as_object()
-    .unwrap()
-    .clone();
+    });
+    let config = project_config(document.clone()).unwrap();
+    assert_eq!(serde_json::to_value(config).unwrap(), document);
+}
 
-    normalize_mcp_servers(&mut fields);
-
+#[test]
+fn unreadable_local_policy_does_not_block_other_settings_or_return_a_partial_list() {
+    let config = project_config(serde_json::json!({
+        "allowedMcpServers": ["first", 42, "last"],
+        "deniedMcpServers": ["blocked"],
+        "autoMemoryEnabled": true
+    }))
+    .unwrap();
     assert_eq!(
-        fields["mcpServers"]["local"],
-        serde_json::json!({
-            "type": "stdio",
-            "command": "example",
-            "env": { "PORT": "8080", "DEBUG": "true", "MODE": "01" }
-        })
+        serde_json::to_value(config).unwrap(),
+        serde_json::json!({"deniedMcpServers": ["blocked"], "autoMemoryEnabled": true})
     );
 }
 
@@ -196,7 +197,10 @@ async fn an_explicit_null_matcher_is_a_bad_request_with_a_field_path() {
     assert_eq!(body["error"]["code"], "invalid_request");
     assert_eq!(body["error"]["error_code"], "config.invalid_request");
     assert!(
-        body["error"]["message"].as_str().unwrap().contains("matcher"),
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("matcher"),
         "{body}"
     );
 }

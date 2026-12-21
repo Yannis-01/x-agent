@@ -52,7 +52,16 @@ fn skill_config(user: &Path, project: &Path, state: Option<&Path>) -> SkillConfi
         additional_root: None,
         state_path: state.map(|dir| dir.join("skills.json")),
         max_file_bytes: 64 * 1024,
+        tool: None,
+        commands: None,
     }
+}
+
+#[test]
+fn data_directory_owns_the_user_skill_root() {
+    let data_dir = Path::new("/custom/config");
+    let config = SkillConfig::for_data_dir(data_dir);
+    assert_eq!(config.user_root, data_dir.join("skills"));
 }
 
 #[tokio::test]

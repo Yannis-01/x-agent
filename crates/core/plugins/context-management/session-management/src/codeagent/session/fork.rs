@@ -49,11 +49,11 @@ use context_management_contracts::transcript::{
 };
 use core_contracts::SessionId;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::Session;
-use super::codec::{InitInfo, Projected, init_entry, project};
+use super::codec::{CwdMetaChange, InitInfo, Projected, cwd_meta_change, init_entry, project};
 use super::fork_origin::{ForkOrigin, ForkRequestParams};
 use super::ids::{generate_session_id, new_random, now_iso8601};
 use super::lifecycle::{next_generation, replay_records};
@@ -87,7 +87,13 @@ impl Session {
         source_session_id: &SessionId,
         options: ForkOptions,
     ) -> Result<ForkOutcome, ForkError> {
+        self.ensure_exists(source_session_id)
+            .await
+            .map_err(map_session_error_to_fork)?;
         let (records, init) = self.read_fork_source(source_session_id).await?;
+        // 分叉继承源会话的真实工作目录：已登记会话取真实目录，未登记的按转录最后一条 cwd
+        // 元数据事实回退 init 记录目录；不取 worktree 临时切换后的当前目录，也不取创建目录。
+        let source_cwd = self.fork_source_cwd(source_session_id, &records, &init);
         // 锚点在视图上的修订号：clone 用它作包含边界，branch 用它算排他边界。
         let anchor_revision = match options.at_anchor.as_ref() {
             None => None,
@@ -116,6 +122,7 @@ impl Session {
                 source_session_id,
                 &target_session_id,
                 &init,
+                &source_cwd,
                 &records,
                 anchor_revision,
                 parent_type,
@@ -128,6 +135,7 @@ impl Session {
                     &target_session_id,
                     &options,
                     &init,
+                    &source_cwd,
                     anchor_revision,
                     source_next,
                     parent_type,
@@ -144,7 +152,7 @@ impl Session {
             .created(
                 &target_session_id,
                 SessionCreatedPayload {
-                    cwd: init.cwd.clone(),
+                    cwd: source_cwd.clone(),
                     params: ForkOrigin::new(
                         source_session_id.clone(),
                         options.mode,
@@ -200,6 +208,30 @@ impl Session {
         Ok((records, init))
     }
 
+    /// 分叉继承的目录：源会话真实工作目录（`session_cwd`）。
+    ///
+    /// 已登记会话直接取上下文；未登记会话按转录最后一条 cwd 元数据事实取值，没有事实时取
+    /// init 记录的创建目录。worktree 的临时当前目录不是来源，避免分叉会话落进临时工作树。
+    fn fork_source_cwd(
+        &self,
+        source_session_id: &SessionId,
+        records: &[EntryRecord],
+        init: &InitInfo,
+    ) -> PathBuf {
+        if let Ok(cwd) = self.get_session_cwd(source_session_id) {
+            return cwd;
+        }
+        let mut metadata_cwd = None;
+        for record in records {
+            match cwd_meta_change(&record.entry) {
+                CwdMetaChange::Set(directory) => metadata_cwd = Some(directory),
+                CwdMetaChange::Cleared => metadata_cwd = None,
+                CwdMetaChange::NotCwd => {}
+            }
+        }
+        metadata_cwd.unwrap_or_else(|| init.cwd.clone())
+    }
+
     /// 落盘分叉：调转录层写目标文件，再补写新会话的 init 条目并按恢复链登记（历史因此立即进入
     /// 内存视图）；登记失败时删除刚建的转录，不留下无人认领的文件。返回复制的记录条数与文件路径。
     async fn fork_persisted(
@@ -208,6 +240,7 @@ impl Session {
         target_session_id: &SessionId,
         options: &ForkOptions,
         init: &InitInfo,
+        cwd: &Path,
         anchor_revision: Option<u64>,
         source_next: u64,
         parent_type: ParentType,
@@ -242,7 +275,7 @@ impl Session {
             .await
             .map_err(map_fork_error)?;
         let registered = self
-            .register_forked_session(target_session_id, source_session_id, init, parent_type)
+            .register_forked_session(target_session_id, source_session_id, init, cwd, parent_type)
             .await;
         if let Err(error) = registered {
             // 回滚：删除刚建的转录，避免留下无人认领的文件。
@@ -300,6 +333,7 @@ impl Session {
         source_session_id: &SessionId,
         target_session_id: &SessionId,
         init: &InitInfo,
+        cwd: &Path,
         records: &[EntryRecord],
         cut: Option<u64>,
         parent_type: ParentType,
@@ -308,7 +342,13 @@ impl Session {
             .iter()
             .filter(|record| cut.is_none_or(|cut| record.revision <= cut))
             .collect();
-        let (log, dropped_unreadable) = replay_records(kept.iter().copied(), target_session_id);
+        let (log, dropped_unreadable) = replay_records(
+            kept.iter().copied(),
+            target_session_id,
+            self.inner.config.swap_dir(target_session_id),
+            self.inner.config.swap_ram_budget(),
+        )
+        .map_err(|error| ForkError::Persistence(error.to_string()))?;
         if dropped_unreadable > 0 {
             tracing::debug!(
                 target: LOG_TARGET,
@@ -322,21 +362,23 @@ impl Session {
             .iter()
             .filter(|record| matches!(project(&record.entry), Projected::Message(_)))
             .count();
-        // 工作区沿用源会话 init 记录的目录与标识：分叉不改变工作目录，也不产生新的工作区标识。
+        // 工作区沿用源会话真实工作目录与 init 记录的工作区标识：分叉不改变工作目录，
+        // 也不产生新的工作区标识。
         let workspace = SessionDirectory {
             id: init.workspace_id.clone(),
-            cwd: Some(init.cwd.clone()),
+            cwd: Some(cwd.to_path_buf()),
         };
         let context = self.new_context(
             target_session_id,
             workspace,
-            &init.cwd,
+            cwd,
             Some(source_session_id.clone()),
         );
         let (created_at_ms, _) = (self.inner.clock)();
         let entry = SessionEntry {
             context,
             log,
+            summary: None,
             generation: next_generation(),
             created_at_ms,
             permission_mode: init.permission_mode.unwrap_or(PermissionMode::Default),
@@ -356,6 +398,9 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<SessionResponse>, ForkError> {
+        self.ensure_exists(session_id)
+            .await
+            .map_err(map_session_error_to_fork)?;
         // 父会话必须存在：没有转录就没有下级。
         if self.read_source(session_id).await?.is_empty() {
             return Err(ForkError::SessionNotFound);
@@ -392,11 +437,12 @@ impl Session {
         target_session_id: &SessionId,
         source_session_id: &SessionId,
         source_init: &InitInfo,
+        cwd: &Path,
         parent_type: ParentType,
     ) -> Result<(), SessionError> {
         let entry = init_entry(
             target_session_id,
-            &source_init.cwd,
+            cwd,
             source_init
                 .permission_mode
                 .unwrap_or(PermissionMode::Default),
@@ -488,6 +534,14 @@ fn map_session_error(error: SessionError) -> ForkError {
         SessionError::AlreadyExists => {
             ForkError::InvalidInput("target session already exists".into())
         }
+        SessionError::NotFound => ForkError::SessionNotFound,
+        other => ForkError::Persistence(format!("{other:?}")),
+    }
+}
+
+/// 存在性检查的会话错误映射到分叉错误。
+fn map_session_error_to_fork(error: SessionError) -> ForkError {
+    match error {
         SessionError::NotFound => ForkError::SessionNotFound,
         other => ForkError::Persistence(format!("{other:?}")),
     }

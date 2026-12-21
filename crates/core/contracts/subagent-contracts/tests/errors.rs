@@ -101,14 +101,16 @@ fn codes_are_stable() {
     );
     assert_eq!(
         SubagentError::Runtime {
-            detail: "upstream".to_owned()
+            detail: "upstream".to_owned(),
+            cause: None,
         }
         .code(),
         "runtime"
     );
     assert_eq!(
         SubagentError::Task {
-            detail: "upstream".to_owned()
+            detail: "upstream".to_owned(),
+            cause: None,
         }
         .code(),
         "task"
@@ -137,6 +139,38 @@ fn display_messages_do_not_leak_detail_free_texts() {
     // 带 detail 的变体只在进程内展示，错误码才是跨进程口径。
     let leaked = SubagentError::Runtime {
         detail: "C:\\secret\\path".to_owned(),
+        cause: Some("agent.runtime.session_create_failed".to_owned()),
     };
     assert_eq!(leaked.code(), "runtime");
+    // 可外传的是原因码，不是原文：跨进程口径里没有路径，只有稳定标识。
+    assert_eq!(leaked.cause(), Some("agent.runtime.session_create_failed"));
+}
+
+#[test]
+fn only_the_upstream_failure_families_carry_a_cause() {
+    // `runtime` 与 `task` 背后可能是完全不同的故障，需要原因码细分；其余变体本身就是结论。
+    assert_eq!(
+        SubagentError::Runtime {
+            detail: "upstream".to_owned(),
+            cause: Some("loop.ModelRequest/HandlerFailed".to_owned()),
+        }
+        .cause(),
+        Some("loop.ModelRequest/HandlerFailed")
+    );
+    assert_eq!(
+        SubagentError::Task {
+            detail: "upstream".to_owned(),
+            cause: Some("task.registration_refused".to_owned()),
+        }
+        .cause(),
+        Some("task.registration_refused")
+    );
+    assert_eq!(
+        SubagentError::AgentNotFound {
+            agent_id: "a".to_owned()
+        }
+        .cause(),
+        None
+    );
+    assert_eq!(SubagentError::Cancelled.cause(), None);
 }

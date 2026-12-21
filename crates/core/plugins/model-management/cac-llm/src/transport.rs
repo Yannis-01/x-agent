@@ -39,6 +39,23 @@ mod tests;
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1800);
+const DEFAULT_STREAM_IDLE: Duration = Duration::from_secs(480);
+const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1800);
+
+pub(crate) fn attempt_timers(
+    remaining: Duration,
+    (idle, total): (Option<Duration>, Option<Duration>),
+) -> TimerSet {
+    let end_to_end = remaining.min(total.unwrap_or(DEFAULT_ATTEMPT_TIMEOUT));
+    let stream_idle = idle.unwrap_or(DEFAULT_STREAM_IDLE).min(end_to_end);
+    TimerSet {
+        connect: CONNECT_TIMEOUT.min(end_to_end),
+        first_token: stream_idle,
+        stream_idle,
+        end_to_end,
+    }
+}
+
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_ERROR_BYTES: usize = 8 * 1024;
 pub const HTTPS_MODEL_REQUEST_TARGET: &str =
@@ -197,6 +214,7 @@ pub(crate) struct HttpTransport {
     pub(crate) require_current_route: bool,
     pub(crate) has_model_content: fn(&Frame) -> bool,
     pub(crate) sent: AtomicBool,
+    pub(crate) json_fallback: AtomicBool,
 }
 
 impl HttpTransport {
@@ -329,7 +347,25 @@ impl Transport for HttpTransport {
                     ..RawUpstreamError::default()
                 }));
             }
-            let frames = if streaming {
+            // Built-in codecs also support a complete JSON response. Reuse the
+            // same response; never replay a prompt or splice partial SSE output.
+            let fallback = streaming
+                && !self.require_current_route
+                && crate::model_events::session_call_active()
+                && response
+                    .headers()
+                    .get_all(header::CONTENT_TYPE)
+                    .iter()
+                    .count()
+                    == 1
+                && response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(JSON));
+            self.json_fallback.store(fallback, Ordering::Release);
+            let frames = if streaming && !fallback {
                 let body = checked_body(response, EVENT_STREAM)
                     .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(

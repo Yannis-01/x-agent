@@ -26,6 +26,7 @@ fn session(id: &str) -> SessionId {
 
 /// 一个内存主后端加一个兼容插槽的转录端口。
 fn transcript_with(primary: &InMemoryBackend, slot: &FakeCompatSlot) -> Transcript {
+    slot.attach_backend(primary.clone());
     let transcript = Transcript::new();
     transcript
         .register_store(Box::new(primary.clone()))
@@ -59,10 +60,10 @@ fn jsonl_transcript(root: &Path, slot: &FakeCompatSlot) -> Transcript {
         Duration::ZERO,
         100 * 1024 * 1024,
     ));
+    let shared = SharedJsonlStore::new(Arc::clone(&store));
+    slot.attach_backend(shared.clone());
     let transcript = Transcript::new();
-    transcript
-        .register_store(Box::new(SharedJsonlStore::new(Arc::clone(&store))))
-        .unwrap();
+    transcript.register_store(Box::new(shared)).unwrap();
     transcript
         .register_compat_store(Box::new(slot.clone()))
         .unwrap();
@@ -78,6 +79,36 @@ async fn read_async(transcript: &Transcript, session_id: &SessionId) -> Vec<Entr
         )
         .await
         .unwrap()
+}
+
+/// 翻译调用收到主后端提供的会话数据根目录与 Core 运行环境。
+#[tokio::test]
+async fn translation_receives_session_data_dir_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = session("00000000-0000-4000-8000-0000000000e2");
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds(
+        legacy.as_str(),
+        5,
+        vec![legacy_init(legacy.as_str()), legacy_user("hello")],
+    );
+    let transcript = jsonl_transcript(dir.path(), &slot);
+
+    read_async(&transcript, &legacy).await;
+
+    let requests = slot.translate_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].session_id, legacy);
+    assert_eq!(requests[0].session_data_dir, dir.path().join("projects"));
+    assert_eq!(requests[0].environment.config_home, dir.path());
+    assert_eq!(
+        requests[0].environment.app_version,
+        codeagent_plugin_session_management::codeagent::session::ids::APP_VERSION
+    );
+    assert_eq!(
+        requests[0].environment.platform,
+        std::env::consts::OS.to_owned()
+    );
 }
 
 /// `root` 下名为 `file_name` 的文件；找不到为 `None`。

@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
-    CrossProjectResumeResult, ExportResponse, ListSessionsParams, ParentType, SessionError,
-    SessionInfo, SessionResponse, SessionTime,
+    CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, ParentType,
+    SessionError, SessionInfo, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::{
     EntryType, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
@@ -28,6 +28,7 @@ use serde_json::Value;
 use super::codec::{CWD_META_FIELD, InitInfo, Projected, is_placeholder_title, project};
 use super::ids::APP_VERSION;
 use super::list_filter::{ListFilter, Listed, canonical_or_self, same_directory};
+use super::message_store::{MessageStore, MessageStoreError, SlotId, SlotMeta};
 use super::session::{Session, map_session_error};
 use crate::codeagent::session_export::{
     ExportError, ExportRequest, ExportRevision, SessionExport, subagents_enabled,
@@ -83,6 +84,10 @@ pub fn resume_command(brand: &str, directory: &Path, session_id: &SessionId) -> 
 struct Registered {
     /// 当前工作目录。
     cwd: PathBuf,
+    /// 恢复得到的转录摘要缓存。
+    summary: Option<TranscriptSummary>,
+    /// 登记的父子形态。
+    parent_type: Option<ParentType>,
     /// 创建会话时的工作目录（恢复的会话取转录 init 条目记录的目录），`cd` 不影响它。
     original_cwd: PathBuf,
     /// 父会话。
@@ -91,6 +96,36 @@ struct Registered {
     created_at_ms: u64,
     /// 是否禁用持久化。
     disable_persistence: bool,
+}
+
+/// `/message` 流式响应的槽位快照：只复制槽位引用与共享分页存储句柄，不复制消息正文。
+#[derive(Clone)]
+pub(crate) struct MessageStreamSnapshot {
+    slots: Arc<[SlotId]>,
+    store: Arc<MessageStore>,
+    has_compact_boundary: bool,
+}
+
+impl MessageStreamSnapshot {
+    pub(crate) fn slots(&self) -> &[SlotId] {
+        &self.slots
+    }
+
+    pub(crate) fn has_compact_boundary(&self) -> bool {
+        self.has_compact_boundary
+    }
+
+    pub(crate) fn slot_meta(&self, slot: SlotId) -> Option<SlotMeta> {
+        self.store.slot_meta(slot)
+    }
+
+    pub(crate) fn load(&self, slot: SlotId) -> Result<Message, MessageStoreError> {
+        self.store.load(slot)
+    }
+
+    pub(crate) fn load_many(&self, slots: &[SlotId]) -> Result<Vec<Message>, MessageStoreError> {
+        self.store.load_many(slots)
+    }
 }
 
 /// 组装会话响应所需的事实：身份信息来自注册表或 init 条目，大小、消息数、首条 prompt 与修改
@@ -289,23 +324,93 @@ impl Session {
 
     /// 读取单个会话（AR-SE-40）：目录、父会话与创建时刻取注册表，未登记时取 init 条目；注册表、
     /// init 条目与转录摘要三处都没有才是 `NotFound`。其余字段同 [`Session::list_sessions`]。
+    /// 会话累计 usage：只扫描 assistant 槽位并按页加载，避免为了 token 统计物化整份消息视图。
+    pub(crate) fn session_usage_totals(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<serde_json::Value>, SessionError> {
+        self.with_entry(session_id, |entry| {
+            entry
+                .log
+                .usage_totals()
+                .map_err(|error| SessionError::Internal(error.to_string()))
+        })?
+    }
+
+    /// 为 `/message` 构造槽位快照；未登记会话先按断言打开，不物化消息正文。
+    pub(crate) async fn message_stream_snapshot(
+        &self,
+        session_id: &SessionId,
+        parent_session_id: Option<&SessionId>,
+    ) -> Result<MessageStreamSnapshot, SessionError> {
+        if self.registered(session_id)?.is_none() {
+            self.open(session_id, None, parent_session_id).await?;
+        }
+        let (slots, store, has_compact_boundary) = self.with_entry(session_id, |entry| {
+            let slots: Arc<[SlotId]> = entry.log.view_slots().into();
+            let has_compact_boundary = slots.iter().any(|slot| {
+                entry
+                    .log
+                    .slot(*slot)
+                    .is_some_and(|meta| meta.flags.has_compact_boundary())
+            });
+            (slots, entry.log.store(), has_compact_boundary)
+        })?;
+        Ok(MessageStreamSnapshot {
+            slots,
+            store,
+            has_compact_boundary,
+        })
+    }
+
     pub(super) async fn get_session(
         &self,
         session_id: &SessionId,
     ) -> Result<SessionResponse, SessionError> {
+        self.ensure_exists(session_id).await?;
         let registered = self.registered(session_id)?;
         let init = if registered.is_none() {
             self.load_init(session_id).await?
         } else {
             None
         };
-        // 主扫描里没有时再看它是不是子代理会话（转录在父会话目录的 `subagents/` 下）。命中就按
-        // `Parent` 报形态，大小与消息数也取自它自己的文件。
-        let (summary, sub_session_parent) = match self.transcript_summary(session_id).await? {
-            Some(summary) => (Some(summary), None),
-            None => match self.sub_session_summary(session_id).await? {
-                Some((parent, summary)) => (Some(summary), Some(parent)),
-                None => (None, None),
+        // 已登记会话优先使用恢复期缓存摘要，避免 get_session/hook 触发整份转录二次扫描；
+        // 未登记、写入后失效或文件大小已变（例如元数据追加）时回退原有摘要路径。
+        let cached_summary = match registered
+            .as_ref()
+            .and_then(|registered| registered.summary.clone())
+        {
+            Some(summary) => {
+                let stale = match self
+                    .inner
+                    .transcript
+                    .api
+                    .get_transcript_path(session_id)
+                    .await
+                {
+                    Ok(Some(path)) => std::fs::metadata(&path)
+                        .map(|metadata| metadata.len() != summary.file_size)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                (!stale).then_some(summary)
+            }
+            None => None,
+        };
+        let (summary, sub_session_parent) = match cached_summary {
+            Some(summary) => {
+                let parent = registered.as_ref().and_then(|registered| {
+                    (registered.parent_type == Some(ParentType::Parent))
+                        .then(|| registered.parent_id.clone().unwrap_or_default())
+                });
+                (Some(summary), parent)
+            }
+            None => match self.transcript_summary(session_id).await? {
+                Some(summary) => (Some(summary), None),
+                None => match self.sub_session_summary(session_id).await? {
+                    Some((parent, summary)) => (Some(summary), Some(parent)),
+                    None => (None, None),
+                },
             },
         };
         if registered.is_none() && init.is_none() && summary.is_none() {
@@ -335,6 +440,7 @@ impl Session {
         session_id: &SessionId,
         parent_session_id: &SessionId,
     ) -> Result<SessionResponse, SessionError> {
+        self.ensure_exists(session_id).await?;
         let registered = self.registered(session_id)?;
         let init = match &registered {
             Some(_) => None,
@@ -390,6 +496,27 @@ impl Session {
             .map_err(SessionError::Transcript)
     }
 
+    /// 会话必须存在；未登记的会话在这里触发存在性检查（兼容插槽会话在此完成翻译导入）。
+    pub(super) async fn ensure_exists(&self, session_id: &SessionId) -> Result<(), SessionError> {
+        if self.session_exists(session_id).await? {
+            Ok(())
+        } else {
+            Err(SessionError::NotFound)
+        }
+    }
+
+    /// 会话必须存在且已登记：存在但尚未登记时打开并恢复一次，后续按登记会话操作。
+    pub(super) async fn ensure_open(&self, session_id: &SessionId) -> Result<(), SessionError> {
+        if self.registered(session_id)?.is_some() {
+            return Ok(());
+        }
+        if !self.session_exists(session_id).await? {
+            return Err(SessionError::NotFound);
+        }
+        self.open(session_id, None, None).await?;
+        Ok(())
+    }
+
     /// 跨项目恢复判定（AR-SE-19）：原目录取注册表里的原目录，未登记的会话取 init 条目记录的
     /// 目录，两处都没有 → `NotFound`。新目录与原目录双方规范化后比较（规范化失败时用原路径）：
     /// 相同 → `SameProject`；不同 → `DifferentProject { directory: 原目录, resume_command }`，其中
@@ -403,6 +530,9 @@ impl Session {
         session_id: &SessionId,
         new_cwd: &Path,
     ) -> Result<CrossProjectResumeResult, SessionError> {
+        if self.registered(session_id)?.is_none() {
+            block_on(self.ensure_exists(session_id))?;
+        }
         let original = match self.registered(session_id)? {
             Some(registered) => registered.original_cwd,
             None => recorded_directory(block_on(self.load_init(session_id))?)?,
@@ -468,6 +598,8 @@ impl Session {
             // 当前工作目录取工作区 `cwd`；登记值缺席时回退创建时的工作目录
             // （`NOTE(workspace-reserved)` 见 `SessionEntry::workspace_cwd`）。
             cwd: entry.workspace_cwd().to_path_buf(),
+            summary: entry.summary.clone(),
+            parent_type: entry.parent_type,
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
             created_at_ms: entry.created_at_ms,

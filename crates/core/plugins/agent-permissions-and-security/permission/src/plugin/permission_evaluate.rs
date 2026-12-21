@@ -1,4 +1,4 @@
-//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
+﻿//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
 use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, PermissionPolicy};
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;

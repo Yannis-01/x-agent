@@ -48,9 +48,11 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ShutdownJson<T> {
 }
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WriteJson<T> {
-    type Rejection = (StatusCode, Json<ErrorResponse>);
+    type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let path = request.uri().path();
+        let sdk = path.starts_with("/api/v1/") || path.starts_with("/api/v2/");
         ShutdownJson::<T>::from_request(request, state)
             .await
             .map(|ShutdownJson(value)| Self(value))
@@ -70,6 +72,13 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WriteJson<T> {
                             .with_status(status),
                     ),
                 )
+            })
+            .map_err(|(status, Json(problem))| {
+                if sdk {
+                    agent_plugin_http::ApiError::from(problem).into_response()
+                } else {
+                    (status, Json(problem)).into_response()
+                }
             })
     }
 }

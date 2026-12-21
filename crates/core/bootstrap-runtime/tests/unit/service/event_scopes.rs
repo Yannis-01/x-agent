@@ -7,7 +7,7 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
 use cordis_rs::{Event, InjectSpec, Listener, ListenerOptions, Runtime};
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use core_runtime_services::event_scopes::{
-    EventScopeRegistry, EventScopesService, normalize_workspace,
+    EventScopeRegistry, EventScopesService, SessionVisibility, normalize_workspace,
 };
 use std::sync::{
     Arc,
@@ -38,7 +38,7 @@ async fn native_loader_is_attached_before_event_scopes_are_mounted() {
     assert!(
         scopes
             .0
-            .bind_session("s", &test_workspace("native-loader"), 1)
+            .bind_session("s", &test_workspace("native-loader"), 1, SessionVisibility::Public)
             .is_ok()
     );
 }
@@ -56,10 +56,10 @@ async fn scope_tree_is_owned_before_first_event_and_only_reaches_ancestors() {
     let context = runtime.context();
     let registry = Registry::new(context.clone()).unwrap();
     let first = registry
-        .bind_session("s1", &test_workspace("one"), 1)
+        .bind_session("s1", &test_workspace("one"), 1, SessionVisibility::Public)
         .unwrap();
     let other = registry
-        .bind_session("s2", &test_workspace("two"), 1)
+        .bind_session("s2", &test_workspace("two"), 1, SessionVisibility::Public)
         .unwrap();
     let workspace = registry.workspace(&test_workspace("one")).unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -101,7 +101,7 @@ async fn scope_tree_is_owned_before_first_event_and_only_reaches_ancestors() {
     assert_eq!(hits.load(Ordering::Relaxed), 1);
     assert!(
         registry
-            .bind_session("s1", &test_workspace("two"), 1)
+            .bind_session("s1", &test_workspace("two"), 1, SessionVisibility::Public)
             .is_err()
     );
 }
@@ -142,7 +142,12 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
     bridge.ready().await.unwrap();
     let binding = scopes
         .0
-        .bind_session("native-session-no-sql-row", &test_workspace("one"), 1)
+        .bind_session(
+            "native-session-no-sql-row",
+            &test_workspace("one"),
+            1,
+            SessionVisibility::Public,
+        )
         .unwrap();
     let child = binding
         .turn("turn1".into(), "attempt1".into())
@@ -172,7 +177,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
             "attempt1:delta:1".into(),
             issued,
             EventAppendInput::new(
-                "message.part.delta",
+                "agent-runtime/loop.llm_chunk_received",
                 child.origin().session.clone(),
                 serde_json::json!({"text": "hello"}),
             ),
@@ -184,7 +189,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
             "attempt1:delta:1".into(),
             issued,
             EventAppendInput::new(
-                "message.part.delta",
+                "agent-runtime/loop.llm_chunk_received",
                 child.origin().session.clone(),
                 serde_json::json!({"text": "hello"}),
             ),
@@ -232,7 +237,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
                 "closed-tool".into(),
                 issued,
                 EventAppendInput::new(
-                    "message.part.delta",
+                    "agent-runtime/loop.llm_chunk_received",
                     child.origin().session.clone(),
                     serde_json::json!({})
                 )
@@ -338,7 +343,7 @@ async fn failed_observer_registration_rolls_back_and_future_workspaces_recover()
     let registration = registry.observe(Arc::new(|_| Ok(()))).unwrap();
     assert!(
         registry
-            .bind_session("new", &test_workspace("future"), 1)
+            .bind_session("new", &test_workspace("future"), 1, SessionVisibility::Public)
             .is_ok()
     );
     drop(registration);
@@ -349,16 +354,16 @@ async fn previous_generation_cannot_release_or_publish_into_a_reopened_session()
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let registry = Registry::new(runtime.context()).unwrap();
     let old = registry
-        .bind_session("same", &test_workspace("one"), 1)
+        .bind_session("same", &test_workspace("one"), 1, SessionVisibility::Public)
         .unwrap();
     let current = registry
-        .bind_session("same", &test_workspace("two"), 2)
+        .bind_session("same", &test_workspace("two"), 2, SessionVisibility::Public)
         .unwrap();
     registry.release_session("same", 1);
     assert_eq!(registry.session("same").unwrap().origin(), current.origin());
     assert!(
         registry
-            .bind_session("same", &test_workspace("one"), 1)
+            .bind_session("same", &test_workspace("one"), 1, SessionVisibility::Public)
             .is_err()
     );
     assert!(matches!(
@@ -459,4 +464,46 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
     assert!(!directory.path().join("db").exists());
     drop(stream);
     runtime.shutdown().await.unwrap();
+}
+
+/// 会话可见性记在绑定上：只在绑定时声明一次，派生绑定继承，同一代次不允许改写。
+#[tokio::test]
+async fn session_visibility_is_declared_once_and_inherited() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let registry = Registry::new(context.clone()).unwrap();
+    let workspace = test_workspace("visibility");
+    let silent = registry
+        .bind_session("silent", &workspace, 1, SessionVisibility::Silent)
+        .unwrap();
+    assert_eq!(silent.visibility(), SessionVisibility::Silent);
+    // 派生绑定（turn / agent / tool）继承父绑定的可见性。
+    assert_eq!(
+        silent
+            .turn("t1".into(), "attempt1".into())
+            .agent("main".into())
+            .tool("tool1".into())
+            .visibility(),
+        SessionVisibility::Silent
+    );
+    // 同一代次重复绑定：可见性不一致按错误报告，不静默改写。
+    assert!(
+        registry
+            .bind_session("silent", &workspace, 1, SessionVisibility::Public)
+            .is_err(),
+        "visibility cannot change implicitly within one generation"
+    );
+    assert_eq!(
+        registry.session("silent").unwrap().visibility(),
+        SessionVisibility::Silent
+    );
+    // 普通会话显式声明为公开，默认来源也是公开。
+    let public = registry
+        .bind_session("public", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
+    assert_eq!(public.visibility(), SessionVisibility::Public);
+    assert_eq!(
+        core_runtime_services::event_scopes::EventOrigin::default().visibility,
+        SessionVisibility::Public
+    );
 }

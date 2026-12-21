@@ -25,6 +25,7 @@ pub struct HostAssembly {
     session_root: Option<PathBuf>,
     settings: StartupSettings,
     flag_settings_path: Option<PathBuf>,
+    mcp_startup: codeagent_plugin_mcp::McpStartup,
     package_trust: Option<TrustedKeyRing>,
     feature_flags: Option<FeatureFlagStartupFactory>,
     policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
@@ -46,6 +47,7 @@ impl Default for HostAssembly {
             session_root: None,
             settings: StartupSettings::default(),
             flag_settings_path: None,
+            mcp_startup: Default::default(),
             package_trust: None,
             feature_flags: None,
             policy_rules: Vec::new(),
@@ -88,6 +90,12 @@ impl HostAssembly {
     ) -> Self {
         self.settings = settings;
         self.flag_settings_path = flag_settings_path;
+        self
+    }
+
+    /// Supply invocation-local MCP configuration without modifying global settings.
+    pub fn with_mcp_startup(mut self, startup: codeagent_plugin_mcp::McpStartup) -> Self {
+        self.mcp_startup = startup;
         self
     }
 
@@ -153,8 +161,8 @@ impl HostAssembly {
 
     /// 按插件 ID 替换一个默认实现。
     ///
-    /// 特性开关、Skill 工具、任务清单工具、SSE 事件、会话控制器、输入历史和会话 HTTP 装配段在对应默认挂载点选择实现。
-    /// 特性开关替代工厂须发布 `FeatureFlagSdk`。
+    /// 特性开关、技能目录（连同模型所用的工具）、任务清单工具、SSE 事件、会话控制器、输入历史和会话 HTTP 装配段在对应默认挂载点选择实现。
+    /// 特性开关替代工厂须发布 `FeatureFlagSdk`；技能目录的替代实现须发布 `SkillCatalogService`。
     ///
     /// 其余替换条目在 `bootstrap.default_plugins` 之后执行：组合根先卸载
     /// `default_plugin_id` 对应的默认实现，再运行 `mount` 挂载替代实现。
@@ -204,6 +212,7 @@ impl HostAssembly {
             session_root: self.session_root,
             settings: self.settings,
             flag_settings_path: self.flag_settings_path,
+            mcp_startup: self.mcp_startup,
             package_trust: self.package_trust,
             feature_flags: self.feature_flags,
             policy_rules: self.policy_rules,
@@ -265,6 +274,7 @@ pub(super) struct HostAssemblyParts {
     pub(super) session_root: Option<PathBuf>,
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
+    pub(super) mcp_startup: codeagent_plugin_mcp::McpStartup,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,

@@ -6,6 +6,7 @@ use configuration_and_feature_flags_contracts::settings::{
     ConfigSource, SettingsError, StorageFamily, WorkspaceBinding, WritableSource,
 };
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug)]
 pub struct SettingsPaths {
@@ -25,11 +26,60 @@ impl SettingsPaths {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
-        Ok(Self {
-            user_dir: env_path("CODEAGENT3_CONFIG_DIR").unwrap_or_else(|| home_dir.join(".cac")),
-            additional_dir: env_path("CODEAGENT3_ADDITIONAL_ASSETS_DIR"),
+        Ok(Self::from_values(
             home_dir,
-        })
+            env_path("CODEAGENT3_CONFIG_DIR"),
+            env_path("CODEAGENT3_ADDITIONAL_ASSETS_DIR"),
+        ))
+    }
+
+    fn from_values(
+        home_dir: PathBuf,
+        configured: Option<PathBuf>,
+        additional: Option<PathBuf>,
+    ) -> Self {
+        let user_dir = configured
+            .map(|path| resolve_env_path(path, &home_dir))
+            .unwrap_or_else(|| normalize_nfc(home_dir.join(".cac")));
+        let additional_dir = additional
+            .map(|path| resolve_env_path(path, &home_dir))
+            .filter(|path| !same_path(path, &user_dir));
+        Self {
+            user_dir,
+            additional_dir,
+            home_dir,
+        }
+    }
+}
+
+fn resolve_env_path(path: PathBuf, home_dir: &Path) -> PathBuf {
+    let path = if path == Path::new("~") {
+        home_dir.to_path_buf()
+    } else {
+        path.strip_prefix("~/")
+            .or_else(|_| path.strip_prefix("~\\"))
+            .map(|rest| home_dir.join(rest))
+            .unwrap_or(path)
+    };
+    normalize_nfc(path)
+}
+
+fn normalize_nfc(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .map(|path| PathBuf::from(path.nfc().collect::<String>()))
+        .unwrap_or(path)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let normalize =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let left = normalize(left);
+    let right = normalize(right);
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
     }
 }
 
@@ -282,6 +332,10 @@ impl Workspace {
             .1
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/settings/workspace.rs"]
+mod tests;
 
 fn canonical_directory(path: &Path) -> Result<PathBuf, SettingsError> {
     let path = std::fs::canonicalize(path).map_err(|error| {

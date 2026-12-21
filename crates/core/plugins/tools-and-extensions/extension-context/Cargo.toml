@@ -32,7 +32,6 @@ serde_json = "1"
 [dev-dependencies]
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 codeagent-plugin-session-management = { path = "../../context-management/session-management" }
-codeagent-plugin-command-management = { path = "../command-management" }
 codeagent-plugin-skill-management = { path = "../skill-management" }
 codeagent-plugin-slash-command = { path = "../slash-command" }
 codeagent-plugin-subagent-management = { path = "../subagent-management" }

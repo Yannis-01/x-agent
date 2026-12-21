@@ -52,7 +52,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
 
-Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plugins.json) 为准。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plugins.json) 为准。技能和命令两个目录（连同模型加载技能和命令所用的 `Skill`、`skill_search` 工具）、斜杠命令、扩展上下文和子代理定义由 `skill_management`、`slash_command`、`extension_context` 和 `subagent_management` 四个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `codeagent` 挂载 `cli_tui_commands` 作为交互入口。该插件转交原始交互参数，启动独立 CodeAgentTUI 进程并管理它的生命周期。
@@ -60,7 +60,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
 |---|---|---|---|
 | `context-management` | `session_management` | `codeagent-plugin-session-management` | MVP |
-| `context-management` | `memory_management` | `codeagent-plugin-memory-management` | MVP |
+| `context-management` | `memory_management` | `codeagent-plugin-memory-management` | MVP，记忆检索、统计、工作目录/全局/规则/agent/经验/迁移/淘汰/自动提取/定时整理（crate 内 `memory_*` 子模块） |
 | `context-management` | `context_assembly` | `—` | 仅预留契约 |
 | `model-management` | `model_providers` | `codeagent-plugin-model-providers` | MVP，企业仓库拆分待办 |
 | `model-management` | `model_access` | `codeagent-plugin-model-access` | MVP，单 Provider 服务发布，企业仓库拆分待办 |
@@ -74,10 +74,8 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `tools-and-extensions` | `tool_ask_user` | `codeagent-plugin-tool-ask-user` | MVP，AskUserQuestion |
 | `tools-and-extensions` | `tool_task` | `codeagent-plugin-tool-task` | MVP，模型侧任务工具 `TaskOutput` / `TaskStop`；只依赖 `task-jobs-contracts` |
 | `tools-and-extensions` | `tool_worktree` | `codeagent-plugin-tool-worktree` | MVP，模型侧隔离工作树工具 `EnterWorktree` / `ExitWorktree`；委托 `context-management-contracts` 的 `SessionWorktreeService` |
-| `tools-and-extensions` | `skill_management` | `codeagent-plugin-skill-management` | MVP，发现 `~/.cac/skills` 与 `<cwd>/.cac/skills` 下的技能并持久化启停状态，每个技能注册为 `/<name>` |
-| `tools-and-extensions` | `command_management` | `codeagent-plugin-command-management` | MVP，发现 `.md` 命令资产，子目录映射为 `:` 命名空间并注册 `/<name>` |
+| `tools-and-extensions` | `skill_management` | `codeagent-plugin-skill-management` | MVP，提供技能和命令两个互相独立的目录：发现 `~/.cac/skills` 与 `<cwd>/.cac/skills` 下的技能并持久化启停状态，每个技能注册为 `/<name>`；配置带有命令目录时（`SkillConfig::with_commands`）在同一个插件里再发布命令目录 `codeagent.command.catalog`，发现 `.md` 命令资产，子目录映射为 `:` 命名空间并注册 `/<name>`，命令的接口、斜杠命令同步、`commands` 类型的重载和命令定义的钩子都由它完成；向 Tool Runtime 注册共享的 `Skill` 工具（技能与命令按名加载，有斜杠注册表时以注册表的归属为准，否则 command 优先）和按关键词发现技能与命令的 `skill_search` 工具。产品宿主替换本插件时，命令目录也一并由替代实现提供 |
 | `tools-and-extensions` | `slash_command` | `codeagent-plugin-slash-command` | MVP，斜杠命令注册表抽象层，不硬编码命令 |
-| `tools-and-extensions` | `skill_tool` | `codeagent-plugin-skill-tool` | MVP，向 Tool Runtime 注册共享的 `Skill` 工具（技能与命令按名加载）；command 与 skill 同名时 command 优先 |
 | `tools-and-extensions` | `extension_context` | `codeagent-plugin-extension-context` | MVP，把可用的技能与命令目录、已连接的 MCP 服务器和可派发的子代理作为静态附件注入每次请求；请求级求值，不写会话；订阅 `agent-runtime/agent.loop_start`，为带定义的代理注入它的系统提示和预先载入的技能；用户用 `@` 指定子代理时，在组装请求的 `post/context` 决策里通过派发服务直接派发，不经过模型 |
 | `tools-and-extensions` | `subagent_management` | `codeagent-plugin-subagent-management` | MVP，发现 `~/.cac/agents` 与 `<cwd>/.cac/agents` 下的子代理定义并提供内置子代理，支持在两个目录里创建、修改和删除定义，发布 `codeagent.subagent.catalog`；只管理定义，派发与执行子代理不属于本插件 |
 | `tools-and-extensions` | `mcp` | `codeagent-plugin-mcp` | MVP，读取各作用域的 MCP 服务器配置，连接启用的服务器并把它们的工具登记到 Tool Runtime；发布 `codeagent.mcp`，提供连接管理与工具调用；订阅 `agent-runtime/agent.loop_start`，为代理登记它定义里内联声明的服务器 |
@@ -139,7 +137,8 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
-`model-access` 从模型实现中抽出真实的 Provider 服务发布。`runtime-diagnostics` 承接 Primary Watch。`plugin-framework` 承接内建插件装配及反序清理。`core-primitives` 承接装配接纳与排空，并在装配开始时按宿主给定的启动方式发布进程级启动上下文 `LaunchContextService`。`fs` 发布本地文件系统服务 `codeagent.fs`，提供有界读和原子条件写。`storage` 接收调用方给出的本地路径和表声明，在 SQLite、JSONL、普通文件三个后端内分别提供顺序控制、持久化确认与一致性恢复，不决定业务目录和业务数据模型。与 s 相同，它由 core-bootstrap 在可写服务启动时挂载，可信调用方通过 LocalService::storage() 取得 StorageService。`cli-integration` 承接命令分类，`cli_serve_commands` 承接 `serve` 命令的注册、参数校验和对宿主启动端口的调用。`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。[Core 实现导览](codeagent-architecture.md#内置文件系统)
+`model-access` 从模型实现中抽出真实的 Provider 服务发布。`runtime-diagnostics` 承接 Primary Watch。`plugin-framework` 承接内建插件装配及反序清理。`core-primitives` 承接装配接纳与排空，并在装配开始时按宿主给定的启动方式发布进程级启动上下文 `LaunchContextService`。`fs` 发布本地文件系统服务 `codeagent.fs`，提供有界读和原子条件写。`storage` 接收调用方给出的本地路径和表声明，在 SQLite、JSONL、普通文件三个后端内分别提供顺序控制、持久化确认与一致性恢复，不决定业务目录和业务数据模型。与 
+s 相同，它由 core-bootstrap 在可写服务启动时挂载，可信调用方通过 LocalService::storage() 取得 StorageService。`cli-integration` 承接命令分类，`cli_serve_commands` 承接 `serve` 命令的注册、参数校验和对宿主启动端口的调用。`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。[Core 实现导览](codeagent-architecture.md#内置文件系统)
 
 每个已交付 L2 导出 `PLUGIN_ID`、`DESCRIPTOR`、`Factory`、`Activation`。工厂委托 Cordis 准备/挂载，返回显式停用句柄。组件类型检查用于发现错误装配，不是授权或验签机制；Context 和实现选择由可信 bootstrap 控制。稳定 Service 名、持久 ID 和消息格式保持兼容。
 

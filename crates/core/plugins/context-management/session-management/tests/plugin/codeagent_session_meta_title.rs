@@ -141,7 +141,12 @@ impl Mounted {
         self.backend
             .entries(&self.session)
             .into_iter()
-            .filter(|entry| entry["type"] == "system" && entry["subtype"] == "metadata_changed")
+            .filter(|entry| {
+                entry["type"] == "attachment"
+                    && entry["subtype"]
+                        .as_str()
+                        .is_some_and(|subtype| subtype.starts_with("metadata-change/"))
+            })
             .collect()
     }
 }

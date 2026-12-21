@@ -3,12 +3,11 @@
 //! 在仓库根目录运行：
 //!   cargo run --offline -p codeagent-plugin-skill-management --example crud_demo
 //!
-//! 它在 `tmp/demo-cac` 下构建真实的 `.cac` 目录布局，以服务端的方式
-//! 把两个插件挂载进 Cordis 运行时，并在每一步操作前后
-//! 打印目录内容，使行为清晰可见。
+//! 它在 `tmp/demo-cac` 下构建真实的 `.cac` 目录布局，以服务端的方式把技能
+//! 插件挂载进 Cordis 运行时（配置带有命令目录，所以同一个插件同时发布技能
+//! 目录和命令目录），并在每一步操作前后打印目录内容，使行为清晰可见。
 
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_skill_management::{CommandConfig, SkillConfig, SkillPlugin};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, Service, ServiceVisibility};
 
@@ -164,10 +163,10 @@ async fn main() {
     }
 
     // ---------------------------------------------------------------------
-    hr("2. Mount the plugins into a Cordis runtime (as the server does)");
+    hr("2. Mount the plugin into a Cordis runtime (as the server does)");
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let _skills_fiber = ctx
+    let _fiber = ctx
         .spawn(
             PreparedPlugin::prepare(
                 SkillPlugin,
@@ -177,17 +176,13 @@ async fn main() {
                     additional_root: None,
                     state_path: Some(data_dir.join("extensions/skills.json")),
                     max_file_bytes: 64 * 1024,
-                },
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let _commands_fiber = ctx
-        .spawn(
-            PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(root.join("commands"), root.join("project-commands")),
+                    tool: None,
+                    commands: None,
+                }
+                .with_commands(CommandConfig::new(
+                    root.join("commands"),
+                    root.join("project-commands"),
+                )),
             )
             .unwrap(),
         )

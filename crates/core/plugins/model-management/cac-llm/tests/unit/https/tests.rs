@@ -35,6 +35,8 @@ impl HttpsModelProvider {
             request_options: Arc::default(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
+            extensions: None,
+            history: None,
             configured_output_limit: None,
             usage_mode: UsageMode::Strict,
             profile: HttpsModelProtocol::OpenAiChat.profile().into(),
@@ -1531,6 +1533,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                     require_current_route: false,
                     has_model_content: codec.has_model_content,
                     sent: std::sync::atomic::AtomicBool::new(false),
+                    json_fallback: std::sync::atomic::AtomicBool::new(false),
                 }),
             };
             codec.codec.decode(
@@ -1583,6 +1586,31 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
             if matches!(reply.content.as_slice(), [model_access_contracts::inference::ContentBlock::Text { text, .. }] if text == "Hello"))
         );
         assert!(started.elapsed() > first_content);
+        if protocol == HttpsModelProtocol::OpenAiChat {
+            let thinking = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n";
+            let completed = decode([
+                (0, header),
+                (10, thinking),
+                (15, thinking),
+                (15, text),
+                (10, terminal),
+            ])
+            .collect::<Vec<_>>()
+            .await;
+            assert!(matches!(completed.last(), Some(Ok(Chunk::Finish(Ok(_))))));
+            let stalled = decode([
+                (0, header),
+                (10, thinking),
+                (30, text),
+                (0, HEARTBEAT),
+                (0, terminal),
+            ])
+            .collect::<Vec<_>>()
+            .await;
+            assert!(
+                matches!(stalled.last(),Some(Ok(Chunk::Finish(Err(failure)))) if failure.to_public_error().code == "timeout")
+            );
+        }
     }
 }
 
@@ -1732,11 +1760,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let fallback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fallback_requests = fallback_count.clone();
     let release_terminal = Arc::new(tokio::sync::Notify::new());
     let upstream_gate = release_terminal.clone();
     let router = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(request): Json<Value>| {
+            let fallback_requests = fallback_requests.clone();
             let upstream_gate = upstream_gate.clone();
             async move {
                 let messages = request["messages"].as_array().unwrap();
@@ -1770,6 +1801,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                     }
                     return Sse::new(futures_util::stream::iter(frames)).into_response();
                 }
+                if messages[0]["content"] == "gateway JSON" {
+                    fallback_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(request["stream"], true);
+                    return Json(json!({
+                        "choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                    })).into_response();
+                }
                 if messages[0]["content"] == "plain JSON" {
                     assert_eq!(request["stream"], false);
                     assert!(request.get("tools").is_none());
@@ -1787,9 +1826,18 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 assert!(request.get("enable_thinking").is_none());
                 let partial_tool = messages.len() == 1 && messages[0]["content"] == "run echo";
                 let (message, finish) = match messages.as_slice() {
+                    [user] if user["content"] == "tagged stream" => {
+                        (json!({"role":"assistant","content":"<think>check</think>answer"}), "stop")
+                    }
                     [user] if user["content"] == "plain stream" => {
                         assert!(request.get("tools").is_none());
                         (json!({"role":"assistant","content":"working","reasoning":{"kind":"metadata"},"reasoning_content":"check input"}), "stop")
+                    }
+                    [user] if user["content"] == "truncated tool" => {
+                        (json!({"role":"assistant","content":"partial","tool_calls":[{
+                            "index":0,"id":"call-3","type":"function",
+                            "function":{"name":builtin_tool,"arguments":"{\"text\":"}
+                        }]}), "length")
                     }
                     [user] if user["content"] == "run built-in" => {
                         assert_eq!(request["tools"][0]["function"]["name"], builtin_tool);
@@ -1810,6 +1858,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                     [user, assistant, result] => {
                         assert_eq!(user["content"], "run echo");
                         assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+                        assert_eq!(assistant["reasoning_content"],"check input");
                         assert_eq!(
                             result,
                             &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
@@ -1855,10 +1904,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let adapter = gateway
         .model_with_defaults(
             &model.model_id,
-            ModelDefaults {
-                thinking_format: Some(ThinkingFormat::Qwen),
-                ..ModelDefaults::default()
-            },
+            serde_json::from_value(
+                json!({"thinkingFormat":"qwen","reasoningTags":true,"replayReasoning":true}),
+            )
+            .unwrap(),
             None,
         )
         .unwrap();
@@ -1873,12 +1922,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         BTreeMap::from([(model.clone(), adapter)]),
     );
     let context = || {
-        CallContext::new(
+        let mut ctx = CallContext::new(
             "request".into(),
             "trace".into(),
             Instant::now() + Duration::from_secs(10),
             "owner".into(),
-        )
+        );
+        ctx.session_id = Some("replay-session".into());
+        ctx
     };
     let runtime = crate::ScopedModelRuntime::for_catalog(
         &catalog,
@@ -1889,7 +1940,11 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             contains: |profile| profile == "openai-chat",
             register: |_, _| unreachable!(),
         },
-    );
+    )
+    .with_fixed_target(model_access_contracts::inference::ModelTargetOptions {
+        route: model.provider_id.clone(),
+        model_id: Some(model.model_id.clone()),
+    });
     let mut call = AdapterCall {
         messages: vec![AdapterMessage {
             role: Role::User,
@@ -2025,6 +2080,23 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     ] if delta.name.as_deref() == Some(builtin_tool)
         && name == builtin_tool && *input == json!({"text":"hello"})));
 
+    call.messages[0].content = MessageContent::Text("truncated tool".into());
+    let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+    let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        Chunk::BlockCompleted {
+            block: ContentBlock::ToolUse { .. },
+            ..
+        }
+    )));
+    assert!(
+        matches!(&chunks[..], [.., Chunk::Usage(usage), Chunk::Finish(Ok(reply))]
+        if reply.finish == model_access_contracts::inference::StopReason::MaxTokens
+            && reply.usage == *usage && usage.input_tokens == 15 && usage.output_tokens == 3
+            && matches!(reply.content.as_slice(), [ContentBlock::Text { text, .. }] if text == "partial"))
+    );
+
     call.tools.clear();
     call.messages[0].content = MessageContent::Text("plain stream".into());
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
@@ -2098,6 +2170,82 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             "{prompt}"
         );
     }
+
+    {
+        use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, PluginRunContext, Runtime};
+        use core_runtime_services::llm::SessionModelFallback;
+        use model_access_contracts::events::StreamingFallbackEvent;
+        let bus = Runtime::new(tokio::runtime::Handle::current());
+        let (send, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut ctx) = tokio::sync::mpsc::unbounded_channel();
+        let _plugin = bus
+            .context()
+            .inject(
+                "test.gateway-json",
+                InjectSpec::none(),
+                move |plugin: PluginRunContext| {
+                    let send = send.clone();
+                    plugin
+                        .on(Listener::<StreamingFallbackEvent>::sync(move |_, event| {
+                            send.send(event.session_id.clone()).unwrap();
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()))
+                        .unwrap();
+                    tx.send(plugin).unwrap();
+                    async { Ok::<_, std::io::Error>(()) }
+                },
+            )
+            .await
+            .unwrap();
+        let events =
+            crate::model_events::ModelNotifications::new(ctx.recv().await.unwrap()).unwrap();
+        let mut session = context();
+        session.session_id = Some(core_contracts::SessionId::from("gateway"));
+        let selected = crate::ScopedModelRuntime::for_catalog(
+            &catalog,
+            None,
+            None,
+            session.clone(),
+            crate::CodecRegistry {
+                contains: |profile| profile == "openai-chat",
+                register: |_, _| unreachable!(),
+            },
+        )
+        .with_events(events);
+        let mut selected_options = options.clone().unwrap();
+        selected_options.target = Some(model_access_contracts::inference::ModelTargetOptions {
+            route: model.provider_id.clone(),
+            model_id: Some(model.model_id.clone()),
+        });
+        call.messages[0].content = MessageContent::Text("gateway JSON".into());
+        let prepared = SessionModelFallback::Selected(model.clone())
+            .scope(
+                &session,
+                selected.prepare_call(Some(selected_options), None),
+            )
+            .await
+            .unwrap();
+        let reply = prepared.complete(call.clone()).await.unwrap();
+        assert!(
+            matches!(&reply.content[..], [ContentBlock::Text { text, .. }] if text == "recovered")
+        );
+        assert_eq!(fallback_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("gateway"));
+        assert!(rx.try_recv().is_err());
+    }
+    call.messages[0].content = MessageContent::Text("tagged stream".into());
+    let reply = runtime
+        .prepare_call(options.clone(), None)
+        .await
+        .unwrap()
+        .complete(call.clone())
+        .await
+        .unwrap();
+    assert!(matches!(&reply.content[..], [
+        ContentBlock::Thinking { thinking, .. },
+        ContentBlock::Text { text, .. },
+    ] if text == "answer" && thinking == "check"));
 
     call.messages[0].content = MessageContent::Text("plain JSON".into());
     controls.transport = Some(TransportPreference::NonStream);

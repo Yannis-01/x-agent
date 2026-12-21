@@ -4,7 +4,7 @@ use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::sse_event::EventRegistration;
 use core_runtime_services::event_scopes::{
     EventOrigin, EventScopeBinding, EventScopeRegistry, EventScopesService, ScopeObserver,
-    normalize_workspace,
+    SessionVisibility, normalize_workspace,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -218,6 +218,7 @@ impl EventScopeRegistry for EventScopeDirectory {
         session: &str,
         workspace: &str,
         generation: u64,
+        visibility: SessionVisibility,
     ) -> Result<EventScopeBinding, String> {
         if session.is_empty() {
             return Err("session identity is required".into());
@@ -239,10 +240,16 @@ impl EventScopeRegistry for EventScopeDirectory {
                 if existing.origin().workspace != workspace.origin().workspace {
                     return Err("session workspace binding cannot change implicitly".into());
                 }
+                // 可见性是会话级事实：同一代次内不允许被另一个调用方改写。
+                if existing.visibility() != visibility {
+                    return Err("session visibility binding cannot change implicitly".into());
+                }
                 return Ok(existing.clone());
             }
         }
-        let binding = workspace.session(session.to_owned(), generation);
+        let binding = workspace
+            .session(session.to_owned(), generation)
+            .with_visibility(visibility);
         let previous = state.sessions.insert(session.to_owned(), binding.clone());
         drop(state);
         // 旧会话的延迟任务必须失效，关闭时不持注册表锁，避免监听方回查造成死锁。

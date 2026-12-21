@@ -26,8 +26,8 @@ use futures_executor::block_on;
 use crate::support::{
     self, FakeCompatSlot, InMemoryBackend, RecordingEventSink, legacy_init, legacy_user,
 };
-use context_management_contracts::session::SessionApi;
 use context_management_contracts::session::session::CreateSessionParams;
+use context_management_contracts::session::{ListSessionsParams, ParentType, SessionApi};
 use context_management_contracts::transcript::service::TranscriptService;
 
 const LEGACY_KIND: &str = "legacy-jsonl";
@@ -72,6 +72,7 @@ fn read(transcript: &Transcript, id: &str) -> Result<Vec<EntryRecord>, Transcrip
 
 /// 一个内存主后端加一个兼容插槽的转录端口。
 fn transcript_with(primary: &InMemoryBackend, slot: &FakeCompatSlot) -> Transcript {
+    slot.attach_backend(primary.clone());
     let transcript = Transcript::new();
     transcript
         .register_store(Box::new(primary.clone()))
@@ -87,6 +88,19 @@ fn listed_ids(transcript: &Transcript, limit: Option<u32>) -> Vec<String> {
         .unwrap()
         .into_iter()
         .map(|summary| summary.session_id.as_str().to_owned())
+        .collect()
+}
+
+fn listed_sub_ids(transcript: &Transcript, limit: Option<u32>) -> Vec<(String, String)> {
+    block_on(transcript.list_sub_transcripts(limit))
+        .unwrap()
+        .into_iter()
+        .map(|listed| {
+            (
+                listed.summary.session_id.as_str().to_owned(),
+                listed.parent_session_id.as_str().to_owned(),
+            )
+        })
         .collect()
 }
 
@@ -126,9 +140,74 @@ fn listing_applies_the_limit_after_merging() {
     assert_eq!(listed_ids(&transcript, Some(2)), ["a", "b"]);
 }
 
+/// 子会话列表合并主后端与兼容插槽：同一子会话以主后端为准，仅插槽持有的子会话也会出现。
+#[test]
+fn listing_sub_sessions_merges_compat_slots_and_primary_wins() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds_sub(
+        "parent",
+        "shared-child",
+        5,
+        vec![legacy_init("shared-child"), legacy_user("slot")],
+    );
+    slot.holds_sub(
+        "parent",
+        "slot-child",
+        7,
+        vec![legacy_init("slot-child"), legacy_user("slot only")],
+    );
+    let primary = InMemoryBackend::new();
+    primary.seed(
+        &session("shared-child"),
+        vec![
+            legacy_init("shared-child"),
+            legacy_user("primary"),
+            legacy_user("second"),
+        ],
+    );
+    primary.touch(&session("shared-child"), 10);
+    primary.set_parent(&session("shared-child"), &session("parent"));
+    let transcript = transcript_with(&primary, &slot);
+
+    let listed = block_on(transcript.list_sub_transcripts(None)).unwrap();
+
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].summary.session_id, session("shared-child"));
+    assert_eq!(listed[0].parent_session_id, session("parent"));
+    assert_eq!(listed[0].summary.updated_at, 10);
+    assert_eq!(listed[1].summary.session_id, session("slot-child"));
+    assert_eq!(listed[1].parent_session_id, session("parent"));
+    assert_eq!(listed[1].summary.updated_at, 7);
+}
+
+/// 子会话的 `limit` 作用在合并去重并排序之后。
+#[test]
+fn listing_sub_sessions_applies_the_limit_after_merging() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds_sub(
+        "parent",
+        "slot-child",
+        20,
+        vec![legacy_init("slot-child"), legacy_user("slot only")],
+    );
+    let primary = InMemoryBackend::new();
+    primary.seed(
+        &session("primary-child"),
+        vec![legacy_init("primary-child"), legacy_user("primary")],
+    );
+    primary.touch(&session("primary-child"), 10);
+    primary.set_parent(&session("primary-child"), &session("parent"));
+    let transcript = transcript_with(&primary, &slot);
+
+    assert_eq!(
+        listed_sub_ids(&transcript, Some(1)),
+        [("slot-child".to_owned(), "parent".to_owned())]
+    );
+}
+
 /// 主后端没有的会话，第一次读取就由插槽翻译并导入主后端，读到的就是导入后的记录。
 #[test]
-fn reading_a_session_only_a_compat_slot_holds_imports_it_into_the_primary_backend() {
+fn reading_a_session_only_a_compat_slot_holds_loads_it_from_the_primary_backend() {
     let slot = FakeCompatSlot::new(LEGACY_KIND);
     slot.holds(
         "legacy",
@@ -194,42 +273,43 @@ fn creating_a_new_session_still_lands_on_the_primary_backend() {
     assert!(slot.translate_calls().is_empty());
 }
 
-/// 导入中途失败时原样报错，主后端上的半成品不会被当成完整转录；故障排除后再次访问从断点续传，
-/// 不产生重复条目。
+/// 翻译失败时原样报错且不留下选型；故障排除后再次访问重新翻译并成功加载。
 #[test]
-fn a_failed_import_is_not_served_as_complete_and_resumes_on_retry() {
+fn a_failed_translation_is_reported_and_can_be_retried() {
     let slot = FakeCompatSlot::new(LEGACY_KIND);
     slot.holds(
         "legacy",
         5,
         vec![legacy_init("legacy"), legacy_user("a"), legacy_user("b")],
     );
+    slot.fails_translation();
     let primary = InMemoryBackend::new();
     let transcript = transcript_with(&primary, &slot);
-    primary.fail_append_after(2);
 
     assert!(matches!(
         read(&transcript, "legacy"),
         Err(TranscriptError::IoError { .. })
     ));
-    // 故障还在：再次读取仍然失败，而不是把半成品当成完整转录返回。
-    assert!(matches!(
-        read(&transcript, "legacy"),
-        Err(TranscriptError::IoError { .. })
-    ));
-    assert_eq!(slot.translate_calls().len(), 2);
+    assert!(primary.created().is_empty());
+    assert_eq!(slot.translate_calls().len(), 1);
 
-    primary.fail_append(false);
+    slot.recovers_translation();
     let records = read(&transcript, "legacy").unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(primary.entries(&session("legacy")).len(), 3);
+    assert_eq!(slot.translate_calls().len(), 2);
 }
 
-/// 翻译结果为空视为插槽故障：报错，且不在主后端上留下空转录。
+/// 翻译返回成功但没有生成会话视为插槽故障：报错且不登记选型，恢复后重新翻译可加载。
 #[test]
-fn an_empty_translation_is_rejected_without_creating_a_transcript() {
+fn a_slot_that_reports_success_without_producing_a_transcript_is_rejected() {
     let slot = FakeCompatSlot::new(LEGACY_KIND);
-    slot.holds("legacy", 5, Vec::new());
+    slot.holds(
+        "legacy",
+        5,
+        vec![legacy_init("legacy"), legacy_user("hello")],
+    );
+    slot.produces_no_transcript();
     let primary = InMemoryBackend::new();
     let transcript = transcript_with(&primary, &slot);
 
@@ -238,6 +318,11 @@ fn an_empty_translation_is_rejected_without_creating_a_transcript() {
         Err(TranscriptError::BackendError { .. })
     ));
     assert!(primary.created().is_empty());
+    assert_eq!(slot.translate_calls().len(), 1);
+
+    slot.recovers_translation();
+    assert_eq!(read(&transcript, "legacy").unwrap().len(), 2);
+    assert_eq!(slot.translate_calls().len(), 2);
 }
 
 /// 多个插槽都能承接时，按注册顺序取第一个。
@@ -247,10 +332,11 @@ fn the_first_registered_compatible_slot_translates_the_session() {
     let second = FakeCompatSlot::new("legacy-b");
     first.holds("legacy", 5, vec![legacy_user("from a")]);
     second.holds("legacy", 5, vec![legacy_user("from b")]);
+    let primary = InMemoryBackend::new();
+    first.attach_backend(primary.clone());
+    second.attach_backend(primary.clone());
     let transcript = Transcript::new();
-    transcript
-        .register_store(Box::new(InMemoryBackend::new()))
-        .unwrap();
+    transcript.register_store(Box::new(primary)).unwrap();
     transcript
         .register_compat_store(Box::new(first.clone()))
         .unwrap();
@@ -426,12 +512,19 @@ fn listing_session_ids_includes_sessions_held_by_slots() {
     let slot = FakeCompatSlot::new(LEGACY_KIND).deletes_legacy();
     slot.holds("legacy", 5, vec![legacy_user("hello")]);
     slot.holds("deleted", 5, vec![legacy_user("gone")]);
+    slot.holds_sub(
+        "legacy",
+        "child",
+        5,
+        vec![legacy_init("child"), legacy_user("child hello")],
+    );
     let transcript = transcript_with(&InMemoryBackend::new(), &slot);
     block_on(transcript.delete_transcript(&session("deleted"), false)).unwrap();
 
     let ids = block_on(transcript.list_session_ids()).unwrap();
 
-    assert_eq!(ids, [session("legacy")]);
+    assert_eq!(ids, [session("child"), session("legacy")]);
+    assert_eq!(listed_ids(&transcript, None), ["legacy"]);
 }
 
 /// 转换只经主后端的写入路径新增转录：插槽里的旧数据原样保留，主后端拿到的正是翻译结果
@@ -539,32 +632,33 @@ fn a_deleted_session_only_a_slot_holds_no_longer_exists() {
     assert!(primary.created().is_empty());
 }
 
-/// 导入失败原样报错，不以「不存在」掩盖故障；故障排除后再次检查完成导入。
+/// 翻译失败原样报错，不以「不存在」掩盖故障；故障排除后再次检查完成翻译并存在。
 #[test]
-fn a_failed_import_is_reported_instead_of_answering_no() {
+fn a_failed_translation_is_reported_instead_of_answering_no() {
     let slot = FakeCompatSlot::new(LEGACY_KIND);
     slot.holds(
         "legacy",
         5,
         vec![legacy_init("legacy"), legacy_user("a"), legacy_user("b")],
     );
+    slot.fails_translation();
     let primary = InMemoryBackend::new();
     let transcript = transcript_with(&primary, &slot);
-    primary.fail_append_after(2);
 
     assert!(matches!(
         block_on(transcript.session_exists(&session("legacy"))),
         Err(TranscriptError::IoError { .. })
     ));
+    assert!(primary.created().is_empty());
 
-    primary.fail_append(false);
+    slot.recovers_translation();
     assert!(block_on(transcript.session_exists(&session("legacy"))).unwrap());
     assert_eq!(primary.entries(&session("legacy")).len(), 3);
 }
 
-/// 定位转录文件只做定位：只在插槽里的会话不会被导入，按「没有文件」答复。
+/// 定位转录文件前先做存在性检查：只在插槽里的会话会先完成翻译导入，再按主后端定位。
 #[test]
-fn locating_a_transcript_path_does_not_import_from_slots() {
+fn locating_a_transcript_path_imports_from_slots_first() {
     let slot = FakeCompatSlot::new(LEGACY_KIND);
     slot.holds(
         "legacy",
@@ -577,8 +671,8 @@ fn locating_a_transcript_path_does_not_import_from_slots() {
     let path = block_on(transcript.get_transcript_path(&session("legacy"))).unwrap();
 
     assert!(path.is_none());
-    assert!(slot.translate_calls().is_empty());
-    assert!(primary.created().is_empty());
+    assert_eq!(slot.translate_calls(), vec![session("legacy")]);
+    assert_eq!(primary.entries(&session("legacy")).len(), 2);
 }
 
 /// 主后端上已删除的会话不再存在：删除会清掉选型登记，存在性检查不会只凭登记回答存在；
@@ -617,6 +711,7 @@ fn session_harness(
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
+        bindings: Arc::default(),
     };
     let session = Session::new(
         service,
@@ -661,6 +756,59 @@ async fn session_exists_covers_registered_imported_and_unknown_sessions() {
     assert_eq!(primary.entries(&session("legacy")).len(), 2);
 }
 
+/// 首次与并发查询兼容插槽会话都存在性检查里等待翻译完成，不返回假的不存在。
+#[tokio::test]
+async fn session_exists_waits_for_compat_translation_and_never_answers_false_early() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds(
+        "legacy",
+        5,
+        vec![legacy_init("legacy"), legacy_user("hello")],
+    );
+    slot.delays_translation(Duration::from_millis(50));
+    let primary = InMemoryBackend::new();
+    let (_dir, core) = session_harness(&primary, &slot);
+    let legacy = session("legacy");
+
+    let (first, second) = tokio::join!(core.session_exists(&legacy), core.session_exists(&legacy));
+
+    assert!(first.unwrap());
+    assert!(second.unwrap());
+    assert_eq!(slot.translate_calls().len(), 1);
+    assert_eq!(primary.entries(&legacy).len(), 2);
+}
+
+/// 其他会话操作先做存在性检查：兼容会话完成翻译并恢复登记后再执行操作。
+#[tokio::test]
+async fn session_operations_open_a_compat_session_after_translation() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds(
+        "legacy",
+        5,
+        vec![legacy_init("legacy"), legacy_user("hello")],
+    );
+    let primary = InMemoryBackend::new();
+    let (_dir, core) = session_harness(&primary, &slot);
+
+    core.append_message(
+        &session("legacy"),
+        support::user_message("m2", "second"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(slot.translate_calls(), vec![session("legacy")]);
+    assert!(core.get_cwd(&session("legacy")).is_ok());
+    assert_eq!(
+        core.get_session_messages(&session("legacy"), None)
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
+}
+
 /// 关闭后的会话不再登记在进程内：写过转录的仍然存在，从未落盘的不存在。
 #[tokio::test]
 async fn a_closed_session_exists_only_if_it_was_persisted() {
@@ -678,6 +826,45 @@ async fn a_closed_session_exists_only_if_it_was_persisted() {
 
     assert!(!core.session_exists(&untouched).await.unwrap());
     assert!(core.session_exists(&written).await.unwrap());
+}
+
+/// 会话层打开 `withSubSession` 时能看到只在兼容插槽里的子会话，并带父会话与形态。
+#[tokio::test]
+async fn listing_sessions_with_sub_sessions_includes_compat_children() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds(
+        "parent",
+        100,
+        vec![legacy_init("parent"), legacy_user("parent hello")],
+    );
+    slot.holds_sub(
+        "parent",
+        "child",
+        200,
+        vec![legacy_init("child"), legacy_user("child hello")],
+    );
+    let primary = InMemoryBackend::new();
+    let (_dir, core) = session_harness(&primary, &slot);
+
+    let responses = core
+        .list_sessions(ListSessionsParams {
+            with_sub_session: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = responses
+        .iter()
+        .map(|response| response.info.id.as_str())
+        .collect();
+    assert_eq!(ids, ["child", "parent"]);
+    let child = responses
+        .iter()
+        .find(|response| response.info.id == session("child"))
+        .unwrap();
+    assert_eq!(child.info.parent_id.as_ref(), Some(&session("parent")));
+    assert_eq!(child.info.parent_type, Some(ParentType::Parent));
 }
 
 /// JSONL 后端上的真实 `Session`：同一配置根目录可以反复装配，模拟重启。
@@ -699,6 +886,7 @@ fn jsonl_session(root: &Path) -> Session {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
+        bindings: Arc::default(),
     };
     Session::new(
         service,

@@ -52,12 +52,12 @@ use cordis_plugin_sdk::{
 use core_contracts::ModelRole;
 use skill_command_contracts::SlashCommandRegistryService;
 
+use crate::goal::attachments::register_goal_context_serializer;
 use crate::goal::command::{COMMAND_DESCRIPTION, COMMAND_NAME, GoalCommand};
 use crate::goal::continuation::{
     GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
 };
 use crate::goal::evaluation::{GoalEvaluator, ModelGoalEvaluator};
-use crate::goal::attachments::register_goal_context_serializer;
 use crate::goal::events::goal_update_notifier;
 use crate::goal::http;
 use crate::goal::model_text::ModelServiceTextCompletion;
@@ -76,6 +76,8 @@ pub struct ExecutionPlansConfig {
     pub tool_authority: Arc<tool_execution_contracts::ToolAuthority>,
     /// 替换默认评估器的评估器。只在测试里使用；为 `None` 时用基于模型调用的默认评估器。
     pub evaluator: Option<Arc<dyn GoalEvaluator>>,
+    /// Workflow 装配参数；`None` 时不挂载 Workflow（工具与路由都不出现）。
+    pub workflow: Option<crate::workflow::plugin::WorkflowConfig>,
 }
 
 /// `execution_plans` 插件的装配错误。
@@ -95,6 +97,8 @@ pub enum ExecutionPlansPluginError {
     ToolRegistration,
     /// 公开事件映射没能登记到传输适配器上。
     PublicEvents,
+    /// Workflow 子系统没能完成装配（端口缺失以外的失败）。
+    Workflow,
 }
 
 impl std::fmt::Display for ExecutionPlansPluginError {
@@ -106,6 +110,7 @@ impl std::fmt::Display for ExecutionPlansPluginError {
             Self::RouteRegistration => f.write_str("the goal HTTP route could not be registered"),
             Self::ToolRegistration => f.write_str("a goal tool could not be registered"),
             Self::PublicEvents => f.write_str("the public event mappings could not be registered"),
+            Self::Workflow => f.write_str("the workflow subsystem could not be assembled"),
         }
     }
 }
@@ -243,6 +248,15 @@ impl Plugin for ExecutionPlansPlugin {
         if let Err(error) = register_route(&context, Arc::clone(&service)) {
             tools::retire_tools(&tool_runtime, &registrations).await;
             return Err(error);
+        }
+        // 8b. Workflow：端口在位时注册工具与路由；失败撤回目标工具，整体装配失败。
+        if let Some(assembly) = &config.workflow
+            && crate::workflow::plugin::mount(&context, &tool_runtime, &scope, assembly)
+                .await
+                .is_err()
+        {
+            tools::retire_tools(&tool_runtime, &registrations).await;
+            return Err(ExecutionPlansPluginError::Workflow);
         }
 
         // 9. 清理动作。代次已经关闭时登记不上：清理动作不会再被调用，这里直接撤回工具。

@@ -4,18 +4,18 @@
 //! 切换这个会话的权限模式，本次输入的工具调用就按新模式裁决。
 
 use super::{
-    ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem, read_json,
+    ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem,
     runtime_unavailable, unauthenticated, valid_session_id,
 };
 use crate::agent_definition::{self, DefinitionError};
+use agent_plugin_http::{ApiError, Json, Path, Query};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, ModelRef, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
     RunDisposition, ToolPolicy,
 };
 use axum::{
-    Json,
     body::Body,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -319,12 +319,9 @@ async fn submit_prompt(
     session_id: &str,
     request_query: SessionPromptAsyncQuery,
     prompt_request: PromptAsyncRequest,
+    prompt: Prompt,
 ) -> ApiResult<AcceptedPromptResponse> {
-    if !valid_session_id(session_id) {
-        return Err(Box::new(problem("validation", "invalid session id", false)));
-    }
     let PromptAsyncRequest {
-        parts,
         tools,
         allowed_tools,
         agent,
@@ -336,13 +333,6 @@ async fn submit_prompt(
     } = prompt_request;
     // 请求显式给出的模型既用于本次 Run，也写回会话选模：后续不带模型的 Turn 与分叉继承都用它。
     let requested_model = model.clone();
-    let prompt = prompt_from_parts(parts).map_err(|error| {
-        let detail = match error {
-            PromptInputError::EmptyParts => "prompt parts must not be empty",
-            PromptInputError::EmptyText => "prompt text must not be empty",
-        };
-        Box::new(problem("validation", detail, false))
-    })?;
     // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；系统提示词参数
     // 作为扩展字段随输入进入 Runtime，由 context 插件在该 Run 的 `agent.loop_start` 上写进
     // 会话上下文。
@@ -523,7 +513,7 @@ fn write_system_prompt_request(
 /// prompt_async 的 HTTP 边界：只做提取，协议映射交给 `submit_prompt`。
 ///
 /// `generation` 是注册路由时绑定的本次代次依赖；代次已退役时由调用方传入 `None`。
-/// 请求体按上限读取后才解码，解码失败时不向调用方转述原因。
+/// 请求体按上限读取后才解码，仅返回字段校验信息。
 pub async fn prompt_async(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
@@ -531,10 +521,17 @@ pub async fn prompt_async(
     Query(request_query): Query<SessionPromptAsyncQuery>,
     body: Body,
 ) -> Response {
-    let prompt_request: PromptAsyncRequest = match read_json(body, MAX_PROMPT_BYTES).await {
-        Ok(request) => request,
-        Err(error) => return error_response(error),
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_PROMPT_BYTES).await else {
+        return error_response(Box::new(
+            problem("validation", "invalid JSON request body", false)
+                .with_status(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
+        ));
     };
+    let mut prompt_request =
+        match Json::<PromptAsyncRequest>::decode(&bytes, "session.invalid_request") {
+            Ok(request) => request,
+            Err(error) => return error.into_response(),
+        };
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
     let Some(Extension(principal)) = principal else {
         return error_response(Box::new(unauthenticated()));
@@ -542,7 +539,27 @@ pub async fn prompt_async(
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
-    let submit = submit_prompt(&generation, &session_id, request_query, prompt_request);
+    if !valid_session_id(&session_id) {
+        return error_response(Box::new(problem("validation", "invalid session id", false)));
+    }
+    let prompt = match prompt_from_parts(std::mem::take(&mut prompt_request.parts)) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            let message = match error {
+                PromptInputError::EmptyParts => "prompt parts must not be empty",
+                PromptInputError::EmptyText => "prompt text must not be empty",
+            };
+            return ApiError::validation_error("session.invalid_request", "parts", message, &[])
+                .into_response();
+        }
+    };
+    let submit = submit_prompt(
+        &generation,
+        &session_id,
+        request_query,
+        prompt_request,
+        prompt,
+    );
     match core_runtime_services::llm::with_model_route_principal(Some(principal), submit).await {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => error_response(error),

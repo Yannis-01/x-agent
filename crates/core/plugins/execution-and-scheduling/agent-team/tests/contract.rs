@@ -113,8 +113,12 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.permission.session_mode.query", false),
             // 高危操作的审批桥接。
             ("codeagent.approval.pending_asks", false),
+            // 建成员时把团队允许路径写成会话级规则。
+            ("codeagent.permission.rule-editing", false),
             // 团队工具开关。
             ("codeagent.feature-flags", false),
+            // 建队时读一次 `teammateDefaultModel`。
+            ("codeagent.settings.provider", false),
             // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
             ("codeagent.public-event-mappings", false),
             // 启动方式：只用于运行位置探测（非交互启动不允许 `auto` 选分屏）。

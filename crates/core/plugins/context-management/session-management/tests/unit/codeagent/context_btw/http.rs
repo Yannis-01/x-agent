@@ -304,6 +304,10 @@ async fn post_rejects_a_blank_question() {
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["details"]["validation_errors"][0]["path"][0],
+        "question"
+    );
     assert!(
         mounted.recorder.calls().is_empty(),
         "空问题不得消耗模型调用"

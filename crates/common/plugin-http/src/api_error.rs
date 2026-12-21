@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 macro_rules! error_codes {
     ($($variant:ident => $wire:literal,)+) => {
@@ -166,7 +166,115 @@ pub struct ApiError {
     details: Map<String, Value>,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum FieldSegment {
+    Key(String),
+    Index(usize),
+}
+
+/// Field information shared by the HTTP extractors and business validation.
+#[derive(Default)]
+pub(crate) struct Validation {
+    pub message: Option<&'static str>,
+    pub path: Vec<FieldSegment>,
+    pub expected: Option<Value>,
+}
+
+impl Validation {
+    pub(crate) fn field_path(field: Option<&str>) -> Vec<FieldSegment> {
+        match field {
+            Some(name)
+                if !name.is_empty() && name.len() <= 256 && !name.contains(char::is_control) =>
+            {
+                vec![FieldSegment::Key(name.to_owned())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_error(self, code: impl Into<String>, message: &str) -> ApiError {
+        let issue_message = self.message.unwrap_or(message);
+        let mut issue = json!({"path": self.path, "message": issue_message});
+        let mut summary = message.to_owned();
+        if let Some(expected) = self.expected {
+            if let Value::Array(options) = &expected {
+                let names = options.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                summary = format!("{issue_message}: expected one of {}", names.join("|"));
+            }
+            issue["expected"] = expected;
+        }
+        let mut details = Map::new();
+        details.insert("validation_errors".into(), Value::Array(vec![issue]));
+        ApiError::invalid_request(code, summary).with_details(details)
+    }
+}
+
+impl From<core_wire::ErrorResponse> for ApiError {
+    fn from(problem: core_wire::ErrorResponse) -> Self {
+        let status =
+            StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut details: Map<String, Value> = problem
+            .details
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        if let Some(id) = problem.request_id {
+            details.insert("request_id".into(), Value::String(id));
+        }
+        if let Some(instance) = problem.instance {
+            details.insert("instance".into(), Value::String(instance));
+        }
+        if let Some(seconds) = problem.retry_after {
+            details.insert("retry_after".into(), seconds.into());
+        }
+        Self::from_status(status, problem.code, problem.detail)
+            .with_details(details)
+            .with_retryable(problem.retryable)
+    }
+}
+
 impl ApiError {
+    /// Map an HTTP failure to its SDK category while keeping the business reason.
+    pub fn from_status(
+        status: StatusCode,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let status = if status.is_client_error() || status.is_server_error() {
+            status
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        let code = match status {
+            StatusCode::UNAUTHORIZED => ApiErrorCode::Unauthorized,
+            StatusCode::FORBIDDEN => ApiErrorCode::Forbidden,
+            StatusCode::NOT_FOUND => ApiErrorCode::NotFound,
+            StatusCode::CONFLICT => ApiErrorCode::Conflict,
+            StatusCode::GONE => ApiErrorCode::ResourceGone,
+            StatusCode::REQUEST_TIMEOUT => ApiErrorCode::Timeout,
+            StatusCode::TOO_MANY_REQUESTS => ApiErrorCode::RuntimeCapacityExceeded,
+            StatusCode::SERVICE_UNAVAILABLE => ApiErrorCode::ServiceUnavailable,
+            StatusCode::GATEWAY_TIMEOUT => ApiErrorCode::GatewayTimeout,
+            other if other.is_client_error() => ApiErrorCode::InvalidRequest,
+            _ => ApiErrorCode::ServerError,
+        };
+        let reason = reason.into();
+        let reason = if status == StatusCode::UNAUTHORIZED && reason == "permission_denied" {
+            "auth.invalid_request".to_owned()
+        } else {
+            reason
+        };
+        Self::checked(status, code, message).with_error_code(reason)
+    }
+
+    /// Preserve the service's retry decision in the SDK error details.
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.details
+            .insert("retryable".into(), Value::Bool(retryable));
+        self
+    }
+
     /// Validates the status and category. The default reason is `server.error`
     /// unless the category has a fixed alias or a request path is supplied.
     pub fn new(
@@ -201,6 +309,16 @@ impl ApiError {
         }
     }
 
+    /// SDK authentication failure when the request has no bearer token.
+    pub fn bearer_required() -> Self {
+        Self::checked(
+            StatusCode::UNAUTHORIZED,
+            ApiErrorCode::Unauthorized,
+            "Missing authentication token",
+        )
+        .with_error_code("auth.invalid_request")
+    }
+
     pub fn invalid_request(error_code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::checked(
             StatusCode::BAD_REQUEST,
@@ -208,6 +326,22 @@ impl ApiError {
             message,
         )
         .with_error_code(error_code)
+    }
+
+    /// Returns a 400 for a body field. Pass only public option names, or `&[]`
+    /// for a validation rule without a fixed list of choices.
+    pub fn validation_error(
+        error_code: impl Into<String>,
+        field: &str,
+        message: &str,
+        options: &[&str],
+    ) -> Self {
+        Validation {
+            message: None,
+            path: Validation::field_path(Some(field)),
+            expected: (!options.is_empty()).then(|| json!(options)),
+        }
+        .into_error(error_code, message)
     }
 
     pub fn not_found(error_code: impl Into<String>, message: impl Into<String>) -> Self {

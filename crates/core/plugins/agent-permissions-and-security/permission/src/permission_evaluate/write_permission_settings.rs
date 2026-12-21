@@ -1,4 +1,4 @@
-//! 通过配置模块读写某个配置来源里的权限规则（permissions.allow / deny / ask）。
+﻿//! 通过配置模块读写某个配置来源里的权限规则（permissions.allow / deny / ask）。
 //! 规则的增删改都落在配置文件里，再由配置变更通知或调用方重新加载到内存。
 use crate::contracts::permission::{DecisionVote, PermissionError};
 use crate::contracts::permission_rules::{
@@ -112,13 +112,12 @@ fn settings_error(error: SettingsError) -> PermissionError {
 
 pub use crate::contracts::permission_rules::RulesOfSource;
 
-impl RulesOfSource {
-    fn list_mut(&mut self, behavior: RuleBehavior) -> &mut Vec<String> {
-        match behavior {
-            RuleBehavior::Allow => &mut self.allow,
-            RuleBehavior::Deny => &mut self.deny,
-            RuleBehavior::Ask => &mut self.ask,
-        }
+/// 按行为取规则列表。
+fn rules_mut(rules: &mut RulesOfSource, behavior: RuleBehavior) -> &mut Vec<String> {
+    match behavior {
+        RuleBehavior::Allow => &mut rules.allow,
+        RuleBehavior::Deny => &mut rules.deny,
+        RuleBehavior::Ask => &mut rules.ask,
     }
 }
 
@@ -296,7 +295,7 @@ impl SettingsPermissionRuleWriter {
         let mut current = self
             .read_permission_rules(directory, request.source)
             .await?;
-        let list = current.list_mut(request.behavior);
+        let list = rules_mut(&mut current, request.behavior);
         if !list.iter().any(|rule| rule == &raw_rule) {
             list.push(raw_rule.clone());
             self.replace_permission_rules(directory, &current).await?;
@@ -359,7 +358,7 @@ impl SettingsPermissionRuleWriter {
         let mut current = self
             .read_permission_rules(directory, request.source)
             .await?;
-        let list = current.list_mut(request.behavior);
+        let list = rules_mut(&mut current, request.behavior);
         let before = list.len();
         list.retain(|rule| rule != &request.raw_rule_string);
         if list.len() == before {

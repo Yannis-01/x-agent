@@ -1,4 +1,5 @@
 use super::*;
+use core_runtime_services::event_scopes::SessionVisibility;
 use crate::tests::sse_bus_support as support;
 use axum::{body::Body, http::Request};
 use core_contracts::sse_event::EventAppendInput;
@@ -33,7 +34,7 @@ async fn event_subscriptions_expose_connected_and_two_heartbeats_by_data_type() 
         assert!(cursor.is_none());
         let connected: EventServerConnected = serde_json::from_value(data).unwrap();
         assert!(connected.properties["epoch"].is_string());
-        assert_eq!(connected.id, "");
+        assert!(connected.id.starts_with("evt_connected_"));
         for _ in 0..2 {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(15)).await;
@@ -42,7 +43,7 @@ async fn event_subscriptions_expose_connected_and_two_heartbeats_by_data_type() 
             assert!(cursor.is_none());
             let heartbeat: EventServerHeartbeat = serde_json::from_value(data).unwrap();
             assert_eq!(heartbeat.properties.interval_ms, 15_000.0);
-            assert_eq!(heartbeat.id, "");
+            assert!(heartbeat.id.starts_with("evt_heartbeat_"));
         }
     }
 }
@@ -53,7 +54,10 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
     let _runtime = support::mount(&mut state).await;
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("legacy");
-    let binding = scopes.0.bind_session("legacy-session", &origin, 1).unwrap();
+    let binding = scopes
+        .0
+        .bind_session("legacy-session", &origin, 1, SessionVisibility::Public)
+        .unwrap();
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
         &app,
@@ -266,6 +270,42 @@ async fn global_config_updates_reach_the_global_stream_and_every_workspace_view(
     runtime.shutdown().await.unwrap();
 }
 
+/// SSE 夹具未启动完整 Agent Runtime，单独挂载生产插件的公开事件映射。
+struct RuntimeEventMappings;
+
+impl cordis_rs::Plugin for RuntimeEventMappings {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    /// 使用独立名称，避免与业务插件冲突。
+    fn name(&self) -> &str {
+        "test.runtime-event-mappings"
+    }
+
+    /// 仅使用生产映射，无需额外配置。
+    fn prepare(&self, (): ()) -> Result<(), Self::PrepareError> {
+        Ok(())
+    }
+
+    /// 要求总线已提供公开事件注册服务。
+    fn inject(&self, _: &()) -> cordis_rs::InjectSpec {
+        cordis_rs::InjectSpec::none()
+            .require::<core_runtime_services::public_events::PublicEventMappingService>()
+    }
+
+    /// 按 Agent Runtime 的激活方式订阅领域事件。
+    async fn apply(&self, ctx: cordis_rs::PluginRunContext, _: &()) -> std::io::Result<()> {
+        use core_runtime_services::public_events::PublicEventMappingService;
+
+        ctx.service_snapshot::<PublicEventMappingService>()
+            .map_err(std::io::Error::other)?
+            .register(&ctx, codeagent_plugin_agent_runtime::plugin::public_event_mappings())
+    }
+}
+
+/// 验证模型分片和完整内容块经过公开映射后到达工作区流。
 #[tokio::test]
 async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_calls() {
     use agent_runtime_contracts::execution_and_scheduling::RunId;
@@ -275,9 +315,14 @@ async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_
 
     let mut state = ServerState::default();
     let runtime = support::mount(&mut state).await;
+    let mappings = runtime.context().plugin(RuntimeEventMappings, ()).await.unwrap();
+    mappings.ready().await.unwrap();
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("typed");
-    scopes.0.bind_session("typed-session", &origin, 1).unwrap();
+    scopes
+        .0
+        .bind_session("typed-session", &origin, 1, SessionVisibility::Public)
+        .unwrap();
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
         &app,
@@ -347,37 +392,6 @@ async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_
     let (_, part) = support::next_event(&mut instance, "message.part.updated").await;
     assert_eq!(part["properties"]["part"]["text"], "你好");
     assert_eq!(part["properties"]["sessionID"], "typed-session");
-    // 模型实时流：宿主只发布类型化事件，接收边界投影成实时 wire 形态。
-    runtime
-        .context()
-        .emit::<ev::LiveTokenEvent>(
-            ev::EventEnvelope::new(
-                "00000000-0000-7000-8000-0000000000ac",
-                ev::LiveTokenEvent::NAME,
-                "2026-12-15T00:00:00.000Z",
-                ev::LiveToken {
-                    turn_id: core_contracts::TurnId::from("t"),
-                    attempt_id: "a1".into(),
-                    text: "你".into(),
-                    stream_sequence: 1,
-                    turn_state_version: 2,
-                    token_index: 1,
-                },
-            )
-            .with_visibility(ev::LiveTokenEvent::VISIBILITY)
-            .with_session_id("typed-session")
-            .with_source(ev::SOURCE),
-        )
-        .unwrap();
-    let (_, live) = support::next_event(&mut instance, "message.part.delta").await;
-    let properties = &live["properties"];
-    assert_eq!(properties["text"], "你");
-    assert_eq!(properties["token_index"], 1);
-    assert_eq!(properties["turnID"], "t");
-    assert_eq!(properties["turnStateVersion"], 2);
-    assert_eq!(properties["attemptID"], "a1");
-    assert_eq!(properties["streamSequence"], 1);
-    assert!(properties["occurredAt"].is_string());
 }
 
 #[tokio::test]
@@ -526,10 +540,13 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let bus = state.sse_event_bus().unwrap();
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("one");
-    let binding = scopes.0.bind_session("native-session", &origin, 1).unwrap();
+    let binding = scopes
+        .0
+        .bind_session("native-session", &origin, 1, SessionVisibility::Public)
+        .unwrap();
     let other = scopes
         .0
-        .bind_session("other-session", &workspace("two"), 1)
+        .bind_session("other-session", &workspace("two"), 1, SessionVisibility::Public)
         .unwrap();
     let key = core_runtime_services::event_scopes::normalize_workspace(&origin).unwrap();
     let journal = bus.journal();

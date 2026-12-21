@@ -4,7 +4,7 @@
 //!   GET  /api/v2/slash-command          同上，供只使用 v2 前缀的客户端
 //!   POST /api/v1/slash-command/execute  body { line, session_id?, idempotency_key? }
 //!   POST /api/v2/slash-command/execute  同一处理器，供只使用 v2 前缀的客户端
-//!   POST /api/v2/session/{id}/command   body { command, arguments?, messageID?, parts? }
+//!   POST /api/v{1,2}/session/{id}/command   body { command, arguments?, messageID?, parts? }
 //!
 //! handler 只负责在线协议 DTO 与注册表 Service 之间转换；命令由各功能插件贡献。
 //! `execute` 的 `Submit` 结果经 `UserTurnSubmissionService` 走常规的 Turn 接纳
@@ -12,22 +12,22 @@
 //! 的会话再回退到 `AgentRuntimeService`，与 `prompt_async` 使用同一条通道。
 //! 技能、命令目录与提交端口都在请求时经契约服务解析，不依赖它们的实现 crate。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, RequestDirectory,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
     RunDisposition,
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
 use axum::{
-    Json,
-    extract::{Extension, Path, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::Extension,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::Context;
 use core_contracts::{CancellationToken, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::session::SessionCommandRequest;
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use core_wire::responses::session::{
@@ -72,44 +72,50 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
     DeclaredRoute {
         method: Method::POST,
+        path: "/api/v1/session/{session_id}/command",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "slash command registry is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::POST,
         path: "/api/v2/session/{session_id}/command",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "slash command registry is not mounted",
     },
 ];
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
+    api_error(
+        StatusCode::UNAUTHORIZED,
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
     )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+}
+
+/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
+/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
+fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
+    ApiError::new(status, code, message)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .into_response()
 }
 
 fn command_error(error: SlashCommandError) -> Response {
-    let (status, code) = match &error {
-        SlashCommandError::Unknown(_) => (StatusCode::NOT_FOUND, "not_found"),
-        SlashCommandError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+    // 先取出说明文字，再按错误的种类选择状态码和类别。
+    let message = error.to_string();
+    match error {
+        SlashCommandError::Unknown(_) => ApiError::not_found("not_found", message).into_response(),
+        SlashCommandError::Conflict(_) => {
+            api_error(StatusCode::CONFLICT, ApiErrorCode::Conflict, message)
+        }
         SlashCommandError::InvalidName(_) | SlashCommandError::InvalidArgument(_, _) => {
-            (StatusCode::BAD_REQUEST, "validation")
+            ApiError::invalid_request("validation", message).into_response()
         }
         // 调用方不能使用这个技能或命令：例如状态为 `off`，或者文件头关闭了这一方的调用。
-        SlashCommandError::NotInvocable(_) => (StatusCode::FORBIDDEN, "command_not_invocable"),
-        SlashCommandError::Failed(_, _) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-    };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
-        .into_response()
+        SlashCommandError::NotInvocable(name) => not_invocable(&name),
+        SlashCommandError::Failed(_, _) => ApiError::internal(message).into_response(),
+    }
 }
 
 /// 一次调用的上下文。工作目录来自请求，项目级的技能和命令随它变化。
@@ -148,24 +154,20 @@ fn refuses_user(context: &Context, name: &str, directory: &std::path::Path) -> b
         .is_some_and(|command| !command.summary.invocable_by_user())
 }
 
-/// `403 command_not_invocable`：名称存在，但调用方不能使用它。
+/// `403`，原因为 `command_not_invocable`：名称存在，但调用方不能使用它。
 fn not_invocable(name: &str) -> Response {
-    let status = StatusCode::FORBIDDEN;
-    (
-        status,
-        Json(
-            ErrorResponse::new(
-                "command_not_invocable",
-                format!("command /{name} is not available to the caller"),
-                false,
-            )
-            .with_status(status.as_u16()),
-        ),
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ApiErrorCode::Forbidden,
+        format!("command /{name} is not available to the caller"),
     )
-        .into_response()
+    .expect("forbidden is a valid status and code")
+    // 具体的原因放在 `error_code` 里，客户端按它区分“不存在”和“不能调用”。
+    .with_error_code("command_not_invocable")
+    .into_response()
 }
 
-/// 为当前代次登记斜杠命令的查询接口和 v2 会话命令入口。
+/// 为当前代次登记斜杠命令的查询接口和会话命令入口。
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     registrar: &HttpRegistrar,
@@ -204,32 +206,32 @@ pub(crate) fn register(
                 async move { execute_command(&dispatching, principal, &request_dir, request).await }
             },
         )?;
-    }
 
-    let dispatching = context.clone();
-    registrar.register(
-        ctx,
-        Method::POST,
-        "/api/v2/session/{session_id}/command",
-        move |principal: Option<Extension<RequestPrincipal>>,
-              Path(session_id): Path<String>,
-              headers: HeaderMap,
-              request_dir: RequestDirectory,
-              body: Result<Json<SessionCommandRequest>, JsonRejection>| {
-            let dispatching = dispatching.clone();
-            async move {
-                session_command(
-                    &dispatching,
-                    principal,
-                    &session_id,
-                    &headers,
-                    &request_dir,
-                    body,
-                )
-                .await
-            }
-        },
-    )?;
+        let dispatching = context.clone();
+        registrar.register(
+            ctx,
+            Method::POST,
+            &format!("{prefix}/session/{{session_id}}/command"),
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  Path(session_id): Path<String>,
+                  headers: HeaderMap,
+                  request_dir: RequestDirectory,
+                  body: Json<SessionCommandRequest>| {
+                let dispatching = dispatching.clone();
+                async move {
+                    session_command(
+                        &dispatching,
+                        principal,
+                        &session_id,
+                        &headers,
+                        &request_dir,
+                        body,
+                    )
+                    .await
+                }
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -296,15 +298,11 @@ async fn execute_command(
             // 通过常规的接纳路径提交。缺少会话属于用法错误，
             // 因为提示词资产必须在会话内运行。
             let Some(session_id) = session_id else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse::new(
-                        "validation",
-                        "session_id is required to submit a slash command",
-                        false,
-                    )),
+                return ApiError::invalid_request(
+                    "validation",
+                    "session_id is required to submit a slash command",
                 )
-                    .into_response();
+                .into_response();
             };
             let Ok(submitter) = context.get::<UserTurnSubmissionService>() else {
                 return unavailable("turn submission is unavailable");
@@ -312,15 +310,7 @@ async fn execute_command(
             // 幂等键优先取调用方提供的值：响应丢失后用同一个键重试，接纳层会
             // 识别为首次提交，不会重复提交 Turn。只有调用方没有提供时才生成。
             let Ok(idempotency_key) = submission_id(request.idempotency_key) else {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(ErrorResponse::new(
-                        "unavailable",
-                        "cannot allocate request id",
-                        true,
-                    )),
-                )
-                    .into_response();
+                return unavailable("cannot allocate request id");
             };
             let submit_session = session_id.clone();
             let input = content.clone();
@@ -376,17 +366,14 @@ async fn execute_command(
     }
 }
 
-/// `401 permission_denied`：与迁移前的组合根回答一致，不添加额外响应头。
+/// `401`：没有携带访问令牌。错误按 SDK 契约的 `ApiError` 格式返回，
+/// 转换为响应时自带 `WWW-Authenticate` 头。
 fn execute_unauthorized() -> Response {
-    (
+    api_error(
         StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse::new(
-            "permission_denied",
-            "Bearer token required",
-            false,
-        )),
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
     )
-        .into_response()
 }
 
 /// 正文已提交时的响应：`type` 为 `submit`，`turn_id` 用于跟进结果。
@@ -410,7 +397,7 @@ fn submission_id(idempotency_key: Option<String>) -> Result<String, ()> {
     }
 }
 
-/// `POST /api/v2/session/{session_id}/command`：客户端发送 `/名称 参数` 的入口。
+/// `POST /api/v{1,2}/session/{session_id}/command`：客户端发送 `/名称 参数` 的入口。
 ///
 /// 客户端（例如 TUI）把用户输入的 `/名称 参数` 拆成命令名和参数后发到这里，
 /// 由服务端载入对应的技能或命令并执行：
@@ -426,11 +413,8 @@ async fn session_command(
     session_id: &str,
     _headers: &HeaderMap,
     request_dir: &RequestDirectory,
-    body: Result<Json<SessionCommandRequest>, JsonRejection>,
+    Json(request): Json<SessionCommandRequest>,
 ) -> Response {
-    let Ok(Json(request)) = body else {
-        return invalid("invalid JSON request body");
-    };
     if principal.is_none() {
         return unauthorized();
     }
@@ -447,7 +431,8 @@ async fn session_command(
         .map(str::trim)
         .filter(|command| !command.is_empty())
     else {
-        return invalid("command is required");
+        return ApiError::validation_error("validation", "command", "Command is required", &[])
+            .into_response();
     };
     let line = match request
         .arguments
@@ -659,56 +644,65 @@ async fn submit_prompt_to_runtime(
 /// 对话运行时拒绝受理时的错误，状态码与 `prompt_async` 的约定一致。
 fn runtime_error(error: AgentError) -> Response {
     use AgentError::*;
-    let (status, code, detail) = match error {
+    // 先确定状态码、类别和说明文字，再组成错误响应。原来的错误码（例如
+    // `queue_full`）作为具体原因保存在 `error_code` 里。
+    let (status, code, reason, detail) = match error {
         InvalidInput => (
             StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
             "validation",
             "invalid prompt submission",
         ),
-        SessionNotFound | NotFound => (StatusCode::NOT_FOUND, "not_found", "session not found"),
+        SessionNotFound | NotFound => (
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::NotFound,
+            "not_found",
+            "session not found",
+        ),
         QueueFull => (
             StatusCode::TOO_MANY_REQUESTS,
+            ApiErrorCode::RuntimeCapacityExceeded,
             "queue_full",
             "session queue is full",
         ),
         InstanceLimit => (
             StatusCode::TOO_MANY_REQUESTS,
+            ApiErrorCode::RuntimeCapacityExceeded,
             "resource_exhausted",
             "agent instance limit reached",
         ),
         CreationTimeout | CreationInterrupted => (
             StatusCode::GATEWAY_TIMEOUT,
+            ApiErrorCode::GatewayTimeout,
             "timeout",
             "session preparation timed out",
         ),
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
             "unavailable",
             "agent runtime is unavailable",
         ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, false).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, detail)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code(reason)
         .into_response()
 }
 
 fn unavailable(detail: &str) -> Response {
-    (
+    ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new("unavailable", detail, false)),
+        ApiErrorCode::ServiceUnavailable,
+        detail,
     )
-        .into_response()
+    .expect("service unavailable is a valid status and code")
+    .with_error_code("unavailable")
+    .into_response()
 }
 
 fn invalid(detail: &str) -> Response {
-    let status = StatusCode::BAD_REQUEST;
-    (
-        status,
-        Json(ErrorResponse::new("validation", detail, false).with_status(status.as_u16())),
-    )
-        .into_response()
+    ApiError::invalid_request("validation", detail).into_response()
 }
 
 /// 随机请求标识，采用与服务端其余部分相同的十六进制形式。

@@ -28,6 +28,7 @@ fn definition() -> AgentDefinition {
             background: false,
             isolation: Some(AgentIsolation::Worktree),
             color: Some("blue".to_owned()),
+            user_invocable: true,
             initial_prompt: Some("Start here.".to_owned()),
         },
     }
@@ -108,6 +109,37 @@ fn detail_projection_adds_prompt_location_and_resolved_tools() {
     assert_eq!(detail.resolved_tools.valid_tools, vec!["Read".to_owned()]);
 }
 
+/// UT for compatibility source projection.
+///
+/// # Brief
+/// - Project compatibility sources stay in the project settings group.
+/// - User compatibility sources stay in the user settings group.
+#[test]
+fn ut_compatibility_sources_preserve_project_and_user_scope() {
+    for source in [
+        AgentSource::OpenCodeProject,
+        AgentSource::ClaudeProject,
+        AgentSource::AgentsProject,
+    ] {
+        assert_eq!(source_of(source), AgentInfoSource::ProjectSettings);
+        assert_eq!(
+            detail_source_of(source),
+            AgentDetailDataSource::ProjectSettings
+        );
+    }
+    for source in [
+        AgentSource::OpenCodeUser,
+        AgentSource::ClaudeUser,
+        AgentSource::AgentsUser,
+    ] {
+        assert_eq!(source_of(source), AgentInfoSource::UserSettings);
+        assert_eq!(
+            detail_source_of(source),
+            AgentDetailDataSource::UserSettings
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_missing_catalogue_keeps_the_unavailable_response() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
@@ -122,8 +154,10 @@ async fn a_missing_catalogue_keeps_the_unavailable_response() {
         .await
         .expect("read the error body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error body is JSON");
-    assert_eq!(body["code"], "unavailable");
-    assert_eq!(body["detail"], "subagent catalogue is not mounted");
-    assert_eq!(body["status"], 503);
-    assert_eq!(body["retryable"], false);
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert_eq!(
+        body["error"]["message"],
+        "subagent catalogue is not mounted"
+    );
+    assert_eq!(body["error"]["error_code"], "agent.unavailable");
 }

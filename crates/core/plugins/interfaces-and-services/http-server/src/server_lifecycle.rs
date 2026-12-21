@@ -1,9 +1,9 @@
 //! HTTP forwarding for server lifecycle operations. Handlers only validate,
 //! dispatch Cordis events, collect participant results, and map status codes.
 
+use agent_plugin_http::{ApiError, Json, Query};
 use axum::{
-    Json,
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -15,6 +15,7 @@ use core_wire::requests::server::{
     ReloadExtensionType as WireReloadType, ReloadRequest, ReloadScope as WireReloadScope,
     ServerReloadQuery,
 };
+use core_wire::responses::instance::InstanceDisposeResponse200;
 use core_wire::responses::server::{ReloadResult, ReloadResultResultsValue};
 use std::{
     collections::BTreeMap,
@@ -95,10 +96,8 @@ const ALL_RELOAD_TYPES: [WireReloadType; 6] = [
 ];
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(core_wire::ErrorResponse::new(code, message, false).with_status(status.as_u16())),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, message)
+        .with_retryable(false)
         .into_response()
 }
 
@@ -174,11 +173,13 @@ pub(crate) async fn reload(
     }
     let mut requested = body.types.unwrap_or_else(|| ALL_RELOAD_TYPES.to_vec());
     if requested.is_empty() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "types must be non-empty",
-        );
+        return ApiError::validation_error(
+            "server.invalid_request",
+            "types",
+            "types must contain >=1 item",
+            &[],
+        )
+        .into_response();
     }
     requested.sort_by_key(|value| ALL_RELOAD_TYPES.iter().position(|item| item == value));
     requested.dedup();
@@ -290,7 +291,19 @@ pub(crate) async fn reload(
             payload: serde_json::Value::Object(payload),
         });
     }
-    (status, Json(ReloadResult { results })).into_response()
+    reload_response(status, ReloadResult { results })
+}
+
+fn reload_response(status: StatusCode, result: ReloadResult) -> Response {
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        let mut details = serde_json::Map::new();
+        details.insert("results".into(), serde_json::json!(result.results));
+        return ApiError::internal("All reload participants failed")
+            .with_error_code("server.reload_failed")
+            .with_details(details)
+            .into_response();
+    }
+    (status, Json(result)).into_response()
 }
 
 pub(crate) async fn dispose(
@@ -370,7 +383,7 @@ pub(crate) async fn dispose(
             "server.instance.dispose completed with participant errors"
         );
     }
-    Json(true).into_response()
+    Json::<InstanceDisposeResponse200>(true).into_response()
 }
 
 /// Reload status mirrors the legacy service: no failures is a full success, a mix

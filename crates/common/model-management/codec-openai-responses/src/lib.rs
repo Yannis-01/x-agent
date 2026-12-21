@@ -13,7 +13,8 @@ use core_contracts::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use model_access_contracts::inference::{
-    BlockHeader, Chunk, ContentBlock, ContentBlockType, ModelReply, StopReason,
+    AdapterCall, BlockHeader, CallControls, Chunk, ContentBlock, ContentBlockType, ModelReply,
+    ReasoningDelta, StopReason,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ fn encode(
     tool_catalog: &TextToolCatalog,
     streaming: bool,
     controls: WireModelControls,
-    schemas: Option<&[model_access_contracts::inference::ToolSchema]>,
+    request_controls: Option<(&AdapterCall, &CallControls)>,
 ) -> Result<Bytes, ErrorCategory> {
     if request.remaining_tokens == 0 {
         return Err(ErrorCategory::ResourceExhausted);
@@ -80,7 +81,7 @@ fn encode(
     if input.is_empty() || expected_feedback.is_some() {
         return Err(ErrorCategory::Validation);
     }
-    let tools = schemas.map_or_else(
+    let tools = request_controls.map_or_else(
         || {
             enabled_tools
                 .iter()
@@ -93,7 +94,7 @@ fn encode(
                 })
                 .collect()
         },
-        |schemas| structured::tools(schemas, true),
+        |(call, _)| structured::tools(&call.tools, true),
     );
     let mut controls = controls;
     controls.output_tokens = controls
@@ -104,10 +105,18 @@ fn encode(
         input,
         instructions,
         tools,
-        false,
+        OutputOptions {
+            parallel: false,
+            request_controls,
+        },
         streaming,
         controls,
     )
+}
+
+struct OutputOptions<'a> {
+    parallel: bool,
+    request_controls: Option<(&'a AdapterCall, &'a CallControls)>,
 }
 
 fn payload(
@@ -115,7 +124,7 @@ fn payload(
     input: Vec<Value>,
     instructions: Vec<&str>,
     tools: Vec<Value>,
-    parallel: bool,
+    options: OutputOptions<'_>,
     streaming: bool,
     controls: WireModelControls,
 ) -> Result<Bytes, ErrorCategory> {
@@ -142,7 +151,14 @@ fn payload(
     }
     if !tools.is_empty() {
         payload["tools"] = tools.into();
-        payload["parallel_tool_calls"] = parallel.into();
+        payload["parallel_tool_calls"] = options.parallel.into();
+    }
+    if let Some((call, controls)) = options.request_controls {
+        agent_model_inference_support::openai::OpenAiApi::Responses.apply(
+            &mut payload,
+            call,
+            controls,
+        )?;
     }
     let encoded = serde_json::to_vec(&payload).map_err(|_| ErrorCategory::Internal)?;
     agent_model_inference_support::observation::record_model_request(
@@ -190,6 +206,10 @@ struct IncompleteDetails {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OutputItem {
+    Reasoning {
+        id: Option<String>,
+        summary: Option<Vec<SummaryPart>>,
+    },
     Message {
         id: String,
         role: String,
@@ -201,6 +221,17 @@ enum OutputItem {
         name: String,
         arguments: String,
         status: Option<ResponseStatus>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+// Only public summary text is model output. Never project opaque content or signatures.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SummaryPart {
+    SummaryText {
+        text: String,
     },
     #[serde(other)]
     Other,
@@ -286,6 +317,27 @@ enum Event {
         #[serde(alias = "refusal")]
         text: String,
     },
+    #[serde(rename = "response.reasoning_summary_text.delta")]
+    SummaryDelta {
+        output_index: u32,
+        summary_index: u32,
+        item_id: String,
+        delta: String,
+    },
+    #[serde(rename = "response.reasoning_summary_text.done")]
+    SummaryDone {
+        output_index: u32,
+        summary_index: u32,
+        item_id: String,
+        text: String,
+    },
+    #[serde(rename = "response.reasoning_summary_part.done")]
+    SummaryPartDone {
+        output_index: u32,
+        summary_index: u32,
+        item_id: String,
+        part: SummaryPart,
+    },
     #[serde(rename = "response.function_call_arguments.delta")]
     FunctionDelta {
         output_index: u32,
@@ -317,8 +369,15 @@ enum Event {
 impl Event {
     fn has_model_content(&self) -> bool {
         match self {
-            Self::TextDelta { delta, .. } | Self::FunctionDelta { delta, .. } => !delta.is_empty(),
-            Self::TextDone { text, .. } => !text.is_empty(),
+            Self::TextDelta { delta, .. }
+            | Self::SummaryDelta { delta, .. }
+            | Self::FunctionDelta { delta, .. } => !delta.is_empty(),
+            Self::TextDone { text, .. }
+            | Self::SummaryDone { text, .. }
+            | Self::SummaryPartDone {
+                part: SummaryPart::SummaryText { text },
+                ..
+            } => !text.is_empty(),
             Self::FunctionDone { arguments, .. } => !arguments.is_empty(),
             _ => false,
         }
@@ -359,6 +418,7 @@ struct Assembly {
     header_sent: bool,
     response_id: Option<String>,
     texts: BTreeMap<(u32, u32), SeenBlock>,
+    summaries: BTreeMap<(u32, u32), SeenBlock>,
     calls: BTreeMap<u32, SeenBlock>,
     next_block: u32,
     seen_bytes: usize,
@@ -371,7 +431,28 @@ struct SeenBlock {
     done: Option<String>,
 }
 
+fn thinking_delta(block_index: u32, text: String) -> Chunk {
+    Chunk::ReasoningDelta {
+        block_index,
+        delta: ReasoningDelta::Thinking {
+            text,
+            signature: None,
+        },
+    }
+}
+
 impl SeenBlock {
+    fn new(next: &mut u32, item_id: String) -> Self {
+        let index = *next;
+        *next += 1;
+        Self {
+            index,
+            item_id,
+            fragments: String::new(),
+            done: None,
+        }
+    }
+
     fn matches(&self, item_id: &str, snapshot: &str) -> bool {
         self.item_id == item_id
             && snapshot.starts_with(&self.fragments)
@@ -386,6 +467,7 @@ impl Assembly {
             header_sent: false,
             response_id: None,
             texts: BTreeMap::new(),
+            summaries: BTreeMap::new(),
             calls: BTreeMap::new(),
             next_block: 0,
             seen_bytes: 0,
@@ -406,30 +488,43 @@ impl Assembly {
         Some(Chunk::Start(self.header.clone()))
     }
 
-    fn text_block(&mut self, key: (u32, u32), item_id: String) -> &mut SeenBlock {
-        self.texts.entry(key).or_insert_with(|| {
-            let index = self.next_block;
-            self.next_block += 1;
-            SeenBlock {
-                index,
-                item_id,
-                fragments: String::new(),
-                done: None,
+    fn summary(
+        &mut self,
+        key: (u32, u32),
+        item_id: String,
+        text: String,
+        snapshot: bool,
+    ) -> Result<Vec<Chunk>, ErrorCategory> {
+        self.budget_fragment(text.len())?;
+        if text.is_empty() && !self.summaries.contains_key(&key) {
+            return Ok(Vec::new());
+        }
+        let mut chunks: Vec<_> = self
+            .header(Header {
+                id: None,
+                model: None,
+            })
+            .into_iter()
+            .collect();
+        let block = self
+            .summaries
+            .entry(key)
+            .or_insert_with(|| SeenBlock::new(&mut self.next_block, item_id.clone()));
+        if snapshot {
+            finish_fragment(block, &item_id, text)?;
+        } else {
+            append_fragment(block, &item_id, &text)?;
+            if !text.is_empty() {
+                if block.fragments.len() == text.len() {
+                    chunks.push(Chunk::BlockStart {
+                        block_index: block.index,
+                        r#type: ContentBlockType::Reasoning,
+                    });
+                }
+                chunks.push(thinking_delta(block.index, text));
             }
-        })
-    }
-
-    fn call_block(&mut self, key: u32, item_id: String) -> &mut SeenBlock {
-        self.calls.entry(key).or_insert_with(|| {
-            let index = self.next_block;
-            self.next_block += 1;
-            SeenBlock {
-                index,
-                item_id,
-                fragments: String::new(),
-                done: None,
-            }
-        })
+        }
+        Ok(chunks)
     }
 
     fn budget_fragment(&mut self, bytes: usize) -> Result<(), ErrorCategory> {
@@ -457,7 +552,10 @@ impl Assembly {
                     })
                     .into_iter()
                     .collect();
-                let block = self.text_block((output_index, content_index), item_id.clone());
+                let block = self
+                    .texts
+                    .entry((output_index, content_index))
+                    .or_insert_with(|| SeenBlock::new(&mut self.next_block, item_id.clone()));
                 if block.fragments.is_empty() && !delta.is_empty() {
                     chunks.push(Chunk::BlockStart {
                         block_index: block.index,
@@ -480,17 +578,45 @@ impl Assembly {
                 text,
             } => {
                 self.budget_fragment(text.len())?;
-                let block = self.text_block((output_index, content_index), item_id.clone());
+                let block = self
+                    .texts
+                    .entry((output_index, content_index))
+                    .or_insert_with(|| SeenBlock::new(&mut self.next_block, item_id.clone()));
                 finish_fragment(block, &item_id, text)?;
                 Vec::new()
             }
+            Event::SummaryDelta {
+                output_index,
+                summary_index,
+                item_id,
+                delta,
+            } => self.summary((output_index, summary_index), item_id, delta, false)?,
+            Event::SummaryDone {
+                output_index,
+                summary_index,
+                item_id,
+                text,
+            }
+            | Event::SummaryPartDone {
+                output_index,
+                summary_index,
+                item_id,
+                part: SummaryPart::SummaryText { text },
+            } => self.summary((output_index, summary_index), item_id, text, true)?,
+            Event::SummaryPartDone {
+                part: SummaryPart::Other,
+                ..
+            } => Vec::new(),
             Event::FunctionDelta {
                 output_index,
                 item_id,
                 delta,
             } => {
                 self.budget_fragment(delta.len())?;
-                let block = self.call_block(output_index, item_id.clone());
+                let block = self
+                    .calls
+                    .entry(output_index)
+                    .or_insert_with(|| SeenBlock::new(&mut self.next_block, item_id.clone()));
                 append_fragment(block, &item_id, &delta)?;
                 Vec::new()
             }
@@ -500,7 +626,10 @@ impl Assembly {
                 arguments,
             } => {
                 self.budget_fragment(arguments.len())?;
-                let block = self.call_block(output_index, item_id.clone());
+                let block = self
+                    .calls
+                    .entry(output_index)
+                    .or_insert_with(|| SeenBlock::new(&mut self.next_block, item_id.clone()));
                 finish_fragment(block, &item_id, arguments)?;
                 Vec::new()
             }
@@ -582,6 +711,7 @@ impl Assembly {
             .collect();
         let mut blocks = Vec::new();
         let mut call_ids = HashSet::new();
+        let mut has_function = !self.calls.is_empty();
         let mut has_text = false;
         for (output_index, item) in response.output.into_iter().enumerate() {
             match item {
@@ -596,7 +726,10 @@ impl Assembly {
                             OutputContent::Other => continue,
                         };
                         let key = (output_index as u32, content_index as u32);
-                        let block = self.text_block(key, id.clone());
+                        let block = self
+                            .texts
+                            .entry(key)
+                            .or_insert_with(|| SeenBlock::new(&mut self.next_block, id.clone()));
                         if !block.matches(&id, &text) {
                             return Err(failure(ErrorCategory::Validation));
                         }
@@ -627,6 +760,47 @@ impl Assembly {
                         self.texts.remove(&key);
                     }
                 }
+                OutputItem::Reasoning { id, summary } => {
+                    if matches!(enabled_tools, ToolSet::Fixed(_)) {
+                        continue;
+                    }
+                    for (part_index, part) in summary.unwrap_or_default().into_iter().enumerate() {
+                        let SummaryPart::SummaryText { text } = part else {
+                            continue;
+                        };
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let key = (output_index as u32, part_index as u32);
+                        let id = id.as_deref().unwrap_or_default();
+                        let block = self
+                            .summaries
+                            .remove(&key)
+                            .unwrap_or_else(|| SeenBlock::new(&mut self.next_block, id.to_owned()));
+                        if !block.matches(id, &text) {
+                            return Err(failure(ErrorCategory::Validation));
+                        }
+                        if block.fragments.is_empty() {
+                            chunks.push(Chunk::BlockStart {
+                                block_index: block.index,
+                                r#type: ContentBlockType::Reasoning,
+                            });
+                        }
+                        let suffix = &text[block.fragments.len()..];
+                        if !suffix.is_empty() {
+                            chunks.push(thinking_delta(block.index, suffix.into()));
+                        }
+                        let content = ContentBlock::Thinking {
+                            thinking: text,
+                            signature: None,
+                        };
+                        chunks.push(Chunk::BlockCompleted {
+                            block_index: block.index,
+                            block: content.clone(),
+                        });
+                        blocks.push(content);
+                    }
+                }
                 OutputItem::FunctionCall {
                     id,
                     call_id,
@@ -635,7 +809,11 @@ impl Assembly {
                     status,
                 } => {
                     let key = output_index as u32;
-                    let block = self.call_block(key, id.clone());
+                    has_function = true;
+                    let block = self
+                        .calls
+                        .entry(key)
+                        .or_insert_with(|| SeenBlock::new(&mut self.next_block, id.clone()));
                     if !block.matches(&id, &arguments) {
                         return Err(failure(ErrorCategory::Validation));
                     }
@@ -674,7 +852,10 @@ impl Assembly {
                 OutputItem::Other => {}
             }
         }
-        if !self.texts.is_empty() || (!incomplete && !self.calls.is_empty()) {
+        if !self.texts.is_empty()
+            || !self.summaries.is_empty()
+            || (!incomplete && !self.calls.is_empty())
+        {
             return Err(failure(ErrorCategory::Validation));
         }
         if matches!(enabled_tools, ToolSet::Fixed(_))
@@ -683,20 +864,21 @@ impl Assembly {
         {
             return Err(failure(ErrorCategory::Validation));
         }
-        let finish = if !call_ids.is_empty() {
+        let finish = if incomplete {
+            // 固定工具接口必须返回正文或动作，结构化调用可单独交付停止原因和用量。
+            if !has_text && matches!(enabled_tools, ToolSet::Fixed(_)) {
+                return Err(failure(ErrorCategory::ResourceExhausted));
+            }
+            if has_function && matches!(enabled_tools, ToolSet::Declared(_)) {
+                chunks.push(agent_model_inference_support::tools::truncated_tool_call());
+            }
+            StopReason::MaxTokens
+        } else if !call_ids.is_empty() {
             StopReason::ToolUse
         } else if has_text {
-            if incomplete {
-                StopReason::MaxTokens
-            } else {
-                StopReason::EndTurn
-            }
+            StopReason::EndTurn
         } else {
-            return Err(failure(if incomplete {
-                ErrorCategory::ResourceExhausted
-            } else {
-                ErrorCategory::Validation
-            }));
+            return Err(failure(ErrorCategory::Validation));
         };
         chunks.push(Chunk::Usage(usage));
         Ok((
@@ -808,6 +990,11 @@ fn decode_frames<'a>(
                     Ok(Some(Event::Error { error, fields })) => {
                         Err(error.unwrap_or(fields).embedded_failure())
                     }
+                    Ok(Some(
+                        Event::SummaryDelta { .. }
+                        | Event::SummaryDone { .. }
+                        | Event::SummaryPartDone { .. },
+                    )) if matches!(enabled_tools, ToolSet::Fixed(_)) => continue,
                     Ok(Some(event)) => match assembly.accept(event) {
                         Ok(chunks) if chunks.is_empty() => continue,
                         Ok(chunks) => {

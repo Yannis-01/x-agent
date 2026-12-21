@@ -11,7 +11,7 @@
 
 ```text
 skill-management    ──publish──▶ SkillCatalogService ───┐
-command-management  ──publish──▶ CommandCatalogService ─┼──▶ extension-context ──register_static_section──▶ ContextAttachmentsService
+                    ──publish──▶ CommandCatalogService ─┼──▶ extension-context ──register_static_section──▶ ContextAttachmentsService
 slash-command       ──publish──▶ SlashCommandRegistryService ─┘
 mcp                 ──publish──▶ McpService ─────────────┤
 subagent-management ──publish──▶ SubagentCatalogService ─┘                                            ▲
@@ -95,7 +95,8 @@ TUI 在用户选中一个子代理后，往输入框里插入 `@"名称 (agent)"
   会话。本插件订阅这个决策，通过会话服务读取这个会话最后一条用户消息，找出其中的
   子代理引用。
 - 恰好指定了一个可以派发的子代理、并且引用之外还有内容时，把其余的内容作为任务，
-  通过派发服务 `codeagent.agent.subagent` 直接派发给它。一条用户消息只派发一次。
+  通过派发服务 `codeagent.agent.subagent` 直接派发给它。一条用户消息只派发一次。派发请求
+  带上这个会话的工作目录，子代理在同一个目录里工作。
 - 只识别 TUI 的写法。用户自己输入的 `@名称` 可能是在引用文件，不处理。
 - 运行方式由派发模块按定义决定，本插件只发起调用。同步执行时，子代理的结果由本插件
   作为这次请求的一条附件交给模型转述；后台执行时，结果由派发模块按后台任务的方式处理。
@@ -114,6 +115,12 @@ TUI 在用户选中一个子代理后，往输入框里插入 `@"名称 (agent)"
 开始运行时记下。转述给模型的结果最多 12000 个字符。最多记录 256 个会话，代理实例关闭
 时（`agent-runtime/agent.disposed`）清除。
 
+**派发请求必须带上会话的工作目录。** 派发模块在没有收到目录时创建的子会话落在服务
+进程的工作目录里，不会跟随发起调用的会话。TUI 共用的服务进程在它自己的数据目录里运行，
+那里不是用户打开的项目：子代理（例如内置的 `Explore`）在那里找不到代码仓，就会到附近
+寻找别的代码仓（问题 #92）。本插件用会话服务的 `get_cwd` 取会话当前的工作目录，随派发
+请求交给派发模块。
+
 ## 依赖
 
 | Service | 级别 | 用途 |
@@ -124,7 +131,7 @@ TUI 在用户选中一个子代理后，往输入框里插入 `@"名称 (agent)"
 | `codeagent.command.catalog` | 可选 | 命令来源，仅回退路径使用 |
 | `codeagent.mcp` | 可选 | 已连接的 MCP 服务器摘要 |
 | `codeagent.subagent.catalog` | 可选 | 可以派发的子代理 |
-| `codeagent.context.session` | 可选 | 读取用户这次的输入，在决策到达时查找 |
+| `codeagent.context.session` | 可选 | 读取用户这次的输入和会话的工作目录，在决策到达时查找 |
 | `codeagent.agent.subagent` | 可选 | 用户用 `@` 指定子代理时的派发服务，在决策到达时查找 |
 
 前六个是可选依赖，都在激活时取得句柄，所以宿主要先挂载它们，再挂载本插件：

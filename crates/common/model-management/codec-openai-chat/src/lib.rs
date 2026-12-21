@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tool_execution_contracts::services::TextToolCatalog;
 
 mod codec;
+mod reasoning;
 pub mod streaming;
 mod structured;
 pub use agent_model_inference_support::WireModelControls as ModelControls;
@@ -215,8 +216,8 @@ struct Choice {
 struct ReplyMessage {
     role: String,
     content: Option<String>,
-    reasoning_content: Option<serde_json::Value>,
-    reasoning: Option<serde_json::Value>,
+    #[serde(flatten)]
+    reasoning: reasoning::Fields,
     #[serde(default)]
     tool_calls: Option<Vec<WireCall>>,
     function_call: Option<IgnoredAny>,
@@ -237,20 +238,6 @@ struct Usage {
 #[derive(Deserialize)]
 struct PromptTokens {
     cached_tokens: Option<u64>,
-}
-
-/// Providers may attach structured reasoning metadata alongside the text field.
-fn reasoning_text(
-    content: Option<serde_json::Value>,
-    alternative: Option<serde_json::Value>,
-) -> Option<String> {
-    [content, alternative]
-        .into_iter()
-        .flatten()
-        .find_map(|value| match value {
-            serde_json::Value::String(text) if !text.is_empty() => Some(text),
-            _ => None,
-        })
 }
 
 fn parse_reply(body: &[u8]) -> Result<ChatResponse, ModelFailure> {

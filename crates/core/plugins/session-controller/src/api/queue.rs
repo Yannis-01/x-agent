@@ -6,11 +6,10 @@ use super::{
     prompt_async::check_workspace,
     read_json, runtime_unavailable, unauthenticated, valid_session_id,
 };
-use agent_plugin_http::{HttpRegistrar, Method};
+use agent_plugin_http::{HttpRegistrar, Json, Method, Path};
 use axum::{
-    Json,
     body::Body,
-    extract::{Extension, Path},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

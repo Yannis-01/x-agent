@@ -36,7 +36,6 @@ const FIELD_ANCHOR: &str = "anchor";
 const FIELD_SUBTYPE: &str = "subtype";
 /// 旧格式的边界条目：写入层已不再产出，读取时按等价的 op 解释。
 const SUBTYPE_REVERT_BOUNDARY: &str = "revert_boundary";
-const SUBTYPE_COMPACT_BOUNDARY: &str = "compact_boundary";
 /// 旧格式边界条目的锚点字段（v1 的父链指针）。
 const FIELD_LEGACY_ANCHOR: &str = "parentUuid";
 const FIELD_WITH: &str = "with";
@@ -81,7 +80,7 @@ impl Diagnostic {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpKind {
+pub(crate) enum OpKind {
     Insert,
     Delete,
     Replace,
@@ -90,12 +89,12 @@ enum OpKind {
 }
 
 #[derive(Debug)]
-struct OpSpec {
-    kind: OpKind,
-    from: Option<String>,
-    to: Option<String>,
-    anchor: Option<String>,
-    with: Vec<EntryValue>,
+pub(crate) struct OpSpec {
+    pub(crate) kind: OpKind,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    pub(crate) anchor: Option<String>,
+    pub(crate) with: Vec<EntryValue>,
 }
 
 /// 按文件顺序重放记录，得到当前消息视图。
@@ -109,6 +108,16 @@ pub fn replay(records: &[EntryRecord], options: &ReplayOptions) -> Replayed {
 /// 对读取到的原始条目应用视图重放，返回视图记录；诊断在重放内部记录。
 pub fn replay_view(records: &[EntryRecord], options: &ReplayOptions) -> Vec<EntryRecord> {
     replay(records, options).records
+}
+
+/// 对已读取的原始条目做视图重放；与 [`replay_view`] 语义相同，但消费输入并按需移动记录，
+/// 不深拷贝每条 `Value`，供会话打开这类已经拥有整份记录的路径使用。
+pub fn replay_owned(records: Vec<EntryRecord>, options: &ReplayOptions) -> Vec<EntryRecord> {
+    if options.keep_dead_branches {
+        // 历史视图主要给导出用，仍走借用版本以保持单一路径。
+        return replay_view(&records, options);
+    }
+    replay_from_owned(records, options.keep_pre_compact)
 }
 
 /// 历史视图：内容条目按文件序，随后是每个 op 的内联条目（按 op 顺序）。
@@ -155,7 +164,7 @@ fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
     let mut pinned: Vec<EntryRecord> = Vec::new();
     let mut view: Vec<EntryRecord> = Vec::new();
     let mut metadata: Vec<EntryRecord> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut index = ViewIndex::default();
 
     for record in records {
         // 会话 init 条目不参与消息编辑：始终排在最前，op 也删不到它。
@@ -175,7 +184,7 @@ fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
                 };
                 let keep = match spec.anchor.as_deref() {
                     None => 0,
-                    Some(anchor) => match index.get(anchor) {
+                    Some(anchor) => match index.get(&view, anchor) {
                         Some(at) => at + 1,
                         None => {
                             out.diagnostics.push(Diagnostic::new(
@@ -189,20 +198,20 @@ fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
                 view.truncate(keep);
                 rebuild_index(&view, &mut index);
                 if let Some(uuid) = entry_uuid(&record.entry) {
-                    index.insert(uuid.to_owned(), view.len());
+                    index.insert(&view, uuid, view.len());
                 }
                 view.push(record.clone());
             }
             Some(RecordKind::Message) => {
                 if let Some(uuid) = entry_uuid(&record.entry) {
-                    if index.contains_key(uuid) {
+                    if index.contains(&view, uuid) {
                         out.diagnostics.push(Diagnostic::new(
                             record.revision,
                             format!("duplicate uuid {uuid} on a content entry"),
                         ));
                         continue;
                     }
-                    index.insert(uuid.to_owned(), view.len());
+                    index.insert(&view, uuid, view.len());
                 }
                 view.push(record.clone());
             }
@@ -244,6 +253,95 @@ fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
     out
 }
 
+/// [`replay_from`] 的消费版本：内容条目直接移入视图，不 clone `Value`。
+fn replay_from_owned(records: Vec<EntryRecord>, keep_pre_compact: bool) -> Vec<EntryRecord> {
+    let mut pinned: Vec<EntryRecord> = Vec::new();
+    let mut view: Vec<EntryRecord> = Vec::new();
+    let mut metadata: Vec<EntryRecord> = Vec::new();
+    let mut index = ViewIndex::default();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+
+    for record in records {
+        if is_pinned(&record.entry) {
+            pinned.push(record);
+            continue;
+        }
+        match record_kind(&record.entry) {
+            Some(RecordKind::Branch) => {}
+            Some(RecordKind::Metadata) => {
+                let Some(spec) = legacy_boundary_op(&record.entry) else {
+                    metadata.push(record);
+                    continue;
+                };
+                let keep = match spec.anchor.as_deref() {
+                    None => 0,
+                    Some(anchor) => match index.get(&view, anchor) {
+                        Some(at) => at + 1,
+                        None => {
+                            diagnostics.push(Diagnostic::new(
+                                record.revision,
+                                format!("rewind anchor {anchor} is not in the view"),
+                            ));
+                            continue;
+                        }
+                    },
+                };
+                view.truncate(keep);
+                rebuild_index(&view, &mut index);
+                if let Some(uuid) = entry_uuid(&record.entry) {
+                    index.insert(&view, uuid, view.len());
+                }
+                view.push(record);
+            }
+            Some(RecordKind::Message) => {
+                if let Some(uuid) = entry_uuid(&record.entry) {
+                    if index.contains(&view, uuid) {
+                        diagnostics.push(Diagnostic::new(
+                            record.revision,
+                            format!("duplicate uuid {uuid} on a content entry"),
+                        ));
+                        continue;
+                    }
+                    index.insert(&view, uuid, view.len());
+                }
+                view.push(record);
+            }
+            Some(RecordKind::Op) => {
+                let Some(spec) = parse_op(&record.entry) else {
+                    diagnostics.push(Diagnostic::new(record.revision, "unparsable op entry"));
+                    continue;
+                };
+                let keep_range = spec.kind == OpKind::Compact && keep_pre_compact;
+                if let Err(reason) = apply_op(
+                    &mut view,
+                    &mut index,
+                    &spec,
+                    &record,
+                    keep_range,
+                    &mut diagnostics,
+                ) {
+                    diagnostics.push(Diagnostic::new(record.revision, reason));
+                }
+            }
+            None => {}
+        }
+    }
+
+    for diagnostic in &diagnostics {
+        tracing::debug!(
+            target: LOG_TARGET,
+            revision = diagnostic.revision,
+            reason = %diagnostic.reason,
+            "transcript replay diagnostic"
+        );
+    }
+    let mut out = Vec::with_capacity(pinned.len() + view.len() + metadata.len());
+    out.extend(pinned);
+    out.extend(view);
+    out.extend(metadata);
+    out
+}
+
 /// 会话 init 条目：`type=system` 且 `subtype=init`。
 ///
 /// 它记录会话身份（cwd、父会话、版本），不参与消息编辑：始终排在输出最前，op 也删不到它。
@@ -255,7 +353,7 @@ fn is_pinned(entry: &EntryValue) -> bool {
 /// 把 op 应用到视图；失败返回诊断原因，视图保持不变。
 fn apply_op(
     view: &mut Vec<EntryRecord>,
-    index: &mut HashMap<String, usize>,
+    index: &mut ViewIndex,
     spec: &OpSpec,
     record: &EntryRecord,
     keep_range: bool,
@@ -266,15 +364,15 @@ fn apply_op(
         OpKind::Insert => {
             let at = match spec.anchor.as_deref() {
                 None => view.len(),
-                Some(anchor) => *index
-                    .get(anchor)
+                Some(anchor) => index
+                    .get(view, anchor)
                     .ok_or_else(|| format!("insert anchor {anchor} is not in the view"))?,
             };
             for (offset, entry) in entries.into_iter().enumerate() {
                 let uuid = entry_uuid(&entry.entry)
                     .ok_or_else(|| "inserted entry has no uuid".to_owned())?
                     .to_owned();
-                if index.contains_key(&uuid) {
+                if index.contains(view, &uuid) {
                     return Err(format!("inserted uuid {uuid} already in the view"));
                 }
                 view.insert(at + offset, entry);
@@ -283,7 +381,7 @@ fn apply_op(
             Ok(())
         }
         OpKind::Delete => {
-            let (start, end) = locate_range(index, spec)?;
+            let (start, end) = locate_range(view, index, spec)?;
             view.drain(start..=end);
             rebuild_index(view, index);
             Ok(())
@@ -294,14 +392,14 @@ fn apply_op(
             let at = spec
                 .to
                 .as_deref()
-                .and_then(|to| index.get(to))
+                .and_then(|to| index.get(view, to))
                 .map_or(view.len(), |at| at + 1);
             view.splice(at..at, entries);
             rebuild_index(view, index);
             Ok(())
         }
         OpKind::Replace | OpKind::Compact => {
-            let (start, end) = locate_range(index, spec)?;
+            let (start, end) = locate_range(view, index, spec)?;
             view.splice(start..=end, entries);
             rebuild_index(view, index);
             Ok(())
@@ -309,8 +407,8 @@ fn apply_op(
         OpKind::Rewind => {
             let keep = match spec.anchor.as_deref() {
                 None => 0,
-                Some(anchor) => *index
-                    .get(anchor)
+                Some(anchor) => index
+                    .get(view, anchor)
                     .ok_or_else(|| format!("rewind anchor {anchor} is not in the view"))?,
             };
             view.truncate(keep);
@@ -338,7 +436,7 @@ fn materialize(
 
 /// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带 `message` 消息体；
 /// 附件和扩展条目的提供方子类型在 `message.type`。
-fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, String> {
+pub(crate) fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, String> {
     let Some(fields) = entry.as_object() else {
         return Err("inline entry is not an object".to_owned());
     };
@@ -378,7 +476,11 @@ fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, 
     })
 }
 
-fn locate_range(index: &HashMap<String, usize>, spec: &OpSpec) -> Result<(usize, usize), String> {
+fn locate_range(
+    view: &[EntryRecord],
+    index: &ViewIndex,
+    spec: &OpSpec,
+) -> Result<(usize, usize), String> {
     let from = spec
         .from
         .as_deref()
@@ -387,11 +489,11 @@ fn locate_range(index: &HashMap<String, usize>, spec: &OpSpec) -> Result<(usize,
         .to
         .as_deref()
         .ok_or_else(|| "op has no to".to_owned())?;
-    let start = *index
-        .get(from)
+    let start = index
+        .get(view, from)
         .ok_or_else(|| format!("range start {from} is not in the view"))?;
-    let end = *index
-        .get(to)
+    let end = index
+        .get(view, to)
         .ok_or_else(|| format!("range end {to} is not in the view"))?;
     if start > end {
         return Err(format!("range start {from} is after end {to}"));
@@ -399,13 +501,84 @@ fn locate_range(index: &HashMap<String, usize>, spec: &OpSpec) -> Result<(usize,
     Ok((start, end))
 }
 
-fn rebuild_index(view: &[EntryRecord], index: &mut HashMap<String, usize>) {
+fn rebuild_index(view: &[EntryRecord], index: &mut ViewIndex) {
     index.clear();
     for (position, record) in view.iter().enumerate() {
         if let Some(uuid) = entry_uuid(&record.entry) {
-            index.entry(uuid.to_owned()).or_insert(position);
+            index.insert_first(view, uuid, position);
         }
     }
+}
+
+/// uuid 索引：正常情况下按 64 位哈希定位（不复制 uuid 字符串）；只有真的出现哈希碰撞时才
+/// 退回精确字符串表，锚点定位与重复 uuid 判定的语义与原来的 `HashMap<String, usize>` 一致。
+#[derive(Default)]
+struct ViewIndex {
+    hashed: HashMap<u64, usize>,
+    exact: Option<HashMap<String, usize>>,
+}
+
+impl ViewIndex {
+    fn clear(&mut self) {
+        self.hashed.clear();
+        self.exact = None;
+    }
+
+    fn get(&self, view: &[EntryRecord], uuid: &str) -> Option<usize> {
+        if let Some(exact) = &self.exact {
+            return exact.get(uuid).copied();
+        }
+        let position = *self.hashed.get(&uuid_hash(uuid))?;
+        (entry_uuid(&view[position].entry) == Some(uuid)).then_some(position)
+    }
+
+    fn contains(&self, view: &[EntryRecord], uuid: &str) -> bool {
+        self.get(view, uuid).is_some()
+    }
+
+    /// 插入并覆盖同一 uuid 的旧位置（与 `HashMap::insert` 同义）。
+    fn insert(&mut self, view: &[EntryRecord], uuid: &str, position: usize) {
+        if let Some(exact) = &mut self.exact {
+            exact.insert(uuid.to_owned(), position);
+            return;
+        }
+        let hash = uuid_hash(uuid);
+        match self.hashed.get(&hash).copied() {
+            None => {
+                self.hashed.insert(hash, position);
+            }
+            Some(existing) if entry_uuid(&view[existing].entry) == Some(uuid) => {
+                self.hashed.insert(hash, position);
+            }
+            Some(_) => {
+                let mut exact = HashMap::with_capacity(self.hashed.len() + 1);
+                for &existing_position in self.hashed.values() {
+                    if let Some(existing_uuid) = entry_uuid(&view[existing_position].entry) {
+                        exact.insert(existing_uuid.to_owned(), existing_position);
+                    }
+                }
+                exact.insert(uuid.to_owned(), position);
+                self.exact = Some(exact);
+                self.hashed.clear();
+            }
+        }
+    }
+
+    /// 只在该 uuid 不存在时插入（与 `HashMap::entry(..).or_insert` 同义）。
+    fn insert_first(&mut self, view: &[EntryRecord], uuid: &str, position: usize) {
+        if !self.contains(view, uuid) {
+            self.insert(view, uuid, position);
+        }
+    }
+}
+
+fn uuid_hash(uuid: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in uuid.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
 }
 
 fn entry_uuid(entry: &EntryValue) -> Option<&str> {
@@ -415,7 +588,7 @@ fn entry_uuid(entry: &EntryValue) -> Option<&str> {
         .filter(|uuid| !uuid.is_empty())
 }
 
-fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
+pub(crate) fn parse_op(entry: &EntryValue) -> Option<OpSpec> {
     // 新形态：`type=operation`，操作种类写在顶层 `subtype`，载荷平铺在条目顶层。
     if let Some(kind) = entry
         .get(FIELD_SUBTYPE)
@@ -481,7 +654,7 @@ fn text_at(entry: &EntryValue, key: &str) -> Option<String> {
 /// 旧格式 `revert_boundary` 条目 → 等价 op：回退到它的锚点（`anchor`，旧字段是 `parentUuid`）。
 ///
 /// 压缩边界不在这里翻译：它是普通元数据（视图里排在消息之后），不参与消息编辑。
-fn legacy_boundary_op(entry: &EntryValue) -> Option<OpSpec> {
+pub(crate) fn legacy_boundary_op(entry: &EntryValue) -> Option<OpSpec> {
     if entry.get(FIELD_TYPE).and_then(Value::as_str) != Some("system") {
         return None;
     }

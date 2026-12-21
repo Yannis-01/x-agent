@@ -61,3 +61,18 @@ fn session_json_leaves_a_mode_outside_the_contract_in_the_metadata() {
     let not_text = session_json(&response(serde_json::json!({ "permission_mode": 3 })));
     assert!(not_text.get("permission_mode").is_none());
 }
+
+/// SDV for the optional session fields: absent values are omitted instead of serialized as explicit
+/// null, so the projection can be parsed by the contract's `present` deserializer.
+#[test]
+fn session_json_omits_absent_optional_fields() {
+    let value = session_json(&response(Value::Null));
+    for key in ["tag", "fileSize", "messageCount"] {
+        assert!(value.get(key).is_none(), "{key} must be omitted: {value}");
+    }
+    let parsed: core_wire::responses::session::Session =
+        serde_json::from_value(value).expect("projection must satisfy the Session contract");
+    assert_eq!(parsed.tag, None);
+    assert_eq!(parsed.file_size, None);
+    assert_eq!(parsed.message_count, None);
+}

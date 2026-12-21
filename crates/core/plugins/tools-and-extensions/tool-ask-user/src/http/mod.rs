@@ -2,29 +2,27 @@
 //!
 //! 路由由本插件在激活时登记，随插件代次一起撤销；鉴权由宿主访问中间件完成，
 //! 处理器只读取请求扩展里的 `RequestPrincipal`。这里负责查询参数与请求体解码、
-//! 提问归属校验，以及把问答工具的错误映射成稳定的 Problem Details。
+//! 提问归属校验，以及把问答工具的错误映射为 SDK 的 `ApiError`。
 
 use crate::{
     AskUserQuestionService, PendingQuestion, QuestionAnswer, QuestionStoreError, QuestionToolError,
     project_wire_answers,
 };
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
-    Json,
-    extract::{
-        Extension, FromRequest, Path, Query, Request,
-        rejection::{JsonRejection, QueryRejection},
-    },
-    http::{HeaderValue, StatusCode, header},
+    extract::Extension,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::events::question::{QuestionInfo, QuestionOption, QuestionTool};
-use core_wire::requests::question::{QuestionRejectQuery, QuestionReplyBody};
-use core_wire::responses::question::{QuestionListResponse200, QuestionRequest};
-use serde::Deserialize;
+use core_wire::requests::question::{
+    QuestionListQuery, QuestionRejectQuery, QuestionReplyBody, QuestionReplyQuery,
+};
+use core_wire::responses::question::{
+    QuestionListResponse200, QuestionRejectResponse200, QuestionReplyResponse200, QuestionRequest,
+};
 use std::{io, sync::Arc};
 
 /// `question.list`：`GET /question`，v1 和 v2 的定义相同。
@@ -80,22 +78,9 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 
-/// 列表与回复共用的查询参数。
-///
-/// `directory` 是唯一真正参与收敛的维度；`workspace` 在契约里只是名义维度，不用作
-/// 隔离键，因此这里接受它但不据此过滤。
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuestionQuery {
-    directory: Option<String>,
-    #[allow(dead_code)]
-    workspace: Option<String>,
-}
-
-impl QuestionQuery {
-    fn directory(&self) -> Option<&str> {
-        self.directory.as_deref().filter(|value| !value.is_empty())
-    }
+// workspace 不参与隔离，空目录与未传目录等价。
+fn nonempty_directory(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.is_empty())
 }
 
 /// 为当前代次登记问答域的六个路由。
@@ -112,7 +97,7 @@ pub(crate) fn register(
             Method::GET,
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
-                  query: Result<Query<QuestionQuery>, QueryRejection>| {
+                  query: Query<QuestionListQuery>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.list(principal, query).await }
             },
@@ -126,8 +111,8 @@ pub(crate) fn register(
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
                   request_id: Path<String>,
-                  query: Result<Query<QuestionQuery>, QueryRejection>,
-                  body: ReplyJson| {
+                  query: Query<QuestionReplyQuery>,
+                  body: Json<QuestionReplyBody>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.reply(principal, request_id, query, body).await }
             },
@@ -141,7 +126,7 @@ pub(crate) fn register(
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
                   request_id: Path<String>,
-                  query: Result<Query<QuestionRejectQuery>, QueryRejection>| {
+                  query: Query<QuestionRejectQuery>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.reject(principal, request_id, query).await }
             },
@@ -161,22 +146,20 @@ impl QuestionRoutes {
     async fn list(
         &self,
         principal: Option<Extension<RequestPrincipal>>,
-        query: Result<Query<QuestionQuery>, QueryRejection>,
+        Query(query): Query<QuestionListQuery>,
     ) -> Response {
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
+        let directory = nonempty_directory(query.directory.as_deref());
         let pending = match self
-            .with_service(|service| service.tool().store().list(&owner, None, query.directory()))
+            .with_service(|service| service.tool().store().list(&owner, None, directory))
         {
             Ok(pending) => pending,
             Err(response) => return response,
         };
         let body: QuestionListResponse200 = pending.iter().map(question_request).collect();
-        ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        no_store(Json(body))
     }
 
     /// 提交答案。
@@ -187,12 +170,9 @@ impl QuestionRoutes {
         &self,
         principal: Option<Extension<RequestPrincipal>>,
         Path(request_id): Path<String>,
-        query: Result<Query<QuestionQuery>, QueryRejection>,
-        body: ReplyJson,
+        Query(query): Query<QuestionReplyQuery>,
+        body: Json<QuestionReplyBody>,
     ) -> Response {
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
@@ -200,12 +180,12 @@ impl QuestionRoutes {
             Ok(service) => service,
             Err(_) => return unavailable(),
         };
-        let pending = match service
-            .call(|service, _| owned(service, &owner, &request_id, query.directory()))
-        {
-            Ok(pending) => pending,
-            Err(_) => return unavailable(),
-        };
+        let directory = nonempty_directory(query.directory.as_deref());
+        let pending =
+            match service.call(|service, _| owned(service, &owner, &request_id, directory)) {
+                Ok(pending) => pending,
+                Err(_) => return unavailable(),
+            };
         let Some(pending) = pending else {
             return not_found();
         };
@@ -221,7 +201,9 @@ impl QuestionRoutes {
                 )))
         })
         .await
-        .map_or_else(tool_error, |()| boolean(true))
+        .map_or_else(tool_error, |()| {
+            no_store(Json::<QuestionReplyResponse200>(true))
+        })
     }
 
     /// 拒绝回答。拒绝与答复一样是一次性终态。
@@ -229,11 +211,8 @@ impl QuestionRoutes {
         &self,
         principal: Option<Extension<RequestPrincipal>>,
         Path(request_id): Path<String>,
-        query: Result<Query<QuestionRejectQuery>, QueryRejection>,
+        Query(query): Query<QuestionRejectQuery>,
     ) -> Response {
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
@@ -241,7 +220,7 @@ impl QuestionRoutes {
             Ok(service) => service,
             Err(_) => return unavailable(),
         };
-        let directory = query.directory.as_deref().filter(|value| !value.is_empty());
+        let directory = nonempty_directory(query.directory.as_deref());
         let pending =
             match service.call(|service, _| owned(service, &owner, &request_id, directory)) {
                 Ok(pending) => pending,
@@ -258,7 +237,9 @@ impl QuestionRoutes {
                 )))
         })
         .await
-        .map_or_else(tool_error, |()| boolean(true))
+        .map_or_else(tool_error, |()| {
+            no_store(Json::<QuestionRejectResponse200>(true))
+        })
     }
 
     fn with_service<T>(
@@ -364,51 +345,12 @@ fn owner(principal: Option<Extension<RequestPrincipal>>) -> Option<String> {
     }
 }
 
-struct ReplyJson(QuestionReplyBody);
-
-impl<S: Send + Sync> FromRequest<S> for ReplyJson {
-    type Rejection = Response;
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<QuestionReplyBody>::from_request(request, state).await {
-            Ok(Json(body)) => Ok(Self(body)),
-            Err(error) => Err(json_error(error)),
-        }
-    }
-}
-
-/// 与 bootstrap 原来的 `WriteJson` 保持同样的解码错误：语义错误归一为 400，
-/// 媒体类型与正文上限沿用 Axum 的状态码，详情固定，不回显客户端字段。
-fn json_error(error: JsonRejection) -> Response {
-    let status = match error.status() {
-        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-        status => status,
-    };
-    problem(status, "validation", "invalid JSON request body")
-}
-
-fn boolean(value: bool) -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
-}
-
-fn invalid_query() -> Response {
-    problem(
-        StatusCode::BAD_REQUEST,
-        "validation",
-        "invalid question query",
-    )
+fn no_store(body: impl IntoResponse) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
 fn unauthorized() -> Response {
-    let mut response = problem(
-        StatusCode::UNAUTHORIZED,
-        "permission_denied",
-        "Bearer token required",
-    );
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn unavailable() -> Response {
@@ -451,10 +393,8 @@ fn tool_error(error: QuestionToolError) -> Response {
 }
 
 fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(status.is_server_error())
         .into_response()
 }
 

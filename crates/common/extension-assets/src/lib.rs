@@ -75,3 +75,7 @@ impl AssetError {
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
+
+pub mod compat;
+
+pub use compat::*;

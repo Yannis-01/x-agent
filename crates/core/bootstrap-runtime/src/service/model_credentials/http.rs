@@ -2,7 +2,7 @@
 
 use super::{Failure, ModelCredentials, digest};
 use crate::{
-    ErrorResponse, ServerState,
+    ServerState,
     service::{ShutdownSignal, access::TrustedProfileOperator},
     write_json::WriteJson,
 };
@@ -234,7 +234,8 @@ fn error(status: StatusCode) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status.is_server_error()),
     )
         .into_response()
 }

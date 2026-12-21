@@ -5,7 +5,7 @@ use super::{
 };
 use crate::reasoning_policy::AgentPreference;
 use cac_llm_contracts::request_log::{
-    AttemptEvent, AttemptObserver, RequestInfo, WrapStream, with_attempt_observer,
+    AttemptEvent, RequestInfo, WrapStream, recording_observer, with_attempt_observer,
 };
 use core_contracts::ErrorCategory;
 use futures_util::StreamExt;
@@ -72,6 +72,7 @@ impl Attempts {
     fn observe(&self, event: AttemptEvent<'_>) {
         self.flush_request();
         match event {
+            AttemptEvent::RetryScheduled(_) => {}
             AttemptEvent::Start => {
                 self.finish_headers();
                 self.number.fetch_add(1, Ordering::Relaxed);
@@ -170,7 +171,7 @@ pub(crate) fn wrap(info: RequestInfo<'_>, dir: PathBuf, queue: Queue) -> WrapStr
                 pending_status: AtomicU16::new(0),
             });
             let mut guard = Guard { attempts: attempts.clone(), partial: Partial::default() };
-            let observer: AttemptObserver = Arc::new(move |event| attempts.observe(event));
+            let observer = recording_observer(Arc::new(move |event| attempts.observe(event)));
             while let Some(chunk) = with_attempt_observer(observer.clone(), source.next()).await {
                 guard.record(&chunk);
                 yield chunk;

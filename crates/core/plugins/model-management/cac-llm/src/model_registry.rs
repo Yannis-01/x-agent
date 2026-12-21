@@ -1,6 +1,8 @@
 //! 同一模型注册表供候选查询、选择验证和绑定后的调用使用。
 
 use agent_model_inference_support::observation::Truncation;
+use cac_llm_contracts::events::envelope;
+use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
     ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
@@ -14,6 +16,10 @@ use model_access_contracts::services::{
     ScopedAdapterLease,
 };
 use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
+use model_providers_contracts::events::{
+    CatalogModelUpdated, CatalogModelUpdatedEvent, CatalogUpdated, CatalogUpdatedEvent,
+};
+use model_selection_contracts::services::CatalogRefreshActivity;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     num::NonZeroU32,
@@ -28,11 +34,19 @@ use crate::call_log::CallLog;
 
 type ProviderRegistry = RwLock<RegistryState>;
 
+enum CatalogChange {
+    Refresh(CatalogUpdated),
+    Model(CatalogModelUpdated),
+}
+
 struct RegistryState {
     active: bool,
     providers: BTreeMap<String, Arc<Registration>>,
     scoped: BTreeMap<ModelRouteScope, ScopedRegistrations>,
     deployment_default: DeploymentDefault,
+    startup_default: ModelRef,
+    catalog_revision: u64,
+    events: Option<PluginRunContext>,
 }
 
 enum DeploymentDefault {
@@ -47,6 +61,83 @@ struct ScopedRegistrations {
 }
 
 impl RegistryState {
+    fn catalog_view(&self, scope: Option<&ModelRouteScope>) -> CatalogView {
+        let providers = self
+            .effective_providers(scope)
+            .into_iter()
+            .filter_map(|(id, entry)| {
+                if entry.unlisted {
+                    return None;
+                }
+                let capabilities = entry
+                    .routes
+                    .iter()
+                    .map(|(model, route)| (model.clone(), route.capabilities.clone()))
+                    .collect();
+                Some((id, (entry.provider.clone(), capabilities)))
+            })
+            .collect();
+        (
+            providers,
+            self.default_model(&self.startup_default).cloned(),
+        )
+    }
+
+    fn catalog_change(
+        &mut self,
+        previous: CatalogView,
+        scope: Option<&ModelRouteScope>,
+    ) -> Option<(PluginRunContext, CatalogChange)> {
+        let context = self.events.clone()?;
+        let current = self.catalog_view(scope);
+        let revision = self.catalog_revision.checked_add(1)?;
+        if scope.is_none()
+            && let Some((provider_id, model_id)) = single_model_change(&previous, &current)
+        {
+            let capabilities = current
+                .0
+                .get(&provider_id)
+                .and_then(|(_, models)| models.get(&model_id))
+                .cloned();
+            self.catalog_revision = revision;
+            return Some((
+                context,
+                CatalogChange::Model(CatalogModelUpdated {
+                    provider_id,
+                    model_id,
+                    revision,
+                    capabilities,
+                }),
+            ));
+        }
+        let mut changed: BTreeSet<_> = previous
+            .0
+            .keys()
+            .chain(current.0.keys())
+            .filter(|id| previous.0.get(*id) != current.0.get(*id))
+            .cloned()
+            .collect();
+        if previous.1 != current.1 {
+            changed.extend(
+                previous
+                    .1
+                    .into_iter()
+                    .chain(current.1)
+                    .filter_map(|model| model.provider_id),
+            );
+        } else if changed.is_empty() {
+            return None;
+        }
+        self.catalog_revision = revision;
+        Some((
+            context,
+            CatalogChange::Refresh(CatalogUpdated {
+                revision,
+                changed_provider_ids: changed.into_iter().collect(),
+            }),
+        ))
+    }
+
     fn default_model<'a>(&'a self, startup: &'a ModelRef) -> Option<&'a ModelRef> {
         match &self.deployment_default {
             DeploymentDefault::Startup => Some(startup),
@@ -97,6 +188,89 @@ impl RegistryState {
     }
 }
 
+type CatalogView = (
+    BTreeMap<String, (ModelProviderInfo, BTreeMap<String, ModelCapabilities>)>,
+    Option<ModelRef>,
+);
+
+// Compare the committed public view. Credential rotation or an equivalent
+// replacement is not a catalog edit. A provider-wide change stays a full refresh.
+fn single_model_change(before: &CatalogView, after: &CatalogView) -> Option<(String, String)> {
+    if before.1 != after.1 || !before.0.keys().eq(after.0.keys()) {
+        return None;
+    }
+    let mut changed = None;
+    for (provider, (old, previous)) in &before.0 {
+        let (new, current) = &after.0[provider];
+        if old.name != new.name || old.default_model != new.default_model {
+            return None;
+        }
+        if old == new && previous == current {
+            continue;
+        }
+        let mut edits = previous
+            .keys()
+            .filter(|id| previous.get(*id) != current.get(*id))
+            .chain(current.keys().filter(|id| !previous.contains_key(*id)));
+        // Pure reordering is a catalog refresh, not a single-model change.
+        let id = edits.next()?;
+        if changed.is_some() || edits.next().is_some() {
+            return None;
+        }
+        changed = Some((provider.clone(), id.clone()));
+    }
+    changed
+}
+
+fn emit_catalog_change(
+    change: Option<(PluginRunContext, CatalogChange)>,
+    scope: Option<&ModelRouteScope>,
+) {
+    let Some((context, payload)) = change else {
+        return;
+    };
+    // A full registry change during a forced deployment refresh is already
+    // covered by the coordinator's completion notification. Capture the state
+    // before spawning so a later completion cannot cause a duplicate signal.
+    let refresh_pending = matches!(&payload, CatalogChange::Refresh(_))
+        && scope.is_none()
+        && context
+            .context()
+            .root()
+            .get::<CatalogRefreshActivity>()
+            .ok()
+            .and_then(|activity| activity.call(|activity, _| (activity.0)()).ok())
+            .unwrap_or(false);
+    // Provider replacement can run under another plugin's configuration lock.
+    let publisher = context.clone();
+    let scope = scope.cloned();
+    let _ = context.spawn_task(async move {
+        match payload {
+            CatalogChange::Refresh(refresh) => {
+                let mut event = envelope::<CatalogUpdatedEvent, _>("cac-llm", refresh)
+                    .with_visibility(CatalogUpdatedEvent::VISIBILITY);
+                if refresh_pending {
+                    event = event.with_visibility(core_domain_events::EventVisibility::Internal);
+                }
+                if let Some(scope) = scope {
+                    event = event
+                        .with_visibility(core_domain_events::EventVisibility::Internal)
+                        .with_tags(BTreeMap::from([("owner_id".to_owned(), scope.owner_id)]));
+                    if let Some(workspace) = scope.workspace_id {
+                        event = event.with_workspace(workspace);
+                    }
+                }
+                let _ = publisher.emit::<CatalogUpdatedEvent>(event);
+            }
+            CatalogChange::Model(model) => {
+                let event = envelope::<CatalogModelUpdatedEvent, _>("cac-llm", model)
+                    .with_visibility(CatalogModelUpdatedEvent::VISIBILITY);
+                let _ = publisher.emit::<CatalogModelUpdatedEvent>(event);
+            }
+        }
+    });
+}
+
 pub(crate) struct ModelRegistry {
     default: ModelRef,
     registry: Arc<ProviderRegistry>,
@@ -131,14 +305,25 @@ impl ModelRegistry {
             })
             .collect();
         Self {
-            default,
+            default: default.clone(),
             registry: Arc::new(RwLock::new(RegistryState {
                 active: true,
                 providers,
                 scoped: BTreeMap::new(),
                 deployment_default: DeploymentDefault::Startup,
+                startup_default: default,
+                catalog_revision: 0,
+                events: None,
             })),
         }
+    }
+
+    pub(crate) fn with_events(self, context: PluginRunContext) -> Self {
+        self.registry
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .events = Some(context);
+        self
     }
 
     fn providers_in(&self, scope: Option<&ModelRouteScope>) -> Vec<ModelProviderInfo> {
@@ -262,6 +447,7 @@ impl ModelRegistry {
             return Err(ErrorCategory::Conflict);
         }
 
+        let before = registry.catalog_view(None);
         let mut replacements = Vec::with_capacity(registrations.len());
         let mut retired = Vec::new();
         let mut retired_handles = Vec::new();
@@ -286,7 +472,9 @@ impl ModelRegistry {
             registry.deployment_default = default;
         }
         *handles = replacements;
+        let change = registry.catalog_change(before, None);
         drop(registry);
+        emit_catalog_change(change, None);
         drop(retired);
         drop(retired_handles);
         Ok(())
@@ -507,6 +695,7 @@ impl ScopedAdapterLease for ScopedLease {
         let mut displaced = Vec::new();
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
+        let before = registry.catalog_view(Some(&self.scope));
         let snapshot = registry
             .scoped
             .get_mut(&self.scope)
@@ -526,7 +715,9 @@ impl ScopedAdapterLease for ScopedLease {
         }
         registration.refresh_from(previous, &mut displaced)?;
         let retired = std::mem::replace(previous, Arc::new(registration));
+        let change = registry.catalog_change(before, Some(&self.scope));
         drop(registry);
+        emit_catalog_change(change, Some(&self.scope));
         drop(retired);
         Ok(())
     }
@@ -555,6 +746,7 @@ impl ScopedAdapterLease for ScopedLease {
         pending.owner = self.owner.clone();
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
+        let before = registry.catalog_view(Some(&self.scope));
         let previous = registry
             .scoped
             .get_mut(&self.scope)
@@ -575,7 +767,9 @@ impl ScopedAdapterLease for ScopedLease {
         }
         previous.retire();
         let retired = std::mem::replace(previous, pending);
+        let change = registry.catalog_change(before, Some(&self.scope));
         drop(registry);
+        emit_catalog_change(change, Some(&self.scope));
         drop(retired);
         drop(superseded);
         Ok(())
@@ -584,16 +778,22 @@ impl ScopedAdapterLease for ScopedLease {
 
 impl Drop for ScopedLease {
     fn drop(&mut self) {
-        let removed = self.registry.upgrade().and_then(|registry| {
+        let result = self.registry.upgrade().and_then(|registry| {
             let mut registry = registry.write().unwrap_or_else(|error| error.into_inner());
+            let before = registry.catalog_view(Some(&self.scope));
             let previous = registry.scoped.get(&self.scope)?;
             if !Arc::ptr_eq(&previous.owner, &self.owner) {
                 return None;
             }
             previous.retire();
-            registry.scoped.remove(&self.scope)
+            let removed = registry.scoped.remove(&self.scope);
+            let change = registry.catalog_change(before, Some(&self.scope));
+            Some((removed, change))
         });
-        drop(removed);
+        if let Some((removed, change)) = result {
+            emit_catalog_change(change, Some(&self.scope));
+            drop(removed);
+        }
     }
 }
 
@@ -678,6 +878,7 @@ impl AdapterLease for DeploymentLease {
         let mut displaced = Vec::new();
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
+        let before = registry.catalog_view(None);
         let previous = registry
             .providers
             .get_mut(&self.provider_id)
@@ -687,7 +888,9 @@ impl AdapterLease for DeploymentLease {
         }
         registration.refresh_from(previous, &mut displaced)?;
         let retired = std::mem::replace(previous, Arc::new(registration));
+        let change = registry.catalog_change(before, None);
         drop(registry);
+        emit_catalog_change(change, None);
         drop(retired);
         Ok(())
     }
@@ -703,6 +906,7 @@ impl AdapterLease for DeploymentLease {
         let mut registration = Registration::validated(provider, adapters)?;
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
+        let before = registry.catalog_view(None);
         let previous = registry
             .providers
             .get_mut(&self.provider_id)
@@ -715,7 +919,9 @@ impl AdapterLease for DeploymentLease {
         self.lease.store(false, Ordering::Release);
         self.lease = registration.lease.clone();
         let retired = std::mem::replace(previous, registration);
+        let change = registry.catalog_change(before, None);
         drop(registry);
+        emit_catalog_change(change, None);
         drop(retired);
         Ok(())
     }
@@ -723,19 +929,24 @@ impl AdapterLease for DeploymentLease {
 
 impl Drop for DeploymentLease {
     fn drop(&mut self) {
-        let removed = self.registry.upgrade().and_then(|registry| {
+        let result = self.registry.upgrade().and_then(|registry| {
             let mut registry = registry.write().unwrap_or_else(|error| error.into_inner());
+            let before = registry.catalog_view(None);
             self.lease.store(false, Ordering::Release);
             if Arc::ptr_eq(
                 &registry.providers.get(&self.provider_id)?.lease,
                 &self.lease,
             ) {
-                registry.providers.remove(&self.provider_id)
+                let removed = registry.providers.remove(&self.provider_id);
+                Some((removed, registry.catalog_change(before, None)))
             } else {
                 None
             }
         });
-        drop(removed);
+        if let Some((removed, change)) = result {
+            emit_catalog_change(change, None);
+            drop(removed);
+        }
     }
 }
 
@@ -1077,6 +1288,8 @@ impl PinnedRoute {
         request: KernelModelRequest<'_>,
         context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
+        let mut context = context;
+        context.enforce_model_single_shot();
         let model = self.route.model_ref.clone();
         let mut stream = self.dispatch_chunks(request, context.clone())?;
         let mut log = CallLog::start(
@@ -1318,8 +1531,12 @@ impl ModelRuntimeBackend for ModelRegistry {
         {
             return Err(ErrorCategory::Conflict);
         }
+        let before = registry.catalog_view(None);
         let handles = self.handles_for(&registrations);
         registry.providers.extend(registrations);
+        let change = registry.catalog_change(before, None);
+        drop(registry);
+        emit_catalog_change(change, None);
         Ok(handles)
     }
 
@@ -1393,12 +1610,16 @@ impl ModelRuntimeBackend for ModelRegistry {
         if !registry.active {
             return Err(ErrorCategory::Unavailable);
         }
+        let before = registry.catalog_view(Some(scope));
         match registry.scoped.entry(scope.clone()) {
             Entry::Vacant(entry) => {
                 entry.insert(snapshot);
             }
             Entry::Occupied(_) => return Err(ErrorCategory::Conflict),
         }
+        let change = registry.catalog_change(before, Some(scope));
+        drop(registry);
+        emit_catalog_change(change, Some(scope));
         Ok(ScopedAdapterHandle::new(ScopedLease {
             registry: Arc::downgrade(&self.registry),
             scope: scope.clone(),

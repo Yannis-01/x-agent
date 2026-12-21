@@ -34,13 +34,13 @@
 
 pub mod team;
 
+use agent_plugin_http::Path;
 use std::sync::Arc;
 
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::AgentTeam;
 use axum::body::Body;
 use axum::extract::Extension;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cordis_plugin_sdk::{GenerationCancellation, PluginRunContext};
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
@@ -136,7 +136,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         {
             let generation = Arc::clone(&generation);
             move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>,
+                  path: Path<String>,
                   body: Body| {
                 let generation = Arc::clone(&generation);
                 async move { team::set_member_modes(generation.active(), principal, path, body).await }
@@ -149,8 +149,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_MEMBER_SHUTDOWN_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<team::MemberPath>| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<team::MemberPath>| {
                 let generation = Arc::clone(&generation);
                 async move { team::shutdown_member(generation.active(), principal, path).await }
             }
@@ -162,8 +161,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_MEMBER_TERMINATE_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<team::MemberPath>| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<team::MemberPath>| {
                 let generation = Arc::clone(&generation);
                 async move { team::terminate_member(generation.active(), principal, path).await }
             }
@@ -175,9 +173,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_SEND_MESSAGE_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>,
-                  body: Body| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<String>, body: Body| {
                 let generation = Arc::clone(&generation);
                 async move { team::send_message(generation.active(), principal, path, body).await }
             }
@@ -278,10 +274,7 @@ pub(crate) fn coordination_error(error: AgentTeamError) -> ErrorResponse {
 
 /// 按错误信封自带的状态码生成 HTTP 响应。
 pub(crate) fn error_response(error: ErrorResponse) -> Response {
-    // `ErrorResponse` 只会产生合法的 HTTP 状态码；越界值说明契约类型被误用。
-    let status =
-        StatusCode::from_u16(error.status).expect("ErrorResponse carries a valid HTTP status");
-    (status, axum::Json(error)).into_response()
+    agent_plugin_http::ApiError::from(error).into_response()
 }
 
 /// 读取并解码 JSON 请求体；超限与解码失败各自给出固定文案的 [`ErrorResponse`]。

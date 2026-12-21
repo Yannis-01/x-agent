@@ -86,7 +86,9 @@ impl JsonlStore {
         // 不依赖本锁（也就不存在"迁移等读锁、追加等回执"的环）。
         let relocation = self.relocation_lock(session_id);
         let relocation_guard = relocation.read().await;
-        let (target, agent_file_created) = self.prepare_append_target(session_id, &entry).await?;
+        let (target, agent_file_created) = self
+            .prepare_append_target(session_id, &entry, explicit_uuid.is_some())
+            .await?;
         let file = target.file();
         let runtime = target.runtime();
         let reserved = self.reserve_append(
@@ -150,6 +152,7 @@ impl JsonlStore {
         &self,
         session_id: &SessionId,
         entry: &EntryValue,
+        need_identity: bool,
     ) -> Result<(Target, bool), TranscriptError> {
         let agent_id = sidechain_agent_id(entry);
         if let Some(agent_id) = agent_id {
@@ -171,16 +174,29 @@ impl JsonlStore {
                     Err(error) => return Err(io_error(session_id, error)),
                 };
             }
-            let loaded = self.cache.load(&file).await;
-            if loaded.read_failed {
+            // 优先复用完整读路径已经算好的写侧初始化状态；没有或文件已变化时才只扫描
+            // 写侧初始化需要的元信息（格式版本、分支基线、最大修订号、uuid 索引）。
+            let mut init = match self.take_write_init(&file) {
+                Some(init) => init,
+                None => super::super::write_init::scan(file.clone()).await,
+            };
+            if init.read_failed {
                 return Err(io_error(
                     session_id,
                     "transcript read failed; refusing to initialize write state",
                 ));
             }
-            if !initialize(runtime, &loaded) {
-                return Err(super::unsupported_format(session_id, loaded.format));
+            if need_identity && !init.identity_loaded {
+                init.identity = super::super::write_init::scan_identity(file.clone()).await;
+                init.identity_loaded = true;
             }
+            let format = init.format;
+            if !initialize(runtime, init) {
+                return Err(super::unsupported_format(session_id, format));
+            }
+        } else if need_identity && !super::identity_loaded(runtime) {
+            let loaded = super::super::write_init::scan_identity(file.clone()).await;
+            super::merge_loaded_identity(runtime, loaded);
         }
         Ok((target, agent_file_created))
     }
@@ -250,7 +266,7 @@ impl JsonlStore {
         let revision = rt.revision;
         let uuid = value.get(UUID).and_then(Value::as_str).map(str::to_owned);
         if let Some(uuid) = &uuid {
-            rt.identity.recorded.insert(uuid.clone(), revision);
+            rt.identity.insert(uuid, revision);
         }
         let mut value = normalize_entry(value);
         // 文件的第一条条目声明格式版本：空文件由这次写入补上，之后不再写。

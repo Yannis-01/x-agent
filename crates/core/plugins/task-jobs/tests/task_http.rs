@@ -179,8 +179,12 @@ async fn task_routes_require_an_authenticated_identity() {
     for (path, method) in paths {
         let (status, body) = request(&fixture.router, method, &path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["code"], "permission_denied", "{body}");
-        assert_eq!(body["detail"], "Bearer token required", "{body}");
+        assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+        assert_eq!(body["error"]["error_code"], "auth.invalid_request");
+        assert_eq!(
+            body["error"]["message"], "Missing authentication token",
+            "{body}"
+        );
     }
 }
 
@@ -196,8 +200,11 @@ async fn unmounted_task_routes_report_the_registry_as_unavailable() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable", "{body}");
-    assert_eq!(body["detail"], "task registry is unavailable", "{body}");
+    assert_eq!(body["error"]["error_code"], "unavailable", "{body}");
+    assert_eq!(
+        body["error"]["message"], "task registry is unavailable",
+        "{body}"
+    );
 
     let (status, body) = request(
         &router,
@@ -207,7 +214,7 @@ async fn unmounted_task_routes_report_the_registry_as_unavailable() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable", "{body}");
+    assert_eq!(body["error"]["error_code"], "unavailable", "{body}");
 }
 
 #[tokio::test]
@@ -328,8 +335,11 @@ async fn invalid_list_query_is_a_validation_error() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation", "{body}");
-    assert_eq!(body["detail"], "invalid task query", "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    let issue = &body["error"]["details"]["validation_errors"][0];
+    assert_eq!(issue["path"][0], "status", "{body}");
+    assert_eq!(issue["message"], "Invalid option", "{body}");
+    assert!(issue["expected"].as_array().is_some_and(|v| !v.is_empty()));
 }
 
 #[tokio::test]
@@ -344,8 +354,9 @@ async fn unknown_tasks_are_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "task.not_found", "{body}");
-    assert_eq!(body["detail"], "task not found", "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["error_code"], "task.not_found");
+    assert_eq!(body["error"]["message"], "Task not found", "{body}");
 
     let (status, body) = request(
         &fixture.router,
@@ -355,8 +366,9 @@ async fn unknown_tasks_are_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "task.not_found", "{body}");
-    assert_eq!(body["detail"], "task not found", "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["error_code"], "task.not_found");
+    assert_eq!(body["error"]["message"], "Task not found", "{body}");
 }
 
 #[tokio::test]

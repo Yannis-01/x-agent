@@ -4,7 +4,7 @@ use super::*;
 use serde_json::json;
 
 #[tokio::test]
-async fn invalid_write_bodies_use_problem_details_without_echoing_input() {
+async fn invalid_write_bodies_use_api_error_without_echoing_input() {
     let app = router(ServerState::default());
     let cases = [
         (
@@ -42,8 +42,8 @@ async fn invalid_write_bodies_use_problem_details_without_echoing_input() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["code"], "validation");
-        assert_eq!(body["status"], 400);
+        assert_eq!(body["error"]["error_code"], "validation");
+        assert_eq!(body["error"]["code"], "invalid_request");
         assert!(!String::from_utf8_lossy(&bytes).contains("secret_field"));
     }
 }

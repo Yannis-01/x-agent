@@ -15,16 +15,20 @@
 //! 项目级的技能随工作目录变化。处理函数从请求的 `directory` 参数或请求头
 //! 取得工作目录（见 `RequestDirectory`），并把它交给技能目录；没有给出时
 //! 使用进程的当前工作目录。
+//!
+//! 命令的接口由 `command` 模块实现，它们在未挂载时的路由声明与技能的声明
+//! 合在下面同一份 [`HTTP_ROUTES`] 里。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
+};
 use axum::{
-    Json,
-    extract::{Extension, Path, Query},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::Extension,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::skill::{SkillGetPath, SkillGetQuery, SkillGetQueryScope};
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
 use extension_management_contracts::extensions::SkillDetail;
@@ -43,7 +47,10 @@ use std::{io, path::PathBuf, sync::Arc};
 const DETAIL_LINE_LIMIT: usize = 80;
 const DETAIL_CHAR_LIMIT: usize = 5000;
 
-/// 技能接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
+/// 技能接口和命令接口在未挂载时仍然对外声明，返回与迁移前一致的 503。
+///
+/// 命令接口的声明排在技能接口之后，与合并前宿主路由表里“技能插件、命令
+/// 插件”的先后顺序一致；提示文字也保持不变。
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     DeclaredRoute {
         method: Method::GET,
@@ -129,42 +136,102 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "skill catalogue is not mounted",
     },
+    // 以下是命令接口，处理函数在 `command::http`。
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v1/command",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/command",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v1/commands",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v1/command/{name}",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::DELETE,
+        path: "/api/v1/command/{name}",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/command/all",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/command/{commandId}/detail",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::DELETE,
+        path: "/api/v2/command/{commandId}",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
 ];
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
+    api_error(
+        StatusCode::UNAUTHORIZED,
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
     )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+}
+
+/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
+/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
+fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
+    ApiError::new(status, code, message)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .into_response()
 }
 
 fn extension_error(error: skill_command_contracts::ExtensionError) -> Response {
     use skill_command_contracts::ExtensionError;
-    let (status, code) = match &error {
-        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+    // 先取出说明文字，再按错误的种类选择状态码和类别。
+    let message = error.to_string();
+    match error {
+        ExtensionError::NotFound(_) => ApiError::not_found("not_found", message).into_response(),
         ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
-            (StatusCode::FORBIDDEN, "permission_denied")
+            api_error(StatusCode::FORBIDDEN, ApiErrorCode::Forbidden, message)
         }
-        ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
-        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
-        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
-    };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
-        .into_response()
+        ExtensionError::Locked(_) => {
+            api_error(StatusCode::CONFLICT, ApiErrorCode::Conflict, message)
+        }
+        ExtensionError::Invalid(_, _) => {
+            ApiError::invalid_request("validation", message).into_response()
+        }
+        ExtensionError::Unavailable(_) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            message,
+        ),
+        // 这个来源不提供该操作（例如插件提供的资产不能被删除）。`ApiError`
+        // 对 405 没有固定的类别，与 `method_not_allowed()` 保持一致。
+        ExtensionError::Unsupported(_) => api_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            ApiErrorCode::InvalidRequest,
+            message,
+        ),
+    }
 }
 
 /// enable / disable / remove 共用的回执形状：`{ success, message }`。
@@ -417,12 +484,25 @@ pub(crate) struct SkillExistsQueryParams {
     pub directory: Option<String>,
 }
 
+fn required(field: &str) -> Response {
+    ApiError::validation_error(
+        "skill.invalid_request",
+        field,
+        &format!("{field} is required"),
+        &[],
+    )
+    .into_response()
+}
+
 fn exists(
     service: &SkillCatalogService,
     _headers: &HeaderMap,
     request: &RequestDirectory,
     query: &SkillExistsQueryParams,
 ) -> Response {
+    if query.id.trim().is_empty() {
+        return required("id");
+    }
     let directory = directory(query.directory.as_deref(), request);
     // 调用方指明作用域时只查该作用域：项目级和用户级可以各有一份同名技能，
     // “用户级有没有”不能用它“项目级有没有”来回答。
@@ -612,8 +692,11 @@ async fn enable(
     body: Option<Json<SkillEnableRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "id is required");
+        return required("id");
     };
+    if request.id.trim().is_empty() {
+        return required("id");
+    }
     // `state` 省略时恢复为完全启用；给出时使用设计的中间状态。
     let skill_state = match request.state {
         None => SkillState::On,
@@ -631,8 +714,11 @@ async fn disable(
     body: Option<Json<SkillDisableRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "id is required");
+        return required("id");
     };
+    if request.id.trim().is_empty() {
+        return required("id");
+    }
     let directory = directory(request.directory.as_deref(), request_dir);
     set_state(service, &request.id, SkillState::Off, &directory)
 }
@@ -663,8 +749,11 @@ async fn delete(
     body: Option<Json<SkillRemoveRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "id is required");
+        return required("id");
     };
+    if request.id.trim().is_empty() {
+        return required("id");
+    }
     let directory = directory(request.directory.as_deref(), request_dir);
     // 请求指定了作用域时，必须删除该作用域里的那一份。按名称查询得到的是
     // 同名裁决后的胜出者（项目级覆盖用户级），用它来删除会让“删除用户级技能”
@@ -705,8 +794,11 @@ async fn validate(
     body: Option<Json<SkillValidateRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "filePath is required");
+        return required("filePath");
     };
+    if request.file_path.trim().is_empty() {
+        return required("filePath");
+    }
     // 读取和解析放到阻塞线程池：`filePath` 指向的是用户选择的任意文件，
     // 同步读会占住处理请求的执行线程。读取本身由校验器限制在 64 KiB 以内，
     // 所以不会按文件大小分配内存。
@@ -717,12 +809,11 @@ async fn validate(
     .await;
     let errors = match loaded {
         // 阻塞任务 panic 或被取消：按内部错误处理，不把请求挂死。
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new("internal", error.to_string(), true)),
-            )
-                .into_response();
+        Err(error) => return ApiError::internal(error.to_string()).into_response(),
+        Ok(Err(codeagent_extension_assets::AssetError::Io(error)))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return ApiError::not_found("skill.not_found", "Skill file not found").into_response();
         }
         Ok(Err(error)) => vec![SkillValidationError {
             field: "path".into(),

@@ -173,6 +173,7 @@ impl ShutdownHarness {
             joined_at: Utc::now(),
             updated_at: Utc::now(),
             task_id,
+            pre_plan_mode: None,
         }
     }
 

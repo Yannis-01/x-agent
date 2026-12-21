@@ -8,7 +8,7 @@
 
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Query, StatusCode};
 use axum::Extension;
-use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{SessionInfoGetEvent, SessionService};
 use context_management_contracts::session::{
     CreateSessionParams, ParentType, SessionError, SessionResponse,
 };
@@ -42,8 +42,11 @@ struct SessionQuery {
 struct CreateBody {
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default, rename = "parentID", alias = "parentId")]
     parent_id: Option<String>,
     agent: Option<String>,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, serde_json::Value>>,
     model: Option<CreateModel>,
     #[serde(default)]
     permission: Option<serde_json::Value>,
@@ -51,6 +54,7 @@ struct CreateBody {
     // 接口唯一接受的写法，继续兼容；两种写法都不能静默丢弃，否则会话会以默认模式登记。
     #[serde(default, rename = "permission_mode", alias = "permissionMode")]
     permission_mode: Option<String>,
+    #[serde(default, rename = "workspaceID", alias = "workspaceId")]
     workspace_id: Option<String>,
     #[serde(default)]
     set_current_as_parent: bool,
@@ -116,7 +120,7 @@ async fn create(
     query: SessionQuery,
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let params: BTreeMap<String, serde_json::Value> = body
+    let mut params: BTreeMap<String, serde_json::Value> = body
         .as_object()
         .map(|fields| {
             fields
@@ -125,15 +129,25 @@ async fn create(
                 .collect()
         })
         .unwrap_or_default();
+    // 契约的 metadata 是对象；保留原始字段名转交给订阅方的同时校验形状，非法类型按请求体错误拒绝。
+    if params
+        .get("metadata")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(invalid_request("metadata must be an object"));
+    }
     let body: CreateBody =
         serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
+    if let Some(metadata) = body.metadata {
+        params.insert(
+            "metadata".to_owned(),
+            serde_json::Value::Object(metadata.into_iter().collect()),
+        );
+    }
     let id = |value: Option<String>| value.map(SessionId::from);
     let permission_mode = match body.permission_mode.as_deref() {
         None | Some("") => None,
-        Some(name) => Some(
-            parse_permission_mode(name)
-                .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))?,
-        ),
+        Some(name) => Some(parse_permission_mode(name).ok_or_else(invalid_permission_mode)?),
     };
     let session_id = body.session_id.map(SessionId::from);
     let workspace = query.workspace.or(body.workspace_id);
@@ -237,6 +251,14 @@ async fn create(
         .await
         .map_err(session_error)?;
     let mut response = session_json(&response);
+    if let Some(workspace_id) = sessions
+        .api
+        .get_workspace_id(&created.context.session_id)
+        .ok()
+        .flatten()
+    {
+        response["workspaceID"] = serde_json::json!(workspace_id.as_str());
+    }
     if let Some(model) = selected_model
         && model.provider_id.is_some()
     {
@@ -253,7 +275,32 @@ async fn create(
     if let Some(mode) = effective_permission_mode(context, &created.context.session_id).await {
         response["permission_mode"] = serde_json::Value::String(mode);
     }
+    let response = dispatch_info_get_waterfall(&context.root(), response).await;
     Ok(Json(response))
+}
+
+/// 派发 `post/session/get` waterfall：补齐 `gitBranch` 等会话对象上的领域字段。
+///
+/// 与 GET 会话端点一致，没有订阅方时原样返回；分发失败只记日志，不改变会话创建结果。
+pub(super) async fn dispatch_info_get_waterfall(
+    root: &Context,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let terminal_body = body.clone();
+    match root
+        .waterfall::<SessionInfoGetEvent, _, _>(body, move |body| async move { Ok(body) })
+        .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::warn!(
+                target: "codeagent_session_controller",
+                error = ?error,
+                "session_create_info_get_waterfall_failed"
+            );
+            terminal_body
+        }
+    }
 }
 
 /// 会话当前生效的权限模式，由权限插件提供；只保留契约里已知的模式。
@@ -272,6 +319,22 @@ pub(super) fn model_selection_unavailable() -> ApiError {
         "session model selection is unavailable",
     )
     .expect("service unavailable error supports HTTP 503")
+}
+
+pub(super) fn invalid_permission_mode() -> ApiError {
+    ApiError::validation_error(
+        "session.invalid_request",
+        "permission_mode",
+        "Invalid option",
+        &[
+            "default",
+            "acceptEdits",
+            "bypassPermissions",
+            "dontAsk",
+            "plan",
+            "auto",
+        ],
+    )
 }
 
 pub(super) fn invalid_request(message: &str) -> ApiError {

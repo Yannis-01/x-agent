@@ -3,7 +3,7 @@
 //! 依次是策略过滤、项目审批、启停状态。前一步不通过时不再看后面的步骤。
 //! 策略拒绝不能通过启用绕过；停用和等待审批可以由用户显式连接来解决。
 
-use mcp_contracts::{McpScope, McpServerEntry};
+use mcp_contracts::{McpError, McpScope, McpServerEntry};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -127,6 +127,21 @@ pub(crate) fn decide(entry: &McpServerEntry, policy: &Policy) -> Verdict {
         return Verdict::Disabled("disabled".to_owned());
     }
     Verdict::Connect
+}
+
+/// The explicit enable belongs to the server snapshot that was checked.
+pub(crate) fn after_enable(
+    expected: &McpServerEntry,
+    current: Option<McpServerEntry>,
+    policy: &Policy,
+) -> Result<McpServerEntry, McpError> {
+    let current = current.filter(|entry| entry == expected).ok_or_else(|| {
+        McpError::Conflict("the MCP configuration changed while enabling the server".to_owned())
+    })?;
+    if let Verdict::Denied(reason) = decide(&current, policy) {
+        return Err(McpError::PermissionDenied(reason));
+    }
+    Ok(current)
 }
 
 /// 策略里的一个条目可以写服务器名、启动命令或端点地址。

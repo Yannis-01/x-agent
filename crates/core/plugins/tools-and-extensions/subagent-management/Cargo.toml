@@ -11,12 +11,14 @@ logical_plugins = ["subagent_management"]
 
 [dependencies]
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
+configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 core-wire = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
+environment-management-contracts = { workspace = true }
 agent-plugin-http = { path = "../../../../common/plugin-http" }
 axum = "0.8"
 serde = "1"

@@ -100,7 +100,7 @@ fn provider(address: SocketAddr, bus: Arc<crate::hooks::ModelHookBus>) -> HttpsM
     provider
 }
 
-fn structured_call() -> AdapterCall {
+pub(super) fn structured_call() -> AdapterCall {
     AdapterCall {
         messages: vec![AdapterMessage {
             role: Role::User,
@@ -321,6 +321,21 @@ async fn before_hook_blocks_the_request_with_a_custom_error() {
 
 #[tokio::test]
 async fn failed_hook_rewrites_the_request_body_and_retries() {
+    assert_failed_hook_retries(false, None).await;
+}
+
+#[tokio::test]
+async fn failed_hook_with_agent_preference_counts_each_attempt_once() {
+    assert_failed_hook_retries(true, None).await;
+}
+
+#[tokio::test]
+async fn custom_hook_retry_obeys_the_shared_budget_even_without_agent_preferences() {
+    assert_failed_hook_retries(false, Some(0)).await;
+    assert_failed_hook_retries(false, Some(1)).await;
+}
+
+async fn assert_failed_hook_retries(with_agent_preference: bool, retries: Option<u32>) {
     let started = Arc::new(AtomicUsize::new(0));
     let retried = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -394,11 +409,58 @@ async fn failed_hook_rewrites_the_request_body_and_retries() {
     })
     .await;
     let provider = provider(address, bus);
-    let chunks: Vec<_> = provider
-        .stream_structured(structured_call(), context(), 64)
-        .unwrap()
-        .collect()
-        .await;
+    use cac_llm_contracts::request_log::{AttemptEvent, AttemptObserver, with_attempt_observer};
+    let (send, recv) = std::sync::mpsc::channel();
+    let observer: AttemptObserver = Arc::new(move |event| match event {
+        AttemptEvent::RetryScheduled(retry) => send.send(Some(retry)).unwrap(),
+        AttemptEvent::Start => send.send(None).unwrap(),
+        _ => {}
+    });
+    let mut context = context();
+    context.set_model_max_attempts(std::num::NonZeroU32::new(3).unwrap());
+    let preference = with_agent_preference.then(|| {
+        crate::reasoning_policy::AgentPreference::apply(
+            &context,
+            &core_contracts::ModelRef {
+                provider_id: None,
+                model_id: "chat".into(),
+            },
+            None,
+            &mut model_access_contracts::inference::CallControls::default(),
+            None,
+            model_access_contracts::inference::EffortValue("high".into()),
+        )
+    });
+    context.set_model_route_check(|| true);
+    let budget = retries.map(agent_model_inference_support::RetryBudget::new);
+    let open = || {
+        provider
+            .stream_structured(structured_call(), context, 64)
+            .unwrap()
+    };
+    let source = match &budget {
+        Some(budget) => budget.open(open),
+        None => open(),
+    };
+    let source = crate::reasoning_policy::scope_stream(preference, source);
+    let chunks: Vec<_> = with_attempt_observer(observer, source.collect()).await;
+    if let Some(budget) = budget {
+        assert_eq!(budget.remaining(), 0);
+    }
+    if retries == Some(0) {
+        assert!(matches!(chunks.last(), Some(Chunk::Finish(Err(_)))));
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert!(recv.try_recv().is_err());
+        server.abort();
+        return;
+    }
+    let Some(retry) = recv.try_recv().unwrap() else {
+        panic!("missing retry decision")
+    };
+    assert_eq!(retry.retry_number, 1);
+    assert!(retry.delay.is_zero());
+    assert!(matches!(recv.try_recv(), Ok(None)));
+    assert!(recv.try_recv().is_err());
     let Some(Chunk::Finish(Ok(reply))) = chunks.last() else {
         panic!("expected the retried attempt to succeed: {chunks:?}");
     };

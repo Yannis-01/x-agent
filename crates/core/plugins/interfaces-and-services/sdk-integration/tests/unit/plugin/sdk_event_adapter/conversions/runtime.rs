@@ -204,57 +204,6 @@ fn file_edits_translate_to_both_wire_views() {
 }
 
 #[test]
-fn live_stream_events_translate_with_envelope_occurred_at() {
-    let token = envelope(
-        ev::LiveTokenEvent::NAME,
-        "2026-12-14T00:00:04.000Z",
-        ev::LiveToken {
-            turn_id: TurnId::from("t"),
-            attempt_id: "att-1".into(),
-            text: "hi".into(),
-            stream_sequence: 3,
-            turn_state_version: 7,
-            token_index: 2,
-        },
-    );
-    let adapted = runtime::live_token(&token).unwrap().unwrap();
-    let (sdk_type, properties) = adapted.into_parts();
-    assert_eq!(sdk_type, "message.part.delta");
-    assert_eq!(
-        properties,
-        serde_json::json!({
-            "text": "hi", "token_index": 2, "turn_state_version": 7,
-            "turnID": "t", "turnStateVersion": 7, "attemptID": "att-1",
-            "streamSequence": 3, "occurredAt": "2026-12-14T00:00:04.000Z",
-        })
-    );
-
-    let phase = envelope(
-        ev::LiveToolPhaseEvent::NAME,
-        "2026-12-14T00:00:05.000Z",
-        ev::LiveToolPhase {
-            turn_id: TurnId::from("t"),
-            attempt_id: "att-1".into(),
-            operation: "bash".into(),
-            phase: "started".into(),
-            stream_sequence: 4,
-            turn_state_version: 7,
-        },
-    );
-    let adapted = runtime::live_tool_phase(&phase).unwrap().unwrap();
-    let (sdk_type, properties) = adapted.into_parts();
-    assert_eq!(sdk_type, "message.part.updated");
-    assert_eq!(
-        properties,
-        serde_json::json!({
-            "operation": "bash", "phase": "started", "turnID": "t",
-            "turnStateVersion": 7, "attemptID": "att-1", "streamSequence": 4,
-            "occurredAt": "2026-12-14T00:00:05.000Z",
-        })
-    );
-}
-
-#[test]
 fn corrupt_payloads_are_skipped() {
     let mut event = envelope(
         ev::LlmChunkReceivedEvent::NAME,
@@ -474,20 +423,13 @@ fn tool_progress_projection_carries_the_wire_fields() {
 #[test]
 fn adapt_public_event_renames_domain_events_for_the_extension_path() {
     let event = envelope(
-        ev::LiveTokenEvent::NAME,
+        ev::LlmChunkReceivedEvent::NAME,
         "2026-12-14T00:00:06.000Z",
-        ev::LiveToken {
-            turn_id: TurnId::from("t"),
-            attempt_id: "att-1".into(),
-            text: "hi".into(),
-            stream_sequence: 5,
-            turn_state_version: 7,
-            token_index: 3,
-        },
+        chunk(),
     );
     let (event_type, properties) = adapt_public_event(&event).expect("domain event adapts");
     assert_eq!(event_type, "message.part.delta");
-    assert_eq!(properties["text"], "hi");
+    assert_eq!(properties["delta"], "你");
 }
 
 #[test]
@@ -504,16 +446,9 @@ fn adapt_public_event_leaves_wire_events_untouched() {
 #[test]
 fn adapt_public_event_ignores_internal_records() {
     let mut event = envelope(
-        ev::LiveTokenEvent::NAME,
+        ev::LlmChunkReceivedEvent::NAME,
         "2026-12-14T00:00:08.000Z",
-        ev::LiveToken {
-            turn_id: TurnId::from("t"),
-            attempt_id: "att-1".into(),
-            text: "hi".into(),
-            stream_sequence: 6,
-            turn_state_version: 7,
-            token_index: 4,
-        },
+        chunk(),
     );
     event.visibility = EnvelopeVisibility::Internal;
     assert!(adapt_public_event(&event).is_none());
@@ -680,6 +615,14 @@ fn agent_failed_envelope_translates_to_session_error() {
     );
     let adapted = runtime::session_error(&event).unwrap().unwrap();
     let (sdk_type, properties) = adapted.into_parts();
+    // 模型重试与运行时终态共用 SDK 名称，注册表仍须把新旧终态都交给运行时。
+    for name in ["agent-runtime/agent.failed", "session.error"] {
+        let mut record = event.clone();
+        record.r#type = name.into();
+        let (kind, data) = adapt_public_event(&record).unwrap();
+        assert_eq!(kind, sdk_type);
+        assert_eq!(data, properties);
+    }
     assert_eq!(sdk_type, "session.error");
     assert_eq!(
         properties,

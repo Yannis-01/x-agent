@@ -317,7 +317,7 @@ fn log_stat_failure(path: &Path, error: &io::Error) {
 }
 
 /// 阻塞线程上的完整加载：按大小选择整读或分块流式路径；永不失败。
-fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
+pub(super) fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     let size = match fs::metadata(path) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == ErrorKind::NotFound => return LoadedTranscript::empty(),

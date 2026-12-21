@@ -69,15 +69,11 @@ impl WasiOnline {
 
 impl WasiSnapshot {
     pub(super) fn package_health(&self) -> Option<&WasiRuntimeHealth> {
-        self.tools
-            .package_health()
-            .or_else(|| self.memory.as_ref()?.package_health())
+        self.tools.package_health()
     }
 
     pub(super) fn exhausted_resource(&self) -> Option<ResourceKind> {
-        self.tools
-            .exhausted_resource()
-            .or_else(|| self.memory.as_ref()?.exhausted_resource())
+        self.tools.exhausted_resource()
     }
 
     pub(super) fn breaker_closed(&self) -> bool {

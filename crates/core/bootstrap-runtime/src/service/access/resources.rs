@@ -1,8 +1,7 @@
 //! 设备身份的路由级资源约束。
 
-use crate::{ErrorResponse, ServerState};
+use crate::ServerState;
 use axum::{
-    Json,
     extract::MatchedPath,
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
@@ -22,11 +21,11 @@ pub(super) async fn check_device_route(
         return Some(
             (
                 StatusCode::FORBIDDEN,
-                Json(ErrorResponse::new(
+                agent_plugin_http::ApiError::from_status(
+                    StatusCode::FORBIDDEN,
                     "permission_denied",
                     "a trusted launcher is required for this command",
-                    false,
-                )),
+                ),
             )
                 .into_response(),
         );

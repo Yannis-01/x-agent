@@ -424,6 +424,19 @@ pub trait CommandProvider: Send + Sync + 'static {
         let _ = directory;
         self.list()
     }
+    /// 同 `list_at`，但返回每个命令的完整内容，即摘要连同正文。
+    ///
+    /// 默认实现在 [`Self::list_at`] 的结果上逐条调用 [`Self::get_at`]，每条命令
+    /// 读取两次文件；持有文件内容的来源应该改写它，只扫描一遍。
+    fn definitions_at(
+        &self,
+        directory: Option<&std::path::Path>,
+    ) -> Result<Vec<CommandDefinition>, ExtensionError> {
+        self.list_at(directory)?
+            .into_iter()
+            .map(|summary| self.get_at(&summary.name, directory))
+            .collect()
+    }
     /// 同 `get`，但到 `directory` 这个工作目录里查找项目级的命令。
     fn get_at(
         &self,

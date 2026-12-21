@@ -311,7 +311,7 @@ async fn slash_list_requires_a_principal_on_both_versions() {
     for path in ["/api/v1/slash-command", "/api/v2/slash-command"] {
         let (status, body) = call(&router, "GET", path, None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
-        assert_eq!(body["code"], "permission_denied");
+        assert_eq!(body["error"]["code"], "unauthorized");
 
         let (status, body) = call(
             &router,
@@ -371,7 +371,7 @@ async fn session_command_maps_unknown_commands_and_requires_a_principal() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 
     let (status, body) = call(
         &router,
@@ -382,7 +382,7 @@ async fn session_command_maps_unknown_commands_and_requires_a_principal() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -402,7 +402,7 @@ async fn session_command_reports_a_missing_conversation_runtime() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable");
+    assert_eq!(body["error"]["code"], "service_unavailable");
 }
 
 fn submission_service(
@@ -517,9 +517,9 @@ async fn execute_requires_a_session_to_submit() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
     assert_eq!(
-        body["detail"],
+        body["error"]["message"],
         "session_id is required to submit a slash command"
     );
     assert!(seen.lock().unwrap().is_empty());
@@ -682,6 +682,30 @@ async fn execute_reports_a_missing_conversation_runtime_after_an_admission_not_f
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable");
-    assert_eq!(body["detail"], "agent runtime is unavailable");
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert_eq!(body["error"]["message"], "agent runtime is unavailable");
+}
+
+#[tokio::test]
+async fn both_session_command_versions_require_auth_and_a_command() {
+    let (_runtime, router) = start().await;
+    for version in ["v1", "v2"] {
+        let path = format!("/api/{version}/session/session-1/command");
+        let (status, _) = call(&router, "POST", &path, None, Some("{}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = call(
+            &router,
+            "POST",
+            &path,
+            Some(RequestPrincipal::Launcher),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["message"], "Command is required");
+        assert_eq!(
+            body["error"]["details"]["validation_errors"][0]["path"][0],
+            "command"
+        );
+    }
 }

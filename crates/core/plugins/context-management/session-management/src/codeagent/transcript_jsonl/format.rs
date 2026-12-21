@@ -367,6 +367,73 @@ pub fn scan_line_tags(line: &[u8]) -> Option<LineTags> {
     })
 }
 
+/// 只看行首的 `type`（`type=system` / `type=attachment` 时继续找紧随其后的顶层 `subtype`）
+/// 预判条目类别。
+///
+/// 写入端把 `type` / `subtype` 排在最前；命中这个形状时只需扫描行首一小段而不是整行。
+/// 返回 `None` 表示形状不符合（缺少 `type`、含转义等），调用方应回退到 [`scan_line_tags`]。
+pub fn scan_line_type_prefix(line: &[u8]) -> Option<Option<EntryType>> {
+    let at = skip_json_ws(line, 0);
+    if line.get(at) != Some(&b'{') {
+        return None;
+    }
+    let at = skip_json_ws(line, at + 1);
+    let (key, next) = scan_plain_string(line, at)?;
+    if key != b"type" {
+        return None;
+    }
+    let at = skip_json_ws(line, next);
+    if line.get(at) != Some(&b':') {
+        return None;
+    }
+    let at = skip_json_ws(line, at + 1);
+    let (disk_type, next) = scan_plain_string(line, at)?;
+    let disk_type = std::str::from_utf8(disk_type).ok()?;
+    let mut at = skip_json_ws(line, next);
+    if !matches!(disk_type, "system" | "attachment") {
+        return Some(EntryType::from_disk(disk_type, None));
+    }
+    if line.get(at) != Some(&b',') {
+        return (line.get(at) == Some(&b'}')).then(|| EntryType::from_disk(disk_type, None));
+    }
+    at += 1;
+    loop {
+        at = skip_json_ws(line, at);
+        if line.get(at) == Some(&b'}') {
+            return Some(EntryType::from_disk(disk_type, None));
+        }
+        if line.get(at) != Some(&b'"') {
+            return None;
+        }
+        let (key, next) = scan_plain_string(line, at)?;
+        at = skip_json_ws(line, next);
+        if line.get(at) != Some(&b':') {
+            return None;
+        }
+        at = skip_json_ws(line, at + 1);
+        if key == b"subtype" {
+            let (value, next) = scan_string_or_skip(line, at)?;
+            let subtype = match value {
+                Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+                None => None,
+            };
+            return Some(EntryType::from_disk(disk_type, subtype));
+        }
+        if key == b"message" {
+            // 消息体之前的顶层字段里没有 subtype：按缺失处理（后面再出现同名字段属异常输入，
+            // 由完整解析路径的重复键规则兜底；快速路径只在首条记录已校验后的现代行上启用）。
+            return Some(EntryType::from_disk(disk_type, None));
+        }
+        at = skip_json_value(line, at)?;
+        at = skip_json_ws(line, at);
+        match line.get(at) {
+            Some(b',') => at += 1,
+            Some(b'}') => return Some(EntryType::from_disk(disk_type, None)),
+            _ => return None,
+        }
+    }
+}
+
 /// 跳过 JSON 空白字符。
 fn skip_json_ws(line: &[u8], mut at: usize) -> usize {
     while matches!(line.get(at), Some(b' ' | b'\t' | b'\r' | b'\n')) {

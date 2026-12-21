@@ -1,0 +1,16 @@
+#!/bin/sh
+# Fallback C/ASM compiler for plain `cargo check --target aarch64-unknown-linux-gnu`
+# in CI containers that provide sccache + zig/cargo-zigbuild without gcc-aarch64-linux-gnu.
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:/usr/local/cargo/bin:/usr/local/bin:$PATH"
+if [ "$(uname -s)-$(uname -m)" = "Linux-aarch64" ] && command -v cc >/dev/null 2>&1; then
+    exec cc "$@"
+fi
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    exec aarch64-linux-gnu-gcc "$@"
+fi
+# Prevent cargo-zigbuild from recursively re-invoking sccache inside an sccache daemon worker.
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER SCCACHE_START_SERVER
+if command -v cargo-zigbuild >/dev/null 2>&1; then
+    exec cargo-zigbuild zig cc -- -g -target aarch64-linux-gnu.2.28 "$@"
+fi
+exec zig cc -target aarch64-linux-gnu.2.28 "$@"

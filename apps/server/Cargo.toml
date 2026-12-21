@@ -105,8 +105,6 @@
 [ "dev-dependencies"."codeagent-plugin-extension-management" ]
 "path" = "../../crates/core/plugins/tools-and-extensions/extension-management"
 
-[ "dev-dependencies"."codeagent-plugin-memory-management" ]
-"path" = "../../crates/core/plugins/context-management/memory-management"
 
 [ "dev-dependencies"."codeagent-plugin-model-providers" ]
 "path" = "../../crates/core/plugins/model-management/model-providers"

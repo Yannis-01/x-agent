@@ -857,3 +857,13 @@ fn read_cli_cache(path: &Path, key: &str) -> Option<CatalogSnapshot> {
         ..CatalogSnapshot::default()
     })
 }
+
+impl ActiveModelDiscovery {
+    pub(crate) fn fetch_failed(&self) -> bool {
+        self.is_active()
+            && self
+                .current
+                .try_lock()
+                .is_ok_and(|state| state.retry_at.is_some())
+    }
+}

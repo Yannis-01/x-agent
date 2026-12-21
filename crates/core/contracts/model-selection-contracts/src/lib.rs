@@ -2,6 +2,7 @@
 
 mod catalog;
 pub use catalog::{CatalogProviderRead, CatalogRead, DeclaredProviderRead, DeclaredUnavailable};
+pub mod events;
 pub mod services;
 mod session_update;
 mod transcript_model;

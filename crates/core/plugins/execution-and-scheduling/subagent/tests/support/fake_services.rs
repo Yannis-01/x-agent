@@ -652,6 +652,9 @@ pub struct FakeSession {
     state: Arc<SessionState>,
 }
 
+/// 父会话的当前工作目录：替身默认回答这份目录，子会话因此有确定的继承目标。
+const DEFAULT_PARENT_CWD: &str = "/parent-session";
+
 /// 替身的共享状态。
 #[derive(Default)]
 struct SessionState {
@@ -669,6 +672,10 @@ struct SessionState {
     fork_script: Mutex<ForkScript>,
     /// 会话数据目录根；`None` 时 `get_session_data_dir` 炸在调用点：用例必须显式声明落盘位置。
     data_root: Option<PathBuf>,
+    /// 父会话的当前工作目录；`None` 时用 [`DEFAULT_PARENT_CWD`]。
+    parent_cwd: Mutex<Option<PathBuf>>,
+    /// 为真时 `get_session_data_dir` 一律返回 `NotFound`：模拟父会话不存在或未登记。
+    data_dir_not_found: AtomicBool,
 }
 
 /// 会话分叉替身的脚本。
@@ -696,6 +703,21 @@ impl FakeSession {
     /// 构造一个默认允许创建、打开与分叉的替身。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 脚本化父会话的当前工作目录：子会话默认继承它。
+    pub fn script_parent_cwd(&self, path: impl Into<PathBuf>) {
+        *self.state.parent_cwd.lock().unwrap() = Some(path.into());
+    }
+
+    /// 父会话的当前工作目录；没有脚本化时是 [`DEFAULT_PARENT_CWD`]。
+    fn parent_cwd(&self) -> PathBuf {
+        self.state
+            .parent_cwd
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PARENT_CWD))
     }
 
     /// 构造一个把会话数据目录回答成 `{data_root}/{session_id}` 的替身。
@@ -729,6 +751,14 @@ impl FakeSession {
     /// 脚本化：之后每次打开都返回 [`SessionError::NotFound`]。
     pub fn script_open_not_found(&self) {
         self.state.open_not_found.store(true, Ordering::SeqCst);
+    }
+
+    /// 脚本化：之后每次 `get_session_data_dir` 都返回 [`SessionError::NotFound`]。
+    ///
+    /// 真实会话服务只为已登记的会话回答数据目录；默认替身把所有标识都当成已登记。需要验证
+    /// “父会话不存在”的用例（恢复路由的 404）用这个方法切到真实服务的口径。
+    pub fn script_data_dir_not_found(&self) {
+        self.state.data_dir_not_found.store(true, Ordering::SeqCst);
     }
 
     /// 默认脚本分叉出来的子会话标识。
@@ -811,15 +841,19 @@ impl SessionApi for FakeSession {
         })
     }
 
-    /// 同步执行不读工作目录：子会话的目录由创建参数决定。
+    /// 回答父会话的当前工作目录：子会话建会话时据此继承目录（问题 #92）。
     fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
-        unreachable!("sync execution never reads the working directory")
+        Ok(self.parent_cwd())
     }
 
     /// 回答 `{data_root}/{session_id}`；用例没有声明根目录时炸在调用点。
     ///
-    /// 真实实现只做路径运算：不建目录、不校验会话是否登记，这里同样。
+    /// 默认把所有标识都当成已登记（真实实现只为已登记的会话回答目录）；脚本化
+    /// [`FakeSession::script_data_dir_not_found`] 之后一律返回 `NotFound`。
     fn get_session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        if self.state.data_dir_not_found.load(Ordering::SeqCst) {
+            return Err(SessionError::NotFound);
+        }
         let root = self
             .state
             .data_root

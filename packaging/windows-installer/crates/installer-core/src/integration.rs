@@ -183,7 +183,143 @@ pub fn extract_install_dir_from_shell_content(content: &str) -> Option<PathBuf> 
     None
 }
 
-/// Relaunches the current executable with UAC elevation (`runas`).
+/// Handle to a child process launched via `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`),
+/// allowing the non-elevated parent installer to hide its window and wait until the
+/// elevated child finishes before returning control to the NSIS outer bootstrapper
+/// (which deletes `$PLUGINSDIR` as soon as the parent process exits).
+pub struct ElevatedChild {
+    #[cfg(windows)]
+    raw_handle: Option<isize>,
+}
+
+impl ElevatedChild {
+    /// Blocks until the child process terminates and returns its exit code (defaults to `0`
+    /// if Windows did not return a waitable process handle or exit code query fails).
+    pub fn wait(mut self) -> i32 {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, WaitForSingleObject, INFINITE,
+            };
+
+            let Some(raw) = self.raw_handle.take() else {
+                return 0;
+            };
+            let handle = HANDLE(raw as *mut core::ffi::c_void);
+            if handle.is_invalid() {
+                return 0;
+            }
+            unsafe {
+                let _ = WaitForSingleObject(handle, INFINITE);
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code).is_ok();
+                let _ = CloseHandle(handle);
+                if ok {
+                    exit_code as i32
+                } else {
+                    0
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &mut self;
+            0
+        }
+    }
+}
+
+impl Drop for ElevatedChild {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(raw) = self.raw_handle.take() {
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            let handle = HANDLE(raw as *mut core::ffi::c_void);
+            if !handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+}
+
+/// Spawns `exe` via `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`) with an optional verb
+/// (such as `Some("runas")` for UAC elevation, or `None` for standard launch) and returns
+/// a waitable [`ElevatedChild`] handle.
+pub fn spawn_shell_process_for_wait(
+    exe: &Path,
+    args: &[String],
+    verb: Option<&str>,
+) -> Result<ElevatedChild> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb_wide: Option<Vec<u16>> = verb.map(|v| {
+            std::ffi::OsStr::new(v)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        let file: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let quoted_args = args
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params: Vec<u16> = std::ffi::OsStr::new(&quoted_args)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: verb_wide
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+
+        unsafe { ShellExecuteExW(&mut sei) }.map_err(|_| InstallerError::ElevationRequired)?;
+
+        let raw_handle = if sei.hProcess.is_invalid() {
+            None
+        } else {
+            Some(sei.hProcess.0 as isize)
+        };
+        Ok(ElevatedChild { raw_handle })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, args, verb);
+        Err(InstallerError::ElevationRequired)
+    }
+}
+
+/// Relaunches the current executable with UAC elevation (`runas`) and returns a waitable
+/// [`ElevatedChild`] handle so the caller can stay alive until the elevated process finishes.
+pub fn spawn_elevated_process(args: &[String]) -> Result<ElevatedChild> {
+    let exe = std::env::current_exe()?;
+    spawn_shell_process_for_wait(&exe, args, Some("runas"))
+}
+
+/// Relaunches the current executable with UAC elevation (`runas`) without waiting for completion.
+/// Used by uninstaller paths that must exit immediately to release locks on `<install_dir>\uninstall.exe`.
 pub fn relaunch_elevated(args: &[String]) -> Result<()> {
     #[cfg(windows)]
     {

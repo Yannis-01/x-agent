@@ -15,7 +15,8 @@ async fn second_submission_restores_closed_session_history() {
         Arc::new(support::RecordingEventSink {
             events: Arc::default(),
             fail: Arc::default(),
-        }),
+         bindings: Arc::default(),
+     }),
         config,
         pending,
     );

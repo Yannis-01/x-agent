@@ -79,6 +79,7 @@ pub type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStartup + Se
 pub(crate) struct TrustedStartupPlugins {
     pub(super) settings: StartupSettings,
     pub(super) flag_settings_path: Option<PathBuf>,
+    pub(super) mcp_startup: codeagent_plugin_mcp::McpStartup,
     /// Shared ACP transcript root when window-specific runtime databases are in use.
     pub(super) session_root: Option<std::path::PathBuf>,
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
@@ -103,6 +104,7 @@ impl Default for TrustedStartupPlugins {
         Self {
             settings: StartupSettings::default(),
             flag_settings_path: None,
+            mcp_startup: Default::default(),
             session_root: None,
             package_trust: None,
             feature_flags: None,
@@ -127,6 +129,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         let HostAssemblyParts {
             settings,
             flag_settings_path,
+            mcp_startup,
             session_root,
             package_trust,
             feature_flags,
@@ -139,6 +142,7 @@ impl From<HostAssembly> for TrustedStartupPlugins {
         Self {
             settings,
             flag_settings_path,
+            mcp_startup,
             session_root,
             package_trust,
             feature_flags,
@@ -381,6 +385,7 @@ impl LocalService {
             session_root,
             settings,
             flag_settings_path,
+            mcp_startup,
             package_trust,
             feature_flags,
             policy_rules,
@@ -682,7 +687,7 @@ impl LocalService {
             let mut flag_replacement = assembly_plan::take_replacement(&mut schedule, flag_slot);
             let mut skill_replacement = assembly_plan::take_replacement(
                 &mut schedule,
-                codeagent_plugin_skill_tool::PLUGIN_ID,
+                skill_command_contracts::SkillCatalogService::NAME,
             );
             let mut pending_replacements = Vec::new();
             for entry in schedule {
@@ -708,6 +713,7 @@ impl LocalService {
                             deletion_fence.clone(),
                             session_root.as_deref(),
                             flag_settings_path.as_deref(),
+                            mcp_startup.clone(),
                             feature_flags.take(),
                             flag_replacement.take(),
                             skill_replacement.take(),
@@ -949,7 +955,6 @@ impl LocalService {
                     plugin_inventory,
                     installed_worker: None,
                     plugin_admin: None,
-                    wasi_memory: None,
                     wasi_online: None,
                     checkpoint_key: None,
                     deletion_fence,
@@ -1385,6 +1390,7 @@ async fn mount_sse_event_bus_with_journal(
                 contexts: None,
                 // 启动期的临时出口：内核就绪后由生产装配以带完整配置的版本替换。
                 tool_names: None,
+                silent_sessions: None,
             },
         )
         .await?;

@@ -5,10 +5,10 @@
 //! [`NativeResidentClient`]. Host-only inputs (the catalog publication read,
 //! workspace scope resolution and the refresh event) arrive through callbacks.
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Query};
 use axum::{
     body::Bytes,
-    extract::{Extension, Query, rejection::QueryRejection},
+    extract::Extension,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -16,7 +16,7 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::{
-    DefaultModelPreferenceResponse, ErrorResponse, ModelReference, SetDefaultModelRequest,
+    DefaultModelPreferenceResponse, ModelReference, SetDefaultModelRequest,
     responses::config::{
         ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
         ProviderInfoStatus,
@@ -187,7 +187,7 @@ pub(crate) fn register(
             move |principal: Option<Extension<RequestPrincipal>>,
                   native: Option<Extension<NativeResidentClient>>,
                   headers: HeaderMap,
-                  query: Result<Query<ModelCatalogQuery>, QueryRejection>| {
+                  query: Result<Query<ModelCatalogQuery>, Response>| {
                 catalog_response(
                     catalog.clone(),
                     principal.map(|Extension(principal)| principal),
@@ -252,7 +252,7 @@ async fn catalog_response(
     principal: Option<RequestPrincipal>,
     native_resident: bool,
     headers: HeaderMap,
-    query: Result<Query<ModelCatalogQuery>, QueryRejection>,
+    query: Result<Query<ModelCatalogQuery>, Response>,
     config_providers: bool,
 ) -> Response {
     let Some(principal) = principal else {
@@ -265,9 +265,9 @@ async fn catalog_response(
         .is_none_or(|check| check(&headers));
     let query = match query {
         Ok(Query(query)) => query,
-        Err(_) => {
+        Err(response) => {
             return if providers_read {
-                invalid_selector()
+                response
             } else {
                 missing_catalog_scope()
             };
@@ -672,18 +672,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 fn unauthorized() -> Response {
-    let mut response = (
-        StatusCode::UNAUTHORIZED,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(StatusCode::UNAUTHORIZED),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
-    response
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn invalid_body() -> Response {
@@ -691,13 +680,7 @@ fn invalid_body() -> Response {
 }
 
 fn body_error(status: StatusCode) -> Response {
-    (
-        status,
-        Json(
-            ErrorResponse::new("validation", "invalid JSON request body", false)
-                .with_status(status),
-        ),
-    )
+    agent_plugin_http::ApiError::from_status(status, "validation", "invalid JSON request body")
         .into_response()
 }
 
@@ -783,19 +766,8 @@ impl IntoResponse for ModelError {
                 "model service is unavailable",
             ),
         };
-        let mut response = (
-            status,
-            Json(
-                ErrorResponse::new(code, detail, status == Status::SERVICE_UNAVAILABLE)
-                    .with_status(status),
-            ),
-        )
-            .into_response();
-        if status == Status::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
-        }
-        response
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status == Status::SERVICE_UNAVAILABLE)
+            .into_response()
     }
 }

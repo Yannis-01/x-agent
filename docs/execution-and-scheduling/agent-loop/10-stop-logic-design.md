@@ -281,7 +281,7 @@ enum PhaseGate {
 
 ## 6. 留给实现者的事项
 
-- 停止状态对象的文件位置。建议放在 `loop_runtime/stop_state.rs`。
+- 停止状态对象的文件位置。建议放在 `loop_runtime/context/stop.rs`。
 - 判定函数和阶段骨架的函数拆分方式。
 - 阶段骨架如何为三个阶段提供各自的业务调用，可以用枚举匹配，也可以用闭包。
 - 新增测试的命名和组织方式，按 `tests/loop.rs` 现有的风格。

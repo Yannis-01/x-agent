@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use context_management_contracts::ToolCallId;
-use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::context::context_token_meter::{
+    NormalizedTokenUsage, PermissionMode,
+};
 use context_management_contracts::session::{
     AttachmentMessage, BoundaryMessage, ConversationMessage, Message, MessageBlock, MessageHead,
     MessageId, ParentType,
@@ -27,10 +29,11 @@ use serde_json::{Value, json};
 
 use crate::codeagent::session::ids::APP_VERSION;
 
+mod fast;
+use fast::fast_project;
+
 /// init 条目顶层 `subtype` 的取值。
 pub const INIT_SUBTYPE: &str = "init";
-/// 元数据事实条目的 `subtype`（`type=system` 的 `MetadataChanged`）。
-pub const METADATA_SUBTYPE: &str = "metadata_changed";
 /// 压缩边界条目顶层 `subtype` 的取值。
 pub const COMPACT_BOUNDARY_SUBTYPE: &str = "compact_boundary";
 /// 回退边界条目顶层 `subtype` 的取值。
@@ -319,14 +322,40 @@ fn assistant_metadata(meta: &BTreeMap<String, Value>) -> BTreeMap<String, Value>
 /// - `type=system` 且 `subtype=init`，或旧文件的 init 记录 → [`Projected::Init`]；
 /// - 消息条目按契约类型反序列化后投影成会话消息；`type=operation` 等其余条目不进视图。
 pub fn project(entry: &EntryValue) -> Projected {
+    if let Some(early) = project_non_message(entry) {
+        return early;
+    }
+    if let Some(fast) = fast_project(entry) {
+        return fast;
+    }
+    project_serde(entry.clone())
+}
+
+/// 消费条目所有权做投影：不需要像 [`project`] 那样先克隆整棵 `Value` 树。
+///
+/// 供恢复 / 重放这类逐条消费已读记录的路径使用；语义与 [`project`] 完全一致。
+pub fn project_owned(entry: EntryValue) -> Projected {
+    if let Some(early) = project_non_message(&entry) {
+        return early;
+    }
+    if let Some(fast) = fast_project(&entry) {
+        return fast;
+    }
+    project_serde(entry)
+}
+
+/// 处理 init / 边界 / 非消息条目；消息类条目返回 `None` 交给后续投影。
+fn project_non_message(entry: &EntryValue) -> Option<Projected> {
     let kind = entry.get(TYPE).and_then(Value::as_str);
     let subtype = entry.get(SUBTYPE).and_then(Value::as_str);
     if kind == Some("system") {
         if subtype == Some(INIT_SUBTYPE) {
-            return Projected::Init(init_info(entry));
+            return Some(Projected::Init(init_info(entry)));
         }
         if is_legacy_init(entry) {
-            return Projected::Init(init_info(entry.get(MESSAGE).unwrap_or(entry)));
+            return Some(Projected::Init(init_info(
+                entry.get(MESSAGE).unwrap_or(entry),
+            )));
         }
     }
     if kind == Some("system")
@@ -335,15 +364,28 @@ pub fn project(entry: &EntryValue) -> Projected {
             Some(COMPACT_BOUNDARY_SUBTYPE | REVERT_BOUNDARY_SUBTYPE)
         )
     {
-        return boundary_from_disk(entry);
+        return Some(boundary_from_disk(entry));
+    }
+    if kind == Some("attachment")
+        && subtype.is_some_and(context_management_contracts::transcript::is_metadata_change_subtype)
+    {
+        return Some(Projected::Other);
     }
     if !matches!(
         kind,
         Some("system" | "user" | "assistant" | "attachment" | "extension")
     ) {
-        return Projected::Other;
+        return Some(Projected::Other);
     }
-    let Ok(message) = serde_json::from_value::<TranscriptMessage>(entry.clone()) else {
+    None
+}
+
+/// 通用回退：经契约类型 `TranscriptMessage` 反序列化后投影。
+///
+/// 契约的读侧条目带多层 `#[serde(flatten)]`，从 `Value` 反序列化很慢；热路径先走
+/// [`fast_project`]，只有形状异常或未覆盖的条目类型才回退到这里。
+fn project_serde(entry: EntryValue) -> Projected {
+    let Ok(message) = serde_json::from_value::<TranscriptMessage>(entry) else {
         return Projected::Other;
     };
     project_message(message).map_or(Projected::Other, Projected::Message)
@@ -362,12 +404,15 @@ pub enum CwdMetaChange {
 
 /// 解析 `MetadataChanged` 条目里的 cwd 事实。
 ///
-/// 只认 `type=system`、`subtype=metadata_changed`、`plugin_name=session-meta-cwd`、
+/// 只认 `type=attachment`、`subtype=metadata-change/{name}`、`plugin_name=session-meta-cwd`、
 /// `name=cwd` 的条目：其他写入方的同名键不是会话工作目录。`deleted=true` 或值不是字符串时按
 /// 删除处理；值按写入时的路径字符串恢复，不做规范化（与 init 条目一致）。
 pub fn cwd_meta_change(entry: &EntryValue) -> CwdMetaChange {
-    if entry.get(TYPE).and_then(Value::as_str) != Some("system")
-        || entry.get(SUBTYPE).and_then(Value::as_str) != Some(METADATA_SUBTYPE)
+    if entry.get(TYPE).and_then(Value::as_str) != Some("attachment")
+        || !entry
+            .get(SUBTYPE)
+            .and_then(Value::as_str)
+            .is_some_and(context_management_contracts::transcript::is_metadata_change_subtype)
         || entry.get(META_PLUGIN).and_then(Value::as_str) != Some(CWD_META_PLUGIN)
         || entry.get(META_NAME).and_then(Value::as_str) != Some(CWD_META_FIELD)
     {

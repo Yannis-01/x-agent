@@ -78,7 +78,7 @@ async fn get(address: SocketAddr, path: &str) -> (u16, Value) {
 /// 字段放在持有锁的字段之前。
 struct Fixture {
     _data: tempfile::TempDir,
-    home: tempfile::TempDir,
+    _home: tempfile::TempDir,
     _project: tempfile::TempDir,
     previous_directory: PathBuf,
     _serial: tokio::sync::MutexGuard<'static, ()>,
@@ -98,7 +98,7 @@ impl Fixture {
         }
         Self {
             _data: tempfile::tempdir().unwrap(),
-            home,
+            _home: home,
             _project: project,
             previous_directory,
             _serial: serial,
@@ -123,26 +123,23 @@ fn write(path: &Path, content: &str) {
 }
 
 /// 用户级的一份技能；`body` 为空时正文为空白，加载时被跳过。
-fn write_skill(home: &Path, name: &str, body: &str) {
+fn write_skill(data: &Path, name: &str, body: &str) {
     write(
-        &home.join(".cac").join("skills").join(name).join("SKILL.md"),
+        &data.join("skills").join(name).join("SKILL.md"),
         &format!("---\nname: {name}\ndescription: {name} description\n---\n{body}\n"),
     );
 }
 
-fn write_command(home: &Path, name: &str, body: &str) {
+fn write_command(data: &Path, name: &str, body: &str) {
     write(
-        &home
-            .join(".cac")
-            .join("commands")
-            .join(format!("{name}.md")),
+        &data.join("commands").join(format!("{name}.md")),
         &format!("---\ndescription: {name} description\n---\n{body}\n"),
     );
 }
 
-fn write_agent(home: &Path, name: &str) {
+fn write_agent(data: &Path, name: &str) {
     write(
-        &home.join(".cac").join("agents").join(format!("{name}.md")),
+        &data.join("agents").join(format!("{name}.md")),
         &format!("---\nname: {name}\ndescription: {name} description\n---\nYou are {name}.\n"),
     );
 }
@@ -175,10 +172,10 @@ async fn reload(address: SocketAddr, version: &str, types: Value) -> (u16, Value
 #[tokio::test]
 async fn our_five_types_are_answered_by_their_plugins() {
     let fixture = Fixture::enter().await;
-    let home = fixture.home.path().to_path_buf();
-    write_skill(&home, "sc-reload", "Reload with care.");
-    write_command(&home, "sc-reload", "Reload.");
-    write_agent(&home, "sc-reload");
+    let data = fixture._data.path();
+    write_skill(data, "sc-reload", "Reload with care.");
+    write_command(data, "sc-reload", "Reload.");
+    write_agent(data, "sc-reload");
     let address = start(&fixture).await;
 
     for version in ["v1", "v2"] {
@@ -190,7 +187,7 @@ async fn our_five_types_are_answered_by_their_plugins() {
         .await;
         assert_eq!(status, 200, "{version}: {body}");
         let results = &body["results"];
-        // 隔离的主目录里只有测试写入的资产；MCP 没有服务器，插件没有安装。
+        // 隔离的数据目录里只有测试写入的资产；MCP 没有服务器，插件没有安装。
         assert_eq!(results["skills"]["success"], 1, "{version}: {body}");
         assert_eq!(results["commands"]["success"], 1, "{version}: {body}");
         assert_eq!(results["agents"]["success"], 1, "{version}: {body}");
@@ -204,14 +201,14 @@ async fn our_five_types_are_answered_by_their_plugins() {
 #[tokio::test]
 async fn a_candidate_that_cannot_be_loaded_is_reported_as_a_failure() {
     let fixture = Fixture::enter().await;
-    let home = fixture.home.path().to_path_buf();
-    write_skill(&home, "sc-reload", "Reload with care.");
-    write_command(&home, "sc-reload", "Reload.");
+    let data = fixture._data.path();
+    write_skill(data, "sc-reload", "Reload with care.");
+    write_command(data, "sc-reload", "Reload.");
     let address = start(&fixture).await;
 
     // 服务启动之后才出现、并且加载不了的资产：重载把它们报告出来。
-    write_skill(&home, "sc-broken", "   ");
-    write_command(&home, "sc-broken", "");
+    write_skill(data, "sc-broken", "   ");
+    write_command(data, "sc-broken", "");
     let (status, body) = reload(address, "v2", json!(["skills", "commands"])).await;
     assert_eq!(status, 207, "{body}");
     assert_eq!(body["results"]["skills"]["success"], 1, "{body}");
@@ -230,8 +227,8 @@ async fn a_candidate_that_cannot_be_loaded_is_reported_as_a_failure() {
     );
 
     // 修好之后重载恢复为全部成功。
-    write_skill(&home, "sc-broken", "Fixed.");
-    write_command(&home, "sc-broken", "Fixed.");
+    write_skill(data, "sc-broken", "Fixed.");
+    write_command(data, "sc-broken", "Fixed.");
     let (status, body) = reload(address, "v2", json!(["skills", "commands"])).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["results"]["skills"]["success"], 2, "{body}");
@@ -241,8 +238,8 @@ async fn a_candidate_that_cannot_be_loaded_is_reported_as_a_failure() {
 #[tokio::test]
 async fn a_type_without_a_participant_is_reported_as_unavailable() {
     let fixture = Fixture::enter().await;
-    let home = fixture.home.path().to_path_buf();
-    write_skill(&home, "sc-reload", "Reload with care.");
+    let data = fixture._data.path();
+    write_skill(data, "sc-reload", "Reload with care.");
     let address = start(&fixture).await;
 
     // `extensions` 是 TypeScript 扩展运行时，Rust 侧没有对应的订阅者。
@@ -331,8 +328,8 @@ async fn read_event(stream: &mut TcpStream, buffer: &mut Vec<u8>, expected: &str
 #[tokio::test]
 async fn reload_publishes_server_reloaded_with_the_results_of_our_plugins() {
     let fixture = Fixture::enter().await;
-    let home = fixture.home.path().to_path_buf();
-    write_skill(&home, "sc-reload", "Reload with care.");
+    let data = fixture._data.path();
+    write_skill(data, "sc-reload", "Reload with care.");
     let address = start(&fixture).await;
     let (mut stream, mut buffer) = connect_sse(address, "/api/v1/global/event").await;
 
@@ -350,8 +347,8 @@ async fn reload_publishes_server_reloaded_with_the_results_of_our_plugins() {
 #[tokio::test]
 async fn the_reload_slash_command_reloads_through_the_registry() {
     let fixture = Fixture::enter().await;
-    let home = fixture.home.path().to_path_buf();
-    write_skill(&home, "sc-reload", "Reload with care.");
+    let data = fixture._data.path();
+    write_skill(data, "sc-reload", "Reload with care.");
     let address = start(&fixture).await;
 
     // `/reload` 是注册表自带的命令，出现在斜杠命令的列表里。
@@ -396,5 +393,5 @@ async fn the_reload_slash_command_reloads_through_the_registry() {
     )
     .await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "validation", "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
 }

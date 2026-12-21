@@ -16,17 +16,18 @@
 //! 作用域，通过后请求扩展里带有 [`RequestPrincipal`]。处理器只读取身份，
 //! 不重复校验令牌；缺少身份时保持原有的 401 响应。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
+};
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::agent::{
     AgentCreateRequest, AgentCreateRequestScope, AgentDeleteQuery, AgentDeleteRequest,
     AgentDeleteRequestSource, AgentDetailPath, AgentDetailQuery, AgentUpdateRequest,
@@ -464,49 +465,43 @@ impl AgentRoutes {
 }
 
 fn unavailable() -> Response {
-    (
+    ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new(
-            "unavailable",
-            "subagent catalogue is not mounted",
-            false,
-        )),
+        ApiErrorCode::ServiceUnavailable,
+        "subagent catalogue is not mounted",
     )
-        .into_response()
+    .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+    .with_error_code("agent.unavailable")
+    .into_response()
 }
 
 fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse::new(
-            "permission_denied",
-            "Bearer token required",
-            false,
-        )),
-    )
-        .into_response()
+    ApiError::bearer_required().into_response()
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("validation", message, false)),
-    )
-        .into_response()
+    ApiError::invalid_request("agent.invalid_request", message).into_response()
 }
 
 fn catalogue_error(error: AgentCatalogError) -> Response {
     let (status, code) = match &error {
-        AgentCatalogError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-        AgentCatalogError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        AgentCatalogError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-        AgentCatalogError::Unsupported(_) => (StatusCode::BAD_REQUEST, "unsupported"),
-        AgentCatalogError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        AgentCatalogError::NotFound(name) => {
+            return ApiError::not_found("agent.not_found", format!("Agent \"{name}\" not found"))
+                .into_response();
+        }
+        AgentCatalogError::Invalid(_, _) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        AgentCatalogError::Conflict(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        AgentCatalogError::Unsupported(_) => {
+            (StatusCode::BAD_REQUEST, ApiErrorCode::UnsupportedFeature)
+        }
+        AgentCatalogError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, error.to_string())
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code(format!("agent.{}", code.as_str()))
         .into_response()
 }
 
@@ -522,10 +517,8 @@ impl QueryFailure {
         match self {
             Self::Catalogue(error) => catalogue_error(error),
             // 查询任务没有正常结束：按内部错误处理，不把请求挂死。
-            Self::Task(error) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new("internal", error.to_string(), true)),
-            )
+            Self::Task(error) => ApiError::internal(error.to_string())
+                .with_error_code("agent.server_error")
                 .into_response(),
         }
     }
@@ -549,7 +542,15 @@ fn source_of(source: AgentSource) -> AgentInfoSource {
         AgentSource::Builtin => AgentInfoSource::BuiltIn,
         AgentSource::Plugin => AgentInfoSource::Plugin,
         AgentSource::Project => AgentInfoSource::ProjectSettings,
+        AgentSource::Additional => AgentInfoSource::AdditionalSettings,
         AgentSource::User => AgentInfoSource::UserSettings,
+        AgentSource::Local => AgentInfoSource::LocalSettings,
+        AgentSource::OpenCodeProject | AgentSource::ClaudeProject | AgentSource::AgentsProject => {
+            AgentInfoSource::ProjectSettings
+        }
+        AgentSource::OpenCodeUser | AgentSource::ClaudeUser | AgentSource::AgentsUser => {
+            AgentInfoSource::UserSettings
+        }
     }
 }
 
@@ -558,7 +559,15 @@ fn detail_source_of(source: AgentSource) -> AgentDetailDataSource {
         AgentSource::Builtin => AgentDetailDataSource::BuiltIn,
         AgentSource::Plugin => AgentDetailDataSource::Plugin,
         AgentSource::Project => AgentDetailDataSource::ProjectSettings,
+        AgentSource::Additional => AgentDetailDataSource::AdditionalSettings,
         AgentSource::User => AgentDetailDataSource::UserSettings,
+        AgentSource::Local => AgentDetailDataSource::LocalSettings,
+        AgentSource::OpenCodeProject | AgentSource::ClaudeProject | AgentSource::AgentsProject => {
+            AgentDetailDataSource::ProjectSettings
+        }
+        AgentSource::OpenCodeUser | AgentSource::ClaudeUser | AgentSource::AgentsUser => {
+            AgentDetailDataSource::UserSettings
+        }
     }
 }
 

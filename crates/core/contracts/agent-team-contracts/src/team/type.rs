@@ -36,6 +36,118 @@ pub enum TeamBackend {
     Iterm2,
 }
 
+/// 团队允许路径上的一项能力。
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathCapability {
+    /// 读取路径下的文件。
+    Read,
+    /// 编辑路径下的文件（同时隐含写规则）。
+    Edit,
+    /// 新建或覆盖路径下的文件。
+    Write,
+}
+
+/// 团队允许成员访问的一条路径。
+///
+/// 旧档案里这个位置是纯字符串：读取时按“路径 + Read/Edit/Write 全允许 +
+/// `added_by = "unknown"`”兼容；新写入一律用对象。`capabilities` 为空表示不允许任何能力。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct AllowedPath {
+    /// 路径原文；相对路径在应用规则时按团队工作目录展开。
+    pub path: String,
+    /// 允许的能力列表；重复能力按一次处理。
+    pub capabilities: Vec<PathCapability>,
+    /// 添加这条路径的调用方标识；旧档案记为 `unknown`。
+    pub added_by: String,
+    /// 添加时间；旧档案或未记录时为 `None`。
+    pub added_at: Option<DateTime<Utc>>,
+}
+
+/// 旧字符串或新对象两种形状的统一读取。
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum AllowedPathRepr {
+    /// 新档案：完整对象。
+    Object {
+        /// 路径原文。
+        path: String,
+        /// 允许的能力；缺省为全部能力。
+        #[serde(default = "all_path_capabilities")]
+        capabilities: Vec<PathCapability>,
+        /// 添加者；缺省记为 `unknown`。
+        #[serde(default = "unknown_added_by")]
+        added_by: String,
+        /// 添加时间。
+        #[serde(default)]
+        added_at: Option<DateTime<Utc>>,
+    },
+    /// 旧档案：只有路径，按全部能力兼容。
+    Legacy(String),
+}
+
+impl<'de> serde::Deserialize<'de> for AllowedPath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match AllowedPathRepr::deserialize(deserializer)? {
+            AllowedPathRepr::Object {
+                path,
+                capabilities,
+                added_by,
+                added_at,
+            } => Self {
+                path,
+                capabilities,
+                added_by,
+                added_at,
+            },
+            AllowedPathRepr::Legacy(path) => Self {
+                path,
+                capabilities: all_path_capabilities(),
+                added_by: unknown_added_by(),
+                added_at: None,
+            },
+        })
+    }
+}
+
+impl From<&str> for AllowedPath {
+    /// 旧字符串写法：全部能力且没有审计信息。
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            capabilities: all_path_capabilities(),
+            added_by: unknown_added_by(),
+            added_at: None,
+        }
+    }
+}
+
+impl From<String> for AllowedPath {
+    /// 旧字符串写法：全部能力且没有审计信息。
+    fn from(path: String) -> Self {
+        Self::from(path.as_str())
+    }
+}
+
+/// 没有显式能力时使用的全允许列表。
+fn all_path_capabilities() -> Vec<PathCapability> {
+    vec![
+        PathCapability::Read,
+        PathCapability::Edit,
+        PathCapability::Write,
+    ]
+}
+
+/// 旧档案没有添加者时使用的稳定取值。
+fn unknown_added_by() -> String {
+    "unknown".to_owned()
+}
+
 /// 成员在团队档案里的状态（三态）。
 ///
 /// 这是档案事实源上的成员状态，与任务运行时的执行状态相互独立：成员一轮工作结束
@@ -156,6 +268,12 @@ pub struct Member {
     pub updated_at: DateTime<Utc>,
     /// 成员登记的任务编号；任务运行时不可用时为 `None`，不得用 `AgentId` 冒充。
     pub task_id: Option<TaskId>,
+    /// 成员进入计划模式前的权限模式名；`None` 表示不在计划模式或已切回。
+    ///
+    /// 派生时 `force_plan=true` 会先让成员会话进入 `plan`，把请求的权限模式（缺省
+    /// `auto`）记在这里；leader 批准计划后切回该模式并清空，拒绝则保持 `plan`。
+    #[serde(default)]
+    pub pre_plan_mode: Option<String>,
 }
 
 /// 一份团队档案。
@@ -179,14 +297,79 @@ pub struct TeamManifest {
     pub leader_id: AgentId,
     /// leader 的会话标识；`None` 表示档案里缺这条记录（旧档案或建队未完成）。
     pub leader_session: Option<SessionId>,
-    /// 允许成员访问的路径白名单；空列表表示不做额外限制。
-    pub allowed_paths: Vec<String>,
+    /// 允许成员访问的路径、能力与审计记录；空列表表示不做额外限制。
+    pub allowed_paths: Vec<AllowedPath>,
     /// 在界面上隐藏的终端页标识；空列表表示不隐藏。
     pub hidden_terminal_pages: Vec<String>,
+    /// 建档时解析的队友默认模型快照；`None` 表示不指定，交给运行时默认。
+    ///
+    /// 只在建队时读一次配置：之后修改配置不影响已有团队，只影响新建团队。派生成员时
+    /// `CreateMemberRequest.model` 优先于它，两者都没有时成员使用 `None`。
+    #[serde(default)]
+    pub teammate_default_model: Option<MemberModel>,
+    /// 建档时定稿的成员运行后端；旧档案缺字段时按进程内兼容读取。
+    ///
+    /// 后续成员都复用这个值，运行期环境变化不影响已存在的团队。
+    #[serde(default)]
+    pub teammate_backend: TeamBackend,
     /// 档案版本号；每次写入递增，用作原子替换的冲突校验。
     pub revision: u64,
     /// 成员表；leader 不在其中。
     pub members: Vec<Member>,
+}
+
+impl Default for TeamBackend {
+    /// 旧档案没有这个字段时的兼容取值：进程内。
+    fn default() -> Self {
+        Self::InProcess
+    }
+}
+
+impl Default for Member {
+    /// 仅用于结构体字面量的 `..Default::default()`；业务代码必须显式写全部字段。
+    fn default() -> Self {
+        let now = DateTime::<Utc>::UNIX_EPOCH;
+        Self {
+            member_id: String::new(),
+            name: String::new(),
+            member_agent_id: AgentId::from(String::new()),
+            agent_type: None,
+            backend: TeamBackend::InProcess,
+            cwd: PathBuf::new(),
+            initial_task: None,
+            model: None,
+            color: None,
+            force_plan: false,
+            status: MemberStatus::Idle,
+            permission_mode: None,
+            joined_at: now,
+            updated_at: now,
+            task_id: None,
+            pre_plan_mode: None,
+        }
+    }
+}
+
+impl Default for TeamManifest {
+    /// 仅用于结构体字面量的 `..Default::default()`；业务代码必须显式写全部字段。
+    fn default() -> Self {
+        let now = DateTime::<Utc>::UNIX_EPOCH;
+        Self {
+            team_id: String::new(),
+            name: String::new(),
+            description: None,
+            created_at: now,
+            updated_at: now,
+            leader_id: AgentId::from(String::new()),
+            leader_session: None,
+            allowed_paths: Vec::new(),
+            hidden_terminal_pages: Vec::new(),
+            teammate_default_model: None,
+            teammate_backend: TeamBackend::InProcess,
+            revision: 0,
+            members: Vec::new(),
+        }
+    }
 }
 
 /// 团队档案的对外投影。
@@ -377,6 +560,87 @@ pub enum StructuredMessage {
         /// 请求有效期；`None` 表示不过期。
         expires_at: Option<DateTime<Utc>>,
     },
+    /// 成员把一次工具权限询问转给 leader。
+    PermissionRequest {
+        /// 审批请求标识；答复按它匹配。
+        request_id: String,
+        /// 发起询问的成员名。
+        member: String,
+        /// 成员识别色。
+        color: String,
+        /// 工具名。
+        tool: String,
+        /// 工具的有效入参。
+        input: serde_json::Value,
+    },
+    /// leader 对成员权限询问的答复。
+    PermissionResponse {
+        /// 被答复的审批请求标识。
+        request_id: String,
+        /// 答复取值。
+        reply: ApprovalReply,
+    },
+    /// 成员沙箱对非允许主机的访问询问。
+    ExecEnvPermissionRequest {
+        /// 询问标识；答复按它匹配。
+        request_id: String,
+        /// 发起询问的成员名。
+        member: String,
+        /// 被访问的资源（主机或地址）。
+        resource: String,
+    },
+    /// leader 对沙箱网络询问的答复。
+    ExecEnvPermissionResponse {
+        /// 被答复的询问标识。
+        request_id: String,
+        /// 是否允许本次访问。
+        allowed: bool,
+    },
+    /// 计划审批请求：成员把计划交给 leader 审批。
+    PlanApprovalRequest {
+        /// 审批请求标识；答复按它匹配。
+        request_id: String,
+        /// 提交计划的成员名。
+        member: String,
+        /// 计划正文。
+        plan: String,
+    },
+    /// leader 对计划的审批结果。
+    PlanApprovalResponse {
+        /// 被答复的审批请求标识。
+        request_id: String,
+        /// 批准或拒绝。
+        result: PlanApprovalResult,
+        /// 拒绝时的反馈；批准时通常为空。
+        feedback: Option<String>,
+    },
+    /// 成员接受关闭请求的批准消息。
+    ShutdownApproval {
+        /// 被批准的关闭请求标识。
+        request_id: String,
+    },
+}
+
+/// 工具权限询问的答复取值。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalReply {
+    /// 仅本次允许。
+    Allow,
+    /// 始终允许并持久化规则。
+    Always,
+    /// 拒绝。
+    Reject,
+}
+
+/// 计划审批的结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanApprovalResult {
+    /// 批准计划。
+    Approve,
+    /// 拒绝计划。
+    Reject,
 }
 
 /// 成员进入空闲的原因。
@@ -385,8 +649,27 @@ pub enum StructuredMessage {
 pub enum IdleReason {
     /// 这一轮工作正常结束。
     TurnFinished,
+    /// 被用户、负责人或轮次中止打断。
+    Interrupted,
+    /// 这一轮执行失败。
+    Failed,
     /// 被阻塞：缺少输入、依赖或审批，成员无法继续。
     Blocked,
+}
+
+/// 成员退出原因的稳定取值。
+///
+/// 只追加，不改名：`terminated` 表示被强制终止（含失联与崩溃），`disbanded` 表示团队解散，
+/// `normal_exit` 表示成员接受关闭并完成收尾后退出。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminateReason {
+    /// 成员接受关闭，收尾后正常退出。
+    NormalExit,
+    /// 被负责人强制终止，或失联/崩溃后被收场。
+    Terminated,
+    /// 团队解散导致的级联终止。
+    Disbanded,
 }
 
 /// 一轮工作的完成情况。
@@ -454,6 +737,12 @@ pub struct CreateTeamRequest {
     /// 非法取值应在进入本请求之前按 `InvalidMode` 拒绝（字段类型已经是契约取值，不存在"未知取值"）。
     #[serde(default)]
     pub teammate_mode: Option<RuntimeLocation>,
+    /// 成员可访问的路径与能力；空列表表示不写额外规则。
+    ///
+    /// 字符串写法等价于“全部能力”；对象写法显式给出 `capabilities`。`added_by` / `added_at`
+    /// 由服务端在建队时按调用方覆盖，客户端给值不参与归属判断。
+    #[serde(default)]
+    pub allowed_paths: Vec<AllowedPath>,
 }
 
 /// 派生成员的请求。

@@ -1,14 +1,11 @@
 //! 使用注入式 Provider 执行已持久接纳的 Turn。
 
 use crate::mock_runtime::agent_loop::{
-    CheckpointSealKey, Kernel, KernelContext, KernelModelProvider, KernelOutcome, KernelRunError,
-    KernelTextGateway, KernelTurnInput, TurnMachine, TurnModelRuntime,
+    CheckpointSealKey, Kernel, KernelContext, KernelMessage, KernelModelProvider, KernelOutcome,
+    KernelRunError, KernelTextGateway, KernelTurnInput, TurnMachine, TurnModelRuntime,
 };
 use crate::mock_runtime::application::TurnSnapshot;
-use crate::{
-    ServerState, approval::is_runtime_approval_id, memory_ranker::MemoryRanker,
-    observability::turn_metrics,
-};
+use crate::{ServerState, approval::is_runtime_approval_id, observability::turn_metrics};
 use codeagent_plugin_session_management::storage::LinkedApprovalState;
 use core_contracts::{ApprovalId, ErrorCategory, PublicModelError, TurnId, TurnState};
 use std::sync::Arc;
@@ -19,7 +16,6 @@ use tokio::task::spawn_blocking;
 mod checkpoint;
 pub(crate) use checkpoint::{capture_snapshot, selected_store};
 mod claim;
-mod context;
 mod models;
 mod provider_pin;
 
@@ -36,8 +32,6 @@ pub struct TurnRunner<'a, P, G> {
     kernel: Kernel<'a, P, G>,
     identity: Arc<()>,
     checkpoint_key: Option<CheckpointSealKey>,
-    memory_retrieval_enabled: bool,
-    memory_ranker: Option<MemoryRanker>,
     provider_pin: ProviderDispatchPin,
 }
 
@@ -51,8 +45,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             kernel,
             identity: Arc::new(()),
             checkpoint_key: None,
-            memory_retrieval_enabled: false,
-            memory_ranker: None,
             provider_pin: ProviderDispatchPin::new(provider),
         }
     }
@@ -60,17 +52,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
     /// 使用应用提供的稳定签名密钥支持进程重启后恢复审批。
     pub fn with_checkpoint_key(mut self, key: &CheckpointSealKey) -> Self {
         self.checkpoint_key = Some(key.clone());
-        self
-    }
-
-    /// 在已授权的 Turn 上下文中启用只读记忆检索。
-    pub fn with_memory_retrieval(mut self) -> Self {
-        self.memory_retrieval_enabled = true;
-        self
-    }
-
-    pub(crate) fn with_memory_ranker(mut self, ranker: MemoryRanker) -> Self {
-        self.memory_ranker = Some(ranker);
         self
     }
 
@@ -185,55 +166,16 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         let outcome = match retry_budget {
             Ok(budget) => {
                 tracing::Span::current().record("retry_provider", budget.is_some());
-                // 持久校验通过后才允许执行第三方组件，旧 Turn 始终核对原装配身份。
-                let store = state.storage.as_ref().ok_or(TurnRunnerError::NoStorage)?;
-                let retrieve_memory = self.memory_retrieval_enabled
-                    && runtime
-                        .as_ref()
-                        .is_none_or(|runtime| runtime.memory_retrieval_enabled);
-                let memory = if retrieve_memory {
-                    context::turn_memory(state, store)
-                } else {
-                    None
-                };
-                let mut retrieval_call = context.call.clone();
-                // 旧预算未核定或已逾期时跳过动态组件，内核随后记录原有重试错误。
-                let ranker = match (&self.memory_ranker, &budget) {
-                    (Some(ranker), Some(budget)) => budget
-                        .dispatch_deadline(context.limits, retrieval_call.deadline)
-                        .ok()
-                        .map(|deadline| {
-                            retrieval_call.deadline = deadline;
-                            ranker.clone()
-                        }),
-                    (ranker, None) => ranker.clone(),
-                    (None, Some(_)) => None,
-                };
-                let messages = context::build_for_turn(
-                    &retrieval_call,
-                    machine.cancellation_token(),
-                    move |scope| async move {
-                        context::model_messages(
-                            memory,
-                            &scope,
-                            history,
-                            input,
-                            max_context_bytes,
-                            ranker.as_ref(),
-                        )
-                        .await
-                    },
-                )
-                .await;
+                let mut messages = Vec::with_capacity(history.len() * 2 + 1);
+                for [user, assistant] in history {
+                    messages.push(KernelMessage::User(user));
+                    messages.push(KernelMessage::Assistant(assistant));
+                }
+                messages.push(KernelMessage::User(input));
                 let input = KernelTurnInput { messages };
                 let _signals = state
                     .transients
-                    .bind_routed(
-                        &mut context.call,
-                        machine.state_version,
-                        state.lifecycle_context(),
-                    )
-                    .await;
+                    .bind(&mut context.call, machine.state_version);
                 if let Some(budget) = budget {
                     self.kernel
                         .retry_turn(&mut machine, input, &context, budget)
@@ -286,12 +228,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         machine.state_version = resumed.state_version;
         let signals = state
             .transients
-            .bind_routed(
-                &mut context.call,
-                machine.state_version,
-                state.lifecycle_context(),
-            )
-            .await;
+            .bind(&mut context.call, machine.state_version);
         let outcome = self
             .kernel
             .continue_turn(&mut machine, checkpoint, &context)
@@ -406,12 +343,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                 .map_err(TurnRunnerError::Background)??;
         let signals = state
             .transients
-            .bind_routed(
-                &mut context.call,
-                machine.state_version,
-                state.lifecycle_context(),
-            )
-            .await;
+            .bind(&mut context.call, machine.state_version);
         let outcome = self
             .kernel
             .continue_turn(&mut machine, checkpoint, &context)

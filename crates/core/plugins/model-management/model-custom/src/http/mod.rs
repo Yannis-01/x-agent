@@ -14,21 +14,18 @@ use crate::{
         ProviderSummary, StoreError,
     },
 };
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
     body::Bytes,
-    extract::{Extension, Path, Query, rejection::QueryRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::Extension,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use cordis_plugin_sdk::{Context, PluginRunContext, ServiceRef};
 use core_contracts::ModelRouteScope;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
-use model_providers_contracts::{
-    requests::provider::ProviderTestRequest, responses::provider::ProviderCrudResponse,
-};
+use model_providers_contracts::requests::provider::ProviderTestRequest;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{future::Future, io, pin::Pin, sync::Arc};
@@ -308,6 +305,12 @@ struct AddProvider {
     protocol: Option<String>,
     credential_ref: Option<ProviderCredential>,
     retry: Option<ProviderRetry>,
+    #[serde(rename = "extraBody")]
+    extra_body: Option<Document>,
+    #[serde(rename = "extraMetadata")]
+    extra_metadata: Option<Document>,
+    #[serde(rename = "metadataPassthrough")]
+    metadata_passthrough: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -344,7 +347,7 @@ fn register_v1(
         Method::GET,
         PROVIDERS,
         move |principal: Option<Extension<RequestPrincipal>>,
-              query: Result<Query<ManagementQuery>, QueryRejection>| {
+              query: Result<Query<ManagementQuery>, Response>| {
             let state = listing.clone();
             async move {
                 state
@@ -360,7 +363,7 @@ fn register_v1(
         Method::POST,
         PROVIDERS,
         move |principal: Option<Extension<RequestPrincipal>>,
-              query: Result<Query<ManagementQuery>, QueryRejection>,
+              query: Result<Query<ManagementQuery>, Response>,
               headers: HeaderMap,
               body: Bytes| {
             let state = adding.clone();
@@ -384,7 +387,7 @@ fn register_v1(
         PROVIDER,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>,
+              query: Result<Query<ManagementQuery>, Response>,
               headers: HeaderMap,
               body: Bytes| {
             let state = editing.clone();
@@ -409,7 +412,7 @@ fn register_v1(
         PROVIDER,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>| {
+              query: Result<Query<ManagementQuery>, Response>| {
             let state = removing.clone();
             async move {
                 state
@@ -426,7 +429,7 @@ fn register_v1(
         MODEL,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>,
+              query: Result<Query<ManagementQuery>, Response>,
               headers: HeaderMap,
               body: Bytes| {
             let state = setting_model.clone();
@@ -451,7 +454,7 @@ fn register_v1(
         MODEL,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>| {
+              query: Result<Query<ManagementQuery>, Response>| {
             let state = clearing_model.clone();
             async move {
                 state
@@ -468,7 +471,7 @@ fn register_v1(
         CREDENTIAL,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>,
+              query: Result<Query<ManagementQuery>, Response>,
               headers: HeaderMap,
               body: Bytes| {
             let state = setting_credential.clone();
@@ -493,7 +496,7 @@ fn register_v1(
         CREDENTIAL,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>| {
+              query: Result<Query<ManagementQuery>, Response>| {
             let state = clearing_credential.clone();
             async move {
                 state
@@ -510,7 +513,7 @@ fn register_v1(
         MODEL_ROW,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path((id, model)): Path<(String, String)>,
-              query: Result<Query<ManagementQuery>, QueryRejection>,
+              query: Result<Query<ManagementQuery>, Response>,
               headers: HeaderMap,
               body: Bytes| {
             let state = setting_row.clone();
@@ -536,7 +539,7 @@ fn register_v1(
         MODEL_ROW,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path((id, model)): Path<(String, String)>,
-              query: Result<Query<ManagementQuery>, QueryRejection>| {
+              query: Result<Query<ManagementQuery>, Response>| {
             let state = removing_row.clone();
             async move {
                 state
@@ -566,7 +569,7 @@ fn register_v2(
             method,
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
-                  query: Result<Query<ManagementQuery>, QueryRejection>,
+                  query: Result<Query<ManagementQuery>, Response>,
                   Json(body): Json<Value>| {
                 let state = state.clone();
                 async move {
@@ -605,7 +608,7 @@ fn register_probe(
         PROBE,
         move |principal: Option<Extension<RequestPrincipal>>,
               Path(provider_id): Path<String>,
-              query: Result<Query<ManagementQuery>, QueryRejection>,
+              query: Result<Query<ManagementQuery>, Response>,
               body: Bytes| {
             let state = probing.clone();
             async move {
@@ -666,7 +669,7 @@ impl HttpState {
     async fn list(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
     ) -> Response {
         let principal = match principal {
             Some(principal) => principal,
@@ -708,7 +711,7 @@ impl HttpState {
     async fn add(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         headers: &HeaderMap,
         body: &Bytes,
     ) -> Response {
@@ -724,6 +727,9 @@ impl HttpState {
                 protocol: body.protocol,
                 credential_ref: body.credential_ref,
                 retry: body.retry,
+                extra_body: body.extra_body,
+                extra_metadata: body.extra_metadata,
+                metadata_passthrough: body.metadata_passthrough,
                 ..Default::default()
             }),
         )
@@ -733,7 +739,7 @@ impl HttpState {
     async fn edit(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
         headers: &HeaderMap,
         body: &Bytes,
@@ -748,7 +754,7 @@ impl HttpState {
     async fn remove(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
     ) -> Response {
         self.apply(principal, query, id, ProviderMutation::Remove)
@@ -758,7 +764,7 @@ impl HttpState {
     async fn set_model(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
         headers: &HeaderMap,
         body: &Bytes,
@@ -773,7 +779,7 @@ impl HttpState {
     async fn clear_model(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
     ) -> Response {
         self.apply(principal, query, id, ProviderMutation::ClearModel)
@@ -783,7 +789,7 @@ impl HttpState {
     async fn set_credential(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
         headers: &HeaderMap,
         body: &Bytes,
@@ -803,7 +809,7 @@ impl HttpState {
     async fn clear_credential(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
     ) -> Response {
         self.apply(principal, query, id, ProviderMutation::ClearCredential)
@@ -813,7 +819,7 @@ impl HttpState {
     async fn set_model_row(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
         model: String,
         headers: &HeaderMap,
@@ -834,7 +840,7 @@ impl HttpState {
     async fn remove_model_row(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
         model: String,
     ) -> Response {
@@ -850,7 +856,7 @@ impl HttpState {
     async fn apply(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         id: String,
         mutation: ProviderMutation,
     ) -> Response {
@@ -960,7 +966,7 @@ impl HttpState {
         let scope = match validated {
             Ok(Ok(scope)) => scope,
             Ok(Err(error)) => return Err(scope_error(error)),
-            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+            Err(_) => return Err(unavailable()),
         };
         let Ok(runtime) = self
             .context
@@ -1015,7 +1021,7 @@ impl HttpState {
         &self,
         principal: Option<RequestPrincipal>,
         provider_id: String,
-        query: Result<Query<ManagementQuery>, QueryRejection>,
+        query: Result<Query<ManagementQuery>, Response>,
         body: &Bytes,
     ) -> Response {
         let query = match query {
@@ -1023,14 +1029,14 @@ impl HttpState {
             Err(error) => return error.into_response(),
         };
         if body.len() > PROBE_BODY_LIMIT {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            return body_error(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let request = if body.is_empty() {
             ProbeRequest::default()
         } else {
             match serde_json::from_slice::<ProbeRequest>(body) {
                 Ok(request) => request,
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                Err(_) => return invalid_body(),
             }
         };
         let principal = match principal {
@@ -1055,7 +1061,13 @@ impl HttpState {
                 "text": text,
                 "elapsed_ms": elapsed_ms,
             })),
-            Err(ProbeError::InvalidModel) => StatusCode::BAD_REQUEST.into_response(),
+            Err(ProbeError::InvalidModel) => agent_plugin_http::ApiError::validation_error(
+                "provider.invalid_request",
+                "model",
+                "invalid model",
+                &[],
+            )
+            .into_response(),
             Err(ProbeError::Failed(reason)) => failed(reason),
             Err(ProbeError::CallFailed(public)) => report(json!({
                 "ok": false,
@@ -1067,11 +1079,9 @@ impl HttpState {
 }
 
 fn parse_query(
-    query: Result<Query<ManagementQuery>, QueryRejection>,
+    query: Result<Query<ManagementQuery>, Response>,
 ) -> Result<ManagementQuery, Response> {
-    query
-        .map(|Query(query)| query)
-        .map_err(|_| store_error(StoreError::InvalidRequest))
+    query.map(|Query(query)| query)
 }
 
 fn parse_body<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
@@ -1102,18 +1112,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 fn unauthorized() -> Response {
-    let mut response = (
-        StatusCode::UNAUTHORIZED,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(StatusCode::UNAUTHORIZED),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn unavailable() -> Response {
@@ -1129,13 +1128,7 @@ fn invalid_body() -> Response {
 }
 
 fn body_error(status: StatusCode) -> Response {
-    (
-        status,
-        Json(
-            ErrorResponse::new("validation", "invalid JSON request body", false)
-                .with_status(status),
-        ),
-    )
+    agent_plugin_http::ApiError::from_status(status, "validation", "invalid JSON request body")
         .into_response()
 }
 
@@ -1184,23 +1177,18 @@ fn v2_management_error(error: ProviderManagementError) -> Response {
         StoreError::InvalidRequest => StatusCode::BAD_REQUEST,
         StoreError::InvalidDocument => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(ProviderCrudResponse {
-            success: false,
-            message: error.reason().into(),
-            data: None,
-        }),
-    )
-        .into_response()
+    failure(status, error.code(), error.reason())
 }
 
 fn failure(status: StatusCode, code: &'static str, reason: &'static str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"ok": false, "code": code, "reason": reason})),
+        if status.is_success() {
+            Json(json!({"ok": false, "code": code, "reason": reason})).into_response()
+        } else {
+            agent_plugin_http::ApiError::from_status(status, code, reason).into_response()
+        },
     )
         .into_response()
 }
@@ -1221,13 +1209,8 @@ fn scope_error(error: ModelWorkspaceError) -> Response {
             "model service is unavailable",
         ),
     };
-    (
-        status,
-        Json(
-            ErrorResponse::new(code, detail, status == StatusCode::SERVICE_UNAVAILABLE)
-                .with_status(status),
-        ),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(status == StatusCode::SERVICE_UNAVAILABLE)
         .into_response()
 }
 

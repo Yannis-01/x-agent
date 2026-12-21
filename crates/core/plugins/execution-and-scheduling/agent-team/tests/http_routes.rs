@@ -154,6 +154,7 @@ impl HttpHarness {
                 session_id: SessionId::from(session),
                 leader_agent_id: AgentId::from(format!("lead-{session}")),
                 teammate_mode: None,
+                allowed_paths: Vec::new(),
             })
             .await
             .expect("the team is created");
@@ -293,7 +294,7 @@ async fn every_route_answers_401_without_a_principal() {
             "{method} {path} rejects an unauthenticated request: {payload}"
         );
         assert_eq!(
-            payload["code"], "permission_denied",
+            payload["error"]["code"], "unauthorized",
             "the envelope names the refusal: {payload}"
         );
     }
@@ -344,7 +345,10 @@ async fn the_team_list_is_scoped_by_the_requesting_principal() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
-    assert_eq!(payload["code"], "permission_denied", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "permission_denied",
+        "{payload}"
+    );
 }
 
 #[tokio::test]
@@ -383,10 +387,13 @@ async fn device_principals_are_refused_on_the_routes_the_plugin_cannot_scope() {
             "{method} {uri} refuses a device principal: {payload}"
         );
         assert_eq!(
-            payload["code"], "permission_denied",
+            payload["error"]["error_code"], "permission_denied",
             "{method} {uri}: {payload}"
         );
-        assert_eq!(payload["status"], 403, "{method} {uri}: {payload}");
+        assert_eq!(
+            payload["error"]["code"], "forbidden",
+            "{method} {uri}: {payload}"
+        );
     }
 
     // 守卫只针对设备身份：启动器仍走原来的处理器（全集列表为空数组）。
@@ -427,7 +434,7 @@ async fn a_retired_generation_answers_503_instead_of_touching_services() {
         StatusCode::SERVICE_UNAVAILABLE,
         "a retired generation reports itself as unavailable: {payload}"
     );
-    assert_eq!(payload["code"], "unavailable", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "unavailable", "{payload}");
 }
 
 #[tokio::test]
@@ -519,9 +526,12 @@ async fn an_invalid_team_name_is_refused_before_the_archive_is_read() {
             .call(method.clone(), uri, Some(RequestPrincipal::Launcher), body)
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {payload}");
-        assert_eq!(payload["code"], "validation", "{method} {uri}: {payload}");
         assert_eq!(
-            payload["detail"], "invalid team name",
+            payload["error"]["error_code"], "validation",
+            "{method} {uri}: {payload}"
+        );
+        assert_eq!(
+            payload["error"]["message"], "invalid team name",
             "the bad name is rejected by the same validator the port uses: {method} {uri}: {payload}"
         );
     }
@@ -557,7 +567,7 @@ async fn a_corrupt_archive_is_a_server_failure() {
         StatusCode::INTERNAL_SERVER_ERROR,
         "a corrupt archive is a server-side failure: {payload}"
     );
-    assert_eq!(payload["code"], "internal", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "internal", "{payload}");
 }
 
 #[tokio::test]
@@ -579,8 +589,8 @@ async fn an_oversized_body_is_refused_with_413() {
         )
         .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{payload}");
-    assert_eq!(payload["code"], "validation", "{payload}");
-    assert_eq!(payload["status"], 413, "{payload}");
+    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["code"], "invalid_request", "{payload}");
 }
 
 #[tokio::test]

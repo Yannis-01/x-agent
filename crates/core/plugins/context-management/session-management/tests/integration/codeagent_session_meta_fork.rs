@@ -217,7 +217,12 @@ impl Harness {
         self.backend
             .entries(&SessionId::from(id))
             .iter()
-            .filter(|entry| entry["subtype"] == json!("metadata_changed"))
+            .filter(|entry| {
+                entry["type"] == "attachment"
+                    && entry["subtype"]
+                        .as_str()
+                        .is_some_and(|subtype| subtype.starts_with("metadata-change/"))
+            })
             .map(|entry| {
                 (
                     entry["plugin_name"].as_str().unwrap_or("").to_owned(),

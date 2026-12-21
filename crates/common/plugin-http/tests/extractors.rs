@@ -36,6 +36,19 @@ enum Mode {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PermissionMode {
+    Default,
+    Plan,
+    BypassPermissions,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    permission_mode: PermissionMode,
+}
+
+#[derive(Deserialize)]
 struct Settings {
     mode: Mode,
 }
@@ -51,6 +64,14 @@ async fn submit(
 async fn send(path: &str, body: &str, status: StatusCode) -> Value {
     let mut app = Router::new()
         .route("/api/v2/demo/{project}/{id}", post(submit))
+        .route(
+            "/api/v2/demo/session",
+            post(|Json(session): Json<Session>| async move {
+                Json(matches!(session.permission_mode, PermissionMode::Plan))
+            }),
+        )
+        .route("/api/v2/demo/mode/{mode}", post(|_: Path<Mode>| async {}))
+        .route("/api/v2/demo/query", post(|_: Query<Settings>| async {}))
         .route("/api/v2/demo/{project}", post(|_: Path<u32>| async {}))
         .route(
             "/api/v2/demo/named/{project}",
@@ -78,14 +99,40 @@ async fn send(path: &str, body: &str, status: StatusCode) -> Value {
 
 #[tokio::test]
 async fn unknown_enum_values_are_not_echoed() {
+    for (path, body) in [
+        ("settings", r#"{"mode":"SECRET"}"#),
+        ("settings", r#"{"mode":"SECRET`, expected `Fake`"}"#),
+        ("query?mode=SECRET", ""),
+        ("mode/SECRET", ""),
+    ] {
+        assert_eq!(
+            rejected(path, body, "Invalid option: expected one of Read|Write").await,
+            json!({
+                "validation_errors":[{"path":["mode"],"message":"Invalid option","expected":["Read","Write"]}]
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn enum_options_use_wire_names_and_accept_valid_values() {
+    let details = rejected(
+        "session",
+        r#"{"permission_mode":"SECRET"}"#,
+        "Invalid option: expected one of default|plan|bypassPermissions",
+    )
+    .await;
     assert_eq!(
-        rejected(
-            "settings",
-            r#"{"mode":"SECRET"}"#,
-            "Invalid JSON request body"
-        )
-        .await,
-        json!({"location":"body","field":"mode","reason":"invalid_value"})
+        details["validation_errors"],
+        json!([{
+            "path": ["permission_mode"],
+            "message": "Invalid option",
+            "expected": ["default", "plan", "bypassPermissions"]
+        }])
+    );
+    assert_eq!(
+        send("session", r#"{"permission_mode":"plan"}"#, StatusCode::OK).await,
+        json!(true)
     );
 }
 
@@ -140,20 +187,20 @@ async fn path_errors_name_the_capture_instead_of_its_value() {
     ] {
         assert_eq!(
             rejected(path, "", "Invalid path parameters").await,
-            json!({"location":"path","field":field,"reason":"invalid_type","expected":"u32"})
+            json!({"validation_errors":[{"path":[field],"message":"Invalid type","expected":"u32"}]})
         );
     }
 }
 
 #[tokio::test]
 async fn query_errors_identify_invalid_and_missing_fields() {
-    for (path, reason) in [
-        ("7/8?limit=SECRET", "invalid_value"),
-        ("7/8", "missing_field"),
+    for (path, message) in [
+        ("7/8?limit=SECRET", "Invalid query parameters"),
+        ("7/8", "Required"),
     ] {
         assert_eq!(
             rejected(path, "", "Invalid query parameters").await,
-            json!({"location":"query","field":"limit","reason":reason})
+            json!({"validation_errors":[{"path":["limit"],"message":message}]})
         );
     }
 }
@@ -169,19 +216,19 @@ async fn json_errors_locate_nested_fields_and_preserve_syntax_errors() {
             message
         )
         .await,
-        json!({"location":"body","field":"items[1].hours","reason":"invalid_type","expected":"u32"})
+        json!({"validation_errors":[{"path":["items",1,"hours"],"message":"Invalid type","expected":"u32"}]})
     );
     assert_eq!(
         rejected(path, r#"{"items":[{}]}"#, message).await,
-        json!({"location":"body","field":"items[0].hours","reason":"missing_field"})
+        json!({"validation_errors":[{"path":["items",0,"hours"],"message":"Required"}]})
     );
     assert_eq!(
         rejected("optional", "{}", message).await,
-        json!({"location":"body","field":"hours","reason":"missing_field"})
+        json!({"validation_errors":[{"path":["hours"],"message":"Required"}]})
     );
     assert_eq!(
         rejected(path, "{", message).await,
-        json!({"location":"body","reason":"invalid_json"})
+        json!({"validation_errors":[{"path":[],"message":"Invalid JSON request body"}]})
     );
     assert_eq!(
         send(path, r#"{"items":[{"hours":3}]}"#, StatusCode::OK).await,

@@ -26,11 +26,22 @@ pub enum ChatThinking<'a> {
 pub struct OpenAiChatCodec {
     profile: ProtocolProfile,
     mode: UsageMode,
+    reasoning_tags: bool,
 }
 
 impl OpenAiChatCodec {
     pub fn new(profile: ProtocolProfile, mode: UsageMode) -> Self {
-        Self { profile, mode }
+        Self {
+            profile,
+            mode,
+            reasoning_tags: false,
+        }
+    }
+
+    /// Interpret leading reasoning tags only for models declaring this response format.
+    pub fn with_reasoning_tags(mut self) -> Self {
+        self.reasoning_tags = true;
+        self
     }
 
     pub fn has_model_content(frame: &Frame) -> bool {
@@ -44,6 +55,16 @@ impl OpenAiChatCodec {
     ) -> Result<EncodedRequest, CallFailure> {
         super::structured::encode(call, context, thinking)
     }
+
+    /// Only replay text that the bound adapter can attribute to this session and model.
+    pub fn encode_with_history(
+        call: &AdapterCall,
+        context: &EncodeContext,
+        thinking: ChatThinking<'_>,
+        verified: impl Fn(&str) -> bool,
+    ) -> Result<EncodedRequest, CallFailure> {
+        super::structured::encode_with_history(call, context, thinking, verified)
+    }
 }
 
 impl ProtocolCodec for OpenAiChatCodec {
@@ -54,6 +75,9 @@ impl ProtocolCodec for OpenAiChatCodec {
     fn protocol_features(&self) -> ProtocolFeatures {
         ProtocolFeatures {
             system_as_message: true,
+            tool_choice: true,
+            parallel_tool_calls: true,
+            structured_outputs: true,
             usage_in_stream: true,
             streaming_same_endpoint: true,
             ..ProtocolFeatures::default()
@@ -119,7 +143,7 @@ impl ProtocolCodec for OpenAiChatCodec {
         frames: FrameStream,
         context: &DecodeContext,
     ) -> AdapterChunkStream {
-        super::structured::decode(frames, context, self.mode)
+        super::structured::decode(frames, context, self.mode, self.reasoning_tags)
     }
 
     fn normalize_error(&self, raw: RawUpstreamError) -> AttemptFailure {

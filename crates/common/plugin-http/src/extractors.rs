@@ -1,4 +1,7 @@
-use crate::{ApiError, ApiErrorCode, StatusCode};
+use crate::{
+    ApiError, ApiErrorCode, StatusCode,
+    api_error::{FieldSegment, Validation},
+};
 use axum::{
     extract::{
         self, FromRequest, FromRequestParts, MatchedPath, OptionalFromRequest,
@@ -10,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use serde_path_to_error::{Error as FieldError, Segment};
 use std::error::Error;
 use std::ops::{Deref, DerefMut};
@@ -46,94 +49,100 @@ deref_inner!(Path);
 deref_inner!(Query);
 deref_inner!(Json);
 
-fn invalid(
-    route: Option<&MatchedPath>,
-    message: &'static str,
-    details: Map<String, Value>,
-) -> Response {
+fn invalid(route: Option<&MatchedPath>, fallback: &'static str, details: Validation) -> Response {
     let code =
         ApiErrorCode::InvalidRequest.default_error_code(route.map_or("", MatchedPath::as_str));
-    ApiError::invalid_request(code, message)
-        .with_details(details)
-        .into_response()
+    let message = if matches!(details.expected, Some(Value::Array(_))) {
+        "Invalid option"
+    } else {
+        fallback
+    };
+    details.into_error(code, message).into_response()
 }
 
-fn details(
-    location: &str,
-    reason: &str,
-    field: Option<&str>,
-    expected: Option<&str>,
-) -> Map<String, Value> {
-    let mut result = Map::new();
-    result.insert("location".into(), location.into());
-    result.insert("reason".into(), reason.into());
-    if let Some(name) = field
-        .filter(|name| !name.is_empty() && name.len() <= 256 && !name.contains(char::is_control))
-    {
-        result.insert("field".into(), name.into());
+fn path_details(field: Option<&str>, expected: Option<&str>) -> Validation {
+    Validation {
+        message: expected.map(|_| "Invalid type"),
+        path: Validation::field_path(field),
+        expected: expected.map(Value::from),
     }
-    if let Some(ty) = expected {
-        result.insert("expected".into(), ty.into());
+}
+
+// Serde renders one, two and three or more choices differently. Only read
+// the final, bounded list of identifiers, never the rejected value.
+fn enum_options(message: &str) -> Option<Value> {
+    let (_, suffix) = message
+        .strip_prefix("unknown variant `")?
+        .rsplit_once("`, expected ")?;
+    if suffix.len() > 2048 {
+        return None;
     }
-    result
+    let (choices, separator) = match suffix.strip_prefix("one of ") {
+        Some(list) => (list, ", "),
+        None => (suffix, " or "),
+    };
+    let names = choices
+        .split(separator)
+        .map(|item| {
+            let name = item.strip_prefix('`')?.strip_suffix('`')?;
+            valid_key(name).then(|| Value::from(name))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Value::Array(names))
 }
 
 // Axum wraps serde_path_to_error for both JSON and query strings. Inspect the
 // existing rejection so deserialization and custom validators only run once.
-fn serde_details<E: Error + 'static>(
-    location: &str,
-    mut error: &(dyn Error + 'static),
-) -> Map<String, Value> {
+fn serde_details<E: Error + 'static>(mut error: &(dyn Error + 'static)) -> Validation {
     let failure = loop {
         if let Some(failure) = error.downcast_ref::<FieldError<E>>() {
             break failure;
         }
         let Some(source) = error.source() else {
-            return details(location, "invalid_value", None, None);
+            return Validation::default();
         };
         error = source;
     };
 
-    let path = failure.path();
-    if !path.iter().all(|segment| match segment {
-        Segment::Map { key } => valid_key(key),
-        Segment::Seq { .. } => true,
-        _ => false,
-    }) {
-        return details(location, "invalid_value", None, None);
+    let mut info = Validation::default();
+    if failure.path().to_string().len() > 256 {
+        return info;
     }
-    let mut field = if path.iter().len() == 0 {
-        String::new()
-    } else {
-        path.to_string()
-    };
+    for segment in failure.path().iter() {
+        match segment {
+            Segment::Map { key } if valid_key(key) => {
+                info.path.push(FieldSegment::Key(key.clone()))
+            }
+            Segment::Seq { index } => info.path.push(FieldSegment::Index(*index)),
+            _ => return Validation::default(),
+        }
+    }
 
     // Serde reports a missing field on its parent. Extract only the field
     // identifier and known type names. Never return the underlying error text.
     let message = failure.inner().to_string();
     let message = message
         .rsplit_once(" at line ")
+        .filter(|(_, suffix)| {
+            suffix.split_once(" column ").is_some_and(|(line, column)| {
+                line.parse::<usize>().is_ok() && column.parse::<usize>().is_ok()
+            })
+        })
         .map_or(message.as_str(), |(text, _)| text);
     if let Some(key) = message
         .strip_prefix("missing field `")
         .and_then(|s| s.strip_suffix('`'))
         .filter(|key| valid_key(key))
     {
-        if !field.is_empty() {
-            field.push('.');
-        }
-        field.push_str(key);
-        return details(location, "missing_field", Some(&field), None);
+        info.path.push(FieldSegment::Key(key.to_owned()));
+        info.message = Some("Required");
+    } else if message.starts_with("invalid type: ") {
+        info.message = Some("Invalid type");
+        info.expected = expected_type(message).map(Value::from);
+    } else {
+        info.expected = enum_options(message);
     }
-    if message.starts_with("invalid type: ") {
-        return details(
-            location,
-            "invalid_type",
-            Some(&field),
-            expected_type(message),
-        );
-    }
-    details(location, "invalid_value", Some(&field), None)
+    info
 }
 
 fn expected_type(message: &str) -> Option<&str> {
@@ -176,21 +185,27 @@ fn path_error(error: PathRejection, extensions: &Extensions) -> Response {
         PathRejection::FailedToDeserializePathParams(failure) => match failure.kind() {
             ErrorKind::ParseErrorAtKey {
                 key, expected_type, ..
-            } => details("path", "invalid_type", Some(key), Some(expected_type)),
+            } => path_details(Some(key), Some(expected_type)),
             ErrorKind::ParseErrorAtIndex {
                 index,
                 expected_type,
                 ..
-            } => details("path", "invalid_type", capture(*index), Some(expected_type)),
+            } => path_details(capture(*index), Some(expected_type)),
             ErrorKind::ParseError { expected_type, .. } => {
-                details("path", "invalid_type", capture(0), Some(expected_type))
+                path_details(capture(0), Some(expected_type))
             }
-            ErrorKind::DeserializeError { key, .. } | ErrorKind::InvalidUtf8InPathParam { key } => {
-                details("path", "invalid_value", Some(key), None)
-            }
-            _ => details("path", "invalid_value", None, None),
+            ErrorKind::DeserializeError { key, message, .. } => Validation {
+                expected: enum_options(message),
+                ..path_details(Some(key), None)
+            },
+            ErrorKind::Message(message) => Validation {
+                expected: enum_options(message),
+                ..path_details(capture(0).filter(|_| capture(1).is_none()), None)
+            },
+            ErrorKind::InvalidUtf8InPathParam { key } => path_details(Some(key), None),
+            _ => Validation::default(),
         },
-        _ => details("path", "invalid_value", None, None),
+        _ => Validation::default(),
     };
     invalid(route, "Invalid path parameters", info)
 }
@@ -229,7 +244,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
             invalid(
                 parts.extensions.get(),
                 "Invalid query parameters",
-                serde_details::<serde::de::value::Error>("query", &error),
+                serde_details::<serde::de::value::Error>(&error),
             )
         })
     }
@@ -240,13 +255,11 @@ fn json_error(error: JsonRejection, route: Option<&MatchedPath>) -> Response {
         JsonRejection::JsonDataError(error) => invalid(
             route,
             "Invalid JSON request body",
-            serde_details::<serde_json::Error>("body", &error),
+            serde_details::<serde_json::Error>(&error),
         ),
-        JsonRejection::JsonSyntaxError(_) => invalid(
-            route,
-            "Invalid JSON request body",
-            details("body", "invalid_json", None, None),
-        ),
+        JsonRejection::JsonSyntaxError(_) => {
+            invalid(route, "Invalid JSON request body", Validation::default())
+        }
         other => {
             let status = other.status();
             let (reason, message) = match status {
@@ -254,7 +267,7 @@ fn json_error(error: JsonRejection, route: Option<&MatchedPath>) -> Response {
                     return invalid(
                         route,
                         "Failed to read JSON request body",
-                        details("body", "read_failed", None, None),
+                        Validation::default(),
                     );
                 }
                 StatusCode::UNSUPPORTED_MEDIA_TYPE => (
@@ -297,6 +310,21 @@ impl<S: Send + Sync, T: DeserializeOwned> OptionalFromRequest<S> for Json<T> {
 }
 
 impl<T: DeserializeOwned> Json<T> {
+    /// Decodes a size-limited body with the same field diagnostics as the JSON extractor.
+    pub fn decode(bytes: &[u8], error_code: &str) -> Result<T, ApiError> {
+        Self::from_bytes(bytes).map(|json| json.0).map_err(|error| {
+            let details = serde_details::<serde_json::Error>(&error);
+            let message = match &details.expected {
+                Some(Value::Array(_)) => "Invalid option",
+                Some(Value::String(ty)) if matches!(ty.as_str(), "f32" | "f64") => {
+                    "Invalid type: expected number"
+                }
+                _ => "Invalid JSON request body",
+            };
+            details.into_error(error_code, message)
+        })
+    }
+
     /// Deserializes JSON bytes outside the handler extraction flow.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, JsonRejection> {
         axum::Json::from_bytes(bytes).map(|v| Self(v.0))

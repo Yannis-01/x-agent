@@ -1,7 +1,7 @@
 use super::*;
 use crate::support::{
-    InMemoryBackend, RecordingEventSink, meta_service, stored_cwd, test_config,
-    transcript_service_with_pending,
+    InMemoryBackend, RecordedEvent, RecordingEventSink, meta_service, stored_cwd, test_config,
+    transcript_service_with_pending, user_message,
 };
 use context_management_contracts::session::session::SessionApi;
 
@@ -21,6 +21,7 @@ fn harness() -> Harness {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
+        bindings: Arc::default(),
     };
     let session = Session::new(
         transcript,
@@ -104,6 +105,27 @@ async fn create_with_a_cwd_registers_a_workspace_without_an_id() {
     assert_eq!(
         h.session.get_workspace(&"s".into()).unwrap(),
         handle.context.workspace
+    );
+}
+
+/// 关闭事件必须带上关闭时的当前工作目录：取值发生在从注册表移除条目之前。
+#[tokio::test]
+async fn closed_payload_carries_the_current_working_directory() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    h.session
+        .close_session(&"s".into(), Some(SessionCloseReason::UserRequest))
+        .await
+        .unwrap();
+    let events = h.sink.events.lock().unwrap();
+    let closed = events.iter().find_map(|event| match event {
+        RecordedEvent::Closed(session_id, payload) if session_id.as_str() == "s" => Some(payload),
+        _ => None,
+    });
+    assert_eq!(
+        closed.expect("closed event emitted").cwd.as_deref(),
+        Some(stored_cwd(&work).as_path())
     );
 }
 
@@ -332,7 +354,8 @@ async fn a_workspace_with_only_an_id_falls_back_to_the_process_cwd() {
             session_project_dir: PathBuf::new(),
             parent_session_id: None,
         },
-        log: MessageLog::new(),
+        log: ViewLog::new(std::env::temp_dir().join("codeagent-test-swap"), 0),
+        summary: None,
         generation: 1,
         created_at_ms: 0,
         permission_mode: PermissionMode::Default,
@@ -434,8 +457,9 @@ fn cwd_metadata_on_disk(
     deleted: bool,
 ) -> Value {
     serde_json::json!({
-        "type": "system",
-        "subtype": "metadata_changed",
+        "type": "attachment",
+        "subtype": "metadata-change/cwd",
+        "isMute": true,
         "session_id": session_id.as_str(),
         "plugin_name": plugin_name,
         "name": "cwd",
@@ -478,6 +502,34 @@ async fn open_restores_the_current_directory_from_the_last_cwd_metadata_fact() {
     assert_eq!(
         h.session.get_session_data_dir(&sid).unwrap(),
         project_dir.join("restored")
+    );
+}
+
+/// 旧 `system/metadata_changed` 形态不再被恢复链路识别。
+#[tokio::test]
+async fn open_ignores_legacy_system_cwd_metadata_fact() {
+    let h = harness();
+    let sid = SessionId::from("restored");
+    h.backend.seed(
+        &sid,
+        vec![
+            init_on_disk(&sid, "/proj", None),
+            serde_json::json!({
+                "type": "system",
+                "subtype": "metadata_changed",
+                "session_id": sid.as_str(),
+                "plugin_name": "session-meta-cwd",
+                "name": "cwd",
+                "value": "/old",
+                "deleted": false,
+                "source": "set",
+            }),
+        ],
+    );
+    let handle = h.session.open_session(&sid, None, None).await.unwrap();
+    assert_eq!(
+        handle.context.workspace.cwd.as_deref(),
+        Some(Path::new("/proj"))
     );
 }
 
@@ -802,4 +854,35 @@ async fn create_reuses_an_id_that_is_being_disposed() {
         .unwrap();
 
     assert_eq!(handle.context.session_id, id);
+}
+
+/// 活跃 /message 快照持有已封存 mmap 段时关闭会话：不能误删段文件；快照释放后清理实例目录。
+#[tokio::test]
+async fn snapshot_stream_survives_close_and_cleans_swap_after_release() {
+    let h = harness();
+    let work = directory(&h, "work");
+    let handle = create_in(&h, "stream-close", &work).await;
+    let sid = handle.context.session_id.clone();
+    let big = user_message("big", &"x".repeat(9 * 1024 * 1024));
+    h.session.append_message(&sid, big, None).await.unwrap();
+    let snapshot = h.session.message_stream_snapshot(&sid, None).await.unwrap();
+    let big_slot = snapshot
+        .slots()
+        .iter()
+        .copied()
+        .find(|&slot| snapshot.load(slot).unwrap().head().id.0 == "big")
+        .expect("snapshot contains the big message");
+    let swap_base = h._dir.path().join("swap").join(sid.as_str());
+    assert!(swap_base.exists(), "打开后应有 swap 实例目录");
+    h.session.close_session(&sid, None).await.unwrap();
+    assert_eq!(
+        snapshot.load(big_slot).unwrap().head().id.0,
+        "big",
+        "活跃快照仍可读取已封存段"
+    );
+    drop(snapshot);
+    assert!(
+        !swap_base.exists(),
+        "最后一个快照释放后应清理 swap 实例目录与会话基目录"
+    );
 }

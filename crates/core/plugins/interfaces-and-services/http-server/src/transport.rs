@@ -49,7 +49,7 @@ pub(crate) async fn serve(
         async move {
             tokio::select! {
                 biased;
-                _ = requests.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ = requests.cancelled() => agent_plugin_http::ApiError::from_status(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "service is shutting down").into_response(),
                 response = next.run(request) => {
                     let is_sse = response.headers().get(axum::http::header::CONTENT_TYPE)
                         .and_then(|value| value.to_str().ok())

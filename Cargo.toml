@@ -37,6 +37,7 @@ members = [
     "crates/core/contracts/cac-llm-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/goal-contracts",
+    "crates/core/contracts/workflow-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
     "crates/core/contracts/plugin-management-contracts",
@@ -131,9 +132,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-lsp",
     "crates/core/plugins/tools-and-extensions/language-service",
     "crates/core/plugins/tools-and-extensions/skill-management",
-    "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
-    "crates/core/plugins/tools-and-extensions/skill-tool",
       "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
     "crates/core/plugins/tools-and-extensions/extension-context",
     "crates/core/plugins/tools-and-extensions/subagent-management",
@@ -155,6 +154,8 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+memmap2 = "0.9"
+rmp-serde = "1.3"
 session-state-contracts = { path = "crates/core/contracts/session-state-contracts" }
 agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
@@ -193,6 +194,7 @@ agent-team-contracts = { path = "crates/core/contracts/agent-team-contracts" }
 task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 goal-contracts = { path = "crates/core/contracts/goal-contracts" }
+workflow-contracts = { path = "crates/core/contracts/workflow-contracts" }
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 tool-deferred-discovery-contracts = { path = "crates/core/contracts/tool-deferred-discovery-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }

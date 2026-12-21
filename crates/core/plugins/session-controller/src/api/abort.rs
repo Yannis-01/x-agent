@@ -4,15 +4,16 @@ use super::{
     ApiResult, Generation, agent_error, error_response, problem, runtime_unavailable,
     unauthenticated, valid_session_id,
 };
+use agent_plugin_http::{Json, Path};
 use agent_runtime_contracts::execution_and_scheduling::{AbortDisposition, AgentError, RunId};
 use axum::{
-    Json,
-    extract::{Extension, Path},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::responses::prompt::SessionAbortResponse200;
 use session_state_contracts::{SessionStateService, with_session_abort};
 use std::sync::Arc;
 
@@ -105,7 +106,7 @@ pub async fn abort(
         }
     };
     match abort_active_run(&generation, &session_id, expected, &principal).await {
-        Ok(accepted) => (StatusCode::OK, Json(accepted)).into_response(),
+        Ok(accepted) => (StatusCode::OK, Json::<SessionAbortResponse200>(accepted)).into_response(),
         Err(error) => error_response(error),
     }
 }

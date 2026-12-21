@@ -10,7 +10,8 @@
 //!
 //! 失败约定：入参不合法或调用方身份不完整时返回 [`ToolRuntimeError`]（这属于调用错误，不是
 //! 业务拒绝）；台账读取与端口拒绝一律按稳定错误码转成 [`ToolBodyOutput::Denied`]，由宿主按
-//! 普通工具结果交回模型。
+//! 普通工具结果交回模型。可外传的原因码随文案一起给出（`runtime`/`task` 两类会细分到
+//! `agent.runtime.*`、`session.*`、`task.*`），调用方因此知道是台账、唤醒还是提交失败。
 
 use std::sync::Arc;
 
@@ -22,7 +23,9 @@ use tool_execution_contracts::{
     ToolRuntimeError,
 };
 
-use crate::tools::{SEND_MESSAGE_TOOL, denied, parse_arguments, tool_caller, tool_name};
+use crate::tools::{
+    SEND_MESSAGE_TOOL, denied, denied_error, parse_arguments, tool_caller, tool_name,
+};
 
 const DESCRIPTION: &str = "Send a plain-text message to a subagent you dispatched earlier, addressed by its id. A running subagent queues the message for its next round; a finished one is woken up with it.";
 
@@ -118,7 +121,7 @@ async fn deliver_to_subagent(
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let tasks = match subagent.list_subagents(&caller.session_id).await {
         Ok(tasks) => tasks,
-        Err(error) => return Ok(denied(error.code())),
+        Err(error) => return Ok(denied_error(&error)),
     };
     let Some(task) = tasks
         .iter()
@@ -133,7 +136,7 @@ async fn deliver_to_subagent(
         Ok(result) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
             subagent_payload(task, &result),
         ))),
-        Err(error) => Ok(denied(error.code())),
+        Err(error) => Ok(denied_error(&error)),
     }
 }
 

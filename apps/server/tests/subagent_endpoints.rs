@@ -21,7 +21,9 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 服务运行期间 `USERPROFILE` / `HOME` 指向的临时目录。它必须比服务活得久，
 /// 所以由调用方持有，直到服务停止。
-struct IsolatedHome(tempfile::TempDir);
+struct IsolatedHome {
+    _directory: tempfile::TempDir,
+}
 
 impl IsolatedHome {
     fn new() -> Self {
@@ -32,7 +34,9 @@ impl IsolatedHome {
             std::env::set_var("USERPROFILE", directory.path());
             std::env::set_var("HOME", directory.path());
         }
-        Self(directory)
+        Self {
+            _directory: directory,
+        }
     }
 }
 
@@ -124,7 +128,7 @@ struct Running {
 
 impl Running {
     fn user_agents_dir(&self) -> PathBuf {
-        self._home.0.path().join(".cac").join("agents")
+        self._data.path().join("agents")
     }
 }
 
@@ -136,15 +140,16 @@ fn write_agent(root: &std::path::Path, file: &str, definition: &str) {
 async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
     let home = IsolatedHome::new();
     let project = ProjectDir::enter();
+    let data = tempfile::tempdir().unwrap();
     // 用户级和项目级各放一份定义；项目级那份与用户级同名，用来确认裁决结果。
     write_agent(
-        &home.0.path().join(".cac").join("agents"),
+        &data.path().join("agents"),
         "deployer.md",
         "---\nname: deployer\ndescription: Deploys the service\ntools: [Bash]\nmodel: \
          provider-a/model-x\nmaxTurns: 12\npermissionMode: plan\n---\nYou deploy services.\n",
     );
     write_agent(
-        &home.0.path().join(".cac").join("agents"),
+        &data.path().join("agents"),
         "reviewer.md",
         "---\nname: reviewer\n---\nYou review changes.\n",
     );
@@ -154,7 +159,6 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         "---\nname: reviewer\ndescription: Reviews project changes\n---\nYou review the \
          project's changes.\n",
     );
-    let data = tempfile::tempdir().unwrap();
     let service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), LAUNCHER)
         .await
         .unwrap();
@@ -251,7 +255,7 @@ async fn agent_list_and_detail_follow_the_openapi_shape_over_tcp() {
     assert_eq!(data["systemPrompt"], "You deploy services.");
     assert_eq!(data["filePath"], "deployer.md");
     assert!(
-        data["baseDir"].as_str().unwrap().ends_with("/.cac/agents"),
+        data["baseDir"].as_str().unwrap().ends_with("/agents"),
         "{}",
         data["baseDir"]
     );
@@ -292,7 +296,7 @@ async fn agent_list_and_detail_follow_the_openapi_shape_over_tcp() {
     )
     .await;
     assert_eq!(status, 404, "{missing}");
-    assert_eq!(missing["code"], "not_found");
+    assert_eq!(missing["error"]["code"], "not_found");
 
     server.serve.abort();
 }
@@ -376,7 +380,7 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
         created["filePath"]
             .as_str()
             .unwrap()
-            .ends_with("/.cac/agents/tester.md"),
+            .ends_with("/agents/tester.md"),
         "{}",
         created["filePath"]
     );
@@ -398,7 +402,7 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     // 同名定义已经存在时返回冲突，已有的文件不被覆盖。
     let (status, conflict) = post(address, "/api/v2/agent/create", definition.clone()).await;
     assert_eq!(status, 409, "{conflict}");
-    assert_eq!(conflict["code"], "conflict");
+    assert_eq!(conflict["error"]["code"], "conflict");
     // 与内置定义同名也不允许：内置定义优先于任何文件。
     let mut builtin = definition.clone();
     builtin["agentType"] = "general-purpose".into();
@@ -409,7 +413,7 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     invalid["agentType"] = "Bad Name".into();
     let (status, response) = post(address, "/api/v2/agent/create", invalid).await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     for scope in ["local", "additional"] {
         let mut unsupported = definition.clone();
         unsupported["agentType"] = "elsewhere".into();
@@ -502,12 +506,12 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     )
     .await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     let mut unexpected = definition.clone();
     unexpected["unexpected"] = 1.into();
     let (status, response) = post(address, "/api/v2/agent/create", unexpected).await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     assert_eq!(user_files(&server), ["deployer.md", "reviewer.md"]);
     server.serve.abort();
 }
@@ -576,7 +580,10 @@ async fn list_and_detail_read_project_definitions_from_the_requested_directory()
     ] {
         let (status, response) = request(address, "GET", &path, Some(LAUNCHER), None).await;
         assert_eq!(status, 400, "{path}: {response}");
-        assert_eq!(response["code"], "validation", "{path}: {response}");
+        assert_eq!(
+            response["error"]["code"], "invalid_request",
+            "{path}: {response}"
+        );
     }
     server.serve.abort();
 }
@@ -622,7 +629,7 @@ async fn project_scope_writes_into_the_directory_of_the_request() {
     definition["workspace"] = "workspace-1".into();
     let (status, response) = post(address, "/api/v2/agent/create", definition.clone()).await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     assert_eq!(user_files(&server), ["deployer.md", "reviewer.md"]);
     assert!(
         !other

@@ -1,8 +1,8 @@
 //! 审批插件登记公开事件映射后，经事件总线发布迁移后形态的权限通知。
 //!
 //! 四条事件按注册器形态登记：账本记录携带进程事件名（领域名），会话外层是路由目标，
-//! 载荷保持业务字段；对外事件名与 SDK 字段由读侧翻译表换算。子代理的询问按继承树根
-//! 路由到根会话，根节点自己的询问保持原会话；asked 的消息归属按原始会话补全。
+//! 载荷保持业务字段；对外事件名与 SDK 字段由读侧翻译表换算。子代理的询问按身份
+//! 路由到主会话，根代理自己的询问保持原会话；asked 的消息归属按原始会话补全。
 
 pub mod support;
 
@@ -30,7 +30,9 @@ use context_management_contracts::session::{
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{BoxFuture, SessionId};
 use core_contracts::{AgentIdentity, ToolCallId};
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Runtime};
 use permission_contracts::events::{
     PermissionEffectOutcome, PermissionReply, PermissionRequestEffectResolved,
@@ -394,8 +396,14 @@ async fn approval_events_reach_the_bus_with_the_public_shape() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
-    let _child = scopes.0.bind_session("child", &workspace, 2).unwrap();
+    let _root = scopes
+        .0
+        .bind_session("root", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
+    let _child = scopes
+        .0
+        .bind_session("child", &workspace, 2, SessionVisibility::Public)
+        .unwrap();
     let context = runtime.context();
 
     let receipt = m
@@ -496,7 +504,10 @@ async fn root_asks_keep_their_session_and_complete_the_message_id() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
+    let _root = scopes
+        .0
+        .bind_session("root", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
 
     m.create_permission_ask(root_ask("root-completed", "c-1"))
         .await
@@ -526,7 +537,7 @@ async fn root_asks_keep_their_session_and_complete_the_message_id() {
 /// A subagent's timeout and terminal state are routed to the inheritance tree root, and the tree
 /// stays out of the ledger payload.
 #[tokio::test]
-async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
+async fn subagent_terminal_events_reach_the_root_session_without_the_identity() {
     let (_runtime, scopes, clock, m, mut events) = mount_approval_events(ApprovalLimits {
         default_timeout: Some(Duration::from_secs(5)),
         ..Default::default()
@@ -538,8 +549,14 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _root = scopes.0.bind_session("root", &workspace, 1).unwrap();
-    let _child = scopes.0.bind_session("child", &workspace, 2).unwrap();
+    let _root = scopes
+        .0
+        .bind_session("root", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
+    let _child = scopes
+        .0
+        .bind_session("child", &workspace, 2, SessionVisibility::Public)
+        .unwrap();
 
     let receipt = m
         .create_permission_ask(subagent_ask("bus-expire", "c-1"))
@@ -557,12 +574,12 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
     assert_eq!(
         timeout.session_id.as_deref(),
         Some("root"),
-        "a subagent timeout is routed to the inheritance tree root"
+        "a subagent timeout is routed to the identity's main session"
     );
     assert_eq!(timeout.payload["request_id"], json!(receipt.request.id));
     assert!(
-        timeout.payload.get("inheritance_tree").is_none(),
-        "the tree stays internal: {}",
+        timeout.payload.get("identity").is_none(),
+        "the identity stays internal: {}",
         timeout.payload
     );
     let resolved = next_event(&mut events).await;
@@ -570,12 +587,12 @@ async fn subagent_terminal_events_reach_the_root_session_without_the_tree() {
     assert_eq!(
         resolved.session_id.as_deref(),
         Some("root"),
-        "a subagent terminal state is routed to the inheritance tree root"
+        "a subagent terminal state is routed to the identity's main session"
     );
     assert_eq!(resolved.payload["outcome"], json!("expired"));
     assert!(
-        resolved.payload.get("inheritance_tree").is_none(),
-        "the tree stays internal: {}",
+        resolved.payload.get("identity").is_none(),
+        "the identity stays internal: {}",
         resolved.payload
     );
 }

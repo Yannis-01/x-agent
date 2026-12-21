@@ -140,6 +140,13 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $coreStage "config") | Out-Null
     Copy-Item $CoreBin (Join-Path $coreStage "bin\codeagent.exe") -Force
     Copy-Item $TuiBin (Join-Path $coreStage "bin\tui\codeagent-tui.exe") -Force
+    # Glob and Grep run the ripgrep placed next to the product. The installer
+    # only ships Windows x64 binaries, so that is the copy it carries.
+    $bundledRg = Join-Path $coreRoot "vendor\ripgrep\x64-win32\rg.exe"
+    if (-not (Test-Path -LiteralPath $bundledRg -PathType Leaf)) {
+        throw "Bundled ripgrep not found: $bundledRg"
+    }
+    Copy-Item -LiteralPath $bundledRg -Destination (Join-Path $coreStage "bin\rg.exe") -Force
     Set-Content -Path (Join-Path $coreStage "config\default.yaml") -Value "mode: local`nversion: `"$Version`"`nprofile: `"$Profile`"`n" -Encoding UTF8
 
     $iconIco = Join-Path $root "crates\installer-app\icons\icon.ico"

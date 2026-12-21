@@ -476,9 +476,22 @@ async fn empty_session_returns_empty_structures() {
 async fn diff_rejects_invalid_queries_and_unavailable_worktree() {
     let mounted = mount(true).await;
     assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    for query in ["format=json", "messageID="] {
+        let (status, body) = get(
+            &mounted.routes,
+            route(DIFF),
+            &format!("/api/v1/session/{SESSION}/diff?{query}"),
+        )
+        .await;
+        assert_eq!(status, 400, "{query} {body}");
+    }
+    let (_, baseline) = get(
+        &mounted.routes,
+        route(DIFF),
+        &format!("/api/v1/session/{SESSION}/diff"),
+    )
+    .await;
     for query in [
-        "format=json",
-        "messageID=",
         "workspace=unknown",
         "directory=relative",
         "workspace=x&directory=y",
@@ -489,7 +502,8 @@ async fn diff_rejects_invalid_queries_and_unavailable_worktree() {
             &format!("/api/v1/session/{SESSION}/diff?{query}"),
         )
         .await;
-        assert_eq!(status, 400, "{query} {body}");
+        assert_eq!(status, 200, "{query} {body}");
+        assert_eq!(body, baseline, "{query} {body}");
     }
     let (status, body) = get(
         &mounted.routes,
@@ -687,6 +701,45 @@ async fn turn_diffs_keep_the_original_turn_number_after_a_read_only_turn() {
         assert_eq!(body.as_array().unwrap().len(), 1, "{uri}: {body}");
         assert_eq!(body[0]["turnIndex"], 2.0, "{uri}: {body}");
         assert_eq!(body[0]["messageID"], "m1", "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn turn_diffs_filter_by_inclusive_turn_range() {
+    let mut messages = sample_messages();
+    messages.insert(0, support::user_message("m0", "read the note"));
+    let mounted = mount_with_messages(true, messages).await;
+    assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    let file = mounted.dir.path().join("note.txt");
+    std::fs::write(&file, "alpha\ngamma\n").unwrap();
+    mounted
+        .runtime
+        .context()
+        .emit::<PostToolUseHook>(post_tool_use(&mounted.session(), &file))
+        .expect("emit post tool use");
+    wait_for_effects(&mounted.history, 1).await;
+
+    for query in ["from=2", "from=2&to=2", "to=2"] {
+        let uri = format!("/api/v2/session/{SESSION}/turn-diffs?{query}");
+        let (status, body) = get(&mounted.routes, route(TURN_DIFFS_V2), &uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        assert_eq!(body.as_array().unwrap().len(), 1, "{uri}: {body}");
+        assert_eq!(body[0]["turnIndex"], 2.0, "{uri}: {body}");
+    }
+    for query in ["to=1", "from=3"] {
+        let uri = format!("/api/v2/session/{SESSION}/turn-diffs?{query}");
+        let (status, body) = get(&mounted.routes, route(TURN_DIFFS_V2), &uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        assert_eq!(body, serde_json::json!([]), "{uri}: {body}");
+    }
+    for query in ["from=0", "to=0", "from=3&to=2"] {
+        let uri = format!("/api/v2/session/{SESSION}/turn-diffs?{query}");
+        let (status, body) = get(&mounted.routes, route(TURN_DIFFS_V2), &uri).await;
+        assert_eq!(status, 400, "{uri}: {body}");
+        assert_eq!(
+            body["error"]["error_code"], "session.invalid_request",
+            "{uri}: {body}"
+        );
     }
 }
 

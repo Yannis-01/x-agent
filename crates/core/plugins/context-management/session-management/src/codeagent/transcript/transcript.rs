@@ -1,22 +1,25 @@
 mod compat;
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue,
-    OperationId, ReadChunk, ReadParams, ReadStreamParams, Revision, StoreError, SubSessionSummary,
-    TranscriptApi, TranscriptCompatibleBackend, TranscriptError, TranscriptForkReport,
-    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    MetadataChangedEntry, OperationId, ReadChunk, ReadDirection, ReadOptions, ReadParams,
+    ReadStreamParams, Revision, StoreError, SubSessionSummary, TranscriptApi,
+    TranscriptCompatibleBackend, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
+    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
-use context_management_contracts::transcript::{empty_entry_stream, error_entry_stream};
+use context_management_contracts::transcript::{EntryTypeExt, metadata_change_subtype};
+use context_management_contracts::transcript::{
+    chunked_entries_stream, empty_entry_stream, error_entry_stream,
+};
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::pending::PendingInits;
+use super::pending::{PendingInit, PendingInits};
 use crate::codeagent::session::ids::APP_VERSION;
 
 const LOG_TARGET: &str = "codeagent_transcript";
@@ -27,17 +30,17 @@ const REGISTRY_POISONED: &str = "transcript backend registry poisoned";
 /// `register_store` 对同类后端去重（按 `kind()`），先注册者生效；唯一的例外是配置指纹相等的幂等
 /// 重注册（R35）：两边指纹都是 `Some` 且相等时返回 `Ok(())`，先注册的实例保留——框架因提供方重启
 /// 再次 `apply` 后端插件时不会误报冲突，而带着不同配置的重复注册仍以 `AlreadyRegistered` 拒绝。
-/// 兼容插槽（`register_compat_store`）不承接写入，只负责转换：每个会话级接口执行前都先看主后端
-/// 是否持有该会话，没有就由第一个能承接的插槽翻译并导入主后端（只新增主后端的转录文件，不改动
-/// 插槽里的旧数据），再继续主后端流程，见 `compat` 模块。列表另以插槽补充主后端没有的会话。
+/// 兼容插槽（`register_compat_store`）不承接常规读写，只负责转换：每个会话级接口执行前都先看主后端
+/// 是否持有该会话，没有就由第一个能承接的插槽翻译并生成主后端可加载的 v2 会话，再按正常会话从
+/// 主后端定位并加载，见 `compat` 模块。列表以插槽补充主后端没有的主会话与子会话。
 /// `create_transcripts` 为会话选型，仅在所选后端初始化成功后登记；其余接口按会话路由到已选后端。
 /// 没有注册兼容插槽时不做这项检查：会话尚未登记选型时，若只有一个候选后端则回退到它。
 ///
-/// `create_session` 不建文件：init 条目先登记在 [`PendingInits`] 里，`append_entry` 在写入前把
-/// 它物化（建转录 + 先写 init），因此 init 恒为转录首条记录。待落盘会话上的 `flush` /
-/// `relocate_transcript` / `delete_transcript` / `read_events` 按「磁盘上没有转录」的语义答复，
-/// 不会因为查询或收尾就把文件建出来；`get_transcript_path` 例外地按登记的落点回答将要落盘的
-/// 路径，同样不建文件，也不触发插槽导入。
+/// `create_session` 不建文件：会话在首条 user 消息前以内存 transcript 运行，init 与所有条目
+/// 先登记在 [`PendingInits`] 的缓冲里；`read_events` / 流式读取返回内存视图，`append_entry`
+/// 在第一条 user 消息写入时把 init、缓冲条目与本次消息按顺序物化，因此 init 恒为转录首条记录。
+/// 待落盘会话上的 `flush` / `relocate_transcript` / `delete_transcript` 不建文件；
+/// `get_transcript_path` 按登记的落点回答将要落盘的路径，同样不建文件，也不触发插槽导入。
 #[derive(Clone, Default)]
 pub struct Transcript {
     /// 候选后端，按注册顺序存放。
@@ -50,8 +53,6 @@ pub struct Transcript {
     init_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     /// 同一会话的兼容导入串行锁；等待者复用首个成功结果。
     import_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
-    /// 导入未完成的会话：主后端上只有半成品，不能当成已有转录。
-    incomplete_imports: Arc<Mutex<HashSet<SessionId>>>,
     /// 待落盘的会话初始化登记表；与 `Session` 插件、记账元数据插件共享同一份状态。
     pending: PendingInits,
 }
@@ -134,34 +135,87 @@ impl Transcript {
         Ok(())
     }
 
-    /// 把待落盘的 init 条目物化：建转录并先写 init，再交给本次写入。
-    ///
-    /// 失败时保留登记、原样返回错误，下一次写入重试；成功才丢弃登记。并发写入由会话初始化锁串行，
-    /// 后到的写入看到登记已消失就只写自己那一条，init 因此只落一次且总在最前。
-    async fn materialize(&self, session_id: &SessionId) -> Result<(), TranscriptError> {
-        if !self.pending.is_pending(session_id) {
-            return Ok(());
-        }
-        let init_lock = self.init_lock(session_id)?;
-        let _initializing = init_lock.lock().await;
-        let Some(pending) = self.pending.get(session_id) else {
-            return Ok(());
-        };
-        let working_directory = pending.working_directory().to_path_buf();
-        let parent_session_id = pending.parent_session_id().cloned();
-        self.create_selected(session_id, &working_directory, parent_session_id)
-            .await?;
+    async fn append_to_backend(
+        &self,
+        session_id: &SessionId,
+        value: EntryValue,
+        expected_revision: Option<Revision>,
+        operation_id: Option<OperationId>,
+    ) -> Result<AppendReceipt, TranscriptError> {
         self.backend_for(session_id)
             .await?
-            .append_entry(
+            .append_entry(session_id, value, expected_revision, operation_id)
+            .await
+    }
+
+    /// 第一条 user 消息把内存侧会话转为持久化：先写 init，再按顺序补写缓存的条目，最后写本次消息。
+    ///
+    /// 中途失败时保留尚未写入的缓存与 `initialized` 状态，下一次写入从断点继续。
+    async fn persist_pending_and_append(
+        &self,
+        session_id: &SessionId,
+        value: EntryValue,
+        expected_revision: Option<Revision>,
+        operation_id: Option<OperationId>,
+    ) -> Result<AppendReceipt, TranscriptError> {
+        let Some(pending) = self.pending.get(session_id) else {
+            return self
+                .append_to_backend(session_id, value, expected_revision, operation_id)
+                .await;
+        };
+        if let Some(expected) = expected_revision
+            && expected != pending.next_revision()
+        {
+            return Err(TranscriptError::StaleRevision {
+                expected,
+                actual: pending.next_revision(),
+            });
+        }
+        if let Some(operation_id) = operation_id.as_deref()
+            && let Some(existing) = pending
+                .buffered()
+                .iter()
+                .find(|entry| entry.operation_id().map(String::as_str) == Some(operation_id))
+        {
+            return Ok(existing.receipt().clone());
+        }
+        let backend = if pending.initialized() {
+            self.backend_for(session_id).await?
+        } else {
+            self.create_selected(
                 session_id,
-                with_entry_envelope(session_id, entry_value(pending.entry())),
-                None,
-                None,
+                pending.working_directory(),
+                pending.parent_session_id().cloned(),
             )
             .await?;
+            let backend = self.backend_for(session_id).await?;
+            backend
+                .append_entry(
+                    session_id,
+                    with_entry_envelope(session_id, entry_value(pending.entry_clone())),
+                    None,
+                    None,
+                )
+                .await?;
+            self.pending.mark_initialized(session_id);
+            backend
+        };
+        for buffered in pending.buffered() {
+            backend
+                .append_entry(
+                    session_id,
+                    buffered.value().clone(),
+                    None,
+                    buffered.operation_id().cloned(),
+                )
+                .await?;
+            self.pending.pop_first_buffered(session_id);
+        }
+        let receipt = backend
+            .append_entry(session_id, value, None, operation_id)
+            .await?;
         self.pending.forget(session_id);
-        Ok(())
+        Ok(receipt)
     }
 
     /// `create_transcripts` 的选型：会话已有转录（含刚经兼容插槽导入的）就落在持有它的主后端，
@@ -209,16 +263,12 @@ impl Transcript {
         }
     }
 
-    /// 在候选后端中查找已存在的会话转录，返回首个命中的后端及其下标；
-    /// 导入未完成的会话在主后端上只有半成品，不算已存在。
+    /// 在候选后端中查找已存在的会话转录，返回首个命中的后端及其下标。
     async fn find_existing(
         &self,
         session_id: &SessionId,
         candidates: &[Arc<dyn TranscriptStoreBackend>],
     ) -> Result<Option<(usize, Arc<dyn TranscriptStoreBackend>)>, TranscriptError> {
-        if self.import_incomplete(session_id) {
-            return Ok(None);
-        }
         for (index, backend) in candidates.iter().enumerate() {
             let params = ReadParams {
                 limit: Some(1),
@@ -239,11 +289,11 @@ impl Transcript {
     }
 
     /// 每个会话级接口共用的前置检查：主后端持有该会话就直接路由；否则由第一个能承接的兼容插槽
-    /// 翻译并导入主后端，再路由到主后端；主后端与插槽都没有时返回 `BackendUnavailable`。
+    /// 翻译生成 v2 会话，再从主后端重新定位并按正常会话路由；主后端与插槽都没有时返回
+    /// `BackendUnavailable`。
     ///
     /// 没有注册兼容插槽时不可能发生导入，沿用直接路由，不为检查而探测磁盘。有插槽时先按已有
-    /// 转录的实际归属恢复路由，再尝试导入，主后端已有的会话不会被重复翻译。
-    /// 导入未完成的会话不路由。
+    /// 转录的实际归属恢复路由，再尝试翻译，主后端已有的会话不会被重复翻译。
     async fn backend_for(
         &self,
         session_id: &SessionId,
@@ -256,22 +306,14 @@ impl Transcript {
                 .ok_or_else(|| unavailable(session_id));
         }
         if self.compat_slots()?.is_empty() {
-            // 插槽已全部撤销时没有可续传的来源：导入未完成的半成品不可路由。
-            if self.import_incomplete(session_id) {
-                return Err(unavailable(session_id));
-            }
             return self.fallback_backend(session_id, &candidates).await;
         }
-        // 导入未完成的会话不算已有转录，会走到下面的导入步骤从断点续传。
         if let Some((index, backend)) = self.find_existing(session_id, &candidates).await? {
             self.remember_selection(session_id, index);
             return Ok(backend);
         }
-        if self.import_from_compat(session_id, &candidates).await? {
-            return candidates
-                .first()
-                .cloned()
-                .ok_or_else(|| unavailable(session_id));
+        if let Some(backend) = self.import_from_compat(session_id, &candidates).await? {
+            return Ok(backend);
         }
         Err(unavailable(session_id))
     }
@@ -344,7 +386,9 @@ impl Transcript {
         if self.held_by_backend(session_id, &candidates).await? {
             return Ok(true);
         }
-        self.import_from_compat(session_id, &candidates).await
+        self.import_from_compat(session_id, &candidates)
+            .await
+            .map(|backend| backend.is_some())
     }
 }
 
@@ -412,10 +456,33 @@ impl TranscriptApi for Transcript {
         operation_id: Option<OperationId>,
     ) -> BoxFuture<'a, Result<AppendReceipt, TranscriptError>> {
         Box::pin(async move {
-            // 会话第一次真实写入时先把登记的 init 落盘，init 因此恒为首条记录。
-            self.materialize(session_id).await?;
             // 链字段补全与修订仲裁归后端；本层把调用方条目转成条目 JSON 并补会话归属后透传。
+            let user_message = is_user_message_entry(&entry);
             let value = with_entry_envelope(session_id, entry_value(entry));
+            if self.pending.is_pending(session_id) {
+                let init_lock = self.init_lock(session_id)?;
+                let _initializing = init_lock.lock().await;
+                if self.pending.is_pending(session_id) {
+                    if user_message {
+                        return self
+                            .persist_pending_and_append(
+                                session_id,
+                                value,
+                                expected_revision,
+                                operation_id,
+                            )
+                            .await;
+                    }
+                    if let Some(result) = self.pending.buffer_entry(
+                        session_id,
+                        &value,
+                        expected_revision,
+                        &operation_id,
+                    ) {
+                        return result;
+                    }
+                }
+            }
             self.backend_for(session_id)
                 .await?
                 .append_entry(session_id, value, expected_revision, operation_id)
@@ -434,10 +501,11 @@ impl TranscriptApi for Transcript {
                 TranscriptTarget::SubSession { session_id, .. } => session_id,
                 TranscriptTarget::Agent { session_id, .. } => session_id,
             };
-            // 待落盘的主转录还没有文件：按空转录答复，不把「还没落盘」说成路由缺失。
-            if matches!(target, TranscriptTarget::Session(_)) && self.pending.is_pending(session_id)
+            // 待落盘的主转录读取内存视图：init 与缓存条目按修订序返回。
+            if matches!(target, TranscriptTarget::Session(_))
+                && let Some(pending) = self.pending.get(session_id)
             {
-                return Ok(Vec::new());
+                return Ok(pending_records(session_id, &pending, params));
             }
             // 读不到历史与确实没有历史必须可区分：路由失败直接报错，不以空列表掩盖。
             self.backend_for(session_id)
@@ -464,11 +532,22 @@ impl TranscriptApi for Transcript {
                     TranscriptTarget::SubSession { session_id, .. } => session_id,
                     TranscriptTarget::Agent { session_id, .. } => session_id,
                 };
-                // 待落盘的主转录还没有文件：与 `read_events` 一样按空转录答复。
                 if matches!(target, TranscriptTarget::Session(_))
-                    && self.pending.is_pending(session_id)
+                    && let Some(pending) = self.pending.get(session_id)
                 {
-                    return empty_entry_stream();
+                    let read_params = ReadParams {
+                        select: params.select.clone(),
+                        key_values: params.key_values.clone(),
+                        range: params.range.clone(),
+                        limit: params.limit,
+                        direction: params.direction,
+                        opts: ReadOptions {
+                            skip_file_history_snapshots: params.skip_file_history_snapshots,
+                            ..ReadOptions::default()
+                        },
+                    };
+                    let records = pending_records(session_id, &pending, &read_params);
+                    return chunked_entries_stream(records, params.direction, chunk);
                 }
                 match self.backend_for(session_id).await {
                     Ok(backend) => backend.read_events_stream(target, params, chunk),
@@ -517,8 +596,6 @@ impl TranscriptApi for Transcript {
     ) -> BoxFuture<'a, Result<DeleteReport, TranscriptError>> {
         Box::pin(async move {
             let was_pending = self.pending.forget(session_id);
-            // 删除即放弃未完成的导入：主后端上的半成品随后按实际内容删除。
-            self.abandon_import(session_id);
             let existing = match self.existing_backend(session_id).await {
                 Ok(existing) => existing,
                 Err(TranscriptError::BackendUnavailable { .. }) => None,
@@ -585,6 +662,7 @@ impl TranscriptApi for Transcript {
             for backend in candidates {
                 listed.extend(backend.list_sub_transcripts(limit).await?);
             }
+            self.merge_compat_sub_listings(&mut listed, limit).await?;
             listed.sort_by(|left, right| {
                 right
                     .summary
@@ -627,12 +705,12 @@ impl TranscriptApi for Transcript {
         })
     }
 
-    /// 会话主转录文件的绝对路径（语义见 trait 文档）。只做定位，不触发兼容插槽导入。
+    /// 会话主转录文件的绝对路径（语义见 trait 文档）。先做存在性检查（兼容插槽会话先翻译导入），
+    /// 再按主后端定位。
     ///
     /// 待落盘的会话还没有文件：按登记的落点（工作目录、父会话）让后端推导将要落盘的路径，后端取
-    /// 选型表已登记的，否则取首个候选后端，与物化待落盘 init 时的落点一致。已落盘或未知的会话
-    /// 只在主后端已持有它时定位；主后端没有（没有后端承接、持久化被禁用的会话从未落盘，或只在
-    /// 插槽里）就是没有文件，按 `None` 回答。
+    /// 选型表已登记的，否则取首个候选后端，与物化待落盘 init 时的落点一致。已落盘会话按主后端
+    /// 定位；会话不存在或主后端无法定位时按 `None` 回答。
     fn get_transcript_path<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -651,6 +729,10 @@ impl TranscriptApi for Transcript {
                     .await
                     .map(absolute);
             }
+            // 会话级操作先做存在性检查：兼容插槽会话在这里完成翻译导入，再按主后端定位。
+            if !self.exists(session_id).await? {
+                return Ok(None);
+            }
             match self.existing_backend(session_id).await {
                 Ok(Some(backend)) => backend
                     .transcript_path(session_id, None, None)
@@ -663,7 +745,7 @@ impl TranscriptApi for Transcript {
     }
 
     /// 会话是否持有转录（语义见 trait 文档）：待落盘或主后端持有的会话存在；只在插槽里的会话
-    /// 先翻译并导入主后端，导入完成即存在；其余回答不存在。
+    /// 先翻译生成并从主后端重新定位，定位到即存在；其余回答不存在。
     fn session_exists<'a>(
         &'a self,
         session_id: &'a SessionId,
@@ -709,6 +791,74 @@ fn registry_violation() -> StoreError {
     StoreError::ContractViolation {
         reason: REGISTRY_POISONED.to_owned(),
     }
+}
+
+fn is_user_message_entry(entry: &EntryInput) -> bool {
+    matches!(
+        entry,
+        EntryInput::TranscriptMessage(message)
+            if matches!(message.as_ref(), TranscriptMessageInput::User(_))
+    )
+}
+
+fn pending_records(
+    session_id: &SessionId,
+    pending: &PendingInit,
+    params: &ReadParams,
+) -> Vec<EntryRecord> {
+    let mut records = Vec::new();
+    records.push(EntryRecord {
+        revision: 0,
+        entry: with_entry_envelope(session_id, entry_value(pending.entry_clone())),
+        operation_id: None,
+        created_at: 0,
+    });
+    records.extend(pending.buffered().iter().map(|entry| EntryRecord {
+        revision: entry.receipt().revision,
+        entry: entry.value().clone(),
+        operation_id: entry.operation_id().cloned(),
+        created_at: 0,
+    }));
+    if let Some(select) = &params.select {
+        records.retain(|record| {
+            pending_entry_type(&record.entry).is_some_and(|kind| select.contains(&kind))
+        });
+    }
+    if let Some(filter) = &params.key_values {
+        records.retain(|record| {
+            filter
+                .key_values
+                .iter()
+                .all(|(key, value)| record.entry.get(key) == Some(value))
+        });
+    }
+    if params.opts.skip_file_history_snapshots {
+        records.retain(|record| {
+            pending_entry_type(&record.entry) != Some(EntryType::FileHistorySnapshot)
+        });
+    }
+    records.retain(|record| {
+        record.revision >= params.range.from
+            && params.range.to.is_none_or(|to| record.revision <= to)
+    });
+    if let Some(limit) = params.limit.or(params.range.limit) {
+        let limit = limit as usize;
+        if records.len() > limit {
+            match params.direction {
+                ReadDirection::Forward => records.truncate(limit),
+                ReadDirection::Backward => {
+                    records.drain(..records.len() - limit);
+                }
+            }
+        }
+    }
+    records
+}
+
+fn pending_entry_type(value: &EntryValue) -> Option<EntryType> {
+    let disk_type = value.get("type")?.as_str()?;
+    let subtype = value.get("subtype").and_then(Value::as_str);
+    EntryType::from_disk(disk_type, subtype)
 }
 
 /// 从锁表取该会话的串行锁，首次使用时创建。
@@ -768,7 +918,7 @@ pub fn entry_value(input: EntryInput) -> EntryValue {
         EntryInput::PendingGoalReplacement(message) => {
             tagged_kind(EntryType::PendingGoalReplacement, &message)
         }
-        EntryInput::MetadataChanged(message) => tagged_kind(EntryType::MetadataChanged, &message),
+        EntryInput::MetadataChanged(message) => metadata_change_value(&message),
         EntryInput::SessionMetadata(message) => tagged_kind(EntryType::SessionMetadata, &message),
         EntryInput::SessionTokensAccumulated(message) => {
             tagged_kind(EntryType::SessionTokensAccumulated, &message)
@@ -829,6 +979,21 @@ fn tagged_kind<T: serde::Serialize>(kind: EntryType, payload: &T) -> EntryValue 
             "subtype".to_string(),
             serde_json::Value::String(subtype.to_string()),
         );
+    }
+    value
+}
+
+/// 元数据事实的磁盘形态：`type=attachment`、`subtype=metadata-change/{name}`、默认 `isMute=true`；
+/// 其余字段保持 `MetadataChangedEntry` 的原有形状。
+fn metadata_change_value(message: &MetadataChangedEntry) -> EntryValue {
+    let mut value = serde_json::to_value(message).unwrap_or(EntryValue::Null);
+    if let Value::Object(fields) = &mut value {
+        fields.insert("type".to_owned(), Value::String("attachment".to_owned()));
+        fields.insert(
+            "subtype".to_owned(),
+            Value::String(metadata_change_subtype(&message.name)),
+        );
+        fields.insert("isMute".to_owned(), Value::Bool(true));
     }
     value
 }

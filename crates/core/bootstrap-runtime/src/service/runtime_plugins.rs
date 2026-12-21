@@ -16,7 +16,6 @@ use crate::{
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
 use agent_team_contracts::AgentTeamService;
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
@@ -31,7 +30,19 @@ use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
-use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
+use codeagent_plugin_memory_management::memory_agents::{MemoryAgentsConfig, MemoryAgentsPlugin};
+use codeagent_plugin_memory_management::memory_auto_experience::{AutoExperienceConfig, MemoryAutoExperiencePlugin};
+use codeagent_plugin_memory_management::memory_auto_workspace::{AutoWorkspaceConfig, MemoryAutoWorkspacePlugin};
+use codeagent_plugin_memory_management::memory_dream::{DreamConfig, MemoryDreamPlugin};
+use codeagent_plugin_memory_management::memory_eliminate::MemoryEliminatePlugin;
+use codeagent_plugin_memory_management::memory_experience::{MemoryExperienceConfig, MemoryExperiencePlugin};
+use codeagent_plugin_memory_management::memory_global::{MemoryGlobalConfig, MemoryGlobalPlugin};
+use codeagent_plugin_memory_management::memory_index::MemoryIndexPlugin;
+use codeagent_plugin_memory_management::memory_index_fts5::MemoryIndexFts5Plugin;
+use codeagent_plugin_memory_management::memory_migration::{MemoryMigrationConfig, MemoryMigrationPlugin};
+use codeagent_plugin_memory_management::memory_rules::{MemoryRulesConfig, MemoryRulesPlugin};
+use codeagent_plugin_memory_management::memory_stats::{MemoryStatsConfig, MemoryStatsPlugin};
+use codeagent_plugin_memory_management::memory_workspace::MemoryWorkspacePlugin;
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -45,8 +56,6 @@ use codeagent_plugin_session_management::codeagent::session_worktree::SessionWor
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
-use codeagent_plugin_session_state::SessionStatePlugin;
-use session_state_contracts::SessionStateService;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
@@ -90,8 +99,8 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
-use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
+use codeagent_plugin_session_state::SessionStatePlugin;
+use codeagent_plugin_skill_management::{CommandConfig, SkillConfig, SkillPlugin, SkillToolConfig};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
 use codeagent_plugin_task_jobs::plugin::jobs::{
@@ -114,6 +123,12 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
 };
+use context_management_contracts::memory::{
+    MemoryAgentsService, MemoryAutoExperienceService, MemoryAutoWorkspaceService,
+    MemoryDreamService, MemoryEliminateService, MemoryExperienceService, MemoryGlobalService,
+    MemoryIndexService, MemoryMigrationService, MemoryRulesService, MemoryStatsService,
+    MemoryWorkspaceService,
+};
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
     SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
@@ -131,9 +146,8 @@ use git_contracts::GitService;
 use lightweight_memory_monitor_contracts::services::MemorySamplingService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
-use skill_command_contracts::{
-    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
-};
+use session_state_contracts::SessionStateService;
+use skill_command_contracts::{SkillCatalogService, SlashCommandRegistryService};
 use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
 use subagent_contracts::SubagentService;
 use subagent_management_contracts::SubagentCatalogService;
@@ -151,45 +165,17 @@ pub(crate) use tools::ToolAssembly;
 
 /// 挂载技能与命令对外入口的插件，按挂载顺序记录，退役时倒序卸载。
 ///
-/// 这里是 `Skill` 工具和上下文注入（把可用资产清单放进每次请求）的接线点。
-/// 两者都依赖斜杠注册表、技能目录和命令目录，所以必须在它们之后挂载；
-/// `Skill` 工具另外依赖工具运行时。
+/// 这里是上下文注入（把可用资产清单放进每次请求）的接线点。它依赖斜杠
+/// 注册表、技能目录和命令目录，所以必须在它们之后挂载。模型所用的 `Skill`
+/// 工具和 `skill_search` 工具由技能插件自己登记，见挂载技能目录的地方。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkillCommandAssembly {
     mounted: Vec<PluginId>,
 }
 
-/// 挂载 `Skill` 工具和上下文注入。调用方保证斜杠注册表、两个目录和工具
-/// 运行时都已发布。
-async fn mount_skill_command(
-    runtime: &mut BuiltinRuntime,
-    tools: &ToolRuntimeHandle,
-    data_dir: &Path,
-    replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
-) -> io::Result<SkillCommandAssembly> {
+/// 挂载上下文注入。调用方保证斜杠注册表和两个目录都已发布。
+async fn mount_skill_command(runtime: &mut BuiltinRuntime) -> io::Result<SkillCommandAssembly> {
     let mut assembly = SkillCommandAssembly::default();
-    // `Skill` 工具注册在宿主签发的根 scope 上，与其他工具的做法一致。
-    if let Some(replacement) = replacement {
-        super::host_assembly::mount_selected_replacement(
-            codeagent_plugin_skill_tool::PLUGIN_ID,
-            replacement,
-            runtime,
-            data_dir,
-        )
-        .await?;
-    } else {
-        let config = SkillToolConfig::from_authority(&tools.authority);
-        runtime
-            .mount(
-                PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
-                SkillToolPlugin,
-                config,
-            )
-            .await?;
-    }
-    assembly
-        .mounted
-        .push(PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID));
     runtime
         .mount(
             PluginId::from(codeagent_plugin_extension_context::PLUGIN_ID),
@@ -237,6 +223,7 @@ pub(super) async fn mount(
     _deletion_fence: SessionDeletionFence,
     acp_session_root: Option<&Path>,
     flag_settings_path: Option<&Path>,
+    mcp_startup: codeagent_plugin_mcp::McpStartup,
     feature_flags: Option<super::startup::FeatureFlagStartupFactory>,
     flag_replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
     skill_replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
@@ -299,14 +286,17 @@ pub(super) async fn mount(
         .unwrap_or_else(|| task_jobs.clone())
         .registry()
         .clone();
+    let asset_data_dir = acp_session_root.unwrap_or(data_dir);
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
         Some(jobs_registry),
         data_dir,
+        asset_data_dir,
         Some(storage_service),
         flag_settings_path,
+        mcp_startup,
         state.host.execution_recovery.as_ref(),
     )
     .await?;
@@ -318,13 +308,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
-    mount_context(
-        runtime,
-        state,
-        data_dir,
-        acp_session_root.unwrap_or(data_dir),
-    )
-    .await?;
+    mount_context(runtime, state, data_dir, asset_data_dir).await?;
     if runtime
         .mount_service::<_, cac_llm_contracts::services::RequestLog>(
             codeagent_plugin_cac_llm::LlmRequestPlugin,
@@ -343,31 +327,47 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
         .await?;
-    runtime
-        .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
+    // 工具运行时在上方已经挂载：把宿主签发的根 scope 交给技能插件，它在发布
+    // 目录时登记 `Skill` 工具，以及开启技能搜索时的 `skill_search` 工具。
+    // 技能插件可以被产品宿主整体替换，替代实现须发布技能目录。命令目录也由
+    // 技能插件提供（配置带有命令目录时它再发布 `CommandCatalogService`），所以
+    // 替换之后命令目录一并由替代实现提供，宿主不再单独挂载命令目录。
+    if let Some(replacement) = skill_replacement {
+        super::host_assembly::mount_selected_replacement(
+            SkillCatalogService::NAME,
+            replacement,
+            runtime,
+            data_dir,
+        )
         .await?;
-    // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
-    // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
-    let command_config = match std::env::current_dir() {
-        Ok(cwd) => CommandConfig::for_cwd(&cwd),
-        Err(error) => {
-            tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
-            CommandConfig::without_project_root()
-        }
-    };
-    runtime
-        .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
-        .await?;
+    } else {
+        let tool_authority = &state.tool_runtime.as_ref().expect("tool runtime").authority;
+        // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
+        // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
+        let command_config = match std::env::current_dir() {
+            Ok(cwd) => CommandConfig::for_data_dir(asset_data_dir, &cwd),
+            Err(error) => {
+                tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
+                CommandConfig::without_project_root_for_data_dir(asset_data_dir)
+            }
+        };
+        let skill_config = SkillConfig::for_data_dir(asset_data_dir)
+            .with_tool(SkillToolConfig::from_authority(tool_authority))
+            .with_commands(command_config);
+        runtime
+            .mount_service::<_, SkillCatalogService>(SkillPlugin, skill_config)
+            .await?;
+    }
     // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
     // 当前工作目录；解析不出时只停用项目级来源。
     let subagent_config = match std::env::current_dir() {
-        Ok(cwd) => SubagentConfig::for_cwd(&cwd),
+        Ok(cwd) => SubagentConfig::for_data_dir(asset_data_dir, &cwd),
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "current directory unavailable; project-level subagent definitions are disabled"
             );
-            SubagentConfig::without_project_root()
+            SubagentConfig::without_project_root_for_data_dir(asset_data_dir)
         }
     };
     runtime
@@ -386,15 +386,8 @@ pub(super) async fn mount(
             tracing::warn!(error = %error, "plugin management is not mounted");
         }
     }
-    // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
-    // `Skill` 工具和上下文注入。
-    let assembly = mount_skill_command(
-        runtime,
-        state.tool_runtime.as_ref().expect("tool runtime"),
-        data_dir,
-        skill_replacement,
-    )
-    .await?;
+    // 斜杠注册表和两个目录此时都已发布，可以挂载依赖它们的上下文注入。
+    let assembly = mount_skill_command(runtime).await?;
     mounts.skill_commands = Some(assembly);
     runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
@@ -496,9 +489,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, WasiHostService>(WasiHostPlugin, WasmLimits::default())
         .await?;
-    runtime
-        .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
-        .await?;
+    // 旧 SQLite 记忆链路已移除；默认装配只挂载新 memory-workspace 召回链路。
     Ok(())
 }
 
@@ -981,6 +972,77 @@ pub(super) async fn mount_context(
         }),
     );
     execute_segment(runtime, segment, &mut actions).await?;
+    // 记忆管理第一阶段插件：检索契约 → FTS5 → 公共统计 → 工作目录记忆。
+    // 独立上下文栈测试可能未挂载 fs 插件；生产装配会先挂载 fs。
+    if runtime.service::<FileSystemService>().is_ok() {
+        runtime
+            .mount_service::<_, MemoryIndexService>(MemoryIndexPlugin, ())
+            .await?;
+        let fts5_state = runtime
+            .mount(
+                PluginId::from("memory-index-fts5"),
+                MemoryIndexFts5Plugin,
+                (),
+            )
+            .await?;
+        if fts5_state != FiberState::Active {
+            return Err(io::Error::other(format!(
+                "built-in plugin memory-index-fts5 did not become active: {fts5_state:?}"
+            )));
+        }
+        runtime
+            .mount_service::<_, MemoryStatsService>(MemoryStatsPlugin, MemoryStatsConfig::default())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryGlobalService>(
+                MemoryGlobalPlugin,
+                MemoryGlobalConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryRulesService>(MemoryRulesPlugin, MemoryRulesConfig::default())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryWorkspaceService>(MemoryWorkspacePlugin, ())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAgentsService>(
+                MemoryAgentsPlugin,
+                MemoryAgentsConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryExperienceService>(
+                MemoryExperiencePlugin,
+                MemoryExperienceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryMigrationService>(
+                MemoryMigrationPlugin,
+                MemoryMigrationConfig,
+            )
+            .await?;
+        // 记忆管理第三阶段：淘汰 → 自动工作目录提取 → 自动经验提取 → 定时整理。
+        runtime
+            .mount_service::<_, MemoryEliminateService>(MemoryEliminatePlugin, ())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAutoWorkspaceService>(
+                MemoryAutoWorkspacePlugin,
+                AutoWorkspaceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAutoExperienceService>(
+                MemoryAutoExperiencePlugin,
+                AutoExperienceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryDreamService>(MemoryDreamPlugin, DreamConfig::default())
+            .await?;
+    }
     Ok(())
 }
 
@@ -1553,6 +1615,12 @@ pub(super) async fn mount_execution_plans(
             codeagent_plugin_execution_plans::ExecutionPlansConfig {
                 tool_authority: tools.authority.clone(),
                 evaluator: None,
+                workflow: Some(codeagent_plugin_execution_plans::workflow::plugin::WorkflowConfig {
+                    config_home:
+                        codeagent_plugin_session_management::codeagent::session::config::config_home(
+                        ),
+                    project_root: std::env::current_dir().unwrap_or_default(),
+                }),
             },
         )
     })
@@ -1685,8 +1753,7 @@ pub(super) async fn retire(
         .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
-    // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
-    // 必须先于它们卸载。
+    // 上下文注入依赖斜杠注册表和两个目录，必须先于它们卸载。
     if let Some(assembly) = mounts.skill_commands.take() {
         retire_skill_command(runtime, assembly).await?;
     }
@@ -1708,16 +1775,31 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        MemoryDreamService::NAME,
+        MemoryAutoExperienceService::NAME,
+        MemoryAutoWorkspaceService::NAME,
+        MemoryEliminateService::NAME,
+        MemoryMigrationService::NAME,
+        MemoryExperienceService::NAME,
+        MemoryAgentsService::NAME,
+        MemoryRulesService::NAME,
+        MemoryGlobalService::NAME,
+        MemoryWorkspaceService::NAME,
+        MemoryStatsService::NAME,
+        "memory-index-fts5",
+        MemoryIndexService::NAME,
         // 四个 context LLM 服务依赖会话服务、上下文服务与模型目录，先于它们卸载。
         ContextBtwService::NAME,
         ContextRecapService::NAME,
         ContextPromptSuggestionService::NAME,
         ContextPromptOptimizeService::NAME,
-        // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
-        // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
-        // 目录手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
+        // 扩展资产最先退役，顺序与挂载时相反：技能插件在 apply 时向斜杠注册表
+        // 注册了技能和命令的 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
+        // 插件手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
+        // 技能插件手里还有 `Skill`、`skill_search` 两个工具的登记收据；收据被
+        // 释放时不调用工具运行时，所以它可以留在工具运行时退役之后卸载。
+        // 命令目录由技能插件一并发布，随它退役，没有单独的条目。
         SubagentCatalogService::NAME,
-        CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
         SessionWorktreeService::NAME,
@@ -1728,7 +1810,6 @@ pub(super) async fn retire(
         AgentRuntimeService::NAME,
         CompactService::NAME,
         SessionStateService::NAME,
-        MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,
         WorkerHostService::NAME,

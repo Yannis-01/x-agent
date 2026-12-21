@@ -26,12 +26,12 @@ use std::sync::{Arc, Mutex};
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use codeagent_plugin_session_management::codeagent::session::replay::{ReplayOptions, replay};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::transcript::chunked_entries_stream;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
     ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision, SubSessionSummary,
     TranscriptError, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
+use context_management_contracts::transcript::{chunked_entries_stream, error_entry_stream};
 use core_contracts::SessionId;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -39,8 +39,8 @@ use uuid::Uuid;
 /// 磁盘 `type` / `subtype` 判别的回退边界。
 const REVERT_BOUNDARY_SUBTYPE: &str = "revert_boundary";
 
-/// 磁盘 `type="system"` / `subtype="metadata_changed"` 判别的元数据事件。
-const METADATA_SUBTYPE: &str = "metadata_changed";
+/// 磁盘 `type="attachment"` / `subtype="metadata-change/{name}"` 判别的元数据事件前缀。
+const METADATA_CHANGE_PREFIX: &str = "metadata-change/";
 
 /// 磁盘 `type="system"` / `subtype="init"` 判别的会话初始化条目。
 const INIT_SUBTYPE: &str = "init";
@@ -397,14 +397,26 @@ impl TranscriptStoreBackend for InMemoryBackend {
         params: ReadStreamParams,
         chunk: ReadChunk,
     ) -> BoxEntryStream<'a> {
-        let records = self.with(|state| {
-            state
+        let session_id = session_of(target);
+        let (records, unavailable_error) = self.with(|state| {
+            if let TranscriptTarget::SubSession {
+                parent_session_id, ..
+            } = target
+                && state.sub_parents.get(session_id) != Some(parent_session_id)
+            {
+                return (Vec::new(), Some(unavailable(session_id)));
+            }
+            let records = state
                 .sessions
-                .get(session_of(target))
+                .get(session_id)
                 .map(records_of)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (records, None)
         });
-        chunked_entries_stream(records, params.direction, chunk)
+        match unavailable_error {
+            Some(error) => error_entry_stream(error),
+            None => chunked_entries_stream(records, params.direction, chunk),
+        }
     }
 
     fn flush<'a>(
@@ -711,18 +723,25 @@ fn records_of(transcript: &SessionTranscript) -> Vec<EntryRecord> {
 fn matches_entry_type(entry: &EntryValue, entry_type: &EntryType) -> bool {
     let disk_type = entry["type"].as_str().unwrap_or_default();
     let subtype = entry["subtype"].as_str();
+    let is_metadata_change = disk_type == "attachment"
+        && subtype.is_some_and(|subtype| {
+            subtype
+                .strip_prefix(METADATA_CHANGE_PREFIX)
+                .is_some_and(|name| !name.is_empty())
+        });
     match entry_type {
         EntryType::TranscriptMessage => {
-            matches!(
-                disk_type,
-                "user" | "assistant" | "tool" | "attachment" | "extension"
-            ) || (disk_type == "system" && subtype.is_none())
+            !is_metadata_change
+                && (matches!(
+                    disk_type,
+                    "user" | "assistant" | "tool" | "attachment" | "extension"
+                ) || (disk_type == "system" && subtype.is_none()))
         }
         EntryType::SessionInit => disk_type == "system" && subtype == Some(INIT_SUBTYPE),
         EntryType::RevertBoundary => {
             disk_type == "system" && subtype == Some(REVERT_BOUNDARY_SUBTYPE)
         }
-        EntryType::MetadataChanged => disk_type == "system" && subtype == Some(METADATA_SUBTYPE),
+        EntryType::MetadataChanged => is_metadata_change,
         EntryType::CompactBoundary => disk_type == "system" && subtype == Some("compact_boundary"),
         EntryType::Operation => disk_type == "operation",
         _ => Some(disk_type) == plain_disk_type(entry_type),

@@ -51,6 +51,8 @@ struct HttpHarness {
     http: FakeHttpServer,
     /// 代理运行时替身：恢复用例不依赖它的脚本，装配只要求它在位。
     agent: FakeAgentRuntime,
+    /// 会话替身：默认把所有标识都当成已登记；用例可脚本化“父会话不存在”。
+    session: FakeSession,
     /// 临时目录：派发台账落在它下面。
     directory: TempDir,
     /// Cordis 运行时；必须在整个用例里存活，因此只持有、不读取。
@@ -64,10 +66,13 @@ struct HttpHarness {
 impl HttpHarness {
     /// 准备替身与临时目录；此时还没有 Cordis 运行时。
     fn new() -> Self {
+        let directory = TempDir::new().expect("a temporary directory is available");
+        let session = FakeSession::with_data_root(directory.path().join("projects"));
         Self {
             http: FakeHttpServer::new(),
             agent: FakeAgentRuntime::new(),
-            directory: TempDir::new().expect("a temporary directory is available"),
+            session,
+            directory,
             _runtime: None,
             fiber: None,
             service: None,
@@ -84,13 +89,7 @@ impl HttpHarness {
             Arc::new(agent_runtime_service(self.agent.clone())),
         )
         .await?;
-        mount_service(
-            &context,
-            Arc::new(session_service(FakeSession::with_data_root(
-                self.directory.path().join("projects"),
-            ))),
-        )
-        .await?;
+        mount_service(&context, Arc::new(session_service(self.session.clone()))).await?;
         mount_service(&context, Arc::new(catalogue_service(FakeCatalog::new()))).await?;
         mount_service(
             &context,
@@ -239,7 +238,7 @@ async fn every_route_answers_401_without_a_principal() {
             "{method} {path} rejects an unauthenticated request: {payload}"
         );
         assert_eq!(
-            payload["code"], "permission_denied",
+            payload["error"]["code"], "unauthorized",
             "the envelope names the refusal: {payload}"
         );
     }
@@ -251,8 +250,9 @@ async fn device_principals_are_refused_on_the_routes_the_plugin_cannot_scope() {
     harness.mount().await.expect("the assembly succeeds");
 
     // 两条恢复路由的路径参数是父会话标识，插件没有证据把它收窄到设备所属用户的会话，
-    // 因此设备身份一律 403。目标故意写成不存在的会话：拒绝发生在读取派发台账之前，
-    // 否则这里会先看到 404。
+    // 因此设备身份一律 403。守卫在读取派发台账之前执行：替身默认把所有标识都当成已登记，
+    // 这里因此不依赖父会话是否存在就能断言拒绝发生在处理链路最前面；父会话不存在时的 404
+    // 由 `a_parent_session_that_does_not_exist_is_a_404_not_a_500` 覆盖。
     for (method, uri) in [
         (
             Method::GET,
@@ -279,10 +279,13 @@ async fn device_principals_are_refused_on_the_routes_the_plugin_cannot_scope() {
             "{method} {uri} refuses a device principal: {payload}"
         );
         assert_eq!(
-            payload["code"], "permission_denied",
+            payload["error"]["error_code"], "permission_denied",
             "{method} {uri}: {payload}"
         );
-        assert_eq!(payload["status"], 403, "{method} {uri}: {payload}");
+        assert_eq!(
+            payload["error"]["code"], "forbidden",
+            "{method} {uri}: {payload}"
+        );
     }
 
     // 守卫只针对设备身份：启动器仍走原来的处理器（候选查询对空台账返回空数组）。
@@ -322,7 +325,7 @@ async fn a_retired_generation_answers_503_instead_of_touching_services() {
         StatusCode::SERVICE_UNAVAILABLE,
         "a retired generation reports itself as unavailable: {payload}"
     );
-    assert_eq!(payload["code"], "unavailable", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "unavailable", "{payload}");
 }
 
 #[tokio::test]
@@ -377,7 +380,7 @@ async fn the_recovery_routes_answer_from_the_subagent_ledger() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
-    assert_eq!(payload["code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
 }
 
 #[tokio::test]
@@ -462,6 +465,70 @@ async fn a_crashed_ledger_record_is_offered_and_resumed_over_http() {
 }
 
 #[tokio::test]
+async fn a_parent_session_that_does_not_exist_is_a_404_not_a_500() {
+    let mut harness = HttpHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    // 真实会话服务只为已登记的会话回答数据目录；这里把替身切到同一口径。
+    harness.session.script_data_dir_not_found();
+
+    // 候选查询：父会话不存在是目标缺失，不是台账故障。
+    let (status, payload) = harness
+        .call(
+            Method::GET,
+            "/api/v2/session/ghost/subagent-recovery/candidates",
+            Some(RequestPrincipal::Launcher),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an unknown parent session is not found: {payload}"
+    );
+    assert_eq!(payload["error"]["code"], "not_found", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "session.subagent_recovery.not_found",
+        "{payload}"
+    );
+    assert_eq!(
+        payload["error"]["message"], "Session not found",
+        "{payload}"
+    );
+    assert_eq!(
+        payload["error"]["details"]["cause"], "session_not_found",
+        "the envelope keeps the stable cause: {payload}"
+    );
+
+    // 恢复：同一条不存在的会话同样回 404，而不是把 NotFound 压成 Meta 之后的 500。
+    let (status, payload) = harness
+        .call(
+            Method::POST,
+            "/api/v2/session/ghost/subagent-recovery",
+            Some(RequestPrincipal::Launcher),
+            Some(json!({ "agentIds": ["ghost-agent"] })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "resuming against an unknown session is not found: {payload}"
+    );
+    assert_eq!(payload["error"]["code"], "not_found", "{payload}");
+    assert_eq!(
+        payload["error"]["error_code"], "session.subagent_recovery.not_found",
+        "{payload}"
+    );
+    assert_eq!(
+        payload["error"]["message"], "Session not found",
+        "{payload}"
+    );
+    assert_eq!(
+        payload["error"]["details"]["cause"], "session_not_found",
+        "the envelope keeps the stable cause: {payload}"
+    );
+}
+
+#[tokio::test]
 async fn an_oversized_body_is_refused_with_413() {
     let mut harness = HttpHarness::new();
     harness.mount().await.expect("the assembly succeeds");
@@ -480,5 +547,5 @@ async fn an_oversized_body_is_refused_with_413() {
         StatusCode::PAYLOAD_TOO_LARGE,
         "a body beyond the read limit is refused with 413: {payload}"
     );
-    assert_eq!(payload["code"], "validation", "{payload}");
+    assert_eq!(payload["error"]["error_code"], "validation", "{payload}");
 }

@@ -84,6 +84,42 @@ impl Plugin for McpPlugin {
             .map_err(io::Error::other)?;
         let mut store = LocalConfigStore::new(config.directory.as_ref(), settings);
         store.locked_servers = config.locked_servers.clone();
+        store
+            .managed_mcp_file
+            .clone_from(&config.startup.managed_mcp_file);
+        let environment = &crate::env_access::ENVIRONMENT;
+        let primary = config.asset_data_dir.clone().unwrap_or_else(|| {
+            environment
+                .var_os("CODEAGENT3_CONFIG_DIR")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+                .map(|path| codeagent_extension_assets::expand_tilde(&path))
+                .unwrap_or_else(|| crate::store::home_dir().join(".cac"))
+        });
+        store.additional_mcp_file = environment
+            .var_os("CODEAGENT3_ADDITIONAL_ASSETS_DIR")
+            .map(std::path::PathBuf::from)
+            .and_then(|path| {
+                codeagent_extension_assets::distinct_additional_assets_dir(&path, &primary)
+            })
+            .map(|path| path.join(".mcp.json"));
+        store.strict = config.startup.strict
+            || environment
+                .var_os("CODEAGENT3_STRICT_MCP_CONFIG")
+                .is_some_and(|value| value == "true");
+        store.startup_dynamic = match &config.startup.dynamic {
+            Some(servers) => Some(Ok(servers.clone())),
+            None => environment
+                .var_os("CODEAGENT3_DYNAMIC_MCP_CONFIG")
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    value
+                        .to_str()
+                        // Inline environment JSON has no config file origin.
+                        .and_then(|text| crate::config::parse_launch_document(text, None).ok())
+                        .ok_or_else(|| "invalid dynamic MCP configuration".to_owned())
+                }),
+        };
         if let Some(raw) = crate::env_access::ENVIRONMENT.var_os("CODEAGENT3_LOCKED_MCP_SERVERS") {
             let raw = raw
                 .into_string()

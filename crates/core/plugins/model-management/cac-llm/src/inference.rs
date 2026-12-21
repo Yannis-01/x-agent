@@ -20,7 +20,7 @@ use model_access_contracts::{
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
         ModelInfo, ModelReply, ModelTargetOptions, PROTOCOL_PROFILE_UNREGISTERED,
         PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role,
-        RuntimeFuture, StopReason, ThinkingConfig, TransportPreference,
+        RuntimeFuture, StopReason, ThinkingConfig, ToolChoice, TransportPreference,
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
@@ -108,6 +108,7 @@ fn kernel_tool(
 /// 按宿主提供的调用主体、模型可见范围和截止时间执行推理。
 pub struct ScopedModelRuntime<'a> {
     request_log: Option<ServiceRef<RequestLog>>,
+    events: Option<crate::model_events::ModelNotifications>,
     source: RouteSource<'a>,
     context: CallContext,
     codecs: CodecRegistry,
@@ -194,6 +195,7 @@ impl<'a> ScopedModelRuntime<'a> {
     ) -> Self {
         Self {
             request_log: None,
+            events: None,
             source: RouteSource::Catalog(CatalogScope {
                 session_default,
                 agent_models: None,
@@ -230,6 +232,11 @@ impl<'a> ScopedModelRuntime<'a> {
         self
     }
 
+    pub(crate) fn with_events(mut self, events: crate::model_events::ModelNotifications) -> Self {
+        self.events = Some(events.for_session(self.context.session_id.as_ref()));
+        self
+    }
+
     /// Provide the database-backed defaults port for catalog-based calls.
     pub fn with_call_defaults(mut self, defaults: Option<ServiceRef<ModelCallDefaults>>) -> Self {
         if let RouteSource::Catalog(scope) = &mut self.source {
@@ -257,6 +264,7 @@ impl<'a> ScopedModelRuntime<'a> {
     ) -> Self {
         Self {
             request_log: None,
+            events: None,
             source: RouteSource::Turn {
                 provider,
                 budget: TurnBudget {
@@ -316,6 +324,37 @@ impl CatalogScope<'_> {
         self.agent_models
             .and_then(|store| store.for_call(context))
             .unwrap_or_default()
+    }
+
+    fn notify_missing(
+        &self,
+        events: Option<&crate::model_events::ModelNotifications>,
+        context: &CallContext,
+        model: Option<&ModelRef>,
+    ) {
+        use model_providers_contracts::events::PermissionLossReason;
+        let (Some(events), Some(session)) = (events, context.session_id.as_ref()) else {
+            return;
+        };
+        let providers = match self.routes {
+            Some(routes) => self.catalog.providers_for(routes),
+            None => self.catalog.providers(),
+        };
+        // An empty first launch or an unconfigured provider is not a fetch failure.
+        let has_routes = providers.iter().any(|provider| !provider.models.is_empty());
+        if has_routes {
+            events.catalog_available(session);
+        }
+        if !has_routes
+            && let Some(defaults) = &self.call_defaults
+            && defaults
+                .call(|reader, _| reader.0.catalog_fetch_failed(self.routes))
+                .unwrap_or(false)
+        {
+            events.empty(session);
+        } else if let Some(model) = model {
+            events.lost(session, model, PermissionLossReason::ModelNotInCatalog);
+        }
     }
 
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
@@ -462,16 +501,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             let options = options.unwrap_or_default();
             let controls = options.controls.unwrap_or_default();
             let mut preference = None;
-            if controls.tool_choice.is_some() {
-                return Err(CoreError::Unavailable {
-                    code: "TOOL_CHOICE_UNSUPPORTED",
-                });
-            }
-            if controls.output_format.is_some() {
-                return Err(CoreError::Unavailable {
-                    code: "OUTPUT_FORMAT_UNSUPPORTED",
-                });
-            }
+            let mut recovery = None;
             if controls.max_output_tokens_override == Some(0)
                 || controls.stop.as_ref().is_some_and(|sequences| {
                     sequences.is_empty() || sequences.iter().any(String::is_empty)
@@ -479,27 +509,56 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             {
                 return Err(CoreError::InvalidConfig);
             }
+            let session_events = self.events.as_ref().filter(|_| {
+                SessionModelFallback::for_call(&self.context).is_some()
+                    && core_runtime_services::llm::model_call_subagent().is_none()
+            });
             let mut context = self.context.clone();
             let (route, budget, defaults) = match &self.source {
                 RouteSource::Catalog(scope) => {
                     let project = scope.local_project(&self.context).await?;
                     let scope = scope.with_project(&project);
                     let config = scope.agent_config(&self.context);
+                    if !context.model_single_shot() {
+                        recovery = config
+                            .recovery
+                            .as_ref()
+                            .and_then(|state| state.bind(&context));
+                    }
                     preference = config.preference(&controls);
                     let target = config.resolve_target(options.target);
-                    let model = scope.target(target, &self.context).await?;
+                    let selection = target.clone();
+                    let model = match scope.target(target, &self.context).await {
+                        Ok(model) => model,
+                        Err(error) => {
+                            if matches!(error, CoreError::Unavailable { .. }) {
+                                let requested = selection.and_then(|target| {
+                                    Some(ModelRef {
+                                        provider_id: target.route,
+                                        model_id: target.model_id?,
+                                    })
+                                });
+                                scope.notify_missing(
+                                    session_events,
+                                    &self.context,
+                                    requested.as_ref(),
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
                     if let Some(project) = &project {
                         context.subject_id = project.owner_id.clone().into();
                         context.workspace_id = project.workspace_id.clone().map(Into::into);
                     }
                     if let Some(defaults) = &scope.call_defaults {
-                        let provider = scope
-                            .routes
-                            .map_or_else(
-                                || scope.catalog.resolve(&model),
-                                |routes| scope.catalog.resolve_for(routes, &model),
-                            )
-                            .ok_or(MODEL_UNAVAILABLE)?;
+                        let Some(provider) = scope.routes.map_or_else(
+                            || scope.catalog.resolve(&model),
+                            |routes| scope.catalog.resolve_for(routes, &model),
+                        ) else {
+                            scope.notify_missing(session_events, &self.context, Some(&model));
+                            return Err(MODEL_UNAVAILABLE);
+                        };
                         let route = provider.bind_model()?;
                         let identity = provider.identity();
                         let routes = scope.routes.cloned();
@@ -515,7 +574,11 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         let route = match scope.routes {
                             Some(routes) => scope.catalog.bind_model_for(routes, &model),
                             None => scope.catalog.bind_model(&model),
-                        }?;
+                        };
+                        if matches!(route, Err(ErrorCategory::Unavailable)) {
+                            scope.notify_missing(session_events, &self.context, Some(&model));
+                        }
+                        let route = route?;
                         (route, None, ResolvedCallDefaults::default())
                     }
                 }
@@ -552,29 +615,79 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             }
             let explicit_thinking = controls.thinking;
             let controls = merge_controls(controls, defaults);
+            // Only these profiles carry RequestOverrides through to the encoder.
+            let supported = supports_request_controls(route.protocol_profile());
+            let features = &route.model_capabilities().protocol;
+            if let Some(choice) = &controls.tool_choice {
+                if !supported || !features.tool_choice {
+                    return Err(CoreError::Unavailable {
+                        code: "TOOL_CHOICE_UNSUPPORTED",
+                    });
+                }
+                let parallel = match choice {
+                    ToolChoice::Auto {
+                        disable_parallel_tool_use,
+                    }
+                    | ToolChoice::Any {
+                        disable_parallel_tool_use,
+                    }
+                    | ToolChoice::Tool {
+                        disable_parallel_tool_use,
+                        ..
+                    } => disable_parallel_tool_use.is_some(),
+                    ToolChoice::None => false,
+                    _ => return Err(CoreError::InvalidConfig),
+                };
+                if parallel && !features.parallel_tool_calls {
+                    return Err(CoreError::Unavailable {
+                        code: "PARALLEL_TOOL_CALLS_UNSUPPORTED",
+                    });
+                }
+            }
+            if controls.output_format.is_some() && (!supported || !features.structured_outputs) {
+                return Err(CoreError::Unavailable {
+                    code: "OUTPUT_FORMAT_UNSUPPORTED",
+                });
+            }
             if controls.stop.is_some() && !route.supports_stop_sequences() {
                 return Err(CoreError::Unavailable {
                     code: "STOP_SEQUENCES_UNSUPPORTED",
                 });
             }
             let model = route.model_ref().clone();
+            let capabilities = route.model_capabilities().clone();
             let request_log = self.request_log.clone();
+            let events = session_events.and_then(|publisher| {
+                if let Some(session) = &context.session_id {
+                    publisher.available(session, &model, false);
+                }
+                crate::model_events::SessionModelEvents::for_call(
+                    publisher.clone(),
+                    &context,
+                    model.clone(),
+                )
+            });
             Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
                     model: model.clone(),
-                    capabilities: route.model_capabilities().clone(),
+                    capabilities: capabilities.clone(),
                 },
                 RetryHint {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |mut call| {
+                events,
+                move |mut call, events| {
                     if let Some(id) = &context.session_id {
                         call.metadata.session_id = Some(id.as_str().to_owned());
                     }
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
                     let mut controls = controls;
+                    let recovery = recovery.filter(|_| purpose == CallPurpose::Primary);
+                    if let Some(bound) = &recovery {
+                        bound.adjust_effort(&capabilities, &mut controls, &mut preference);
+                    }
                     let policy =
                         preference
                             .filter(|_| purpose == CallPurpose::Primary)
@@ -590,7 +703,9 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                             });
                     // Share the pre-codec request with the writer, including large images.
                     let call = Arc::new(call);
-                    let request_id = uuid::Uuid::new_v4();
+                    let request_id = events
+                        .and_then(|event| uuid::Uuid::parse_str(&event.model_request_id).ok())
+                        .unwrap_or_else(uuid::Uuid::new_v4);
                     let recording = request_log.as_ref().and_then(|log| {
                         let session = context.session_id.as_ref()?;
                         let agent = core_runtime_services::llm::model_call_subagent();
@@ -624,15 +739,23 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         Some(wrap) => wrap(source),
                         None => source,
                     };
+                    let source = match events {
+                        Some(events) => events.observe_retries(source),
+                        None => source,
+                    };
                     let source = crate::reasoning_policy::scope_stream(policy, source);
-                    crate::call_log::observe_stream(
+                    let source = crate::call_log::observe_stream(
                         source,
                         model,
                         context,
                         purpose,
                         call_signal,
                         request_id,
-                    )
+                    );
+                    match recovery {
+                        Some(recovery) => recovery.observe(&capabilities, source),
+                        None => source,
+                    }
                 },
             ))
         })
@@ -760,7 +883,7 @@ fn stream_route(
             (Some(limit), Some(maximum)) => Some(limit.min(maximum)),
             _ => output_limit,
         };
-        let supports_controls = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
+        let supports_controls = supports_request_controls(route.protocol_profile());
         let explicit_output = controls.max_output_tokens_override.is_some();
         let checked_output = if turn.is_some_and(|budget| budget.tokens == 0) {
             Some(0)
@@ -778,8 +901,11 @@ fn stream_route(
             RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
         let has_tools = !call.tools.is_empty();
-        let structured_profile = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
-        for control in unsupported_controls(&controls, supports_controls) {
+        if supports_controls && let Err(error) = agent_model_inference_support::openai::validate_constraints(&call, &controls) {
+            yield Chunk::Finish(Err(error.into()));
+            return;
+        }
+        for control in unsupported_controls(&controls, supports_controls, &call) {
             yield Chunk::Extension {
                 block_index: None,
                 kind: "control.degraded".into(),
@@ -787,7 +913,7 @@ fn stream_route(
             };
         }
         // Bound Turns use the kernel request to preserve their admitted tool set and budget.
-        let use_structured = turn.is_none() && (has_tools || structured_profile);
+        let use_structured = turn.is_none() && (has_tools || supports_controls);
         if use_structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)
@@ -796,7 +922,7 @@ fn stream_route(
                 yield Chunk::Finish(Err(failure));
                 return;
             }
-            if call.task_budget.is_some() {
+            if !supports_controls && call.task_budget.is_some() {
                 yield Chunk::Finish(Err(ErrorCategory::Validation.into()));
                 return;
             }
@@ -1155,9 +1281,31 @@ fn require_text(capabilities: &ModelCapabilities, has_text: bool) -> Result<(), 
     Ok(())
 }
 
+fn supports_request_controls(profile: Option<&str>) -> bool {
+    matches!(profile, Some("openai-chat" | "openai-responses"))
+}
+
+fn has_cache_hint(content: &MessageContent) -> bool {
+    let MessageContent::Blocks(blocks) = content else {
+        return false;
+    };
+    blocks.iter().any(|block| match block {
+        ContentBlock::Text { cache_control, .. }
+        | ContentBlock::Image { cache_control, .. }
+        | ContentBlock::ToolUse { cache_control, .. } => cache_control.is_some(),
+        ContentBlock::ToolResult {
+            cache_control,
+            content,
+            ..
+        } => cache_control.is_some() || content.as_ref().is_some_and(has_cache_hint),
+        _ => false,
+    })
+}
+
 fn unsupported_controls(
     controls: &CallControls,
     supports_controls: bool,
+    call: &AdapterCall,
 ) -> impl Iterator<Item = &'static str> {
     [
         (
@@ -1173,8 +1321,25 @@ fn unsupported_controls(
             "prompt_caching",
         ),
         (controls.speed.is_some(), "speed"),
-        (controls.tool_choice.is_some(), "tool_choice"),
-        (controls.output_format.is_some(), "output_format"),
+        (
+            supports_controls
+                && (call.tools.iter().any(|t| t.cache_control.is_some())
+                    || call.system.iter().any(|s| s.cache_control.is_some())
+                    || call.messages.iter().any(|m| has_cache_hint(&m.content))),
+            "cache_control",
+        ),
+        (
+            supports_controls && call.tools.iter().any(|t| t.defer_loading == Some(true)),
+            "defer_loading",
+        ),
+        (
+            supports_controls
+                && call
+                    .tools
+                    .iter()
+                    .any(|t| t.eager_input_streaming == Some(true)),
+            "eager_input_streaming",
+        ),
         (
             match controls.transport {
                 Some(TransportPreference::Stream | TransportPreference::NonStream) => {

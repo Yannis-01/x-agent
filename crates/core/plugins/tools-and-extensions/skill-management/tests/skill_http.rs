@@ -94,6 +94,29 @@ async fn body_json(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn skill_toggle_reports_missing_id_on_both_versions() {
+    let (_runtime, router, _user, _project) = start().await;
+    for version in ["v1", "v2"] {
+        for action in ["enable", "disable"] {
+            let path = format!("/api/{version}/skill/{action}");
+            let (status, body) = call(
+                &router,
+                "POST",
+                &path,
+                Some(RequestPrincipal::Launcher),
+                Some("{}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_request", "{path}: {body}");
+            let issue = &body["error"]["details"]["validation_errors"][0];
+            assert_eq!(issue["path"], json!(["id"]), "{path}: {body}");
+            assert_eq!(issue["message"], "Required", "{path}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn skill_list_requires_a_principal_on_both_versions() {
     let (_runtime, router, user, _project) = start().await;
     write_skill(user.path(), "safe-edit", "Edit with care.");
@@ -101,7 +124,7 @@ async fn skill_list_requires_a_principal_on_both_versions() {
     for path in ["/api/v1/skill", "/api/v2/skill"] {
         let (status, body) = call(&router, "GET", path, None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
-        assert_eq!(body["code"], "permission_denied");
+        assert_eq!(body["error"]["code"], "unauthorized");
 
         let (status, body) = call(
             &router,
@@ -166,7 +189,7 @@ async fn skill_detail_keeps_the_v1_and_v2_shapes() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -210,7 +233,7 @@ async fn skill_writes_accept_an_authenticated_principal_and_persist() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -239,5 +262,34 @@ async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn blank_skill_inputs_are_rejected_before_catalog_lookup() {
+    let (_runtime, router, _user, _project) = start().await;
+    for version in ["v1", "v2"] {
+        for (method, suffix, body, field) in [
+            ("GET", "/exists", None, "id"),
+            ("POST", "/enable", Some(r#"{"id":""}"#), "id"),
+            ("POST", "/disable", Some(r#"{"id":" "}"#), "id"),
+            ("DELETE", "", Some(r#"{"id":""}"#), "id"),
+            ("POST", "/validate", Some(r#"{"filePath":""}"#), "filePath"),
+        ] {
+            let path = format!("/api/{version}/skill{suffix}");
+            let (status, body) = call(
+                &router,
+                method,
+                &path,
+                Some(RequestPrincipal::Launcher),
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(
+                body["error"]["details"]["validation_errors"][0]["path"],
+                json!([field])
+            );
+        }
+    }
 }

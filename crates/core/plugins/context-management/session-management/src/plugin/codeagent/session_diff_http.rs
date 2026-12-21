@@ -56,12 +56,10 @@ pub(super) fn register(
         ctx,
         Method::GET,
         "/api/v2/session/{session_id}/working-tree-diff",
-        move |Path(id): Path<String>, Query(query): Query<SessionWorkingTreeDiffQuery>| {
+        move |Path(id): Path<String>, Query(_): Query<SessionWorkingTreeDiffQuery>| {
             let routes = routes.clone();
             async move {
-                let target = routes
-                    .target(parse_session_id(&id)?, query.directory, query.workspace)
-                    .await?;
+                let target = routes.target(parse_session_id(&id)?).await?;
                 let diff = routes
                     .git_diff(target, GitDiffFormat::Hunks)
                     .await
@@ -87,28 +85,18 @@ struct DiffRoutes {
 }
 
 impl DiffRoutes {
-    /// 路由参数只能校验会话归属，不能把查询重定向到另一会话或任意本机目录。
-    async fn target(
-        &self,
-        id: SessionId,
-        directory: Option<String>,
-        workspace: Option<String>,
-    ) -> Result<DiffTarget, ApiError> {
-        if directory.is_some() && workspace.is_some() {
-            return Err(invalid("directory and workspace are mutually exclusive"));
-        }
+    /// 目标由会话自身的绑定工作区与工作目录决定，查询参数不参与定位或校验。
+    async fn target(&self, id: SessionId) -> Result<DiffTarget, ApiError> {
         let session_id = id.clone();
         let bound = self
             .sessions
             .call_async(move |sessions, _| async move {
-                match sessions.api.get_workspace(&id) {
-                    Err(SessionError::NotFound) => {
-                        // 仅使用会话自身的持久化绑定恢复，绝不把查询目录传给 open_session。
-                        sessions.api.open_session(&id, None, None).await?;
-                        sessions.api.get_workspace(&id)
-                    }
-                    result => result,
+                if !sessions.api.session_exists(&id).await? {
+                    return Err(SessionError::NotFound);
                 }
+                // 仅使用会话自身的持久化绑定恢复，绝不把查询目录传给 open_session。
+                sessions.api.open_session(&id, None, None).await?;
+                sessions.api.get_workspace(&id)
             })
             .await
             .map_err(|_| unavailable())?
@@ -118,12 +106,6 @@ impl DiffRoutes {
                 }
                 _ => ApiError::internal("session workspace unavailable"),
             })?;
-        if let Some(ws) = workspace
-            && (ws.trim().is_empty()
-                || bound.id.as_ref().map(|id| id.as_str()) != Some(ws.as_str()))
-        {
-            return Err(invalid("workspace does not match session"));
-        }
         let cwd = bound
             .cwd
             .ok_or_else(|| invalid("session has no working directory"))?;
@@ -148,13 +130,6 @@ impl DiffRoutes {
         } else {
             None
         };
-        if let Some(dir) = directory {
-            let dir = PathBuf::from(dir);
-            // 只规范化服务持有的可信目录，不打开查询参数提供的任意路径。
-            if !dir.is_absolute() || (dir != cwd && dir != canonical(cwd.clone()).await?) {
-                return Err(invalid("directory does not match session"));
-            }
-        }
         Ok(DiffTarget { cwd, active_root })
     }
 
@@ -199,9 +174,7 @@ impl DiffRoutes {
         {
             return Err(invalid("messageID must not be empty"));
         }
-        let target = self
-            .target(id.clone(), query.directory, query.workspace)
-            .await?;
+        let target = self.target(id.clone()).await?;
         let backup = self.backup.clone();
         if let Some(message_id) = query.message_id {
             return tokio::task::spawn_blocking(move || {

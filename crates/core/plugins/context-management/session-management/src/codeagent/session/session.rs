@@ -169,6 +169,45 @@ impl Session {
     /// 返回 `false` 而不重复 flush 或重复发射 `closed`。
     /// 标记在首个 `await` 之前完成，并发的消息写入与重复的销毁请求据此看到围栏；随后等待会话
     /// 写锁，让已越过重新查表的消息写入先完成，销毁过程中不再有写入落在转录上。
+    /// 清理单个会话的 swap 目录（关闭/删除/归档收尾时调用；JSONL 仍是唯一原始数据来源）。
+    pub(crate) fn remove_swap_dir(&self, session_id: &SessionId) {
+        let dir = self.inner.config.swap_dir(session_id);
+        // 只移除空的会话基目录；仍被 /message 快照流引用的旧 store 实例目录由 Segments Drop 清理，
+        // 不能在关闭/删除瞬间递归删除活跃流仍在读取的页文件。
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = %error,
+                    "session_swap_dir_cleanup_failed"
+                );
+            }
+        }
+    }
+
+    /// 插件启动时清理上次进程遗留的 swap 根目录；配置根假设单进程独占。
+    pub(crate) fn cleanup_swap_root(&self) {
+        let root = self.inner.config.swap_root();
+        match std::fs::remove_dir_all(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = %error,
+                    "session_swap_root_cleanup_failed"
+                );
+            }
+        }
+    }
+
     pub(crate) async fn dispose(&self, session_id: &SessionId, reason: SessionCloseReason) -> bool {
         // ① 标记 `disposed`，带走写锁、持久化开关、是否新标记与门闩代次；注册表锁随语句块释放。
         let Some(ticket) = self.mark_disposed(session_id) else {
@@ -221,18 +260,20 @@ impl Session {
         // ④ 只移除本次标记的那个会话：flush 期间条目被移除或换成同一 ID 的新会话时不动注册表，
         //    也不发射 `closed`。注册表锁中毒时条目留在表里，但此后的任何读写都因中毒失败，
         //    销毁流程照常收尾。
+        // 关闭事件的 `cwd` 是关闭时的当前工作目录：必须在移除条目前读取，移除后查不到。
+        let cwd = self
+            .with_entry(session_id, |entry| entry.context.workspace.cwd.clone())
+            .ok()
+            .flatten();
         if !self.remove_disposed_entry(session_id, &write_lock) {
             return false;
         }
         // 从未落盘的会话关闭后不留登记：磁盘上没有它的转录，保留登记只会让它在之后的写入里
         // 突然复活成一份文件。
         self.inner.pending.forget(session_id);
+        self.remove_swap_dir(session_id);
         // ⑤ 会话写锁已在排空前释放；事件订阅方对同一会话的任何操作都不会撞上这把锁。
         // 工作区只有标识、尚未按 ID 补全 `cwd` 时按 `None` 发出（契约 `SessionClosedPayload.cwd`）。
-        let cwd = self
-            .get_workspace(session_id)
-            .ok()
-            .and_then(|workspace| workspace.cwd);
         self.inner.events.closed(
             session_id,
             SessionClosedPayload {
@@ -651,6 +692,17 @@ pub(crate) fn map_write_error(error: TranscriptError) -> MessageWriteError {
     match error {
         TranscriptError::DeleteFenced { .. } => MessageWriteError::PersistenceFenced,
         other => MessageWriteError::Transcript(other),
+    }
+}
+
+/// 会话操作错误 → 消息写入错误：存在性检查失败按会话不存在或持久化错误传递。
+pub(crate) fn map_session_write_error(error: SessionError) -> MessageWriteError {
+    match error {
+        SessionError::NotFound => MessageWriteError::SessionNotFound,
+        SessionError::Transcript(error) => map_write_error(error),
+        SessionError::PersistenceDisabled => MessageWriteError::PersistenceDisabled,
+        SessionError::PersistenceFenced => MessageWriteError::PersistenceFenced,
+        other => MessageWriteError::Internal(format!("{other:?}")),
     }
 }
 

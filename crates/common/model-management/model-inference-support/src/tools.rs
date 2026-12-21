@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tool_execution_contracts::services::text_tool_name as tool_name;
 
+/// 没有工具增量的协议也要区分“工具参数被截断”和“没有任何输出”。
+/// 只携带标记，不把参数片段交给工具执行端。
+pub const TRUNCATED_TOOL_CALL: &str = "tool_call.truncated";
+
+pub fn truncated_tool_call() -> model_access_contracts::inference::Chunk {
+    model_access_contracts::inference::Chunk::Extension {
+        block_index: None,
+        kind: TRUNCATED_TOOL_CALL.into(),
+        payload: Value::Null,
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireCall {

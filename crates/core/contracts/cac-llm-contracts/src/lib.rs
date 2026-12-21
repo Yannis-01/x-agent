@@ -9,6 +9,7 @@
 
 mod chunk;
 mod control;
+pub mod events;
 mod failure;
 mod request;
 pub mod request_log;

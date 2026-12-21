@@ -22,7 +22,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::codeagent::event_envelope::public_envelope_for;
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::file_backup::{
     FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
@@ -37,6 +37,7 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
+use core_wire::requests::session::SessionTurnDiffsQuery;
 use core_wire::responses::session::{
     TurnDiffArray, TurnDiffArrayValueItem, TurnDiffArrayValueItemFilesItem,
     TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
@@ -46,6 +47,7 @@ use git_contracts::GitService;
 use hook_management_contracts::services::PostToolUseHook;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 
+use super::session_view::ensure_session_open;
 use crate::codeagent::file_backup::{
     FileBackup, FileBackupConfig, FileBackupEvents, FileHistoryStore, epoch_ms_to_iso8601,
     read_settings, resolve_backup_root_with_settings,
@@ -140,7 +142,7 @@ impl Plugin for FileBackupPlugin {
             .and_then(|settings| settings.checkpointing_enabled);
         let backup = FileBackup::new(
             store,
-            session,
+            Arc::clone(&session),
             Arc::clone(&history),
             Arc::new(CordisFileBackupEvents {
                 ctx: ctx.context().clone(),
@@ -158,7 +160,7 @@ impl Plugin for FileBackupPlugin {
         let backup = Arc::new(backup);
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
-            mount_http(&ctx, &registrar, Arc::clone(&backup))?;
+            mount_http(&ctx, &registrar, Arc::clone(&backup), session)?;
             super::session_diff_http::register(
                 &ctx,
                 &registrar,
@@ -257,6 +259,7 @@ fn mount_http(
     ctx: &PluginRunContext,
     http: &HttpRegistrar,
     backup: Arc<FileBackup>,
+    sessions: Arc<SessionService>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let files = format!("{prefix}/session/{{session_id}}/files");
@@ -264,23 +267,42 @@ fn mount_http(
         let turn_diff_summary = format!("{prefix}/session/{{session_id}}/turn-diffs/summary");
         http.register(ctx, Method::GET, &files, {
             let backup = Arc::clone(&backup);
+            let sessions = Arc::clone(&sessions);
             move |Path(session_id): Path<String>| {
                 let backup = Arc::clone(&backup);
-                async move { files_of(&backup, session_id).await }
+                let sessions = Arc::clone(&sessions);
+                async move { files_of(&backup, &sessions, session_id).await }
             }
         })?;
         http.register(ctx, Method::GET, &turn_diffs, {
             let backup = Arc::clone(&backup);
-            move |Path(session_id): Path<String>| {
+            let sessions = Arc::clone(&sessions);
+            move |Path(session_id): Path<String>, Query(query): Query<SessionTurnDiffsQuery>| {
                 let backup = Arc::clone(&backup);
-                async move { turn_diffs_of(&backup, session_id, false).await }
+                let sessions = Arc::clone(&sessions);
+                async move {
+                    let SessionTurnDiffsQuery {
+                        from,
+                        to,
+                        directory: _,
+                        workspace: _,
+                    } = query;
+                    let range = TurnRange::new(from, to).map_err(|detail| {
+                        ApiError::invalid_request("session.invalid_request", detail)
+                    })?;
+                    turn_diffs_of(&backup, &sessions, session_id, false, range).await
+                }
             }
         })?;
         http.register(ctx, Method::GET, &turn_diff_summary, {
             let backup = Arc::clone(&backup);
+            let sessions = Arc::clone(&sessions);
             move |Path(session_id): Path<String>| {
                 let backup = Arc::clone(&backup);
-                async move { turn_diffs_of(&backup, session_id, true).await }
+                let sessions = Arc::clone(&sessions);
+                async move {
+                    turn_diffs_of(&backup, &sessions, session_id, true, TurnRange::default()).await
+                }
             }
         })?;
     }
@@ -290,9 +312,11 @@ fn mount_http(
 /// `GET /session/{sessionID}/files`：`{ files: [{ filePath, size, lastReadAt }] }`。
 async fn files_of(
     backup: &FileBackup,
+    sessions: &SessionService,
     session_id: String,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
+    ensure_session_open(sessions, &session_id).await?;
     let files = backup.get_session_files(&session_id).map_err(file_error)?;
     Ok(Json(serde_json::json!({
         "files": files
@@ -380,14 +404,18 @@ struct FilePatch {
 /// `files`/`hunks`（轻量视图）。
 async fn turn_diffs_of(
     backup: &FileBackup,
+    sessions: &SessionService,
     session_id: String,
     summary_only: bool,
+    range: TurnRange,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
+    ensure_session_open(sessions, &session_id).await?;
     let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
     // HTTP 轮次从 1 开始。没有文件变更的轮次会被省略，不能按结果数组重新编号。
     let turns = turns
         .iter()
+        .filter(|turn| range.contains(turn.summary.turn_index.saturating_add(1)))
         .map(|turn| ((turn.summary.turn_index + 1) as f64, turn));
     let value = if summary_only {
         let items: TurnDiffSummaryArray = turns
@@ -445,6 +473,37 @@ async fn turn_diffs_of(
     }
     .map_err(|error| ApiError::internal(format!("serialize turn diffs failed: {error}")))?;
     Ok(Json(value))
+}
+
+/// HTTP 轮次范围（1 起始闭区间）；缺省表示不限。
+#[derive(Clone, Copy, Default)]
+struct TurnRange {
+    from: Option<u64>,
+    to: Option<u64>,
+}
+
+impl TurnRange {
+    fn new(from: Option<i64>, to: Option<i64>) -> Result<Self, &'static str> {
+        let from = from.map(Self::bound).transpose()?;
+        let to = to.map(Self::bound).transpose()?;
+        if matches!((from, to), (Some(from), Some(to)) if from > to) {
+            return Err("from must not exceed to");
+        }
+        Ok(Self { from, to })
+    }
+
+    fn bound(value: i64) -> Result<u64, &'static str> {
+        u64::try_from(value)
+            .ok()
+            .filter(|value| *value >= 1_u64)
+            .ok_or("turn range bounds must be at least 1")
+    }
+
+    fn contains(self, turn_number: usize) -> bool {
+        let turn_number = u64::try_from(turn_number).unwrap_or(u64::MAX);
+        self.from.is_none_or(|from| turn_number >= from)
+            && self.to.is_none_or(|to| turn_number <= to)
+    }
 }
 
 /// 把一条文件在本会话的 hunk 拼成 unified diff 形态的 patch 文本。

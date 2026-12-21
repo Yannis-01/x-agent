@@ -122,6 +122,7 @@ fn member(name: &str) -> Member {
         joined_at: Utc::now(),
         updated_at: Utc::now(),
         task_id: None,
+        pre_plan_mode: None,
     }
 }
 
@@ -137,6 +138,8 @@ fn manifest() -> TeamManifest {
         leader_session: Some(SessionId::from("leader-session")),
         allowed_paths: Vec::new(),
         hidden_terminal_pages: Vec::new(),
+        teammate_default_model: None,
+        teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,
         revision: 0,
         members: vec![member("explorer"), member("reviewer")],
     }
@@ -271,4 +274,17 @@ async fn the_helper_returns_the_verified_row_of_the_target_member() {
         "the returned row belongs to the asked member, not to the first one"
     );
     assert_eq!(target.status, MemberStatus::ShutdownRequested);
+}
+
+#[test]
+fn a_round_completion_maps_to_the_idle_reason() {
+    assert_eq!(
+        idle_reason(CompletionStatus::Completed),
+        IdleReason::TurnFinished
+    );
+    assert_eq!(
+        idle_reason(CompletionStatus::Stopped),
+        IdleReason::Interrupted
+    );
+    assert_eq!(idle_reason(CompletionStatus::Failed), IdleReason::Failed);
 }

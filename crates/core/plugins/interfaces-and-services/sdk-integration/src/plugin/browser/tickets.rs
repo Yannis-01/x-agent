@@ -7,10 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use context_management_contracts::session::service::SessionService;
+use cordis_plugin_sdk::ServiceRef;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
-use cordis_plugin_sdk::ServiceRef;
 use identity_and_credentials_contracts::services::DeviceCredentials;
 use serde::Deserialize;
 use serde_json::json;
@@ -69,9 +68,11 @@ impl BrowserLease {
     }
 
     fn read_owner(&self) -> Option<String> {
-        let Ok(principal) = self.0.devices.call(|devices, _| {
-            devices.browser_read_principal(&self.0.device_digest)
-        }) else {
+        let Ok(principal) = self
+            .0
+            .devices
+            .call(|devices, _| devices.browser_read_principal(&self.0.device_digest))
+        else {
             return None;
         };
         let Ok(principal) = principal else {
@@ -254,10 +255,7 @@ pub(crate) async fn issue(
             "browser device required",
         );
     };
-    match state
-        .tickets
-        .issue(session, token_digest(token))
-    {
+    match state.tickets.issue(session, token_digest(token)) {
         Ok(ticket) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({"ticket": ticket})),
@@ -300,7 +298,7 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, detail, retryable).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, detail).with_retryable(retryable),
     )
         .into_response()
 }

@@ -175,8 +175,8 @@ async fn missing_identity_is_rejected() {
     let (status, authenticate, body) = request(&fixture.router, PATH, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(authenticate.as_deref(), Some("Bearer"));
-    assert_eq!(body["code"], "permission_denied");
-    assert_eq!(body["detail"], "Bearer token required");
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["message"], "Bearer token required");
 }
 
 #[tokio::test]
@@ -233,8 +233,8 @@ async fn unknown_session_is_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
-    assert_eq!(body["detail"], "session not found");
+    assert_eq!(body["error"]["error_code"], "not_found");
+    assert_eq!(body["error"]["message"], "session not found");
 }
 
 #[tokio::test]
@@ -253,8 +253,8 @@ async fn retired_plugin_answers_the_declared_503() {
 
     let (status, _, body) = request(&fixture.router, PATH, Some(RequestPrincipal::Launcher)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable");
-    assert_eq!(body["detail"], "session events unavailable");
+    assert_eq!(body["error"]["error_code"], "unavailable");
+    assert_eq!(body["error"]["message"], "session events unavailable");
 }
 
 #[tokio::test]
@@ -317,6 +317,6 @@ async fn session_pagination_resumes_after_the_returned_cursor() {
         let url = format!("{PATH}?cursor={cursor}");
         let (status, _, problem) = request(&fixture.router, &url, caller.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
-        assert_eq!(problem["code"], "validation");
+        assert_eq!(problem["error"]["error_code"], "validation");
     }
 }

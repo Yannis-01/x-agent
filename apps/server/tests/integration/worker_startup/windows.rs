@@ -30,8 +30,6 @@ mod model_provider;
 mod runtime_health;
 #[path = "windows_runtime_lifecycle.rs"]
 mod runtime_lifecycle;
-#[path = "windows_runtime_memory.rs"]
-mod runtime_memory;
 #[path = "windows_runtime_migration.rs"]
 mod runtime_migration;
 #[path = "windows_runtime_tool.rs"]
@@ -390,10 +388,6 @@ fn signed_worker_archive_with_limits(
         "offline_model" => {
             compiler.args(["--cfg", "model_provider"]);
             "provider"
-        }
-        "memory.rank" => {
-            compiler.args(["--cfg", "memory_ranker"]);
-            "memory"
         }
         "executor.save_note" => {
             compiler.args(["--cfg", "note_executor"]);

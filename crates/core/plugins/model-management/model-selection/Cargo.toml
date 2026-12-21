@@ -11,6 +11,9 @@
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
 
+[dependencies.cac-llm-contracts]
+workspace = true
+
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 

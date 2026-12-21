@@ -85,6 +85,20 @@ impl Default for CoordinatorHarness {
 impl CoordinatorHarness {
     /// 装配一份空的协调器工作区：团队尚未建出，用例先调 [`CoordinatorHarness::create_team`]。
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// 装配一个带会话规则写入替身的协调器；派生成员时团队会把允许路径写成规则。
+    pub fn with_session_rules(writer: Arc<dyn permission_contracts::EditPermissionRules>) -> Self {
+        Self::build(Some(Arc::new(
+            permission_contracts::EditPermissionRulesService::new(writer),
+        )))
+    }
+
+    /// 按可选会话规则服务装配。
+    fn build(
+        permission_rules: Option<Arc<permission_contracts::EditPermissionRulesService>>,
+    ) -> Self {
         let team = TeamHarness::new();
         let runtime = FakeAgentRuntime::new();
         let session = FakeSession::new();
@@ -112,7 +126,7 @@ impl CoordinatorHarness {
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             runtime_service.clone(),
-            session_service,
+            session_service.clone(),
             archive.clone(),
             mailbox.clone(),
             identity.clone(),
@@ -140,6 +154,9 @@ impl CoordinatorHarness {
             attachments: None,
             team_context: Arc::new(context.clone()),
             runtime: runtime_service,
+            session: session_service,
+            settings: None,
+            permission_rules,
             paths: team.paths().clone(),
         }));
         Self {
@@ -208,6 +225,7 @@ impl CoordinatorHarness {
             session_id: SessionId::from(LEADER_SESSION),
             leader_agent_id: AgentId::from(LEADER_AGENT),
             teammate_mode: None,
+            allowed_paths: Vec::new(),
         }
     }
 

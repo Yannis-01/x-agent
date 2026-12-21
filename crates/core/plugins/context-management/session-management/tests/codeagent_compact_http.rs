@@ -230,6 +230,8 @@ async fn compact_plugin_registers_summarize_routes() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["summaryText"], "summary text", "{body}");
+    assert_eq!(body["messagesSummarized"], 2.0, "{body}");
+    assert_eq!(body["trigger"], "manual", "{body}");
     let messages = session_state.messages_snapshot();
     assert_eq!(messages.len(), 2, "summarize must commit");
     assert!(matches!(messages[0], Message::CompactBoundary(_)));
@@ -253,6 +255,77 @@ async fn compact_plugin_registers_summarize_routes() {
     assert_eq!(body.as_ref(), b"true");
 }
 
+/// SDV for the summarize endpoint error format.
+/// # Brief
+/// Business failures and request extraction failures both use the shared API error envelope.
+#[tokio::test]
+async fn summarize_errors_use_the_shared_api_error_envelope() {
+    use agent_plugin_http::Method;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+
+    let (_runtime, _root, _session, routes) = mount_summarize_harness().await;
+    for version in ["v1", "v2"] {
+        let router = routes
+            .router(
+                Method::POST,
+                &format!("/api/{version}/session/{{session_id}}/summarize"),
+            )
+            .expect("summarize route");
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/api/{version}/session/missing/summarize"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
+            .unwrap();
+        let missing_model = Request::post(format!("/api/{version}/session/missing/summarize"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"providerID":"provider"}"#))
+            .unwrap();
+        let invalid = router.clone().oneshot(missing_model).await.unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let bytes = invalid.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["error"]["details"]["validation_errors"][0]["path"][0], "modelID",
+            "{error}"
+        );
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{version}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{version}: {body}");
+        assert_eq!(
+            body["error"]["error_code"], "session.not_found",
+            "{version}: {body}"
+        );
+        assert_eq!(
+            body["error"]["message"], "session not found",
+            "{version}: {body}"
+        );
+    }
+
+    let router = routes
+        .router(Method::POST, "/api/v2/session/{session_id}/summarize")
+        .expect("v2 summarize route");
+    let request = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v2/session/session/summarize")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    assert_eq!(
+        body["error"]["error_code"], "session.invalid_request",
+        "{body}"
+    );
+    assert!(body["error"]["message"].is_string(), "{body}");
+}
+
 /// 永不返回的引擎：用来证明 v1 只受理、不等模型。
 struct HangingEngine;
 
@@ -264,7 +337,13 @@ impl CompactEngine for HangingEngine {
         _instructions: Option<String>,
         _direction: Option<CompactDirection>,
         _message_id: Option<MessageId>,
-    ) -> BoxFuture<'a, Result<context_management_contracts::session_management::compact::CompactSummary, CompactError>> {
+    ) -> BoxFuture<
+        'a,
+        Result<
+            context_management_contracts::session_management::compact::CompactSummary,
+            CompactError,
+        >,
+    > {
         Box::pin(std::future::pending())
     }
 }
@@ -309,12 +388,11 @@ impl ContextTokenMeterApi for FixedMeter {
         _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
-        // 不含压缩边界的列表报告配置的固定 token 数；含压缩边界的列表是预备插件收益性校验的
-        // 「压缩后」消息列表（边界、摘要、锚点之后的消息），按正文字符数估算，使它的 token 数
-        // 小于当前上下文。
+        // 含占位摘要消息的列表是预备插件收益性校验的「压缩后」列表（设计口径 summary + tail，
+        // 不含压缩边界），按正文字符数估算，使它的 token 数小于当前上下文；其余列表报告固定 token 数。
         if !messages
             .iter()
-            .any(|message| matches!(message, Message::CompactBoundary(_)))
+            .any(|message| message.head().id.0 == PREPARED_PLACEHOLDER_SUMMARY_ID)
         {
             return Ok(self.0);
         }
@@ -407,6 +485,8 @@ impl ContextTokenMeterApi for FixedMeter {
     }
 }
 
+/// 收益性校验「压缩后」列表里摘要消息的标识：预备插件以占位操作标识构造。
+const PREPARED_PLACEHOLDER_SUMMARY_ID: &str = "compact-summary-prepared-placeholder";
 const PREPARED_MARKER: &str = "prepared summary marker 5d1e";
 const REACTIVE_MARKER: &str = "reactive summary marker 9c27";
 

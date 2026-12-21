@@ -48,7 +48,9 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_contracts::{ModelRouteScope, SessionId};
-use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
+use core_runtime_services::event_scopes::{
+    EventScopeRegistry, EventScopesService, SessionVisibility,
+};
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::llm::SessionModelRoutes;
 use core_runtime_services::public_events::PublicEventMappingService;
@@ -111,9 +113,11 @@ fn session_model_route(
         Err(SessionError::NotFound) => return Ok(None),
         Err(_) => return Err(route_unavailable()),
     };
+    // 目录型会话（没有 workspace 标识）按当前工作目录匹配工作区：工作区关联在 `cd` 后已
+    // 切到新目录，不能再用创建目录把模型路由钉在旧项目上。
     let directory = workspace
         .is_none()
-        .then(|| SessionApi::get_create_cwd(sessions, id).ok())
+        .then(|| SessionApi::get_cwd(sessions, id).ok())
         .flatten();
     let directory = directory.as_deref().and_then(Path::to_str);
     let owner_scope = match admission {
@@ -157,6 +161,14 @@ impl SessionDirectoryLookup {
 
     pub(super) fn archive_gate(&self) -> crate::codeagent::session_gate::ArchiveGate {
         self.0.inner.archive_gate.clone()
+    }
+
+    /// 会话累计 usage（避免经由 get_session 触发整份消息物化的 token 统计）。
+    pub(crate) fn session_usage_totals(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<serde_json::Value>, SessionError> {
+        self.0.session_usage_totals(session_id)
     }
 }
 
@@ -242,6 +254,7 @@ impl Plugin for SessionPlugin {
             config.clone(),
             (*pending).clone(),
         );
+        session.cleanup_swap_root();
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let route_sessions = session.clone();
@@ -256,6 +269,7 @@ impl Plugin for SessionPlugin {
         ))))?;
         let active = Arc::new(ActiveSessionService::default());
         ctx.provide(Arc::clone(&active))?;
+        let local_session = session.clone();
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
@@ -272,6 +286,7 @@ impl Plugin for SessionPlugin {
                 &ctx,
                 &registrar,
                 Arc::clone(&sessions),
+                local_session,
                 Arc::clone(&active),
                 Arc::clone(&transcript),
                 settings,
@@ -318,10 +333,22 @@ impl SessionEventSink for CordisEventSink {
         session: &str,
         workspace: &std::path::Path,
         generation: u64,
+        disable_persistence: bool,
     ) -> Result<(), String> {
         if let Some(scopes) = &self.scopes {
+            // 不落盘的会话只存在于进程内：绑定声明为静默，公开出口因此不写日志、不推送。
+            let visibility = if disable_persistence {
+                SessionVisibility::Silent
+            } else {
+                SessionVisibility::Public
+            };
             // 把业务实际工作目录交给宿主，SSE 不负责反查会话和建立 Namespace。
-            scopes.bind_session(session, &workspace.to_string_lossy(), generation)?;
+            scopes.bind_session(
+                session,
+                &workspace.to_string_lossy(),
+                generation,
+                visibility,
+            )?;
         }
         Ok(())
     }
