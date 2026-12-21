@@ -8,6 +8,7 @@ use agent_runtime_contracts::execution_and_scheduling::{AgentContext, Submission
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     AgentLoopStart, AgentLoopStartEvent,
 };
+use codeagent_plugin_session_management::codeagent::event_envelope::envelope_for;
 use context_management_contracts::context::ContextContext;
 use context_management_contracts::context::system_prompt_request::SYSTEM_PROMPT_REQUEST_KEY;
 use cordis_plugin_sdk::{DispatchMode, EventRouting, sdk::PropertyContextExt};
@@ -167,6 +168,55 @@ async fn deleting_the_context_clears_the_override() {
     let restored = context.api.create_session_context(&session).await.unwrap();
 
     // 替换链属于会话上下文：释放后重新登记不应沿用旧提示词。
+    assert_eq!(prompt_of(&restored, SESSION).await, ["SYS"]);
+}
+
+#[tokio::test]
+async fn closing_the_session_clears_the_override() {
+    let (_runtime, root, context, _fake, handle) = mounted_handle().await;
+    let session = SessionId::from(SESSION);
+    handle
+        .set_system_prompt(&session, Some("CUSTOM".into()))
+        .await
+        .unwrap();
+
+    root.emit::<SessionClosedEvent>(envelope_for::<SessionClosedEvent, _>(
+        &session,
+        SessionClosedPayload {
+            cwd: None,
+            reason: SessionCloseReason::Other,
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
+    .unwrap();
+    wait_unregistered(&context, &session).await;
+    let restored = context.api.create_session_context(&session).await.unwrap();
+
+    assert_eq!(prompt_of(&restored, SESSION).await, ["SYS"]);
+}
+
+#[tokio::test]
+async fn deleting_an_unopened_session_clears_the_override() {
+    let (_runtime, root, context, _fake, handle) = mounted_handle().await;
+    let session = SessionId::from(SESSION);
+    handle
+        .set_system_prompt(&session, Some("CUSTOM".into()))
+        .await
+        .unwrap();
+
+    // 未打开的会话删除只发布 deleted 事件，没有 closed。
+    root.emit::<SessionDeletedEvent>(envelope_for::<SessionDeletedEvent, _>(
+        &session,
+        SessionDeletedPayload {
+            parent_session_id: None,
+            parent_type: None,
+        },
+    ))
+    .unwrap();
+    wait_unregistered(&context, &session).await;
+    let restored = context.api.create_session_context(&session).await.unwrap();
+
     assert_eq!(prompt_of(&restored, SESSION).await, ["SYS"]);
 }
 

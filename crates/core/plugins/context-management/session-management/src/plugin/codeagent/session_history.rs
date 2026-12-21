@@ -11,8 +11,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use context_management_contracts::session::service::session_history::SessionHistoryService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use context_management_contracts::session::service::{SessionClosedEvent, SessionDeletedEvent};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+};
 
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::session_history::SessionHistory;
 
 /// `session-history` 插件的装配错误。
@@ -50,9 +54,33 @@ impl Plugin for SessionHistoryPlugin {
         ctx: PluginRunContext,
         _input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let history = SessionHistory::new();
+        let history = Arc::new(SessionHistory::new());
+        let closed = Arc::clone(&history);
+        ctx.on(
+            Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                let history = Arc::clone(&closed);
+                async move {
+                    history.forget_session(&session_id);
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )?;
+        let deleted = Arc::clone(&history);
+        ctx.on(
+            Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+                let (session_id, _) = unpack(envelope);
+                let history = Arc::clone(&deleted);
+                async move {
+                    history.forget_session(&session_id);
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )?;
         ctx.provide(Arc::new(SessionHistoryService {
-            api: Box::new(history),
+            api: Box::new((*history).clone()),
         }))?;
         Ok(())
     }
