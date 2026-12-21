@@ -15,7 +15,7 @@ impl Agent {
     pub(super) async fn command(&self, id: &str, line: &str) -> io::Result<AcpCommandOutcome> {
         let (name, args) = line[1..].split_once(' ').unwrap_or((&line[1..], ""));
         let name = name.to_lowercase();
-        let (directory, model) = {
+        let (directory, model, mode) = {
             let sessions = self.sessions.lock().unwrap();
             let s = sessions.get(id).ok_or_else(missing)?;
             (
@@ -24,6 +24,7 @@ impl Agent {
                     .as_str()
                     .unwrap_or("")
                     .to_owned(),
+                s.state["modes"]["currentModeId"].clone(),
             )
         };
         let (progress, mut messages) = mpsc::channel(16);
@@ -47,6 +48,21 @@ impl Agent {
         };
         while let Ok(text) = messages.try_recv() {
             self.text(id, &text).await;
+        }
+        if matches!(outcome, AcpCommandOutcome::Unhandled) {
+            let method = match name.as_str() {
+                "clear" => "session/new",
+                "fork" => "session/fork",
+                _ => return Ok(outcome),
+            };
+            // The editor still owns the original session. Do not replay fork
+            // history into a session it has not opened yet.
+            let params = json!({"cwd":directory,"sessionId":id,"_meta":{"permissionMode":mode}});
+            let (_, created) = self.open_session(method, &params, false).await?;
+            return Ok(AcpCommandOutcome::NewSession {
+                message: Some(format!("Created session {}", created.id)),
+                id: created.id,
+            });
         }
         Ok(outcome)
     }
