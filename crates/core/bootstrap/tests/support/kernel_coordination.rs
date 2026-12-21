@@ -1058,6 +1058,8 @@ pub fn manifest(team_name: &str, leader_session: &str, members: Vec<Member>) -> 
         leader_session: Some(SessionId::from(leader_session)),
         allowed_paths: Vec::new(),
         hidden_terminal_pages: Vec::new(),
+        teammate_default_model: None,
+        teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,
         revision: 0,
         members,
     }
@@ -1085,5 +1087,6 @@ pub fn member(member_id: &str, name: &str, agent_id: &str, color: Option<&str>) 
         joined_at: Utc::now(),
         updated_at: Utc::now(),
         task_id: None,
+        pre_plan_mode: None,
     }
 }

@@ -24,6 +24,8 @@ fn manifest(team_id: &str, name: &str, revision: u64, member_name: Option<&str>)
         leader_session: Some("leader-session".into()),
         allowed_paths: vec![format!("/work/{name}")],
         hidden_terminal_pages: vec![format!("page-{name}")],
+        teammate_default_model: None,
+        teammate_backend: agent_team_contracts::team::TeamBackend::InProcess,
         revision,
         members: member_name.map(member).into_iter().collect(),
     }
@@ -48,6 +50,7 @@ pub(super) fn member(name: &str) -> agent_team_contracts::team::Member {
         joined_at: stamp,
         updated_at: stamp,
         task_id: None,
+        pre_plan_mode: None,
     }
 }
 
