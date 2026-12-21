@@ -3449,7 +3449,7 @@ dependencies = [
 [[package]]
 name = "cordis-loader"
 version = "0.2.0"
-source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#d1b921b949f6af39039ea8d7833434a089d79404"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#8fdf442b9303427c5d2662dae25fb8095c42a6de"
 dependencies = [
  "cordis-rs",
  "futures-util",
@@ -3465,7 +3465,7 @@ dependencies = [
 [[package]]
 name = "cordis-plugin-sdk"
 version = "0.2.0"
-source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#d1b921b949f6af39039ea8d7833434a089d79404"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#8fdf442b9303427c5d2662dae25fb8095c42a6de"
 dependencies = [
  "cordis-rs",
 ]
@@ -3473,7 +3473,7 @@ dependencies = [
 [[package]]
 name = "cordis-rs"
 version = "0.3.0"
-source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#a1355b60d3f1c8c21022f49503750a2fea072e3c"
+source = "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Cordis.git#8fdf442b9303427c5d2662dae25fb8095c42a6de"
 dependencies = [
  "futures-util",
  "serde",
