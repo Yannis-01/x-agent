@@ -4,6 +4,10 @@ use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureSource, OverrideLevel,
+    RefreshFuture, RefreshOutcome,
+};
 pub use core_bootstrap_runtime::host::FeatureFlagStartup;
 use core_bootstrap_runtime::host::FeatureFlagStartupFactory;
 use core_bootstrap_runtime::host::ReadyOutput;
@@ -18,6 +22,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    sync::Arc,
     sync::atomic::{AtomicU16, Ordering},
 };
 
@@ -233,10 +238,49 @@ struct Options {
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
+    /// `--agent-teams` 或实验环境变量：注入 `team.enabled`。
+    agent_teams: bool,
     /// `serve --token` 提供的 HTTP 令牌；为空时由启动流程决定。
     token: Option<zeroize::Zeroizing<String>>,
 }
 
+/// 在宿主 provider 之上固定一个 `team.enabled = true` 的覆盖层。
+struct TeamFlagProvider {
+    inner: Option<Arc<dyn FeatureFlagProvider>>,
+}
+
+impl FeatureFlagProvider for TeamFlagProvider {
+    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation> {
+        if key == "team.enabled" {
+            return Some(FeatureEvaluation::new(
+                serde_json::Value::Bool(true),
+                FeatureSource::Override(OverrideLevel::Process),
+            ));
+        }
+        self.inner.as_ref()?.evaluate(key, attributes)
+    }
+
+    fn has_snapshot(&self) -> bool {
+        true
+    }
+
+    fn refresh<'a>(&'a self, can_publish: &'a (dyn Fn() -> bool + Sync)) -> RefreshFuture<'a> {
+        match &self.inner {
+            Some(inner) => inner.refresh(can_publish),
+            None => Box::pin(std::future::ready(RefreshOutcome::Retained)),
+        }
+    }
+}
+
+/// 命令行开关与环境变量任一为真即开启团队。
+fn teams_enabled(flag: bool, env_value: Option<&str>) -> bool {
+    flag || env_value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
     let mut data_dir = None;
     let mut mcp_startup = codeagent_plugin_mcp::McpStartup::default();
@@ -255,6 +299,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut managed_service = false;
     let mut disable_update = false;
     let mut acp = false;
+    let mut agent_teams = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -280,6 +325,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                 acp = true;
             }
             Some("--disable-update") => disable_update = true,
+            Some("--agent-teams") => agent_teams = true,
             Some("--profile") => {
                 let path = args
                     .next()
@@ -474,6 +520,15 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         settings: Default::default(),
         mcp_startup,
         acp,
+        agent_teams: agent_teams
+            || env::var("CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
         bind,
         inspector,
         profile,
@@ -725,8 +780,22 @@ async fn run_service(
         windows_client_credentials,
         managed_service,
         disable_update,
+        agent_teams,
         token,
     } = options;
+    let feature_flags = if agent_teams {
+        feature_flags.map(|factory| {
+            Box::new(move || {
+                let mut startup = factory();
+                startup.provider = Some(Arc::new(TeamFlagProvider {
+                    inner: startup.provider.take(),
+                }));
+                startup
+            }) as FeatureFlagStartupFactory
+        })
+    } else {
+        feature_flags
+    };
     // SDK children can inherit a flag document independently of their YAML
     // profile. A shared resident must never retain the first client's flags.
     let settings = if matches!(sdk, Some(sdk_serve::Ready::Stdout)) {
@@ -1272,3 +1341,7 @@ fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
             )
         )
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/cli/tests/agent_teams.rs"]
+mod agent_teams_tests;
