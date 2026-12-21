@@ -292,7 +292,7 @@ async fn agent_list_and_detail_follow_the_openapi_shape_over_tcp() {
     )
     .await;
     assert_eq!(status, 404, "{missing}");
-    assert_eq!(missing["code"], "not_found");
+    assert_eq!(missing["error"]["code"], "not_found");
 
     server.serve.abort();
 }
@@ -398,7 +398,7 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     // 同名定义已经存在时返回冲突，已有的文件不被覆盖。
     let (status, conflict) = post(address, "/api/v2/agent/create", definition.clone()).await;
     assert_eq!(status, 409, "{conflict}");
-    assert_eq!(conflict["code"], "conflict");
+    assert_eq!(conflict["error"]["code"], "conflict");
     // 与内置定义同名也不允许：内置定义优先于任何文件。
     let mut builtin = definition.clone();
     builtin["agentType"] = "general-purpose".into();
@@ -409,7 +409,7 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     invalid["agentType"] = "Bad Name".into();
     let (status, response) = post(address, "/api/v2/agent/create", invalid).await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     for scope in ["local", "additional"] {
         let mut unsupported = definition.clone();
         unsupported["agentType"] = "elsewhere".into();
@@ -502,12 +502,12 @@ async fn definitions_can_be_created_updated_and_deleted_over_tcp() {
     )
     .await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     let mut unexpected = definition.clone();
     unexpected["unexpected"] = 1.into();
     let (status, response) = post(address, "/api/v2/agent/create", unexpected).await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     assert_eq!(user_files(&server), ["deployer.md", "reviewer.md"]);
     server.serve.abort();
 }
@@ -576,7 +576,10 @@ async fn list_and_detail_read_project_definitions_from_the_requested_directory()
     ] {
         let (status, response) = request(address, "GET", &path, Some(LAUNCHER), None).await;
         assert_eq!(status, 400, "{path}: {response}");
-        assert_eq!(response["code"], "validation", "{path}: {response}");
+        assert_eq!(
+            response["error"]["code"], "invalid_request",
+            "{path}: {response}"
+        );
     }
     server.serve.abort();
 }
@@ -622,7 +625,7 @@ async fn project_scope_writes_into_the_directory_of_the_request() {
     definition["workspace"] = "workspace-1".into();
     let (status, response) = post(address, "/api/v2/agent/create", definition.clone()).await;
     assert_eq!(status, 400, "{response}");
-    assert_eq!(response["code"], "validation");
+    assert_eq!(response["error"]["code"], "invalid_request");
     assert_eq!(user_files(&server), ["deployer.md", "reviewer.md"]);
     assert!(
         !other

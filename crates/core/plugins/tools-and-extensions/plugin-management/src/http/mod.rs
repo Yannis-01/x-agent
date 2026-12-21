@@ -27,7 +27,7 @@
 //! 名为 `add` 或 `enable` 的插件无法通过详情和卸载的路径访问，因为静态路径
 //! 优先于路径参数。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method};
 use axum::{
     Json,
     body::Bytes,
@@ -37,7 +37,6 @@ use axum::{
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::marketplace::{
     MarketplaceAddBody, MarketplaceDetailPath, MarketplacePluginDetailPath, MarketplaceRefreshPath,
     MarketplaceRemovePath,
@@ -151,28 +150,34 @@ struct HttpState {
     service: PluginManagementService,
 }
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    (
+    api_error(
         StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse::new(
-            "permission_denied",
-            "Bearer token required",
-            false,
-        )),
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
     )
+}
+
+/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
+/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
+fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
+    ApiError::new(status, code, message)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
         .into_response()
 }
 
+/// `403`：契约要求根令牌的操作，只有本机启动器的身份可以调用。
 fn root_token_required() -> Response {
-    (
+    ApiError::new(
         StatusCode::FORBIDDEN,
-        Json(ErrorResponse::new(
-            "auth.root_token_required",
-            "the local launcher token is required",
-            false,
-        )),
+        ApiErrorCode::Forbidden,
+        "the local launcher token is required",
     )
-        .into_response()
+    .expect("forbidden is a valid status and code")
+    // 具体的原因放在 `error_code` 里，与改动前的错误码一致。
+    .with_error_code("auth.root_token_required")
+    .into_response()
 }
 
 /// 读端点接受任何已鉴别的调用者：启动器，或者带 read 作用域的设备令牌。
@@ -190,27 +195,42 @@ fn require_root(principal: Option<RequestPrincipal>) -> Result<(), Response> {
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse::new("validation", message, false)),
-    )
-        .into_response()
+    ApiError::invalid_request("validation", message).into_response()
 }
 
 /// 插件管理没有完成操作的原因对应的响应。
+/// 插件管理没有完成操作的原因对应的响应。
 fn failure(error: PluginError) -> Response {
-    let (status, code, retryable) = match &error {
-        PluginError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found", false),
-        PluginError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation", false),
-        PluginError::Conflict(_) => (StatusCode::CONFLICT, "conflict", false),
-        PluginError::PermissionDenied(_) => (StatusCode::FORBIDDEN, "permission_denied", false),
-        PluginError::Unsupported(_) => (StatusCode::BAD_REQUEST, "unsupported", false),
-        PluginError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", true),
+    // 先取出说明文字，再按错误的原因选择状态码和类别。
+    let message = error.to_string();
+    let (status, code, reason) = match &error {
+        PluginError::NotFound(_) => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound, "not_found"),
+        PluginError::Invalid(_, _) => (
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
+            "validation",
+        ),
+        PluginError::Conflict(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict, "conflict"),
+        PluginError::PermissionDenied(_) => (
+            StatusCode::FORBIDDEN,
+            ApiErrorCode::Forbidden,
+            "permission_denied",
+        ),
+        PluginError::Unsupported(_) => (
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::UnsupportedFeature,
+            "unsupported",
+        ),
+        PluginError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            "unavailable",
+        ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), retryable).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, message)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        // 具体的原因放在 `error_code` 里，客户端按它区分不同的情形。
+        .with_error_code(reason)
         .into_response()
 }
 

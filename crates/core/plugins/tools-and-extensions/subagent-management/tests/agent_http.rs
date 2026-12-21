@@ -168,10 +168,8 @@ async fn agent_routes_require_a_request_principal() {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
-        assert_eq!(body["code"], "permission_denied", "{path}");
-        assert_eq!(body["detail"], "Bearer token required", "{path}");
-        // 旧处理器的 401 正文沿用 ErrorResponse 的状态映射，正文状态是 403。
-        assert_eq!(body["status"], 403, "{path}");
+        assert_eq!(body["error"]["code"], "unauthorized", "{path}");
+        assert_eq!(body["error"]["message"], "Bearer token required", "{path}");
     }
 }
 
@@ -432,9 +430,9 @@ async fn project_scope_uses_the_request_directory() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
     assert!(
-        body["detail"]
+        body["error"]["message"]
             .as_str()
             .expect("detail")
             .contains("workspace cannot be resolved")
@@ -462,7 +460,7 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{scope}: {body}");
-        assert_eq!(body["code"], "validation", "{scope}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{scope}");
     }
 
     let (status, body) = send(
@@ -480,7 +478,7 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
 
     let (status, body) = send(
         &harness.router,
@@ -493,7 +491,7 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
 
     let create = json!({
         "agentType": "lifecycle",
@@ -522,7 +520,7 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "conflict");
+    assert_eq!(body["error"]["code"], "conflict");
 
     let (status, body) = send(
         &harness.router,
@@ -553,7 +551,7 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
 
     let (status, body) = send(
         &harness.router,
@@ -566,7 +564,7 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
 
     let (status, body) = send(
         &harness.router,
@@ -597,5 +595,5 @@ async fn write_routes_keep_scope_conflict_and_not_found_semantics() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 }

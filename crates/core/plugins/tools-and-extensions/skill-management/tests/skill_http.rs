@@ -101,7 +101,7 @@ async fn skill_list_requires_a_principal_on_both_versions() {
     for path in ["/api/v1/skill", "/api/v2/skill"] {
         let (status, body) = call(&router, "GET", path, None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
-        assert_eq!(body["code"], "permission_denied");
+        assert_eq!(body["error"]["code"], "unauthorized");
 
         let (status, body) = call(
             &router,
@@ -166,7 +166,7 @@ async fn skill_detail_keeps_the_v1_and_v2_shapes() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -210,7 +210,7 @@ async fn skill_writes_accept_an_authenticated_principal_and_persist() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -239,5 +239,5 @@ async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 }
