@@ -17,8 +17,8 @@ use skill_command_contracts::lookup_hook_service;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tool_execution_contracts::ToolRuntimeService;
 
-/// 斜杠命令同步器重新读取目录的间隔。
-const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+/// 斜杠命令同步器重新读取目录的间隔。技能和命令的同步器共用。
+pub(crate) const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 当前已连接的 MCP 服务器的名称，供内置技能核对它们必需的服务器。
 ///
@@ -40,6 +40,10 @@ fn connected_mcp_servers(context: &cordis_plugin_sdk::Context) -> Vec<String> {
 }
 
 /// 技能管理插件：创建技能目录并发布服务，再把技能同步到斜杠命令注册表。
+///
+/// 配置带有命令配置时（见 [`SkillConfig::with_commands`]），同一个插件另外
+/// 创建并发布命令目录，命令的接口、斜杠命令同步、`commands` 类型的重载和
+/// 命令定义的钩子都由它完成，见 `command` 模块。
 pub struct SkillPlugin;
 
 impl Plugin for SkillPlugin {
@@ -98,6 +102,17 @@ impl Plugin for SkillPlugin {
             .set_hook_lookup(lookup_hook_service(&context.context().clone()));
         let catalog = Arc::new(skill_command_contracts::SkillCatalogService::new(catalogue));
 
+        // 命令目录：与技能目录共用同一份兼容来源的开关，下面读取设置时一并刷新。
+        // 命令配置为空时不创建，命令相关的接口、同步、重载和钩子也都不登记。
+        let commands = match &config.commands {
+            Some(config) => Some(crate::command::open(
+                &context,
+                config,
+                Arc::clone(&compat_flags),
+            )?),
+            None => None,
+        };
+
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
         // 额外的技能目录、始终常驻的名单和技能搜索的开关。设置文件变化后重新读取。
         let settings = self.apply_settings(&context, &catalog, &compat_flags).await;
@@ -142,10 +157,18 @@ impl Plugin for SkillPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 命令目录由同一个插件发布：一个插件可以发布多个服务，每次 `provide`
+        // 按服务的类型分别登记。命令目录排在技能目录之后发布，与合并前技能
+        // 插件先于命令插件挂载的顺序一致。
+        if let Some(commands) = &commands {
+            context
+                .provide(Arc::clone(&commands.service))
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        }
         // 模型加载技能和命令所用的两个工具随本代次登记；登记失败即激活失败，
         // 避免出现“目录已发布但模型所用的工具缺失”的半就绪状态。
         if let Some(tool) = &config.tool {
-            mount_skill_tool(&context, tool, &catalog)?;
+            mount_skill_tool(&context, tool, &catalog, commands.as_ref())?;
         }
         // 技能的 HTTP 边界随本代次登记：目录与路由由同一个插件拥有，
         // 登记失败即激活失败，避免出现“目录已发布但接口缺失”的半就绪状态。
@@ -155,6 +178,11 @@ impl Plugin for SkillPlugin {
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
             crate::http::register(&context, &registrar, catalog.clone())
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            // 命令的接口紧随技能的登记，顺序与合并前宿主的路由表一致。
+            if let Some(commands) = &commands {
+                crate::command::http::register(&context, &registrar, Arc::clone(&commands.service))
+                    .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            }
         }
         // 条件技能：读写文件的工具开始执行时，激活路径匹配的技能，见 `conditional`。
         crate::conditional::mount(&context, Arc::clone(&catalog))?;
@@ -211,6 +239,14 @@ impl Plugin for SkillPlugin {
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
             slash = Some((registry, sync));
         }
+        // 命令的斜杠命令同步排在技能的之后：同名的技能和命令，注册表保留先
+        // 登记的一方，与合并前技能插件先于命令插件挂载的结果一致。
+        let command_slash = match &commands {
+            Some(commands) => {
+                crate::command::start_slash_sync(&context, Arc::clone(&commands.service)).await?
+            }
+            None => None,
+        };
         // `server.reload`：重新读取配置项、让斜杠命令立即与目录对齐，并报告
         // 重新扫描的结果，见 `reload` 模块。
         crate::reload::mount(
@@ -231,6 +267,12 @@ impl Plugin for SkillPlugin {
                 catalogue.retire();
             })
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 命令一侧的其余部分：命令定义的钩子、`commands` 类型的重载（另一个
+        // 监听，只应答这个类型），以及退役时撤销命令目录删除文件的资格。
+        if let Some(commands) = &commands {
+            crate::command::mount_hooks_and_reload(&context, commands, command_slash)?;
+            crate::command::retire_on_cancel(&context, Arc::clone(&commands.service))?;
+        }
         Ok(())
     }
 }
@@ -274,9 +316,8 @@ impl SkillPlugin {
     }
 
     /// 配置模块可以写入时，提供使用记录的存储并让它在后台运行。使用记录由
-    /// 技能管理和命令管理两个插件的同步代码触发（模型经 `Skill` 工具加载
-    /// 资产时的记录也出自技能管理），技能管理先于命令管理挂载，所以由它
-    /// 提供存储。
+    /// 技能和命令两个目录的同步代码触发（模型经 `Skill` 工具加载资产时的记录
+    /// 也出自这里），两个目录现在都由技能插件提供。
     fn start_usage_store(
         &self,
         context: &PluginRunContext,
@@ -335,8 +376,8 @@ async fn refresh_settings(
 }
 
 /// 执行正文里的内联命令的组件。命令执行服务可能晚于本插件挂载，所以只在
-/// 这里留下查找它的方式，执行时再查找。
-fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineShell {
+/// 这里留下查找它的方式，执行时再查找。技能和命令的斜杠命令共用。
+pub(crate) fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineShell {
     skill_command_contracts::InlineShell::new(skill_command_contracts::lookup_shell_service(
         &context.context().clone(),
     ))
@@ -345,12 +386,15 @@ fn inline_shell(context: &PluginRunContext) -> skill_command_contracts::InlineSh
 /// 把 `Skill` 工具，以及开启技能搜索时的 `skill_search` 工具，登记到工具运行时。
 ///
 /// 工具运行时或它的发现入口没有发布时不登记，目录照常工作。技能目录就是
-/// 本插件发布的目录；命令目录和斜杠命令注册表晚于本插件挂载，两个工具在
-/// 每次调用时查找它们，有命令目录就服务命令，没有就只服务技能。
+/// 本插件发布的目录。命令目录分两种情况：本插件一并发布它时（`commands`，
+/// 见 [`SkillConfig::with_commands`]）直接交给两个工具；没有发布时保持按需
+/// 查找，与斜杠命令注册表一样在每次调用时从已发布的服务里取，有命令目录
+/// 就服务命令，没有就只服务技能。
 fn mount_skill_tool(
     context: &PluginRunContext,
     config: &crate::SkillToolConfig,
     catalog: &Arc<skill_command_contracts::SkillCatalogService>,
+    commands: Option<&crate::command::Commands>,
 ) -> Result<(), ExtensionError> {
     let (Ok(runtime), Ok(discovery)) = (
         context.service_snapshot::<ToolRuntimeService>(),
@@ -359,8 +403,11 @@ fn mount_skill_tool(
         tracing::warn!("the tool runtime is not mounted; the Skill tool is not registered");
         return Ok(());
     };
-    let sources = crate::Sources::looking_up_later(context.context().clone())
+    let mut sources = crate::Sources::looking_up_later(context.context().clone())
         .with_skills((**catalog).clone());
+    if let Some(commands) = commands {
+        sources = sources.with_commands((*commands.service).clone());
+    }
     // 资产正文里的内联命令在正文交给模型之前执行，见 `inline_shell`。
     let registrations = crate::register_with_inline(
         &runtime,

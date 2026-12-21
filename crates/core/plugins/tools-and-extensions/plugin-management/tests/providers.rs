@@ -1,10 +1,9 @@
 //! 已启用的插件携带的技能、命令和子代理被登记到各自的目录。
 
-use codeagent_plugin_command_management::CommandCatalog;
 use codeagent_plugin_plugin_management::{
     ComponentCatalogs, PluginCatalog, PluginConfig, PluginManagementPlugin, SharedPluginCatalog,
 };
-use codeagent_plugin_skill_management::SkillCatalog;
+use codeagent_plugin_skill_management::{CommandCatalog, SkillCatalog};
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{

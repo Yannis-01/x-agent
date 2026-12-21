@@ -50,11 +50,17 @@ pub struct SkillConfig {
     /// 以及开启技能搜索时的 `skill_search` 工具，登记到工具运行时；`None` 时
     /// 只提供目录。由组合根经 [`SkillConfig::with_tool`] 给出。
     pub tool: Option<crate::SkillToolConfig>,
+    /// 命令目录的配置。给出时，插件在同一个插件里再创建并发布命令目录
+    /// （`CommandCatalogService`），命令的接口、斜杠命令同步、`commands`
+    /// 类型的重载和命令定义的钩子都随它提供；`None` 时只提供技能目录，这些
+    /// 都不做。由组合根经 [`SkillConfig::with_commands`] 给出。
+    pub commands: Option<crate::command::CommandConfig>,
 }
 
 impl SkillConfig {
     /// 本地服务的默认根目录：用户级 `<data_dir>/skills`，
-    /// 以及进程工作目录下的项目级 `.cac/skills`。不登记模型所用的工具。
+    /// 以及进程工作目录下的项目级 `.cac/skills`。不登记模型所用的工具，
+    /// 也不提供命令目录。
     pub fn for_data_dir(data_dir: &Path) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
@@ -64,11 +70,12 @@ impl SkillConfig {
             state_path: Some(data_dir.join("extensions").join("skills.json")),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             tool: None,
+            commands: None,
         }
     }
 
     /// 用用户级和项目级的技能目录创建配置，其余各项取默认值。不登记模型
-    /// 所用的工具。
+    /// 所用的工具，也不提供命令目录。
     pub fn new(user_root: impl Into<PathBuf>, project_root: impl Into<PathBuf>) -> Self {
         Self {
             user_root: user_root.into(),
@@ -77,6 +84,7 @@ impl SkillConfig {
             state_path: None,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             tool: None,
+            commands: None,
         }
     }
 
@@ -87,6 +95,15 @@ impl SkillConfig {
     /// 组合根签发，见 [`crate::SkillToolConfig::from_authority`]。
     pub fn with_tool(mut self, tool: crate::SkillToolConfig) -> Self {
         self.tool = Some(tool);
+        self
+    }
+
+    /// 让插件在挂载时同时提供命令目录：用 `commands` 创建并发布
+    /// `CommandCatalogService`，命令的接口、斜杠命令同步、`commands` 类型的
+    /// 重载和命令定义的钩子都由本插件完成；模型所用的两个工具直接使用这份
+    /// 命令目录。
+    pub fn with_commands(mut self, commands: crate::command::CommandConfig) -> Self {
+        self.commands = Some(commands);
         self
     }
 }

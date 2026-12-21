@@ -131,7 +131,6 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-lsp",
     "crates/core/plugins/tools-and-extensions/language-service",
     "crates/core/plugins/tools-and-extensions/skill-management",
-    "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
       "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
     "crates/core/plugins/tools-and-extensions/extension-context",

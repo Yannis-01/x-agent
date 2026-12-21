@@ -1,8 +1,14 @@
 //! 文件型命令的生命周期、列表/详情和加载行为，以及贡献的
 //! `/<commandname>` 斜杠命令及其热加载。
+//!
+//! 命令目录由技能插件提供：下面的测试挂载带有命令配置的技能插件，见
+//! `support` 模块的说明。
 
-use codeagent_plugin_command_management::{
-    CommandCatalog, CommandConfig, CommandPlugin, CommandSlashSync,
+#[path = "support/mod.rs"]
+mod support;
+
+use codeagent_plugin_skill_management::{
+    CommandCatalog, CommandConfig, CommandSlashSync, SkillPlugin,
 };
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
@@ -48,18 +54,8 @@ fn slash_context() -> SlashCommandContext<'static> {
 }
 
 fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    // 注册表自带内置的 `/reload` 和 `/statusline`，这里只关心命令文件贡献的命令。
-    let mut names: Vec<_> = registry
-        .list()
-        .into_iter()
-        .filter(|command| {
-            command.name != "reload"
-                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
-        })
-        .map(|command| command.name)
-        .collect();
-    names.sort();
-    names
+    // 注册表里还有注册表内置的命令和内置技能，这里只关心命令文件贡献的命令。
+    support::file_names(registry)
 }
 
 #[test]
@@ -125,8 +121,8 @@ async fn command_catalog_lists_details_and_loads_namespaced_commands() {
     let fiber = context
         .spawn(
             PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(user.path(), project.path()),
+                SkillPlugin,
+                support::command_only(user.path(), project.path()),
             )
             .unwrap(),
         )
@@ -213,8 +209,8 @@ async fn project_command_shadows_a_user_command_with_the_same_name() {
     let fiber = context
         .spawn(
             PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(user.path(), project.path()),
+                SkillPlugin,
+                support::command_only(user.path(), project.path()),
             )
             .unwrap(),
         )
@@ -244,8 +240,8 @@ async fn command_plugin_without_the_slash_registry_still_works() {
     let fiber = context
         .spawn(
             PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(user.path(), project.path()),
+                SkillPlugin,
+                support::command_only(user.path(), project.path()),
             )
             .unwrap(),
         )
@@ -274,7 +270,7 @@ struct Mounted {
     registry: Arc<SlashCommandRegistryService>,
 }
 
-/// 先挂载注册表，再挂载 command 插件。
+/// 先挂载注册表，再挂载提供命令目录的技能插件。
 async fn mount_with_registry(user: &Path, project: &Path) -> Mounted {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
@@ -286,7 +282,7 @@ async fn mount_with_registry(user: &Path, project: &Path) -> Mounted {
         .await
         .unwrap();
     let command_fiber = context
-        .spawn(PreparedPlugin::prepare(CommandPlugin, CommandConfig::new(user, project)).unwrap())
+        .spawn(PreparedPlugin::prepare(SkillPlugin, support::command_only(user, project)).unwrap())
         .await
         .unwrap();
     Mounted {
@@ -334,20 +330,10 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
         Err(SlashCommandError::Unknown(name)) if name == "nope"
     ));
 
-    // 释放命令插件会注销所有命令，注册表里只剩内置的 `/reload` 和 `/statusline`。
+    // 释放技能插件会注销它登记的所有命令，注册表里只剩注册表内置的命令和
+    // 内置技能（见 `support::file_names`）。
     mounted.command_fiber.dispose().await.unwrap();
-    assert_eq!(
-        mounted
-            .registry
-            .list()
-            .iter()
-            .map(|command| command.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "reload",
-            codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME,
-        ]
-    );
+    assert!(sorted_names(&mounted.registry).is_empty());
     mounted.registry_fiber.dispose().await.unwrap();
 }
 
@@ -368,14 +354,13 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
 
     // 按插件的做法同步一次：先在阻塞线程池上取目录快照，再对齐注册表。
     async fn run_sync(
-        sync: &codeagent_plugin_command_management::CommandSlashSync,
+        sync: &CommandSlashSync,
         registry: &SlashCommandRegistryService,
         catalog: &Arc<CommandCatalogService>,
     ) {
-        let commands =
-            codeagent_plugin_command_management::CommandSlashSync::snapshot(catalog.clone())
-                .await
-                .expect("the catalogue is readable");
+        let commands = CommandSlashSync::snapshot(catalog.clone())
+            .await
+            .expect("the catalogue is readable");
         sync.sync(registry, catalog, commands);
     }
 
@@ -426,18 +411,7 @@ async fn mounted_plugin_runs_the_sync_task() {
     assert_eq!(sorted_names(&mounted.registry), ["review"]);
 
     mounted.command_fiber.dispose().await.unwrap();
-    // 命令文件贡献的命令随插件一起消失，注册表里只剩内置的 `/reload` 和 `/statusline`。
-    assert_eq!(
-        mounted
-            .registry
-            .list()
-            .iter()
-            .map(|command| command.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "reload",
-            codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME,
-        ]
-    );
+    // 命令文件贡献的命令随插件一起消失，注册表里只剩注册表内置的命令和内置技能。
+    assert!(sorted_names(&mounted.registry).is_empty());
     mounted.registry_fiber.dispose().await.unwrap();
 }

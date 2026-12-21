@@ -1,9 +1,7 @@
 //! 命令的策略字段、按工作目录扫描、逐级向上的项目目录和来源的作用域。
 
 use codeagent_extension_assets::CompatFlags;
-use codeagent_plugin_command_management::{
-    CommandCatalog, CommandConfig, FileSystemCommandProvider,
-};
+use codeagent_plugin_skill_management::{CommandCatalog, CommandConfig, FileSystemCommandProvider};
 use skill_command_contracts::{
     Caller, CommandCatalogBackend, CommandCatalogService, CommandProvider, ExtensionError,
     ExtensionScope, RunContext,

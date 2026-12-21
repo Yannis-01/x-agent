@@ -1,8 +1,9 @@
 //! 技能和命令正文里的内联命令：用户用斜杠命令调用、模型通过 Skill 工具加载，
 //! 两条路径都会在提交正文之前执行其中的命令；配置项关闭时拒绝加载。
 
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin, SkillTool, Sources};
+use codeagent_plugin_skill_management::{
+    CommandConfig, SkillConfig, SkillPlugin, SkillTool, Sources,
+};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
@@ -165,18 +166,13 @@ async fn mount() -> Mounted {
         .spawn(PreparedPlugin::prepare(SlashCommandPlugin, ()).unwrap())
         .await
         .unwrap();
-    context
-        .spawn(
-            PreparedPlugin::prepare(SkillPlugin, SkillConfig::new(skills.path(), project.path()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    // 技能目录和命令目录由同一个技能插件提供，与默认装配一致。
     context
         .spawn(
             PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(commands.path(), project.path()),
+                SkillPlugin,
+                SkillConfig::new(skills.path(), project.path())
+                    .with_commands(CommandConfig::new(commands.path(), project.path())),
             )
             .unwrap(),
         )

@@ -59,6 +59,7 @@ async fn mount() -> Fixture {
                     state_path: Some(state.path().join("skills.json")),
                     max_file_bytes: 64 * 1024,
                     tool: None,
+                    commands: None,
                 },
             )
             .unwrap(),
@@ -328,6 +329,7 @@ async fn the_state_file_is_replaced_in_place_and_never_disappears() {
             state_path: Some(state.clone()),
             max_file_bytes: 64 * 1024,
             tool: None,
+            commands: None,
         })
         .unwrap(),
     );

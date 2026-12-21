@@ -496,9 +496,6 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dependencies"."codeagent-plugin-skill-management" ]
 path = "../plugins/tools-and-extensions/skill-management"
 
-[ "dependencies"."codeagent-plugin-command-management" ]
-path = "../plugins/tools-and-extensions/command-management"
-
 [ "dependencies"."codeagent-plugin-slash-command" ]
 path = "../plugins/tools-and-extensions/slash-command"
 

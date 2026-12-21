@@ -45,10 +45,12 @@ pub fn input_schema() -> Value {
 
 /// What the tool can serve: the catalogues and the slash registry, each optional.
 ///
-/// A source given here is used as it is. The command catalog and the slash
-/// registry are published after the skill plugin mounts, so the skill plugin
-/// hands the tool its context instead ([`Sources::looking_up_later`]) and the
-/// two are looked up among the published services on every call.
+/// A source given here is used as it is. The slash registry is published after
+/// the skill plugin mounts, and so is a command catalog the host mounts
+/// separately; for those the skill plugin hands the tool its context instead
+/// ([`Sources::looking_up_later`]) and they are looked up among the published
+/// services on every call. The command catalog the skill plugin publishes
+/// itself is given to the tool directly ([`Sources::with_commands`]).
 #[derive(Clone, Default)]
 pub struct Sources {
     /// The skill catalog; `None` when the server has none.

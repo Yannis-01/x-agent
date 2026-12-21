@@ -758,7 +758,7 @@ impl CommandBackend for CommandLoader {
         let loader = self.loader.clone();
         let root = self.root.clone();
         Box::pin(async move {
-            let (lock, config) = tokio::task::spawn_blocking(|| {
+            let (lock, data_dir) = tokio::task::spawn_blocking(|| {
                 let data_dir = super::resident_data_dir::default_data_dir()?;
                 let lock =
                     core_bootstrap_runtime::host::lock_data_dir(&data_dir).map_err(|error| {
@@ -771,23 +771,27 @@ impl CommandBackend for CommandLoader {
                             error
                         }
                     })?;
-                let config = match std::env::current_dir() {
-                    Ok(cwd) => codeagent_plugin_command_management::CommandConfig::for_data_dir(
+                Ok::<_, io::Error>((Arc::new(lock), data_dir))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            // 命令目录由技能插件提供：配置带上命令目录，插件在发布技能目录的
+            // 同时发布 `CommandCatalogService`。条目的键沿用命令目录的名字。
+            // 工作目录只用来定位项目级命令，解析不出它时只停用项目级来源。
+            let config = codeagent_plugin_skill_management::SkillConfig::for_data_dir(&data_dir)
+                .with_commands(match std::env::current_dir() {
+                    Ok(cwd) => codeagent_plugin_skill_management::CommandConfig::for_data_dir(
                         &data_dir,
                         &cwd,
                     ),
                     Err(_) => {
-                        codeagent_plugin_command_management::CommandConfig::without_project_root_for_data_dir(
+                        codeagent_plugin_skill_management::CommandConfig::without_project_root_for_data_dir(
                             &data_dir,
                         )
                     }
-                };
-                Ok::<_, io::Error>((Arc::new(lock), config))
-            })
-            .await
-            .map_err(io::Error::other)??;
+                });
             let prepared = cordis_plugin_sdk::PreparedPlugin::prepare(
-                codeagent_plugin_command_management::CommandPlugin,
+                codeagent_plugin_skill_management::SkillPlugin,
                 config,
             )
             .map_err(io::Error::other)?;

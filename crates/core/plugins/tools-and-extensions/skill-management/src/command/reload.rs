@@ -7,7 +7,7 @@
 //! 只统计基础来源（用户级、项目本地、扩展配置目录和项目级）的命令。插件
 //! 携带的命令由 `plugins` 类型的重载负责，两边不会重复计数。
 
-use crate::slash::CommandSlashSync;
+use super::slash::CommandSlashSync;
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use core_runtime_services::server_lifecycle::{ReloadPartResult, ReloadRequested, ReloadType};
 use skill_command_contracts::SlashCommandRegistryService;
@@ -30,7 +30,7 @@ pub(crate) struct ReloadSources {
     /// 斜杠命令注册表和同步器；注册表没有挂载时为空。
     pub(crate) slash: Option<(Arc<SlashCommandRegistryService>, Arc<CommandSlashSync>)>,
     /// 命令定义的钩子。重载时重新收集一次，让钩子看到重载后的清单。
-    pub(crate) hooks: Arc<crate::hook_definitions::HookSource>,
+    pub(crate) hooks: Arc<super::hook_definitions::HookSource>,
 }
 
 /// 注册命令重载的监听；监听句柄由插件代次持有，退役时随上下文撤销。
@@ -90,7 +90,7 @@ async fn reload(sources: &ReloadSources, directory: Option<&Path>) -> ReloadPart
 
     // 重新收集命令定义的钩子：钩子看到的是重载后的清单。收集失败时保留上一次
     // 的修改，不影响重载的结果。
-    crate::hook_definitions::collect(&sources.hooks).await;
+    super::hook_definitions::collect(&sources.hooks).await;
 
     // 斜杠命令立即与目录对齐，不等下一次轮询。
     if let Some((registry, sync)) = &sources.slash

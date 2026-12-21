@@ -5,18 +5,21 @@
 //! 不触及执行；执行由 Tool Runtime 自己负责。
 //!
 //! 后一部分通过技能插件本身挂载：配置带有工具的登记输入时两个工具被登记，
-//! 不带时不登记；工具运行时没有挂载时目录照常发布；命令目录和斜杠命令
-//! 注册表晚于技能插件挂载时，工具在调用时才查找它们。
+//! 不带时不登记；工具运行时没有挂载时目录照常发布；技能插件自己发布命令
+//! 目录时两个工具直接使用它；命令配置为空而别的插件晚于技能插件发布命令
+//! 目录时，工具在调用时查找它。
 
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_skill_management::{
-    SKILL_SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SkillConfig, SkillPlugin, SkillTool, SkillToolConfig,
-    Sources,
+    CommandCatalog, CommandConfig, SKILL_SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SkillConfig,
+    SkillPlugin, SkillTool, SkillToolConfig, Sources,
 };
 use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeProviderPlugin, ToolSessionDiscoveryService,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use cordis_plugin_sdk::{
+    InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, ServiceVisibility,
+    sdk::PropertyContextExt,
+};
 use core_contracts::CallContext;
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService, SkillSettings};
 use std::{num::NonZeroUsize, sync::OnceLock, time::Duration};
@@ -214,8 +217,7 @@ async fn the_description_does_not_depend_on_the_catalogues() {
         .unwrap(),
     );
     assert_eq!(skills.list().unwrap().len(), 1, "the fixture has a skill");
-    let commands =
-        CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
+    let commands = CommandCatalogService::new(CommandCatalog::new());
     let config =
         codeagent_plugin_skill_management::SkillToolConfig::from_authority(&mounted.authority);
     let _registrations = codeagent_plugin_skill_management::register(
@@ -322,10 +324,12 @@ fn the_output_descriptor_turns_raw_output_into_a_text_result() {
 }
 
 /// 在运行时上挂载技能插件。`tool` 给出时配置带上工具的登记输入，否则只提供
-/// 目录。返回的两个目录必须比测试活得久：丢弃它们会删除技能文件。
+/// 目录；`commands` 给出时插件同时提供命令目录。返回的两个目录必须比测试活得
+/// 久：丢弃它们会删除文件。
 async fn spawn_skill_plugin(
     runtime: &Runtime,
     tool: Option<SkillToolConfig>,
+    commands: Option<&std::path::Path>,
 ) -> (
     tempfile::TempDir,
     tempfile::TempDir,
@@ -336,6 +340,9 @@ async fn spawn_skill_plugin(
     let mut config = SkillConfig::new(user.path(), project.path());
     if let Some(tool) = tool {
         config = config.with_tool(tool);
+    }
+    if let Some(commands) = commands {
+        config = config.with_commands(CommandConfig::new(commands, project.path()));
     }
     let fiber = runtime
         .context()
@@ -377,6 +384,7 @@ async fn the_plugin_registers_both_tools_when_its_config_carries_a_tool_config()
     let (_user, _project, _fiber) = spawn_skill_plugin(
         &mounted._runtime,
         Some(SkillToolConfig::from_authority(&mounted.authority)),
+        None,
     )
     .await;
 
@@ -406,7 +414,7 @@ async fn the_plugin_registers_both_tools_when_its_config_carries_a_tool_config()
 async fn without_a_tool_config_the_plugin_registers_no_tool() {
     isolate_usage_dir();
     let mounted = mount().await;
-    let (_user, _project, _fiber) = spawn_skill_plugin(&mounted._runtime, None).await;
+    let (_user, _project, _fiber) = spawn_skill_plugin(&mounted._runtime, None, None).await;
     for name in [SKILL_TOOL_NAME, SKILL_SEARCH_TOOL_NAME] {
         assert!(
             mounted
@@ -428,6 +436,7 @@ async fn without_a_tool_runtime_the_plugin_still_publishes_its_catalog() {
     let (_user, _project, fiber) = spawn_skill_plugin(
         &runtime,
         Some(SkillToolConfig::from_authority(&ToolAuthority::new())),
+        None,
     )
     .await;
     assert!(
@@ -442,6 +451,96 @@ async fn without_a_tool_runtime_the_plugin_still_publishes_its_catalog() {
     fiber.dispose().await.unwrap();
 }
 
+/// 写入一个命令文件。
+fn write_command(root: &std::path::Path, name: &str, description: &str, body: &str) {
+    std::fs::write(
+        root.join(format!("{name}.md")),
+        format!("---\ndescription: {description}\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+/// 让会话发现 `Skill` 工具。`Skill` 可延迟：会话先发现它才能调用，模型经
+/// `ToolSearch` 做的也是这一步。
+fn discover_skill_tool(mounted: &Mounted) {
+    mounted
+        .discovery
+        .discover_for_session(
+            &core_contracts::SessionId::new("session"),
+            &std::collections::BTreeSet::from([ToolName::new(SKILL_TOOL_NAME).unwrap()]),
+            &mounted.access,
+        )
+        .unwrap();
+}
+
+/// 稍后挂载、只发布一个命令目录的插件。合并前命令插件晚于技能插件挂载；现在
+/// 命令目录默认由技能插件自己发布，这里用它代替，验证命令配置为空的技能插件
+/// 上，两个工具在调用时查找别的插件发布的命令目录。
+struct LateCommandCatalog;
+
+impl Plugin for LateCommandCatalog {
+    type Config = CommandCatalogService;
+    type Input = CommandCatalogService;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.late-command-catalog"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context
+            .provide(std::sync::Arc::new(config.clone()))
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_registered_tools_use_the_command_catalog_the_plugin_publishes() {
+    isolate_usage_dir();
+    let mounted = mount().await;
+    let commands = tempfile::TempDir::new().unwrap();
+    write_command(commands.path(), "own", "An own command", "OWN COMMAND");
+    let (_user, _project, _fiber) = spawn_skill_plugin(
+        &mounted._runtime,
+        Some(SkillToolConfig::from_authority(&mounted.authority)),
+        Some(commands.path()),
+    )
+    .await;
+
+    // 命令目录与技能目录由同一个插件发布：两个工具直接拿到它，搜得到也加载得了。
+    let found = call_tool(
+        &mounted,
+        SKILL_SEARCH_TOOL_NAME,
+        serde_json::json!({ "query": "select:own" }),
+    )
+    .await;
+    assert!(found.contains("- own: An own command"), "{found}");
+    discover_skill_tool(&mounted);
+    assert_eq!(
+        call_tool(
+            &mounted,
+            SKILL_TOOL_NAME,
+            serde_json::json!({ "name": "own" })
+        )
+        .await,
+        "OWN COMMAND"
+    );
+}
+
 #[tokio::test]
 async fn the_registered_tools_serve_a_command_catalog_published_after_the_plugin() {
     isolate_usage_dir();
@@ -449,6 +548,7 @@ async fn the_registered_tools_serve_a_command_catalog_published_after_the_plugin
     let (_user, project, _fiber) = spawn_skill_plugin(
         &mounted._runtime,
         Some(SkillToolConfig::from_authority(&mounted.authority)),
+        None,
     )
     .await;
     // 命令目录晚于技能插件挂载，在那之前搜不到任何命令。
@@ -459,36 +559,21 @@ async fn the_registered_tools_serve_a_command_catalog_published_after_the_plugin
     );
 
     let commands = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        commands.path().join("late.md"),
-        "---\ndescription: A late command\n---\nLATE COMMAND\n",
-    )
-    .unwrap();
+    write_command(commands.path(), "late", "A late command", "LATE COMMAND");
+    let catalog = CommandCatalogService::new(
+        CommandCatalog::load(&CommandConfig::new(commands.path(), project.path())).unwrap(),
+    );
     mounted
         ._runtime
         .context()
-        .spawn(
-            PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(commands.path(), project.path()),
-            )
-            .unwrap(),
-        )
+        .spawn(PreparedPlugin::prepare(LateCommandCatalog, catalog).unwrap())
         .await
         .unwrap();
 
     // 两个工具在调用时查找命令目录：它发布之后，不用重新登记就能搜到并加载它。
     let found = call_tool(&mounted, SKILL_SEARCH_TOOL_NAME, query).await;
     assert!(found.contains("- late: A late command"), "{found}");
-    // `Skill` 可延迟：会话先发现它才能调用，模型经 `ToolSearch` 做的也是这一步。
-    mounted
-        .discovery
-        .discover_for_session(
-            &core_contracts::SessionId::new("session"),
-            &std::collections::BTreeSet::from([ToolName::new(SKILL_TOOL_NAME).unwrap()]),
-            &mounted.access,
-        )
-        .unwrap();
+    discover_skill_tool(&mounted);
     assert_eq!(
         call_tool(
             &mounted,

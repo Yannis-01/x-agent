@@ -542,13 +542,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "command_management",
-        domain: "tools-and-extensions",
-        directory: "crates/core/plugins/tools-and-extensions/command-management",
-        crate_name: Some("codeagent_plugin_command_management"),
-        delivered: true,
-    },
-    LogicalPluginDescriptor {
         plugin_id: "slash_command",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/slash-command",

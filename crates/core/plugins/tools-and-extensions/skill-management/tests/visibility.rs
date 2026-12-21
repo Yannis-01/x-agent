@@ -49,6 +49,7 @@ fn new_catalogue(user: &Path, project: &Path, state: &Path) -> SkillCatalog {
         state_path: Some(state.to_owned()),
         max_file_bytes: 64 * 1024,
         tool: None,
+        commands: None,
     })
     .unwrap()
 }

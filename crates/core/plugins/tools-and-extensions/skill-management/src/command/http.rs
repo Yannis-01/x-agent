@@ -14,10 +14,11 @@
 //! 项目级的命令随工作目录变化。处理函数从请求的 `directory` 参数或请求头
 //! 取得工作目录（见 `RequestDirectory`），并把它交给命令目录；没有给出时
 //! 使用进程的当前工作目录。
+//!
+//! 这些接口在命令目录未挂载时仍然对外声明并返回 503。声明与技能接口的
+//! 声明合在同一份 [`crate::HTTP_ROUTES`] 里，排在技能接口之后。
 
-use agent_plugin_http::{
-    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
-};
+use agent_plugin_http::{HttpRegistrar, Json, Method, Path, Query, RequestDirectory};
 use axum::{
     extract::Extension,
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -39,58 +40,6 @@ use skill_command_contracts::{
     PluginScope, RunContext,
 };
 use std::{io, path::PathBuf, sync::Arc};
-
-/// 命令接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
-pub const HTTP_ROUTES: &[DeclaredRoute] = &[
-    DeclaredRoute {
-        method: Method::GET,
-        path: "/api/v1/command",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::GET,
-        path: "/api/v2/command",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::GET,
-        path: "/api/v1/commands",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::GET,
-        path: "/api/v1/command/{name}",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::DELETE,
-        path: "/api/v1/command/{name}",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::GET,
-        path: "/api/v2/command/all",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::GET,
-        path: "/api/v2/command/{commandId}/detail",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-    DeclaredRoute {
-        method: Method::DELETE,
-        path: "/api/v2/command/{commandId}",
-        plugin_id: crate::PLUGIN_ID,
-        unavailable_message: "command catalogue is not mounted",
-    },
-];
 
 fn unauthorized() -> Response {
     let status = StatusCode::UNAUTHORIZED;

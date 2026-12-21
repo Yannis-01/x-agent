@@ -100,9 +100,7 @@ use plugin_management_contracts::PluginManagementService;
 use sandbox_execution_contracts::SandboxRuntimeService;
 use sdk_integration_contracts::services::notification::NotificationService;
 use shell_contracts::ShellExecutorService;
-use skill_command_contracts::{
-    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
-};
+use skill_command_contracts::{SkillCatalogService, SlashCommandRegistryService};
 use storage_contracts::services::StorageService;
 use subagent_contracts::{SubagentMetadataService, SubagentService};
 use subagent_management_contracts::SubagentCatalogService;
@@ -385,13 +383,14 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
         service::<SlashCommandRegistryService>(Batch::Domain).optional(HttpServerService::NAME),
     );
     // 技能目录同时把模型所用的 `Skill` 和 `skill_search` 工具登记到工具运行时；
-    // 工具运行时是可选依赖，挂载了它就必须先于技能目录。
+    // 工具运行时是可选依赖，挂载了它就必须先于技能目录。命令目录
+    // （`CommandCatalogService`）也由技能插件在同一个插件里发布，所以这里没有
+    // 单独的条目；依赖它的插件把它声明为可选依赖即可。
     plan.push(
         service::<SkillCatalogService>(Batch::Domain)
             .optional(HttpServerService::NAME)
             .optional(ToolRuntimeService::NAME),
     );
-    plan.push(service::<CommandCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(service::<SubagentCatalogService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(service::<PluginManagementService>(Batch::Domain).optional(HttpServerService::NAME));
     plan.push(PlanEntry::new(

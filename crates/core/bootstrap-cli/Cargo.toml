@@ -30,7 +30,6 @@ cmdline-contracts = { path = "../contracts/cmdline-contracts" }
 cmdline-host = { path = "../../common/cmdline-host" }
 
 codeagent-plugin-cac-llm = { path = "../plugins/model-management/cac-llm" }
-codeagent-plugin-command-management = { path = "../plugins/tools-and-extensions/command-management" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../plugins/infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-extension-management = { path = "../plugins/tools-and-extensions/extension-management" }
 codeagent-plugin-git = { path = "../plugins/infrastructure/git" }

@@ -53,6 +53,7 @@ fn skill_config(user: &Path, project: &Path, state: Option<&Path>) -> SkillConfi
         state_path: state.map(|dir| dir.join("skills.json")),
         max_file_bytes: 64 * 1024,
         tool: None,
+        commands: None,
     }
 }
 

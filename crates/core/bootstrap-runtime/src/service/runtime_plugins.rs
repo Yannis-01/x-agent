@@ -16,7 +16,6 @@ use crate::{
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
 use agent_team_contracts::AgentTeamService;
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
@@ -90,7 +89,7 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin, SkillToolConfig};
+use codeagent_plugin_skill_management::{CommandConfig, SkillConfig, SkillPlugin, SkillToolConfig};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
 use codeagent_plugin_task_jobs::plugin::jobs::{
@@ -130,9 +129,7 @@ use git_contracts::GitService;
 use lightweight_memory_monitor_contracts::services::MemorySamplingService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
-use skill_command_contracts::{
-    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
-};
+use skill_command_contracts::{SkillCatalogService, SlashCommandRegistryService};
 use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
 use subagent_contracts::SubagentService;
 use subagent_management_contracts::SubagentCatalogService;
@@ -314,7 +311,9 @@ pub(super) async fn mount(
         .await?;
     // 工具运行时在上方已经挂载：把宿主签发的根 scope 交给技能插件，它在发布
     // 目录时登记 `Skill` 工具，以及开启技能搜索时的 `skill_search` 工具。
-    // 技能插件可以被产品宿主整体替换，替代实现须发布技能目录。
+    // 技能插件可以被产品宿主整体替换，替代实现须发布技能目录。命令目录也由
+    // 技能插件提供（配置带有命令目录时它再发布 `CommandCatalogService`），所以
+    // 替换之后命令目录一并由替代实现提供，宿主不再单独挂载命令目录。
     if let Some(replacement) = skill_replacement {
         super::host_assembly::mount_selected_replacement(
             SkillCatalogService::NAME,
@@ -325,24 +324,22 @@ pub(super) async fn mount(
         .await?;
     } else {
         let tool_authority = &state.tool_runtime.as_ref().expect("tool runtime").authority;
+        // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
+        // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
+        let command_config = match std::env::current_dir() {
+            Ok(cwd) => CommandConfig::for_data_dir(asset_data_dir, &cwd),
+            Err(error) => {
+                tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
+                CommandConfig::without_project_root_for_data_dir(asset_data_dir)
+            }
+        };
         let skill_config = SkillConfig::for_data_dir(asset_data_dir)
-            .with_tool(SkillToolConfig::from_authority(tool_authority));
+            .with_tool(SkillToolConfig::from_authority(tool_authority))
+            .with_commands(command_config);
         runtime
             .mount_service::<_, SkillCatalogService>(SkillPlugin, skill_config)
             .await?;
     }
-    // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
-    // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
-    let command_config = match std::env::current_dir() {
-        Ok(cwd) => CommandConfig::for_data_dir(asset_data_dir, &cwd),
-        Err(error) => {
-            tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
-            CommandConfig::without_project_root_for_data_dir(asset_data_dir)
-        }
-    };
-    runtime
-        .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
-        .await?;
     // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
     // 当前工作目录；解析不出时只停用项目级来源。
     let subagent_config = match std::env::current_dir() {
@@ -1690,13 +1687,13 @@ pub(super) async fn retire(
         ContextRecapService::NAME,
         ContextPromptSuggestionService::NAME,
         ContextPromptOptimizeService::NAME,
-        // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
-        // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
-        // 目录手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
+        // 扩展资产最先退役，顺序与挂载时相反：技能插件在 apply 时向斜杠注册表
+        // 注册了技能和命令的 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
+        // 插件手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
         // 技能插件手里还有 `Skill`、`skill_search` 两个工具的登记收据；收据被
         // 释放时不调用工具运行时，所以它可以留在工具运行时退役之后卸载。
+        // 命令目录由技能插件一并发布，随它退役，没有单独的条目。
         SubagentCatalogService::NAME,
-        CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
         SessionWorktreeService::NAME,

@@ -1,8 +1,8 @@
 //! Pure behaviour of the `Skill` tool over real catalogues.
 
 use super::*;
+use crate::command::{CommandCatalog, FileSystemCommandProvider};
 use crate::{FileSystemSkillProvider, SkillCatalog};
-use codeagent_plugin_command_management::CommandCatalog;
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
@@ -67,9 +67,8 @@ fn fix(skills: &[(&str, &str, &str)], commands: &[(&str, &str, &str)]) -> Fix {
     let skill_handle =
         skill_catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
     let command_catalog = CommandCatalogService::new(CommandCatalog::new());
-    let command_handle = command_catalog.register_provider(Arc::new(
-        codeagent_plugin_command_management::FileSystemCommandProvider::user(&commands_dir),
-    ));
+    let command_handle =
+        command_catalog.register_provider(Arc::new(FileSystemCommandProvider::user(&commands_dir)));
     Fix {
         _dir: dir,
         // No registry: the tool falls back to its own "command wins" rule.

@@ -1,7 +1,13 @@
-//! `server.reload` 在命令插件上的行为：重新扫描基础来源、报告没能加载的候选
+//! `server.reload` 在命令目录上的行为：重新扫描基础来源、报告没能加载的候选
 //! 文件，并让斜杠命令立即与目录对齐。
+//!
+//! 命令目录由技能插件提供：下面挂载带有命令配置的技能插件。它同时订阅
+//! `skills` 类型的重载，所以派发 `commands` 时仍然只有一个应答。
 
-use codeagent_plugin_command_management::{CommandCatalog, CommandConfig, CommandPlugin};
+#[path = "support/mod.rs"]
+mod support;
+
+use codeagent_plugin_skill_management::{CommandCatalog, CommandConfig, SkillPlugin};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{DispatchMode, EventRouting, PreparedPlugin, Runtime, ServiceVisibility};
 use core_runtime_services::server_lifecycle::{
@@ -56,7 +62,7 @@ fn rescan_reports_the_commands_found_and_the_candidates_that_could_not_be_loaded
     assert_eq!(scan.skipped.len(), 1);
 }
 
-/// 先挂载注册表，再挂载命令插件。
+/// 先挂载注册表，再挂载提供命令目录的技能插件。
 async fn mount(
     user: &Path,
     project: &Path,
@@ -75,7 +81,7 @@ async fn mount(
         .await
         .unwrap();
     context
-        .spawn(PreparedPlugin::prepare(CommandPlugin, CommandConfig::new(user, project)).unwrap())
+        .spawn(PreparedPlugin::prepare(SkillPlugin, support::command_only(user, project)).unwrap())
         .await
         .unwrap();
     let catalog = context
@@ -114,18 +120,8 @@ async fn reload(runtime: &Runtime, target: ReloadType) -> Vec<ReloadPartResult> 
 }
 
 fn command_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    // 注册表自带内置的 `/reload` 和 `/statusline`，这里只关心命令文件贡献的命令。
-    let mut names: Vec<String> = registry
-        .list()
-        .into_iter()
-        .filter(|command| {
-            command.name != "reload"
-                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
-        })
-        .map(|command| command.name)
-        .collect();
-    names.sort();
-    names
+    // 注册表里还有注册表内置的命令和内置技能，这里只关心命令文件贡献的命令。
+    support::file_names(registry)
 }
 
 #[tokio::test]
@@ -155,12 +151,13 @@ async fn reload_reports_the_rescan_and_aligns_slash_commands_immediately() {
 }
 
 #[tokio::test]
-async fn the_listener_only_answers_the_commands_type() {
+async fn the_command_listener_only_answers_the_commands_type() {
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     let (runtime, _catalog, _registry) = mount(user.path(), project.path()).await;
+    // 技能插件同时订阅 `skills` 类型的重载（见 `reload.rs`），所以这里不再把
+    // `Skills` 列为“不应答的类型”；命令一侧的监听只应答 `Commands`。
     for target in [
-        ReloadType::Skills,
         ReloadType::Agents,
         ReloadType::Extensions,
         ReloadType::Mcp,
@@ -168,7 +165,7 @@ async fn the_listener_only_answers_the_commands_type() {
     ] {
         assert!(
             reload(&runtime, target).await.is_empty(),
-            "{target:?} is not answered by the command plugin"
+            "{target:?} is not answered by the command catalogue"
         );
     }
 }
