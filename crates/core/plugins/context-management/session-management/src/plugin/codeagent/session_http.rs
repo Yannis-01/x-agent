@@ -30,7 +30,7 @@ use context_management_contracts::session::service::{SessionArchiveService, Sess
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
 use core_wire::requests::session::{
-    SessionDeletePath, SessionGetPath, SessionMessagesPath, SessionSetActivePath,
+    SessionDeletePath, SessionGetPath, SessionGetQuery, SessionMessagesPath, SessionSetActivePath,
 };
 
 use context_management_contracts::transcript::service::TranscriptService;
@@ -51,15 +51,6 @@ const LOG_TARGET: &str = "codeagent_session";
 struct SessionQuery {
     directory: Option<String>,
     workspace: Option<String>,
-}
-
-/// `GET /session/{sessionID}` 的 query param：`parentSessionId` 给出时按「该父会话下的子代理会话」
-/// 精确定位（父子关系由目录结构给出，见 `SubSession` 目标）。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GetQuery {
-    /// 父会话 ID：给出即表示这条会话挂在它的 `subagents/` 下。
-    parent_session_id: Option<String>,
 }
 
 /// `GET /session` 的其余筛选与分页参数，全部可选。
@@ -121,7 +112,7 @@ pub(crate) fn register(
             let sessions = Arc::clone(&sessions);
             let root = root.clone();
             move |Path(SessionGetPath { session_id }): Path<SessionGetPath>,
-                  Query(query): Query<GetQuery>| {
+                  Query(query): Query<SessionGetQuery>| {
                 let sessions = Arc::clone(&sessions);
                 let root = root.clone();
                 async move { get(&sessions, &root, session_id, query.parent_session_id).await }

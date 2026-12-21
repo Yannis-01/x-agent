@@ -17,6 +17,7 @@ use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, SetDefaultModelRequest,
+    requests::config::ConfigProvidersQuery,
     responses::config::{
         ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
         ProviderInfoStatus,
@@ -81,14 +82,23 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 
-/// Query parameters accepted by the host's model catalog routes.
+/// Catalog parameters normalized for the host scope resolver.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "ConfigProvidersQuery")]
 pub struct ModelCatalogQuery {
     pub directory: Option<String>,
     pub workspace: Option<String>,
-    #[serde(default)]
     pub refresh: bool,
+}
+
+impl From<ConfigProvidersQuery> for ModelCatalogQuery {
+    fn from(query: ConfigProvidersQuery) -> Self {
+        Self {
+            directory: query.directory,
+            workspace: query.workspace,
+            refresh: query.refresh.unwrap_or(false),
+        }
+    }
 }
 
 /// The authenticated caller of a catalog route.
@@ -187,7 +197,7 @@ pub(crate) fn register(
             move |principal: Option<Extension<RequestPrincipal>>,
                   native: Option<Extension<NativeResidentClient>>,
                   headers: HeaderMap,
-                  query: Result<Query<ModelCatalogQuery>, Response>| {
+                  query: Result<Query<ConfigProvidersQuery>, Response>| {
                 catalog_response(
                     catalog.clone(),
                     principal.map(|Extension(principal)| principal),
@@ -252,7 +262,7 @@ async fn catalog_response(
     principal: Option<RequestPrincipal>,
     native_resident: bool,
     headers: HeaderMap,
-    query: Result<Query<ModelCatalogQuery>, Response>,
+    query: Result<Query<ConfigProvidersQuery>, Response>,
     config_providers: bool,
 ) -> Response {
     let Some(principal) = principal else {
@@ -264,7 +274,7 @@ async fn catalog_response(
         .as_ref()
         .is_none_or(|check| check(&headers));
     let query = match query {
-        Ok(Query(query)) => query,
+        Ok(Query(query)) => ModelCatalogQuery::from(query),
         Err(response) => {
             return if providers_read {
                 response

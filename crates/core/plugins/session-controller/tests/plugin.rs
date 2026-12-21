@@ -1736,6 +1736,13 @@ async fn invalid_sdk_inputs_report_fields_without_starting_a_turn() {
             Some("plan"),
         ),
         (
+            Method::POST,
+            "/api/v2/session?directory=%2Ftmp&workspace=demo",
+            r#"{"permission_mode":"bogus"}"#,
+            "permission_mode",
+            Some("plan"),
+        ),
+        (
             Method::PATCH,
             "/api/v2/session/unknown",
             r#"{"permission_mode":"bogus"}"#,

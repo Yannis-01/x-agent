@@ -244,6 +244,19 @@ async fn get_and_list_return_the_session_response_shape() {
 
 /// `session.get` 返回前派发 `post/session/get`：订阅方写入的字段出现在响应里。
 #[tokio::test]
+async fn get_accepts_sdk_location_parameters_without_changing_session_lookup() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    for version in ["v1", "v2"] {
+        let route = format!("/api/{version}/session/{{sessionID}}");
+        let path = format!("/api/{version}/session/{id}?directory=%2Ftmp&workspace=demo");
+        let (status, body) = call(&routes, (Method::GET, &route), &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["id"], id.as_str());
+    }
+}
+
+#[tokio::test]
 async fn get_dispatches_the_session_info_get_waterfall() {
     let (_dir, routes, runtime) = mount().await;
     let id = create_session(&runtime).await;
