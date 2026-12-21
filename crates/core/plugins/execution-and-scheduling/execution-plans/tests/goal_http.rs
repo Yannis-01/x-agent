@@ -232,7 +232,7 @@ async fn a_different_objective_without_confirmation_returns_409_and_the_current_
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.pending_goal_replacement");
+    assert_eq!(error.reason(), "session.goal.pending_replacement");
 }
 
 #[tokio::test]
@@ -251,7 +251,7 @@ async fn confirming_a_replacement_that_was_not_requested_returns_409() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.no_pending_replacement");
+    assert_eq!(error.reason(), "session.goal.no_pending_replacement");
 }
 
 #[tokio::test]
@@ -267,7 +267,7 @@ async fn pausing_a_goal_that_is_not_active_returns_409() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.only_active_can_pause");
+    assert_eq!(error.reason(), "session.goal.only_active_can_pause");
 }
 
 #[tokio::test]
@@ -281,7 +281,7 @@ async fn an_empty_objective_returns_400() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-    assert_eq!(error.reason(), "session.invalid_request");
+    assert_eq!(error.reason(), "session.goal.invalid_request");
 }
 
 /// 错误响应的 JSON 正文：`{"error": {...}}`。
@@ -390,7 +390,7 @@ async fn an_operation_that_needs_a_goal_returns_404_when_there_is_none() {
             .await
             .unwrap_err();
         assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
-        assert_eq!(error.reason(), "session.no_current_goal");
+        assert_eq!(error.reason(), "session.goal.not_found");
     }
 }
 
@@ -405,7 +405,7 @@ async fn resuming_a_goal_that_is_not_paused_returns_409() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.only_paused_can_resume");
+    assert_eq!(error.reason(), "session.goal.only_paused_can_resume");
 }
 
 #[tokio::test]
@@ -423,7 +423,7 @@ async fn resuming_a_budget_limited_goal_returns_409_and_names_the_reason() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.only_paused_can_resume");
+    assert_eq!(error.reason(), "session.goal.only_paused_can_resume");
 }
 
 #[tokio::test]
@@ -438,7 +438,7 @@ async fn an_objective_that_is_too_long_returns_400() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-    assert_eq!(error.reason(), "session.invalid_request");
+    assert_eq!(error.reason(), "session.goal.invalid_request");
     assert!(harness.goal().await.is_none());
 }
 
@@ -453,7 +453,7 @@ async fn set_without_an_objective_returns_400() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-    assert_eq!(error.reason(), "session.invalid_request");
+    assert_eq!(error.reason(), "session.goal.invalid_request");
 }
 
 #[tokio::test]
@@ -472,7 +472,7 @@ async fn a_negative_token_budget_returns_400() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-    assert_eq!(error.reason(), "session.invalid_request");
+    assert_eq!(error.reason(), "session.goal.invalid_request");
     assert!(harness.goal().await.is_none());
 }
 
@@ -665,8 +665,8 @@ async fn without_a_runtime_the_goal_is_created_and_the_answer_says_that_no_run_s
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
-    // 错误码由辅助库按请求路径生成，路径的域名部分是 `session`。
-    assert_eq!(error.reason(), "session.service_unavailable");
+    // goal 接口使用独立的 `session.goal` 错误码命名空间。
+    assert_eq!(error.reason(), "session.goal.service_unavailable");
     // 目标已经创建成功，只是没有启动运行。
     assert_eq!(
         harness.goal().await.expect("the goal is kept").objective,
@@ -689,7 +689,7 @@ async fn an_options_conflict_keeps_the_goal_and_says_why_no_run_started() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.conflict");
+    assert_eq!(error.reason(), "session.goal.conflict");
     // 说明里写明目标已经保存，以及运行没有启动的原因。
     assert_eq!(
         error_body(error).await["error"]["message"]
@@ -718,7 +718,7 @@ async fn another_rejected_submission_is_a_server_error_and_keeps_the_goal() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error.reason(), "session.server_error");
+    assert_eq!(error.reason(), "session.goal.server_error");
     assert!(harness.goal().await.is_some(), "the created goal is kept");
 }
 
@@ -742,7 +742,7 @@ async fn a_goal_cleared_before_the_run_is_submitted_is_a_conflict() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
-    assert_eq!(error.reason(), "session.conflict");
+    assert_eq!(error.reason(), "session.goal.conflict");
     assert_eq!(
         error_body(error).await["error"]["message"]
             .as_str()
@@ -767,7 +767,7 @@ async fn a_write_that_fails_is_a_server_error() {
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error.reason(), "session.server_error");
+    assert_eq!(error.reason(), "session.goal.server_error");
 }
 
 #[test]
@@ -778,82 +778,82 @@ fn every_goal_error_maps_to_an_allowed_status_and_category() {
         (
             GoalError::Rejected(Rejection::NoGoal),
             StatusCode::NOT_FOUND,
-            "session.no_current_goal",
+            "session.goal.not_found",
         ),
         (
             GoalError::NoPendingReplacement,
             StatusCode::CONFLICT,
-            "session.no_pending_replacement",
+            "session.goal.no_pending_replacement",
         ),
         (
             GoalError::PendingMismatch,
             StatusCode::CONFLICT,
-            "session.no_pending_replacement",
+            "session.goal.no_pending_replacement",
         ),
         (
             GoalError::Rejected(Rejection::NotActive),
             StatusCode::CONFLICT,
-            "session.only_active_can_pause",
+            "session.goal.only_active_can_pause",
         ),
         (
             GoalError::Rejected(Rejection::NotPaused),
             StatusCode::CONFLICT,
-            "session.only_paused_can_resume",
+            "session.goal.only_paused_can_resume",
         ),
         (
             GoalError::Rejected(Rejection::BudgetNotRaised),
             StatusCode::CONFLICT,
-            "session.only_paused_can_resume",
+            "session.goal.only_paused_can_resume",
         ),
         (
             GoalError::Rejected(Rejection::AlreadyComplete),
             StatusCode::CONFLICT,
-            "session.conflict",
+            "session.goal.conflict",
         ),
         (
             GoalError::Rejected(Rejection::Stale),
             StatusCode::CONFLICT,
-            "session.conflict",
+            "session.goal.conflict",
         ),
         (
             GoalError::Store(StoreError::Overwritten),
             StatusCode::CONFLICT,
-            "session.conflict",
+            "session.goal.conflict",
         ),
         (
             GoalError::Store(StoreError::Persist),
             StatusCode::INTERNAL_SERVER_ERROR,
-            "session.server_error",
+            "session.goal.server_error",
         ),
         (
             GoalError::Submit(SubmitError::Unavailable),
             StatusCode::SERVICE_UNAVAILABLE,
-            "session.service_unavailable",
+            "session.goal.service_unavailable",
         ),
         (
             GoalError::Submit(SubmitError::OptionsConflict),
             StatusCode::CONFLICT,
-            "session.conflict",
+            "session.goal.conflict",
         ),
         (
             GoalError::Submit(SubmitError::Runtime(AgentError::SessionNotFound)),
             StatusCode::INTERNAL_SERVER_ERROR,
-            "session.server_error",
+            "session.goal.server_error",
         ),
         (
             GoalError::Submit(SubmitError::Cleared),
             StatusCode::CONFLICT,
-            "session.conflict",
+            "session.goal.conflict",
         ),
         (
             GoalError::Submit(SubmitError::ContextUnavailable),
             StatusCode::SERVICE_UNAVAILABLE,
-            "session.service_unavailable",
+            "session.goal.service_unavailable",
         ),
         (
             GoalError::Submit(SubmitError::ContextWrite),
             StatusCode::INTERNAL_SERVER_ERROR,
-            "session.server_error",
+            "session.goal.server_error",
         ),
     ];
     for (error, status, reason) in cases {

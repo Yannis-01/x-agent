@@ -62,8 +62,8 @@ pub fn register(
 
 /// 处理一次请求，返回操作之后的目标。
 ///
-/// `show` 和 `clear` 在没有目标时返回 `None`，序列化成 `null`。需要确认替换时返回 409，错误类别
-/// 是 `pending_goal_replacement`，错误信息里带有确认所需的内容。
+/// `show` 和 `clear` 在没有目标时返回 `None`，序列化成 `null`。需要确认替换时返回 409，错误码
+/// 是 `session.goal.pending_replacement`，错误信息里带有确认所需的内容。
 ///
 /// 与命令入口相同，这里不检查会话是否正在运行（设计 Q-19）。需要启动运行的操作在目标写入成功
 /// 之后向 Runtime 提交输入；提交失败时目标已经保存，请求以错误结束，错误信息说明运行为什么
@@ -247,11 +247,25 @@ fn invalid_request(message: &str) -> ApiError {
 
 /// 目标接口上的错误：状态码、类别和信息。
 ///
-/// 错误原因由辅助库按请求路径生成（`session.<类别名>`），不在这里拼接。
+/// 错误原因使用 goal 接口的稳定命名空间，并保留 3.2 基线中的两个历史别名。
 fn goal_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> ApiError {
     ApiError::new(status, code, message)
         .expect("the goal error categories allow their statuses")
-        .with_request_path(GOAL_PATH)
+        .with_error_code(goal_error_code(code))
+}
+
+/// 返回 goal 接口对外暴露的稳定错误码。
+///
+/// `NoCurrentGoal` 和 `PendingGoalReplacement` 的内部类别名与 3.2 基线不同，分别保留为
+/// `not_found` 和 `pending_replacement`。其他类别沿用公共错误类别名，并统一加上 `session.goal`
+/// 命名空间。
+fn goal_error_code(code: ApiErrorCode) -> String {
+    let suffix = match code {
+        ApiErrorCode::NoCurrentGoal => "not_found",
+        ApiErrorCode::PendingGoalReplacement => "pending_replacement",
+        code => code.as_str(),
+    };
+    format!("session.goal.{suffix}")
 }
 
 /// 业务接口的错误在 HTTP 上的说法（设计 9.3.3 节）。
