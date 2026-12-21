@@ -11,6 +11,7 @@ mod doubles;
 
 use super::support::http::{FakeHttpPlugin, RecordedRoutes};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +25,9 @@ use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, Wo
 use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::SessionMetaCwdService;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
-use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::{
+    SessionCwdChangeEvent, SessionCwdChangeSyncEvent,
+};
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::session_meta_cwd::{CwdError, SessionCwdChangePayload};
@@ -53,6 +56,8 @@ fn directory(root: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 /// 订阅到的目录变更：外层会话标识在前，业务属性在后。
 type RecordedChanges = Arc<Mutex<Vec<(SessionId, SessionCwdChangePayload)>>>;
+/// 同步刷新订阅者共享的完成标记与记录列表。
+type SyncState = (Arc<AtomicBool>, RecordedChanges);
 
 /// 挂一个订阅 `session-management/session/cwd_change` 的插件，把载荷收进共享列表。
 async fn record_changes(
@@ -82,6 +87,54 @@ async fn record_changes(
             )
             .inject(InjectSpec::none()),
             Arc::clone(&payloads),
+        )
+        .await
+        .unwrap()
+}
+
+/// 挂一个同步刷新订阅者：等待片刻写入记录并置位完成标记；另挂一个返回失败的订阅者确认失败
+/// 只被发布方记日志、不影响 `cd`。
+async fn record_sync_changes(
+    runtime: &Runtime,
+    done: Arc<AtomicBool>,
+    payloads: RecordedChanges,
+) -> cordis_plugin_sdk::FiberHandle {
+    runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.session-cwd-sync-changes",
+                |ctx: PluginRunContext, args: Arc<SyncState>| async move {
+                    let (done, payloads) = (*args).clone();
+                    ctx.on(Listener::<SessionCwdChangeSyncEvent>::observer(
+                        move |_ctx, envelope| {
+                            let done = Arc::clone(&done);
+                            let payloads = Arc::clone(&payloads);
+                            async move {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                let (session_id, payload) = unpack(envelope);
+                                payloads.lock().unwrap().push((session_id, payload));
+                                done.store(true, Ordering::SeqCst);
+                                Ok(())
+                            }
+                        },
+                    )
+                    .options(ListenerOptions::global()))
+                        .map_err(std::io::Error::other)?;
+                    ctx.on(Listener::<SessionCwdChangeSyncEvent>::observer(
+                        |_ctx, _envelope: EventEnvelope<SessionCwdChangePayload>| async move {
+                            Err(cordis_plugin_sdk::CallbackError::new(
+                                "sync subscriber failed",
+                            ))
+                        },
+                    )
+                    .options(ListenerOptions::global()))
+                        .map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>(())
+                },
+            )
+            .inject(InjectSpec::none()),
+            (done, payloads),
         )
         .await
         .unwrap()
@@ -263,6 +316,70 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
         .session(session_id.as_str())
         .and_then(|binding| binding.origin().workspace.clone());
     assert_eq!(bound, Some(to_key), "cd 成功后会话作用域改绑到新目录");
+
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+}
+
+#[tokio::test]
+async fn cd_awaits_sync_change_subscribers_and_ignores_their_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let from = directory(root.path(), "from");
+    let to = directory(root.path(), "to");
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let session = Arc::new(CwdFakeSession::new());
+    let session_id = SessionId::from("session-cwd-sync");
+    session.register(&session_id, from.clone());
+    let transcript = Arc::new(CwdFakeTranscript::new());
+    let meta = Arc::new(CwdFakeMeta::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let sync_payloads = Arc::new(Mutex::new(Vec::new()));
+    let mut fibers = Vec::new();
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(FakeTranscriptServicePlugin, Arc::clone(&transcript)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakePendingInitsPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(record_sync_changes(&runtime, Arc::clone(&done), Arc::clone(&sync_payloads)).await);
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
+    let change = service
+        .api
+        .set_cwd(&session_id, to.clone(), true)
+        .await
+        .unwrap();
+    assert!(done.load(Ordering::SeqCst), "cd 必须等到同步刷新订阅者完成");
+    {
+        let recorded = sync_payloads.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, session_id);
+        assert_eq!(recorded[0].1.directory, to);
+        assert_eq!(recorded[0].1.previous_directory, change.previous_directory);
+    }
 
     for fiber in fibers {
         let _ = fiber.dispose().await;

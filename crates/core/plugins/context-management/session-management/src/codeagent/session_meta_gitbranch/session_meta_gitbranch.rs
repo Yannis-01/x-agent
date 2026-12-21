@@ -9,18 +9,21 @@
 //! - 探测来源：`codeagent.git` 的 `resolve_repo`。git 服务缺席或探测失败时**不写**——把
 //!   "探测不到"写成 `null` 会让调用方把"不确定"当成"确定没有分支"。
 //! - 触发时机：会话创建（`session-meta/create`）、会话恢复（`session/state-restored`）、
-//!   工作目录切换（`session/cwd_change`）、进入 / 退出隔离 Worktree（`session/worktree_enter`
-//!   / `session/worktree_exit`），以及会话落盘后的第一条消息（`message/created`，补写被跳过的
-//!   记账写入）。进入 Worktree 时分支由 Worktree 记录直接给出，不必再跑一次 git。会话存活期间在
-//!   CodeAgent 之外换分支不会触发上述时点，下一次目录 / Worktree 变化或会话恢复时才刷新。
+//!   工作目录切换的同步刷新（`session/cwd_change_sync`）、进入 / 退出隔离 Worktree
+//!   （`session/worktree_enter` / `session/worktree_exit`），以及会话落盘后的第一条消息
+//!   （`message/created`，补写被跳过的记账写入）。`cd` 与 Worktree 进出在动作返回前等待同步
+//!   刷新事件完成，同一会话的刷新/写入经串行锁排序，避免恢复时的原始目录探测覆盖 Worktree
+//!   分支。会话存活期间在 CodeAgent 之外换分支不会触发上述时点，下一次目录 / Worktree 变化或
+//!   会话恢复时才刷新。
 //! - 会话还没有落盘（只有 init 登记、磁盘上没有转录）时一律跳过：记账写入不制造空会话文件。
 //! - 幂等：写入前先读当前值，相同则不落盘，避免每轮次或每次目录事件都追加一条
 //!   `MetadataChanged`。
 //!
 //! 消费的服务：`SessionMetaService`；可选依赖 `GitService`。
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::{
@@ -51,6 +54,9 @@ pub struct SessionMetaGitBranch {
     git: Option<Arc<GitService>>,
     /// 待落盘的会话初始化登记表：还没有落盘的会话写不了元数据事实，先跳过。
     pending: PendingInits,
+    /// per-session 串行锁：目录切换、Worktree 进出与事件订阅可能并发刷新同一会话的分支，
+    /// 串行化后最后一次更新不会被较早开始、较晚结束的探测覆盖。
+    locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl SessionMetaGitBranch {
@@ -63,7 +69,32 @@ impl SessionMetaGitBranch {
         git: Option<Arc<GitService>>,
         pending: PendingInits,
     ) -> Self {
-        Self { meta, git, pending }
+        Self {
+            meta,
+            git,
+            pending,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 回收某个会话的串行锁槽位：会话删除事件到达后调用，锁表不随会话数无限增长。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    fn session_lock(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// 按目录探测当前分支并写入；探测不到（git 服务缺席或调用失败）时保持元数据不动。
@@ -71,6 +102,13 @@ impl SessionMetaGitBranch {
         if self.defer_if_unmaterialized(session_id) {
             return;
         }
+        let lock = self.session_lock(session_id);
+        let _serial = lock.lock().await;
+        self.refresh_locked(session_id, directory).await;
+    }
+
+    /// 已持有本会话串行锁时按目录探测并写入分支。
+    async fn refresh_locked(&self, session_id: &SessionId, directory: &Path) {
         let Some(branch) = self.lookup(directory).await else {
             return;
         };
@@ -82,6 +120,8 @@ impl SessionMetaGitBranch {
         if self.defer_if_unmaterialized(session_id) {
             return;
         }
+        let lock = self.session_lock(session_id);
+        let _serial = lock.lock().await;
         self.write(session_id, branch).await;
     }
 
@@ -90,9 +130,14 @@ impl SessionMetaGitBranch {
     /// 先读当前值，已有值（含"已判定没有分支"的 `null`）就什么都不做，因此每条消息只多一次内存
     /// 投影读，不会每轮都跑一次 git 探测。
     pub async fn refresh_if_absent(&self, session_id: &SessionId, directory: &Path) {
+        if self.defer_if_unmaterialized(session_id) {
+            return;
+        }
+        let lock = self.session_lock(session_id);
+        let _serial = lock.lock().await;
         match self.stored(session_id).await {
             Ok(Some(_)) => {}
-            Ok(None) => self.refresh(session_id, directory).await,
+            Ok(None) => self.refresh_locked(session_id, directory).await,
             Err(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,

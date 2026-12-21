@@ -44,7 +44,9 @@ use std::sync::Arc;
 use codeagent_plugin_workspace_management::WorkspaceService;
 use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
-use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::{
+    SessionCwdChangeEvent, SessionCwdChangeSyncEvent,
+};
 use context_management_contracts::session::service::{
     MessageCreatedEvent, SessionDeletedEvent, SessionMetaCwdService, SessionMetaService,
     SessionService,
@@ -53,7 +55,7 @@ use context_management_contracts::session::session::MessageCreatedPayload;
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::transcript::service::TranscriptService;
-use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
+use context_management_contracts::{BoxFuture, EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Listener, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -249,5 +251,27 @@ impl CwdEventSink for CordisCwdEventSink {
                 "session_cwd_event_emit_failed"
             );
         }
+    }
+
+    fn directory_changed_sync<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionCwdChangePayload,
+    ) -> BoxFuture<'a, ()> {
+        let envelope = envelope_for::<SessionCwdChangeSyncEvent, _>(session_id, payload);
+        Box::pin(async move {
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionCwdChangeSyncEvent>(envelope)
+                .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionCwdChangeSyncEvent::NAME,
+                    error = %error,
+                    "session_cwd_sync_event_emit_failed"
+                );
+            }
+        })
     }
 }

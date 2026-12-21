@@ -18,7 +18,9 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::session::SessionCreatedPayload;
 use context_management_contracts::session::session::SessionStateRestoredPayload;
 use context_management_contracts::session::session_meta::SessionMetaUpdatedPayload;
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 
 use context_management_contracts::context::context_usage::ContextUsageEvent;
 use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
@@ -237,6 +239,7 @@ async fn cwd_observer_refreshes_directory_and_keeps_other_facts() {
                 SessionCwdChangeEvent::NAME,
                 "2026-12-18T00:00:01.000Z",
                 SessionCwdChangePayload {
+                    kind: CwdChangeKind::SessionDirectory,
                     previous_directory: "/proj".into(),
                     directory: "/moved".into(),
                     trusted: true,
@@ -263,6 +266,7 @@ async fn cwd_observer_refreshes_directory_and_keeps_other_facts() {
                 SessionCwdChangeEvent::NAME,
                 "2026-12-18T00:00:02.000Z",
                 SessionCwdChangePayload {
+                    kind: CwdChangeKind::SessionDirectory,
                     previous_directory: "/moved".into(),
                     directory: "/other".into(),
                     trusted: true,

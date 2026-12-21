@@ -59,7 +59,9 @@ use context_management_contracts::session::service::session_meta_cwd::events::Se
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use context_management_contracts::session::{
     AppendMessageError, AttachmentMessage, AttachmentMessageExt, BoundaryMessage, CloseReport,
     ConversationMessage, CreateSessionParams, CrossProjectResumeResult, DeleteMessageError,
@@ -968,6 +970,7 @@ async fn context_usage_tags_follow_cwd_change() {
             SessionCwdChangeEvent::NAME,
             "2026-12-17T00:00:01.000Z",
             SessionCwdChangePayload {
+                kind: CwdChangeKind::SessionDirectory,
                 previous_directory: from,
                 directory: to.clone(),
                 trusted: true,

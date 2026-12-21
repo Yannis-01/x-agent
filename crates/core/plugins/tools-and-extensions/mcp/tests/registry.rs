@@ -12,7 +12,9 @@ use codeagent_plugin_tool_runtime::{
 };
 use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use core_contracts::{AgentId, CancellationToken, SessionId};
@@ -1524,6 +1526,7 @@ mod agent_definition_servers {
 fn change_directory(harness: &Harness, directory: impl AsRef<std::path::Path>, trusted: bool) {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let payload = SessionCwdChangePayload {
+        kind: CwdChangeKind::SessionDirectory,
         previous_directory: std::path::PathBuf::new(),
         directory: directory.as_ref().to_path_buf(),
         trusted,

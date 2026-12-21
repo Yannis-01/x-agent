@@ -160,7 +160,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             ctx.context().clone(),
         )?;
         api::session_update::register(&ctx, &registrar, sessions, ctx.context().clone())?;
-        api::cd::register(&ctx, &registrar, cwd)?;
+        api::cd::register(&ctx, &registrar, cwd, ctx.context().root())?;
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,

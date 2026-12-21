@@ -18,7 +18,9 @@ use crate::codeagent::workspace_trust::{DirectoryTrust, directory_trusted};
 use codeagent_plugin_workspace_management::WorkspaceService;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::{
+    SessionCwdChangeEvent, SessionCwdChangeSyncEvent,
+};
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
     SessionWorktreeEnterEvent, SessionWorktreeExitEvent, SessionWorktreeService,
@@ -112,6 +114,28 @@ impl SessionWorktreeHost for CordisWorktreeHost {
                 "session_worktree_cwd_event_emit_failed"
             );
         }
+    }
+
+    fn emit_cwd_changed_sync<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        payload: SessionCwdChangePayload,
+    ) -> BoxFuture<'a, ()> {
+        let envelope = envelope_for::<SessionCwdChangeSyncEvent, _>(session_id, payload);
+        Box::pin(async move {
+            if let Err(error) = self
+                .ctx
+                .parallel::<SessionCwdChangeSyncEvent>(envelope)
+                .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionCwdChangeSyncEvent::NAME,
+                    error = %error,
+                    "session_worktree_cwd_sync_event_emit_failed"
+                );
+            }
+        })
     }
 
     fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload) {

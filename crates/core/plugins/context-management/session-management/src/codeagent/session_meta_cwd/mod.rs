@@ -14,8 +14,10 @@
 //! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口使用），它缺席或查询
 //! 失败时按未受信任处理。
 //! 发布的事件：`session/cwd_change`（`SessionCwdChangeEvent`，载荷
-//! `{session_id, previous_directory, directory, trusted}`）。事件只陈述"工作目录已切换"，不针对任何
-//! 消费方，由需要响应的插件自行订阅。
+//! `{session_id, kind, previous_directory, directory, trusted}`，`kind` 区分 `cd` 的真实会话目录变化
+//! 与 Worktree 的运行时目录变化）。事件只陈述"工作目录已切换"，不针对任何
+//! 消费方，由需要响应的插件自行订阅；需要返回前完成的业务方订阅同步的
+//! `session/cwd_change_sync`（`SessionCwdChangeSyncEvent`），由 `cd` 以 `parallel` 等待。
 
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod session_meta_cwd;
