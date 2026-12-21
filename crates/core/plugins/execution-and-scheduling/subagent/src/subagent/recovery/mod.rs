@@ -430,7 +430,7 @@ impl RecoveryLayer {
                 other => crate::error::session_error(agent_id, other),
             };
             // 运行没有开始：已登记的任务按起步失败结算，台账结算成 `Failed` + `start_failed`。
-            self.abandon_round(&session_id, handle.as_ref());
+            self.abandon_round(&session_id, handle.as_ref(), error.cause());
             self.settle_failure(agent_id, START_FAILED).await;
             return Err(error);
         }
@@ -459,9 +459,10 @@ impl RecoveryLayer {
         let receipt = match self.runtime.api.run_agent(request).await {
             Ok(receipt) => receipt,
             Err(error) => {
-                self.abandon_round(&session_id, handle.as_ref());
+                let error = crate::error::agent_error(error);
+                self.abandon_round(&session_id, handle.as_ref(), error.cause());
                 self.settle_failure(agent_id, START_FAILED).await;
-                return Err(crate::error::agent_error(error));
+                return Err(error);
             }
         };
         // 受理之后立刻把新的提交标识写回台账：续命是同一身份上的新一次运行，旧的标识已经
@@ -489,7 +490,15 @@ impl RecoveryLayer {
     ///
     /// 运行没有开始，任务不能停在 `Running` 上（与后台形态的起步失败同一口径）；结算失败只记
     /// WARN——错误本身已经要返回给调用方，收尾失败是另一件事。
-    fn abandon_round(&self, session_id: &SessionId, handle: Option<&TaskHandle>) {
+    ///
+    /// `cause` 是调用点手里那条失败的原因码：写进任务摘要，父级才能从任务通知里看出这一轮
+    /// 卡在哪一步。它只由标识组成，可以进摘要。
+    fn abandon_round(
+        &self,
+        session_id: &SessionId,
+        handle: Option<&TaskHandle>,
+        cause: Option<&str>,
+    ) {
         let Some(tracking) = &self.tracking else {
             return;
         };
@@ -498,6 +507,7 @@ impl RecoveryLayer {
             &tracking.progress,
             session_id,
             handle,
+            cause,
         );
     }
 

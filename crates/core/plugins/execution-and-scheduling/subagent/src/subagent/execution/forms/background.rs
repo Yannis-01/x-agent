@@ -61,9 +61,10 @@
 //! # 起步失败与结算
 //!
 //! [`TaskRuntimePort::finish`] 只在“任务已登记、但运行没能提交”时调用一次，状态固定
-//! [`TaskTerminalStatus::Failed`]、摘要固定 `"start failed"`：父级能从任务台账看到这次尝试
-//! 失败，而不是永远停在 `Running`。结算本身失败只记日志——运行时不接受结算时，任务已经不在
-//! 本层能控制的范围里。
+//! [`TaskTerminalStatus::Failed`]、摘要是失败分类加可外传的原因码（`start_failed`，有原因时
+//! 写成 `start_failed: <原因码>`）：父级能从任务台账看到这次尝试失败、卡在哪一步，而不是永远
+//! 停在 `Running`、或者只看到一句没有下文的“失败”。结算本身失败只记日志——运行时不接受结算
+//! 时，任务已经不在本层能控制的范围里。
 //!
 //! # 受理之后的结算归在途 activation 表
 //!
@@ -255,6 +256,7 @@ impl SubagentExecution for BackgroundExecution {
                         isolation::release(&self.workspace, lease).await;
                         return Err(SubagentError::Task {
                             detail: REFUSED_REGISTRATION_DETAIL.to_owned(),
+                            cause: Some("task.registration_refused".into()),
                         });
                     }
                     Err(error) => {
@@ -286,10 +288,12 @@ impl SubagentExecution for BackgroundExecution {
                     &self.progress,
                     &session_id,
                     Some(&handle),
+                    Some("task.output_unavailable"),
                 );
                 isolation::release(&self.workspace, lease).await;
                 return Err(SubagentError::Task {
                     detail: NO_OUTPUT_DETAIL.to_owned(),
+                    cause: Some("task.output_unavailable".into()),
                 });
             };
 
@@ -309,6 +313,7 @@ impl SubagentExecution for BackgroundExecution {
                         &self.progress,
                         &session_id,
                         Some(&handle),
+                        error.cause(),
                     );
                     // 运行没有开始：工作副本由本层收尾。
                     isolation::release(&self.workspace, lease).await;

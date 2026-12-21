@@ -257,13 +257,15 @@ async fn a_failed_run_outcome_is_a_runtime_error_that_mentions_the_loop_failure(
         .dispatch_sync(input("say hi"), caller())
         .await
         .expect_err("a failed run is not a success");
-    let SubagentError::Runtime { detail } = error else {
+    let SubagentError::Runtime { detail, cause } = error else {
         panic!("a failed run maps to the runtime family");
     };
     assert_eq!(
         detail,
         "ModelRequest/HandlerFailed: the model request failed"
     );
+    // 同一份报告给出两条通道：原文留在 `detail`，可外传的原因只有稳定标识。
+    assert_eq!(cause.as_deref(), Some("loop.ModelRequest/HandlerFailed"));
 }
 
 #[tokio::test]
@@ -585,13 +587,17 @@ async fn a_background_run_that_fails_to_start_settles_the_task_as_failed() {
         "the upstream code is preserved in the detail: {error}"
     );
 
-    // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次，摘要固定。
+    // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次；摘要是固定分类加上游稳定码，
+    // 父级在任务通知里因此能看出“没跑起来”以及是运行时哪一步拒绝的。
     let plan = harness.last_plan().expect("a dispatch produces a plan");
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1, "the registered task is settled once");
     assert_eq!(finishes[0].0.task_id.as_str(), plan.agent_id.as_str());
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
-    assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
+    assert_eq!(
+        finishes[0].1.summary.as_deref(),
+        Some("start_failed: agent.runtime.worker_faulted")
+    );
     assert!(finishes[0].1.usage.is_none());
     assert_eq!(harness.tasks.register_count(), 1);
 }
@@ -611,6 +617,7 @@ async fn a_registration_refused_after_the_availability_check_is_a_task_failure()
         SubagentError::Task {
             detail: "the task runtime refused a registration it had reported as available"
                 .to_owned(),
+            cause: Some("task.registration_refused".to_owned()),
         }
     );
     assert_eq!(error.code(), "task");
@@ -651,6 +658,7 @@ async fn a_receipt_without_an_output_file_settles_the_registered_task_as_failed(
         SubagentError::Task {
             detail: "the task runtime registered a background task without an output file"
                 .to_owned(),
+            cause: Some("task.output_unavailable".to_owned()),
         }
     );
     assert_eq!(error.code(), "task");
@@ -660,7 +668,10 @@ async fn a_receipt_without_an_output_file_settles_the_registered_task_as_failed(
     let finishes = harness.tasks.finishes();
     assert_eq!(finishes.len(), 1);
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
-    assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
+    assert_eq!(
+        finishes[0].1.summary.as_deref(),
+        Some("start_failed: task.output_unavailable")
+    );
     assert!(
         harness.runtime.requests().is_empty(),
         "the run is never submitted"
@@ -753,6 +764,7 @@ async fn a_registration_refused_after_the_fork_is_a_task_failure_that_names_the_
         error,
         SubagentError::Task {
             detail: "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind".to_owned(),
+            cause: Some("task.registration_refused".to_owned()),
         }
     );
     assert_eq!(error.code(), "task");

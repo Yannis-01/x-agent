@@ -10,6 +10,7 @@
 //!   工作副本、[`submission`] 提交运行并把受理回执写回台账。这几步被多个形态重复调用，收在这里是
 //!   为了让“同一件事只有一份实现”，而不是因为它们构成一条流水线。
 //! - [`task`]：任务登记簿的三个接缝——登记信息、进度上报表与取消钩子。
+//! - [`failure`]：从提交报告提取可外传的稳定失败原因；同步投影与异步结算共用同一份。
 //! - [`activation`]：异步形态受理之后的等待与结算。[`Activations`] 在 `execute` 返回之后才接管，
 //!   是这些运行唯一的等待方；同步形态没有这个窗口，它的结算就在 [`forms::sync`] 里原位完成。
 //!
@@ -22,6 +23,7 @@ use subagent_contracts::subagent::{BoxFuture, DispatchResult};
 use crate::subagent::types::DispatchPlan;
 
 pub mod activation;
+pub mod failure;
 pub mod forms;
 pub mod isolation;
 pub mod options;
