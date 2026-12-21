@@ -14,9 +14,9 @@
 
 use super::session::wire_parent_type;
 use super::{ApiResult, Generation, error_response, problem, unauthenticated, valid_session_id};
+use agent_plugin_http::{Json, Path};
 use axum::{
-    Json,
-    extract::{Extension, Path},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

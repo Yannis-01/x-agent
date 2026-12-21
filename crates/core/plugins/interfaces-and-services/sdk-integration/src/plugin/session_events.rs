@@ -5,10 +5,9 @@
 //! [`EventReadService`] 读取。会话隔离需要写存储，由宿主注入的回调按请求的访问
 //! 状态决定是否执行，维护模式因此保持只读。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
-    Extension, Json,
-    extract::{Path, Query},
+    Extension,
     http::{Extensions, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };

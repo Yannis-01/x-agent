@@ -34,6 +34,7 @@
 
 pub mod team;
 
+use agent_plugin_http::Path;
 use std::sync::Arc;
 
 use agent_team_contracts::AgentTeamError;
@@ -136,7 +137,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         {
             let generation = Arc::clone(&generation);
             move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>,
+                  path: Path<String>,
                   body: Body| {
                 let generation = Arc::clone(&generation);
                 async move { team::set_member_modes(generation.active(), principal, path, body).await }
@@ -149,8 +150,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_MEMBER_SHUTDOWN_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<team::MemberPath>| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<team::MemberPath>| {
                 let generation = Arc::clone(&generation);
                 async move { team::shutdown_member(generation.active(), principal, path).await }
             }
@@ -162,8 +162,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_MEMBER_TERMINATE_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<team::MemberPath>| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<team::MemberPath>| {
                 let generation = Arc::clone(&generation);
                 async move { team::terminate_member(generation.active(), principal, path).await }
             }
@@ -175,9 +174,7 @@ pub fn register(ctx: &PluginRunContext, services: &HttpServices) -> std::io::Res
         TEAM_SEND_MESSAGE_PATH,
         {
             let generation = Arc::clone(&generation);
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>,
-                  body: Body| {
+            move |principal: Option<Extension<RequestPrincipal>>, path: Path<String>, body: Body| {
                 let generation = Arc::clone(&generation);
                 async move { team::send_message(generation.active(), principal, path, body).await }
             }

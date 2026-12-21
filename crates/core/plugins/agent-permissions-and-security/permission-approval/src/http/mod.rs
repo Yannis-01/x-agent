@@ -13,13 +13,9 @@ use crate::contracts::permission_approval::{
 use crate::contracts::services::permission_approval::{
     ExplainPermissionService, PermissionApprovalService,
 };
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
-    Json,
-    extract::{
-        Extension, Path, Query,
-        rejection::{JsonRejection, PathRejection, QueryRejection},
-    },
+    extract::Extension,
     handler::Handler,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -195,13 +191,14 @@ impl HttpState {
         &self,
         principal: Option<RequestPrincipal>,
         headers: HeaderMap,
-        query: Result<Query<PermissionListQuery>, QueryRejection>,
+        query: Result<Query<PermissionListQuery>, Response>,
     ) -> Response {
         let Some(principal) = principal else {
             return unauthorized();
         };
-        let Ok(Query(query)) = query else {
-            return validation("invalid permission query");
+        let Query(query) = match query {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let Ok(session) = headers
             .get("x-codeagent-run-session")
@@ -210,7 +207,10 @@ impl HttpState {
         else {
             return validation("invalid permission session");
         };
-        let session = query.session_id.clone().or_else(|| session.map(str::to_owned));
+        let session = query
+            .session_id
+            .clone()
+            .or_else(|| session.map(str::to_owned));
         let directory = match query.directory.as_deref() {
             Some(value) => match normalize_directory(value) {
                 Ok(path) => Some(path),
@@ -249,17 +249,19 @@ impl HttpState {
     async fn reply(
         &self,
         principal: Option<RequestPrincipal>,
-        path: Result<Path<PermissionReplyPath>, PathRejection>,
-        body: Result<Json<PermissionReplyRequest>, JsonRejection>,
+        path: Result<Path<PermissionReplyPath>, Response>,
+        body: Result<Json<PermissionReplyRequest>, Response>,
     ) -> Response {
         let Some(principal) = principal else {
             return unauthorized();
         };
-        let Ok(Path(path)) = path else {
-            return validation("invalid permission request id");
+        let Path(path) = match path {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        let Ok(Json(body)) = body else {
-            return validation("invalid permission reply");
+        let Json(body) = match body {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let request = ReplyPermission {
             request_id: path.request_id.clone(),
@@ -286,13 +288,14 @@ impl HttpState {
     async fn list_rules(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<PermissionRulesListQuery>, QueryRejection>,
+        query: Result<Query<PermissionRulesListQuery>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Query(query)) = query else {
-            return validation("invalid permission query");
+        let Query(query) = match query {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let result = permission_call!(self.context, EditPermissionRulesService, |editor| {
             editor
@@ -318,13 +321,14 @@ impl HttpState {
     async fn add_rule(
         &self,
         principal: Option<RequestPrincipal>,
-        body: Result<Json<PermissionRuleAddRequest>, JsonRejection>,
+        body: Result<Json<PermissionRuleAddRequest>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Json(body)) = body else {
-            return validation("invalid permission rule");
+        let Json(body) = match body {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let result = permission_call!(self.context, EditPermissionRulesService, |editor| {
             editor
@@ -359,13 +363,14 @@ impl HttpState {
     async fn delete_rule(
         &self,
         principal: Option<RequestPrincipal>,
-        body: Result<Json<PermissionRuleDeleteRequest>, JsonRejection>,
+        body: Result<Json<PermissionRuleDeleteRequest>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Json(body)) = body else {
-            return validation("invalid permission rule");
+        let Json(body) = match body {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let result = permission_call!(self.context, EditPermissionRulesService, |editor| {
             editor
@@ -390,17 +395,19 @@ impl HttpState {
     async fn list_working_directories(
         &self,
         principal: Option<RequestPrincipal>,
-        path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
-        query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>,
+        path: Result<Path<SessionAddWorkingDirectoryPath>, Response>,
+        query: Result<Query<SessionAddWorkingDirectoryQuery>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Path(path)) = path else {
-            return validation("invalid session id");
+        let Path(path) = match path {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        let Ok(Query(query)) = query else {
-            return validation("invalid working directory query");
+        let Query(query) = match query {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
             manager
@@ -418,21 +425,24 @@ impl HttpState {
     async fn add_working_directory(
         &self,
         principal: Option<RequestPrincipal>,
-        path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
-        query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>,
-        body: Result<Json<SessionAddWorkingDirectoryBody>, JsonRejection>,
+        path: Result<Path<SessionAddWorkingDirectoryPath>, Response>,
+        query: Result<Query<SessionAddWorkingDirectoryQuery>, Response>,
+        body: Result<Json<SessionAddWorkingDirectoryBody>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Path(path)) = path else {
-            return validation("invalid session id");
+        let Path(path) = match path {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        let Ok(Query(query)) = query else {
-            return validation("invalid working directory query");
+        let Query(query) = match query {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        let Ok(Json(body)) = body else {
-            return validation("invalid working directory request");
+        let Json(body) = match body {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
             manager
@@ -453,21 +463,24 @@ impl HttpState {
     async fn remove_working_directory(
         &self,
         principal: Option<RequestPrincipal>,
-        path: Result<Path<SessionRemoveDirectoryPath>, PathRejection>,
-        query: Result<Query<SessionRemoveDirectoryQuery>, QueryRejection>,
-        body: Result<Json<SessionRemoveDirectoryBody>, JsonRejection>,
+        path: Result<Path<SessionRemoveDirectoryPath>, Response>,
+        query: Result<Query<SessionRemoveDirectoryQuery>, Response>,
+        body: Result<Json<SessionRemoveDirectoryBody>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Path(path)) = path else {
-            return validation("invalid session id");
+        let Path(path) = match path {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        let Ok(Query(query)) = query else {
-            return validation("invalid working directory query");
+        let Query(query) = match query {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        let Ok(Json(body)) = body else {
-            return validation("invalid working directory request");
+        let Json(body) = match body {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
             manager
@@ -486,13 +499,14 @@ impl HttpState {
     async fn explain(
         &self,
         principal: Option<RequestPrincipal>,
-        path: Result<Path<PermissionExplainPath>, PathRejection>,
+        path: Result<Path<PermissionExplainPath>, Response>,
     ) -> Response {
         if let Err(response) = require_principal(principal) {
             return response;
         }
-        let Ok(Path(path)) = path else {
-            return validation("invalid permission request id");
+        let Path(path) = match path {
+            Ok(value) => value,
+            Err(response) => return response,
         };
         let Ok(explainer) = self.root.get::<ExplainPermissionService>() else {
             return unavailable();
@@ -730,7 +744,7 @@ pub(crate) fn register(
         "/api/v1/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
               headers: HeaderMap,
-              query: Result<Query<PermissionListQuery>, QueryRejection>| {
+              query: Result<Query<PermissionListQuery>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -751,7 +765,7 @@ pub(crate) fn register(
         "/api/v2/permission",
         move |principal: Option<Extension<RequestPrincipal>>,
               headers: HeaderMap,
-              query: Result<Query<PermissionListQuery>, QueryRejection>| {
+              query: Result<Query<PermissionListQuery>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -771,8 +785,8 @@ pub(crate) fn register(
         Method::POST,
         "/api/v1/permission/{requestID}/reply",
         move |principal: Option<Extension<RequestPrincipal>>,
-              path: Result<Path<PermissionReplyPath>, PathRejection>,
-              body: Result<Json<PermissionReplyRequest>, JsonRejection>| {
+              path: Result<Path<PermissionReplyPath>, Response>,
+              body: Result<Json<PermissionReplyRequest>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -788,8 +802,8 @@ pub(crate) fn register(
         Method::POST,
         "/api/v2/permission/{requestID}/reply",
         move |principal: Option<Extension<RequestPrincipal>>,
-              path: Result<Path<PermissionReplyPath>, PathRejection>,
-              body: Result<Json<PermissionReplyRequest>, JsonRejection>| {
+              path: Result<Path<PermissionReplyPath>, Response>,
+              body: Result<Json<PermissionReplyRequest>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -805,7 +819,7 @@ pub(crate) fn register(
         Method::GET,
         "/api/v2/permission/{requestID}/explain",
         move |principal: Option<Extension<RequestPrincipal>>,
-              path: Result<Path<PermissionExplainPath>, PathRejection>| {
+              path: Result<Path<PermissionExplainPath>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -818,8 +832,8 @@ pub(crate) fn register(
     let permission = state.clone();
     let list_directory =
         move |principal: Option<Extension<RequestPrincipal>>,
-              path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
-              query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>| {
+              path: Result<Path<SessionAddWorkingDirectoryPath>, Response>,
+              query: Result<Query<SessionAddWorkingDirectoryQuery>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -841,9 +855,9 @@ pub(crate) fn register(
     let permission = state.clone();
     let add_directory =
         move |principal: Option<Extension<RequestPrincipal>>,
-              path: Result<Path<SessionAddWorkingDirectoryPath>, PathRejection>,
-              query: Result<Query<SessionAddWorkingDirectoryQuery>, QueryRejection>,
-              body: Result<Json<SessionAddWorkingDirectoryBody>, JsonRejection>| {
+              path: Result<Path<SessionAddWorkingDirectoryPath>, Response>,
+              query: Result<Query<SessionAddWorkingDirectoryQuery>, Response>,
+              body: Result<Json<SessionAddWorkingDirectoryBody>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -866,9 +880,9 @@ pub(crate) fn register(
     let permission = state.clone();
     let remove_directory =
         move |principal: Option<Extension<RequestPrincipal>>,
-              path: Result<Path<SessionRemoveDirectoryPath>, PathRejection>,
-              query: Result<Query<SessionRemoveDirectoryQuery>, QueryRejection>,
-              body: Result<Json<SessionRemoveDirectoryBody>, JsonRejection>| {
+              path: Result<Path<SessionRemoveDirectoryPath>, Response>,
+              query: Result<Query<SessionRemoveDirectoryQuery>, Response>,
+              body: Result<Json<SessionRemoveDirectoryBody>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -894,7 +908,7 @@ pub(crate) fn register(
         Method::GET,
         "/api/v2/permission/rules",
         move |principal: Option<Extension<RequestPrincipal>>,
-              query: Result<Query<PermissionRulesListQuery>, QueryRejection>| {
+              query: Result<Query<PermissionRulesListQuery>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -910,7 +924,7 @@ pub(crate) fn register(
         Method::POST,
         "/api/v2/permission/rules",
         move |principal: Option<Extension<RequestPrincipal>>,
-              body: Result<Json<PermissionRuleAddRequest>, JsonRejection>| {
+              body: Result<Json<PermissionRuleAddRequest>, Response>| {
             let permission = permission.clone();
             async move {
                 permission
@@ -926,7 +940,7 @@ pub(crate) fn register(
         Method::DELETE,
         "/api/v2/permission/rules",
         move |principal: Option<Extension<RequestPrincipal>>,
-              body: Result<Json<PermissionRuleDeleteRequest>, JsonRejection>| {
+              body: Result<Json<PermissionRuleDeleteRequest>, Response>| {
             let permission = permission.clone();
             async move {
                 permission

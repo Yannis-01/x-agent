@@ -328,8 +328,11 @@ async fn invalid_list_query_is_a_validation_error() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation", "{body}");
-    assert_eq!(body["detail"], "invalid task query", "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    let issue = &body["error"]["details"]["validation_errors"][0];
+    assert_eq!(issue["path"][0], "status", "{body}");
+    assert_eq!(issue["message"], "Invalid option", "{body}");
+    assert!(issue["expected"].as_array().is_some_and(|v| !v.is_empty()));
 }
 
 #[tokio::test]

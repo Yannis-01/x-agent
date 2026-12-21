@@ -16,10 +16,11 @@
 //! 取得工作目录（见 `RequestDirectory`），并把它交给技能目录；没有给出时
 //! 使用进程的当前工作目录。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method, RequestDirectory};
+use agent_plugin_http::{
+    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+};
 use axum::{
-    Json,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
