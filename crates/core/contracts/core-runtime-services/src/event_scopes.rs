@@ -186,9 +186,16 @@ impl EventScopeBinding {
             .map_err(|_| EventAppendError::Busy)?;
         let binding = self.clone();
         let (written, receipt) = tokio::sync::oneshot::channel();
+        // Capture before crossing the dedicated writer thread. A session alone is not
+        // sufficient evidence of which concurrent operation published this event.
+        let publisher = agent_observation::current_context();
         enqueue_write(move || {
             let _permit = permit;
-            let result = binding.publish_input_sync(publication_key, issued_at, input);
+            let publish = || binding.publish_input_sync(publication_key, issued_at, input);
+            let result = match publisher {
+                Some(context) => context.in_scope(publish),
+                None => publish(),
+            };
             let _ = written.send(result);
         })?;
         // 写入线程只负责按顺序发出请求；等待回执期间当前异步任务会让出线程。

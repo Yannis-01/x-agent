@@ -106,6 +106,9 @@ pub struct JournalRecord {
     /// 旧式记录（信封由账本合成）不落此字段，读取时按 false，读侧行为不变。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub global_delivery: bool,
+    /// Optional transport sidecar; never part of the public event or publication digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
     publication_key: String,
     publication_digest: String,
     recorded_at: i64,
@@ -120,6 +123,8 @@ struct StoredRecord {
     envelope: Option<serde_json::Value>,
     #[serde(default)]
     global_delivery: bool,
+    #[serde(default)]
+    traceparent: serde_json::Value,
     publication_key: String,
     publication_digest: String,
     recorded_at: i64,
@@ -147,6 +152,7 @@ impl TryFrom<StoredRecord> for JournalRecord {
             event: record.event,
             envelope,
             global_delivery: record.global_delivery,
+            traceparent: record.traceparent.as_str().map(str::to_owned),
             publication_key: record.publication_key,
             publication_digest: record.publication_digest,
             recorded_at: record.recorded_at,
@@ -363,6 +369,7 @@ fn build_record(
     let mut record = JournalRecord {
         workspace: workspace.clone(),
         global_delivery,
+        traceparent: None,
         envelope: input.envelope,
         event: ServerEvent {
             id: format!("{identity}:{sequence}"),
@@ -488,12 +495,20 @@ impl EventJournal {
         &self,
         requests: Vec<BatchAppend>,
     ) -> Vec<Result<EventAppendReceipt, JournalError>> {
+        self.append_traced_batch(requests.into_iter().map(|r| (r, None)).collect())
+    }
+
+    /// Bind the publisher at first commit. Retries (even in one batch) keep the
+    /// original context, and readers of pre-tracing records get no context.
+    pub fn append_traced_batch(
+        &self,
+        requests: Vec<(BatchAppend, Option<String>)>,
+    ) -> Vec<Result<EventAppendReceipt, JournalError>> {
         let mut results: Vec<Option<Result<EventAppendReceipt, JournalError>>> =
             Vec::with_capacity(requests.len());
         let mut digests = Vec::with_capacity(requests.len());
-        for request in &requests {
-            match publication_digest(&request.workspace, &request.publication_key, &request.input)
-            {
+        for (request, _) in &requests {
+            match publication_digest(&request.workspace, &request.publication_key, &request.input) {
                 Ok(digest) => {
                     digests.push(digest);
                     results.push(None);
@@ -515,7 +530,7 @@ impl EventJournal {
         // 批内序号从这里连续递增，不再逐条读取 storage 的位置。
         let mut sequence_cursor = storage.position().checked_add(1);
         let mut duplicate_of: Vec<Option<usize>> = vec![None; requests.len()];
-        for (index, request) in requests.into_iter().enumerate() {
+        for (index, (request, traceparent)) in requests.into_iter().enumerate() {
             if results[index].is_some() {
                 continue;
             }
@@ -554,7 +569,7 @@ impl EventJournal {
                 continue;
             };
             sequence_cursor = sequence.checked_add(1);
-            let record = match build_record(
+            let mut record = match build_record(
                 request.workspace.clone(),
                 request.publication_key.clone(),
                 request.issued_at,
@@ -569,6 +584,7 @@ impl EventJournal {
                     continue;
                 }
             };
+            record.traceparent = traceparent;
             batch_keys.insert(request.publication_key, index);
             records.push(record);
             slots.push(index);

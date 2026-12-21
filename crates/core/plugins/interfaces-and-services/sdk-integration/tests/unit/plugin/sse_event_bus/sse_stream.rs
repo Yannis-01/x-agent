@@ -290,7 +290,7 @@ fn ut_stream_limits_partition_bytes_and_bound_encoded_frames() {
         data: json!({"text": "x".repeat(4096)}),
     };
     assert!(
-        matches!(encode::frame(record, Some("position"), limits.max_frame_bytes), Err(e) if e.kind() == io::ErrorKind::FileTooLarge)
+        matches!(encode::frame(&record, Some("position"), limits.max_frame_bytes), Err(e) if e.kind() == io::ErrorKind::FileTooLarge)
     );
 }
 
@@ -307,4 +307,126 @@ fn ut_connection_admission_preserves_room_for_a_legal_frame() {
     assert!(bus.stream_registration().is_err());
     drop(held);
     assert!(bus.stream_registration().is_ok());
+}
+
+fn sdk_frame(frame: &SseOutputFrame) -> Result<SseWireFrame, SseOutputError> {
+    let SseOutputFrame::Data {
+        event,
+        fact_id,
+        global,
+        ..
+    } = frame
+    else {
+        return Ok(encode::standard(frame));
+    };
+    let data = json!({"id":fact_id,"type":event.r#type,"properties":event.properties});
+    Ok(SseWireFrame {
+        event: event.r#type.clone(),
+        data: if *global {
+            json!({"directory":event.workspace,"payload":data})
+        } else {
+            data
+        },
+    })
+}
+
+#[tokio::test]
+async fn replay_uses_first_publish_context_not_subscriber_and_preserves_legacy_frames() {
+    use agent_observation::Context;
+    use core_runtime_services::http_server::SSE_TRACE_NEGOTIATED;
+    use core_wire::events::sse::{GlobalSseDataFrame, SseDataFrame};
+    let backend = EventBus::new(Default::default()).unwrap();
+    let publisher = Context::root("test", "publish");
+    let subscriber = Context::root("test", "subscribe");
+    let issued_at = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    for source in [&publisher, &subscriber] {
+        source
+            .in_scope(|| {
+                backend.append_publication(
+                    Some("/w".into()),
+                    "same-key".into(),
+                    issued_at,
+                    EventAppendInput::new(
+                        "session.completed",
+                        Some("s1".into()),
+                        json!({"sessionID":"s1", "promptID":"p1", "reason":"completed"}),
+                    ),
+                )
+            })
+            .unwrap();
+    }
+    let bus = SseEventBusService::new(backend).with_output(Some(Arc::new(sdk_frame)));
+    for global in [false, true] {
+        let mut legacy = None;
+        for negotiated in [false, true] {
+            let stream = subscriber.in_scope(|| {
+                SSE_TRACE_NEGOTIATED.sync_scope(negotiated, || {
+                    open_stream(
+                        bus.clone(),
+                        SseStreamOptions {
+                            after: Some(0),
+                            routing: EventRouting {
+                                workspace: Some("/w".into()),
+                            },
+                            cursor_frames: Some(true),
+                            ..Default::default()
+                        },
+                        global,
+                    )
+                })
+            });
+            let mut body = Sse::new(stream)
+                .into_response()
+                .into_body()
+                .into_data_stream();
+            let connected = next(&mut body).await;
+            assert!(connected.contains("server.connected") && !connected.contains("metadata"));
+            let frame = data(&next(&mut body).await);
+            let mut decoded = if global {
+                serde_json::from_value::<GlobalSseDataFrame>(frame)
+                    .unwrap()
+                    .payload
+            } else {
+                serde_json::from_value::<SseDataFrame>(frame).unwrap()
+            };
+            if negotiated {
+                let metadata = decoded.metadata.take().unwrap();
+                assert_eq!(metadata.traceparent, publisher.traceparent());
+                assert_eq!(Some(decoded), legacy);
+            } else {
+                assert!(decoded.metadata.is_none());
+                legacy = Some(decoded);
+            }
+            let checkpoint = next(&mut body).await;
+            assert!(checkpoint.contains("server.checkpoint") && !checkpoint.contains("metadata"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscription_context_is_active_on_body_poll_and_restored_on_disconnect() {
+    let parent = agent_observation::Context::root("test", "request");
+    let expected = parent.span_id().to_owned();
+    let bus = bus().with_output(Some(Arc::new(move |frame| {
+        let active = agent_observation::current_context().unwrap();
+        assert_eq!(active.parent_span_id(), Some(expected.as_str()));
+        Ok(encode::standard(frame))
+    })));
+    let mut stream =
+        Box::pin(parent.in_scope(|| open_stream(bus.clone(), Default::default(), true)));
+    stream.next().await.unwrap().unwrap();
+    assert!(agent_observation::current_context().is_none());
+    drop(stream);
+    assert_eq!(bus.observation().active_streams, 0);
+}
+
+#[test]
+fn optional_trace_metadata_never_breaks_a_legal_frame_budget() {
+    let wire = SseWireFrame {
+        event: "session.idle".into(),
+        data: json!({"id":"journal:1", "type":"session.idle", "properties":{"sessionID":"s"}}),
+    };
+    let max = wire.event.len() + wire.data.to_string().len() + 16;
+    let parent = agent_observation::TraceParent::root().to_string();
+    assert!(encode::traced_frame(wire, false, &parent, None, max).is_ok());
 }
