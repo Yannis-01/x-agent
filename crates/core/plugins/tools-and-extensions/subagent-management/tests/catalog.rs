@@ -1,13 +1,13 @@
 //! 目录的合并、查找、来源装配和定义文件的写入，通过公开接口验证。
 
-use codeagent_extension_assets::display_path;
+use codeagent_extension_assets::{CompatFlags, display_path};
 use codeagent_plugin_subagent_management::{
     AgentCatalog, BuiltinAgentProvider, BuiltinConfig, FileSystemAgentProvider, SubagentConfig,
 };
 use std::{fs, path::Path, sync::Arc};
 use subagent_management_contracts::{
-    AgentCatalogError, AgentDefinition, AgentFields, AgentProvider, AgentSource,
-    SubagentCatalogService,
+    AgentCatalogError, AgentDefinition, AgentEffort, AgentFields, AgentPermissionMode,
+    AgentProvider, AgentSource, SubagentCatalogService,
 };
 use tempfile::TempDir;
 
@@ -28,6 +28,43 @@ fn names(catalog: &SubagentCatalogService) -> Vec<String> {
 
 fn sources(catalog: &SubagentCatalogService, name: &str) -> AgentSource {
     catalog.get(name).unwrap().source
+}
+
+#[test]
+fn sdv_data_and_additional_agent_roots_preserve_native_priority() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("config");
+    let project_dir = root.path().join("workspace");
+    let additional = root.path().join("extra/agents");
+    std::fs::create_dir_all(data_dir.join("agents")).unwrap();
+    std::fs::create_dir_all(project_dir.join(".cac/agents")).unwrap();
+    std::fs::create_dir_all(&additional).unwrap();
+    write_agent(
+        &data_dir.join("agents"),
+        "shared.md",
+        "name: shared",
+        "user",
+    );
+    write_agent(&additional, "shared.md", "name: shared", "additional");
+    write_agent(
+        &project_dir.join(".cac/agents"),
+        "shared.md",
+        "name: shared",
+        "project",
+    );
+    write_agent(&additional, "extra.md", "name: extra", "additional-only");
+
+    let mut config = SubagentConfig::for_data_dir(&data_dir, &project_dir);
+    config.additional_root = Some(additional);
+    let catalog = SubagentCatalogService::new(AgentCatalog::load(&config));
+
+    assert_eq!(catalog.get("shared").unwrap().system_prompt, "project");
+    assert_eq!(sources(&catalog, "shared"), AgentSource::Project);
+    assert_eq!(sources(&catalog, "extra"), AgentSource::Additional);
+    assert!(matches!(
+        catalog.remove(AgentSource::Additional, "extra"),
+        Err(AgentCatalogError::Unsupported(_))
+    ));
 }
 
 /// 两个来源目录，加上默认的内置定义。
@@ -772,4 +809,272 @@ fn a_definition_too_large_to_be_read_back_is_not_written() {
         Err(AgentCatalogError::Invalid(_, reason)) if reason.contains("too large")
     ));
     assert!(!directory.path().join("oversized.md").exists());
+}
+
+/// OpenCode frontmatter is converted field-by-field without weakening native naming rules.
+#[test]
+fn it_converts_opencode_agents_and_keeps_compat_sources_read_only() {
+    let root = TempDir::new().unwrap();
+    write_agent(
+        &root.path().join(".opencode/agents"),
+        "Reviewer.md",
+        "name: Reviewer\ndescription: Reviews changes\nmodel: provider/model-x\nsteps: 7\nvariant: thinking\ncolor: '#ef4444'\nhidden: true\ntools: {bash: true, write: false}\npermission: {read: allow, edit: deny}",
+        "Review carefully.",
+    );
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let mut config = SubagentConfig::new(root.path().join("user"), root.path().join(".cac/agents"));
+    config.builtins.disabled = true;
+    let catalog = SubagentCatalogService::new(AgentCatalog::load_with_compat(&config, flags));
+
+    let definition = catalog.get_at("Reviewer", Some(root.path())).unwrap();
+    assert_eq!(definition.source, AgentSource::OpenCodeProject);
+    assert_eq!(definition.config.model.as_deref(), Some("model-x"));
+    assert_eq!(definition.config.max_turns, Some(7));
+    assert_eq!(definition.config.effort, Some(AgentEffort::High));
+    assert_eq!(definition.config.color.as_deref(), Some("red"));
+    assert!(!definition.config.user_invocable);
+    assert_eq!(definition.config.tools, Some(vec!["Bash".to_owned()]));
+    assert_eq!(
+        definition.config.disallowed_tools,
+        vec!["Write".to_owned(), "Edit".to_owned()]
+    );
+    assert_eq!(definition.config.permission_mode, None);
+    assert!(matches!(
+        catalog.remove_at(AgentSource::OpenCodeProject, "Reviewer", Some(root.path())),
+        Err(AgentCatalogError::Unsupported(_))
+    ));
+}
+
+/// SDV for preserving non-object OpenCode tool declarations.
+///
+/// # Brief
+/// - Mark an agent as OpenCode through its provider/model spelling.
+/// - Declare tools using the native array representation.
+/// - Verify conversion keeps the array instead of widening access to all tools.
+#[test]
+fn sdv_opencode_conversion_preserves_array_tools() {
+    let root = TempDir::new().unwrap();
+    write_agent(
+        &root.path().join(".opencode/agents"),
+        "array-tools.md",
+        "name: ArrayTools\ndescription: Uses an array\nmodel: provider/model-x\ntools: [Bash, Read]",
+        "Use only the declared tools.",
+    );
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let mut config = SubagentConfig::new("", root.path().join(".cac/agents"));
+    config.builtins.disabled = true;
+    let catalog = SubagentCatalogService::new(AgentCatalog::load_with_compat(&config, flags));
+
+    let definition = catalog.get_at("ArrayTools", Some(root.path())).unwrap();
+    assert_eq!(
+        definition.config.tools,
+        Some(vec!["Bash".to_owned(), "Read".to_owned()])
+    );
+}
+
+/// Inline JSON agents use the map key as their name, resolve file prompts relative to the config,
+/// and skip primary or disabled definitions.
+#[test]
+fn it_loads_inline_opencode_agents_and_skips_non_subagents() {
+    let root = TempDir::new().unwrap();
+    fs::create_dir_all(root.path().join(".opencode/agents")).unwrap();
+    write_agent(
+        &root.path().join(".opencode/agents"),
+        "primary.md",
+        "name: primary-only\nmode: primary",
+        "Do not load.",
+    );
+    fs::write(root.path().join("prompt.md"), "Inline prompt.").unwrap();
+    fs::write(
+        root.path().join("opencode.jsonc"),
+        r#"{
+          // project inline agent
+          "agent": {
+            "InlineAgent": {
+              "description": "Inline definition",
+              "prompt": {"file": "./prompt.md"},
+              "permission": {"read": "allow", "bash": "allow"}
+            },
+            "EmptyPermission": {
+              "description": "Empty permission definition",
+              "prompt": "Empty permission object.",
+              "permission": {}
+            },
+            "MissingDescription": {"prompt": "must be rejected"},
+            "disabled": {"prompt": "ignored", "disable": true}
+          }
+        }"#,
+    )
+    .unwrap();
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let mut config = SubagentConfig::new("", root.path().join(".cac/agents"));
+    config.builtins.disabled = true;
+    let catalog = SubagentCatalogService::new(AgentCatalog::load_with_compat(&config, flags));
+
+    let definition = catalog.get_at("InlineAgent", Some(root.path())).unwrap();
+    assert_eq!(definition.system_prompt, "Inline prompt.");
+    assert_eq!(
+        definition.config.permission_mode,
+        Some(AgentPermissionMode::BypassPermissions)
+    );
+    assert_eq!(
+        catalog
+            .get_at("EmptyPermission", Some(root.path()))
+            .unwrap()
+            .config
+            .permission_mode,
+        Some(AgentPermissionMode::BypassPermissions)
+    );
+    assert!(catalog.get_at("primary-only", Some(root.path())).is_err());
+    assert!(
+        catalog
+            .get_at("MissingDescription", Some(root.path()))
+            .is_err()
+    );
+    assert!(catalog.get_at("disabled", Some(root.path())).is_err());
+}
+
+/// Compatibility flags gate all scanning and source order is OpenCode, Claude, then `.agents`.
+#[test]
+fn it_gates_compat_scanning_and_honors_source_precedence() {
+    let root = TempDir::new().unwrap();
+    for (directory, body) in [
+        (".opencode/agents", "OpenCode wins."),
+        (".claude/agents", "Claude loses."),
+        (".agents/agents", "Agents loses."),
+    ] {
+        write_agent(
+            &root.path().join(directory),
+            "shared.md",
+            "name: SharedAgent\ndescription: shared",
+            body,
+        );
+    }
+    let flags = Arc::new(CompatFlags::default());
+    let mut config = SubagentConfig::new("", root.path().join(".cac/agents"));
+    config.builtins.disabled = true;
+    let catalog =
+        SubagentCatalogService::new(AgentCatalog::load_with_compat(&config, flags.clone()));
+    assert!(catalog.get_at("SharedAgent", Some(root.path())).is_err());
+
+    flags.apply(&serde_json::json!({
+        "opencodeCompat": true,
+        "claudeCompat": true,
+        "agentsCompat": true
+    }));
+    let definition = catalog.get_at("SharedAgent", Some(root.path())).unwrap();
+    assert_eq!(definition.source, AgentSource::OpenCodeProject);
+    assert_eq!(definition.system_prompt, "OpenCode wins.");
+}
+
+/// Agent lookups inherit nearest project definitions and do not search ancestor local folders.
+#[test]
+fn native_project_assets_walk_ancestors_but_local_assets_do_not() {
+    let repository = TempDir::new().unwrap();
+    let cwd = repository.path().join("nested");
+    let user = repository.path().join("user");
+    let project = repository.path().join(".cac/agents");
+    let local = cwd.join(".cac/local/agents");
+    for directory in [
+        &project,
+        &user,
+        &local,
+        &repository.path().join(".cac/local/agents"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::create_dir(repository.path().join(".git")).unwrap();
+    write_agent(
+        &project,
+        "shared.md",
+        "name: shared\ndescription: project",
+        "Inherited.",
+    );
+    write_agent(
+        &local,
+        "shared.md",
+        "name: shared\ndescription: local",
+        "Local only.",
+    );
+    write_agent(
+        &local,
+        "personal.md",
+        "name: personal\ndescription: local",
+        "Local only.",
+    );
+    write_agent(
+        &repository.path().join(".cac/local/agents"),
+        "hidden.md",
+        "name: hidden\ndescription: hidden",
+        "Not inherited.",
+    );
+    let catalog = catalog_with(&user, &cwd.join(".cac/agents"));
+    assert_eq!(
+        catalog.get_at("shared", Some(&cwd)).unwrap().system_prompt,
+        "Inherited."
+    );
+    assert_eq!(
+        catalog.get_at("personal", Some(&cwd)).unwrap().source,
+        AgentSource::Local
+    );
+    assert!(matches!(
+        catalog.get_at("hidden", Some(&cwd)),
+        Err(AgentCatalogError::NotFound(_))
+    ));
+    assert!(matches!(
+        catalog.remove_at(AgentSource::Project, "shared", Some(&cwd)),
+        Err(AgentCatalogError::NotFound(_))
+    ));
+    assert!(project.join("shared.md").is_file());
+}
+
+/// Disabled and shadowed definitions never consume the document's prompt include budget.
+#[test]
+fn sdv_inline_agent_prompt_files_share_one_budget_after_precedence() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path();
+    fs::create_dir_all(root.join(".opencode/agents")).unwrap();
+    write_agent(
+        &root.join(".opencode/agents"),
+        "a-shadow.md",
+        "name: a-shadow\ndescription: Markdown wins",
+        "Markdown prompt.",
+    );
+    let prompt = "x".repeat(768);
+    fs::write(root.join("prompt.txt"), &prompt).unwrap();
+    fs::write(
+        root.join("opencode.json"),
+        r#"{"agent":{
+            "a-shadow":{"description":"shadowed","prompt":{"file":"prompt.txt"}},
+            "b-disabled":{"description":"disabled","disable":true,"prompt":{"file":"prompt.txt"}},
+            "c-winner":{"description":"winner","prompt":{"file":"prompt.txt"}},
+            "d-beyond-budget":{"description":"no room","prompt":{"file":"prompt.txt"}}
+        }}"#,
+    )
+    .unwrap();
+    let flags = Arc::new(CompatFlags::default());
+    flags.apply(&serde_json::json!({"opencodeCompat": true}));
+    let mut config = SubagentConfig::new("", root.join(".cac/agents"));
+    config.builtins.disabled = true;
+    config.max_file_bytes = 1024;
+    let service = SubagentCatalogService::new(AgentCatalog::load_with_compat(&config, flags));
+    assert_eq!(
+        service
+            .get_at("a-shadow", Some(root))
+            .unwrap()
+            .system_prompt,
+        "Markdown prompt."
+    );
+    assert_eq!(
+        service
+            .get_at("c-winner", Some(root))
+            .unwrap()
+            .system_prompt,
+        prompt
+    );
+    assert!(service.get_at("b-disabled", Some(root)).is_err());
+    assert!(service.get_at("d-beyond-budget", Some(root)).is_err());
 }

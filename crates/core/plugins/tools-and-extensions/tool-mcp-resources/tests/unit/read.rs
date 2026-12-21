@@ -80,6 +80,7 @@ fn server(name: &str, state: McpServerState, resources: bool) -> McpServerStatus
         state,
         error: None,
         scope: McpScope::User,
+        origin: None,
         transport: None,
         config_path: None,
         tools: Vec::new(),

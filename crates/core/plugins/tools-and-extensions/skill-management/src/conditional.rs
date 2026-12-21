@@ -65,7 +65,10 @@ pub(crate) fn mount(
 /// 一次工具调用所操作的文件。优先使用工具在登记时声明的对象路径，其次使用
 /// 参数里的 `file_path`；不是文件工具，或者没有文件路径时返回 `None`。
 fn file_path(tool: &str, subject: Option<&str>, arguments: &Value) -> Option<PathBuf> {
-    if !FILE_TOOLS.contains(&tool) {
+    if !FILE_TOOLS
+        .iter()
+        .any(|candidate| codeagent_extension_assets::tool_names_equal(tool, candidate))
+    {
         return None;
     }
     subject

@@ -588,6 +588,37 @@ async fn the_listener_reconciles_the_usage_with_the_run_report() {
     assert_eq!(harness.goal().await.unwrap().tokens_used, 15);
 }
 
+/// 同一个 Run 内模型先声明完成、后做首次用量核算时，完成声明不能被“切换 Run”误清掉。
+///
+/// 真实 Runtime 的顺序是：工具调用 `update_goal(complete)` 写入完成声明，随后 Turn 结束时的
+/// 用量核算才第一次看见这个 Run。这个顺序必须让续推判断进入评估，而不是把 complete 当成
+/// 没有声明的历史目标静默停止。
+#[tokio::test]
+async fn first_usage_accounting_for_a_run_keeps_its_completion_declaration() {
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "评估通过".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_completion_declared_in_run()
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .activated()
+        .await;
+
+    // 与真实 Runtime 相同：完成声明先写入内存，随后这个 Run 的第一次用量核算才到达。
+    harness.after_turn_end(turn_usage(10)).await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+
+    assert_eq!(decided, RunContinuation::Stop);
+    assert_eq!(evaluator.calls(), 1, "the completion declaration must still be evaluated");
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Complete);
+    assert_eq!(goal.turns_evaluated, 1);
+}
+
 #[tokio::test]
 async fn turn_usage_already_counted_is_not_added_twice() {
     // 先按 Turn 累加 10 个 token，再结算。这次 Run 的总用量是 15，只补差值 5。

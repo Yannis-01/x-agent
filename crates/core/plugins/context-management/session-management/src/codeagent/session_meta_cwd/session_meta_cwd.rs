@@ -46,7 +46,7 @@ use context_management_contracts::session::session_meta::{
     MetaError, MetaValue, SetSessionMetaParams,
 };
 use context_management_contracts::session::session_meta_cwd::{
-    CwdChange, CwdError, SessionCwdChangePayload, SessionMetaCwdApi,
+    CwdChange, CwdChangeKind, CwdError, SessionCwdChangePayload, SessionMetaCwdApi,
 };
 use context_management_contracts::session::{
     SessionError, SessionInfo, SessionResponse, SessionTime,
@@ -74,6 +74,17 @@ pub const CWD_FIELD: &str = crate::codeagent::session::codec::CWD_META_FIELD;
 pub trait CwdEventSink: Send + Sync {
     /// 发布 `session-management/session/cwd_change`：会话的工作目录已从 `previous_directory` 切到 `directory`。
     fn directory_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload);
+
+    /// 同步刷新出口：发布 `session-management/session/cwd_change_sync` 并等待所有订阅方完成。
+    ///
+    /// 只有需要在操作返回前完成刷新的业务方订阅该事件；默认实现为空操作（异步出口已经发送）。
+    fn directory_changed_sync<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: SessionCwdChangePayload,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// `cd` 的耗时日志使用的时钟；测试可注入固定时刻。
@@ -261,15 +272,18 @@ impl SessionMetaCwd {
                     .await);
             }
         }
-        // 目录已切换（含 session-meta 记录）：对外发布工作目录变更事件，由各订阅方按需响应。
-        self.events.directory_changed(
-            session_id,
-            SessionCwdChangePayload {
-                previous_directory: previous_directory.clone(),
-                directory: directory.clone(),
-                trusted,
-            },
-        );
+        // 目录已切换（含 session-meta 记录）：先发布异步通知给所有订阅方，再派发同步刷新事件并
+        // 等待订阅方完成；慢副作用只订阅异步事件，需要返回前一致的业务方按需订阅同步事件。
+        let payload = SessionCwdChangePayload {
+            kind: CwdChangeKind::SessionDirectory,
+            previous_directory: previous_directory.clone(),
+            directory: directory.clone(),
+            trusted,
+        };
+        self.events.directory_changed(session_id, payload.clone());
+        self.events
+            .directory_changed_sync(session_id, payload)
+            .await;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
             target: LOG_TARGET,

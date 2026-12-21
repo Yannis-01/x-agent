@@ -5,14 +5,14 @@
 //! [`SkillCatalog::register_provider`] / `skill_command_contracts::SkillCatalogService::register_provider` 接入新来源。
 
 use codeagent_extension_assets::{
-    AssetError, DEFAULT_MAX_FILE_BYTES, SkillFields, display_path, parse_skill_fields,
-    read_frontmatter_file, validate_skill_name,
+    AssetError, CompatFlags, CompatKind, DEFAULT_MAX_FILE_BYTES, SkillFields, display_path,
+    parse_skill_fields, read_frontmatter_file, validate_skill_name,
 };
 use serde::{Deserialize, Serialize};
 use skill_command_contracts::SkillSettings;
 use skill_command_contracts::{
-    Caller, ExtensionError, ExtensionScope, SkillDefinition, SkillProvider, SkillState,
-    SkillSummary, SourceScan,
+    Caller, CompatSource, ExtensionError, ExtensionScope, SkillDefinition, SkillProvider,
+    SkillState, SkillSummary, SourceScan,
 };
 use skill_command_contracts::{ExtensionProviderId, SkillCatalogBackend};
 use skill_command_contracts::{FrontmatterHookRegistry, FrontmatterKind, frontmatter_hooks_of};
@@ -49,14 +49,14 @@ pub struct SkillConfig {
 }
 
 impl SkillConfig {
-    /// 本地服务的默认根目录：用户级 `~/.cac/skills`，
+    /// 本地服务的默认根目录：用户级 `<data_dir>/skills`，
     /// 以及进程工作目录下的项目级 `.cac/skills`。
     pub fn for_data_dir(data_dir: &Path) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
-            user_root: home_dir().join(".cac").join("skills"),
+            user_root: data_dir.join("skills"),
             project_root: cwd.join(".cac").join("skills"),
-            additional_root: additional_root(),
+            additional_root: additional_root(data_dir),
             state_path: Some(data_dir.join("extensions").join("skills.json")),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
@@ -75,18 +75,14 @@ impl SkillConfig {
 }
 
 /// 扩展配置目录下的技能目录，来自环境变量 [`ADDITIONAL_ASSETS_DIR`]。
-pub fn additional_root() -> Option<PathBuf> {
+pub fn additional_root(data_dir: &Path) -> Option<PathBuf> {
     crate::env_access::ENVIRONMENT
         .var_os(ADDITIONAL_ASSETS_DIR)
         .map(PathBuf::from)
+        .and_then(|directory| {
+            codeagent_extension_assets::distinct_additional_assets_dir(&directory, data_dir)
+        })
         .map(|directory| directory.join("skills"))
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 面向单个来源的内置目录 Provider。它在每次查询时重新扫描，
@@ -168,18 +164,55 @@ impl FileSystemSkillProvider {
 
     /// 扫描这个来源，连同没能加载的候选文件一起返回。
     fn scan_reporting(&self, directory: Option<&Path>) -> Scan {
-        let root = match directory {
-            Some(directory) if self.per_directory => directory.join(".cac").join("skills"),
-            _ => self.root.clone(),
+        let default_directory = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|_| self.root.ends_with(".cac/skills"));
+        let roots = match (
+            self.per_directory,
+            self.scope,
+            directory.or(default_directory),
+        ) {
+            (true, ExtensionScope::Project, Some(start)) => {
+                codeagent_extension_assets::discover_native_project_dirs(
+                    start,
+                    default_directory,
+                    "skills",
+                )
+            }
+            (true, ExtensionScope::Local, Some(start)) => vec![start.join(".cac/local/skills")],
+            _ => vec![self.root.clone()],
         };
         let mut skills = Vec::new();
         let mut skipped = Vec::new();
+        let mut names = BTreeSet::new();
+        for root in roots
+            .into_iter()
+            .filter(|root| !root.as_os_str().is_empty())
+        {
+            let (found, failed) = self.scan_root(&root);
+            skipped.extend(failed);
+            skills.extend(
+                found
+                    .into_iter()
+                    .filter(|skill| names.insert(skill.name.clone())),
+            );
+        }
+        (skills, skipped)
+    }
+
+    fn scan_root(&self, root: &Path) -> Scan {
+        let mut skills = Vec::new();
+        let mut skipped = Vec::new();
+        let mut visited = BTreeSet::new();
         walk(
-            &root,
+            root,
             "",
             0,
             self.scope,
             self.max_file_bytes,
+            &mut visited,
             &mut skills,
             &mut skipped,
         );
@@ -235,8 +268,15 @@ impl SkillProvider for FileSystemSkillProvider {
     }
 
     fn remove_at(&self, name: &str, directory: Option<&Path>) -> Result<bool, ExtensionError> {
+        // Do not delete an asset inherited from a parent or another checkout.
+        let root = match (self.per_directory, self.scope, directory) {
+            (true, ExtensionScope::Project, Some(directory)) => directory.join(".cac/skills"),
+            (true, ExtensionScope::Local, Some(directory)) => directory.join(".cac/local/skills"),
+            _ => self.root.clone(),
+        };
         let skill = self
-            .scan(directory)
+            .scan_root(&root)
+            .0
             .into_iter()
             .find(|skill| skill.name == name)
             .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))?;
@@ -274,6 +314,153 @@ impl SkillProvider for FileSystemSkillProvider {
 
     fn scope(&self) -> ExtensionScope {
         self.scope
+    }
+}
+
+/// Read-only compatibility provider. It checks its settings flag before path
+/// discovery, so a disabled source performs no compatibility filesystem I/O.
+struct CompatSkillProvider {
+    default_directory: PathBuf,
+    kind: CompatKind,
+    source: CompatSource,
+    flags: Arc<CompatFlags>,
+    max_file_bytes: usize,
+}
+
+impl CompatSkillProvider {
+    fn scan(&self, directory: Option<&Path>) -> Vec<LoadedSkill> {
+        if !self.flags.enabled(self.kind) {
+            return Vec::new();
+        }
+        let cwd = directory.unwrap_or(&self.default_directory);
+        let config_dir = match self.kind {
+            CompatKind::OpenCode => ".opencode",
+            CompatKind::Claude => ".claude",
+            CompatKind::Agents => ".agents",
+        };
+        let mut roots = codeagent_extension_assets::discover_compat_dirs(
+            cwd,
+            Some(&self.default_directory),
+            config_dir,
+            "skills",
+        );
+        let opencode_config_dir = (self.kind == CompatKind::OpenCode)
+            .then(|| crate::env_access::ENVIRONMENT.var_os("OPENCODE_CONFIG_DIR"))
+            .flatten()
+            .map(PathBuf::from);
+        roots.extend(codeagent_extension_assets::discover_user_compat_dirs(
+            self.kind,
+            "skills",
+            opencode_config_dir.as_deref(),
+        ));
+
+        let scope = ExtensionScope::Compat(self.source);
+        let mut found = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut files_seen = BTreeSet::new();
+        for root in roots {
+            let mut in_root = BTreeMap::new();
+            for file in compat_skill_files(&root, self.kind) {
+                let identity = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                if !files_seen.insert(identity) {
+                    continue;
+                }
+                let Some((path_name, is_bundle)) = compat_skill_name(&root, &file) else {
+                    continue;
+                };
+                let directory = file.parent().unwrap_or(&root);
+                let loaded = load_skill(
+                    &file,
+                    directory,
+                    &path_name,
+                    is_bundle,
+                    scope,
+                    self.max_file_bytes,
+                )
+                .and_then(|skill| self.convert(skill, &file));
+                if let Ok(skill) = loaded {
+                    // Within one compatibility root, later modified files replace an earlier
+                    // declaration of the same frontmatter name. Across roots, first wins.
+                    in_root.insert(skill.name.clone(), skill);
+                }
+            }
+            for skill in in_root.into_values() {
+                if names.insert(skill.name.clone()) {
+                    found.push(skill);
+                }
+            }
+        }
+        found
+    }
+
+    fn convert(&self, mut skill: LoadedSkill, file: &Path) -> Result<LoadedSkill, AssetError> {
+        if self.kind != CompatKind::OpenCode {
+            return Ok(skill);
+        }
+        let frontmatter = read_frontmatter_file(file, self.max_file_bytes)?;
+        if let Some(serde_yaml::Value::Mapping(tools)) = frontmatter.values.get("tools") {
+            let mut allowed = Vec::new();
+            let mut denied = Vec::new();
+            for (name, enabled) in tools {
+                let serde_yaml::Value::String(name) = name else {
+                    continue;
+                };
+                let mapped = codeagent_extension_assets::map_tool_name(name.trim());
+                if matches!(enabled, serde_yaml::Value::Bool(false)) {
+                    denied.push(mapped);
+                } else {
+                    allowed.push(mapped);
+                }
+            }
+            if allowed.is_empty() {
+                allowed.push("*".to_owned());
+            }
+            skill.fields.policy.allowed_tools = allowed;
+            skill.fields.policy.disallowed_tools.extend(denied);
+        }
+        Ok(skill)
+    }
+}
+
+impl SkillProvider for CompatSkillProvider {
+    fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
+        Ok(self
+            .scan(None)
+            .iter()
+            .map(FileSystemSkillProvider::summary)
+            .collect())
+    }
+
+    fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
+        self.scan(None)
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .map(FileSystemSkillProvider::definition)
+            .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))
+    }
+
+    fn list_at(&self, directory: Option<&Path>) -> Result<Vec<SkillSummary>, ExtensionError> {
+        Ok(self
+            .scan(directory)
+            .iter()
+            .map(FileSystemSkillProvider::summary)
+            .collect())
+    }
+
+    fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        self.scan(directory)
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .map(FileSystemSkillProvider::definition)
+            .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))
+    }
+
+    fn scope(&self) -> ExtensionScope {
+        ExtensionScope::Compat(self.source)
     }
 }
 
@@ -495,6 +682,13 @@ impl SkillCatalog {
     /// 重启后全部恢复为启用，而用户对此毫不知情。这里宁可让启动明确失败。
     /// 只有状态文件确实不存在时才使用空集合。
     pub fn load(config: &SkillConfig) -> Result<Self, ExtensionError> {
+        Self::load_with_compat(config, Arc::new(CompatFlags::default()))
+    }
+
+    pub fn load_with_compat(
+        config: &SkillConfig,
+        compat_flags: Arc<CompatFlags>,
+    ) -> Result<Self, ExtensionError> {
         let states = read_states(config.state_path.as_deref())?;
         let catalog = Self::with_states(config.state_path.clone(), states);
         catalog.register_provider(Arc::new(FileSystemSkillProvider::new(
@@ -508,10 +702,42 @@ impl SkillCatalog {
             max_file_bytes: config.max_file_bytes,
             per_directory: true,
         }));
+        let local_root = config
+            .project_root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|_| config.project_root.ends_with(".cac/skills"))
+            .map(|directory| directory.join(".cac/local/skills"))
+            .unwrap_or_default();
+        catalog.register_provider(Arc::new(FileSystemSkillProvider {
+            root: local_root,
+            scope: ExtensionScope::Local,
+            max_file_bytes: config.max_file_bytes,
+            per_directory: true,
+        }));
         if let Some(additional_root) = &config.additional_root {
             catalog.register_provider(Arc::new(FileSystemSkillProvider::additional(
                 additional_root,
             )));
+        }
+        let default_directory = config
+            .project_root
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        for (kind, source) in [
+            (CompatKind::OpenCode, CompatSource::OpenCode),
+            (CompatKind::Claude, CompatSource::Claude),
+            (CompatKind::Agents, CompatSource::Agents),
+        ] {
+            catalog.register_provider(Arc::new(CompatSkillProvider {
+                default_directory: default_directory.clone(),
+                kind,
+                source,
+                flags: compat_flags.clone(),
+                max_file_bytes: config.max_file_bytes,
+            }));
         }
         Ok(catalog)
     }
@@ -1005,6 +1231,137 @@ impl SkillCatalog {
 /// 扫描一个来源得到的结果：加载成功的技能，以及没能加载的候选文件。
 type Scan = (Vec<LoadedSkill>, Vec<(String, String)>);
 
+fn compat_skill_files(root: &Path, kind: CompatKind) -> Vec<PathBuf> {
+    fn collect(
+        directory: &Path,
+        depth: usize,
+        follow_symlinks: bool,
+        files: &mut Vec<PathBuf>,
+        visited: &mut BTreeSet<PathBuf>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let identity = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        if !visited.insert(identity) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().and_then(|name| name.to_str());
+            if matches!(name, Some(".git" | "node_modules")) {
+                continue;
+            }
+            let Ok(link_metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let metadata = if link_metadata.file_type().is_symlink() {
+                if !follow_symlinks {
+                    continue;
+                }
+                let Ok(metadata) = fs::metadata(&path) else {
+                    continue;
+                };
+                metadata
+            } else {
+                link_metadata
+            };
+            let file_type = metadata.file_type();
+            if file_type.is_dir() {
+                collect(&path, depth + 1, follow_symlinks, files, visited);
+            } else if file_type.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect(
+        root,
+        0,
+        kind != CompatKind::OpenCode,
+        &mut files,
+        &mut BTreeSet::new(),
+    );
+    files.sort_by(|left, right| {
+        let modified = |path: &Path| fs::metadata(path).and_then(|value| value.modified()).ok();
+        modified(left)
+            .cmp(&modified(right))
+            .then_with(|| left.cmp(right))
+    });
+    if kind != CompatKind::OpenCode {
+        files.retain(|file| {
+            file.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+        });
+        return files;
+    }
+    retain_first_skill_bundle_per_directory(&mut files);
+    files
+}
+
+fn retain_first_skill_bundle_per_directory(files: &mut Vec<PathBuf>) {
+    let mut selected_bundles = BTreeMap::new();
+    for file in files.iter().filter(|file| {
+        file.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+    }) {
+        if let Some(parent) = file.parent() {
+            selected_bundles
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| file.clone());
+        }
+    }
+    files.retain(|file| {
+        match file
+            .parent()
+            .and_then(|parent| selected_bundles.get(parent))
+        {
+            Some(selected) => file == selected,
+            None => true,
+        }
+    });
+}
+
+fn compat_skill_name(root: &Path, file: &Path) -> Option<(String, bool)> {
+    let relative = file.strip_prefix(root).ok()?;
+    let is_bundle = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"));
+    let path = if is_bundle {
+        relative.parent()?
+    } else {
+        relative
+    };
+    let mut parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    if !is_bundle {
+        let file = parts.pop()?;
+        let stem = Path::new(&file).file_stem()?.to_str()?.to_owned();
+        parts.push(stem);
+    }
+    (!parts.is_empty()).then(|| (parts.join(":"), is_bundle))
+}
+
 /// 扫描一个目录。直接含有 `SKILL.md` 的子目录是一个目录形式的技能；不含有
 /// `SKILL.md` 的子目录可能是命名空间，继续向下一层寻找，目录的层级用 `:`
 /// 连接成为技能的名称。没能加载的候选文件记入 `skipped`：名称是技能的
@@ -1015,10 +1372,15 @@ fn walk(
     depth: usize,
     scope: ExtensionScope,
     max_file_bytes: usize,
+    visited: &mut BTreeSet<PathBuf>,
     skills: &mut Vec<LoadedSkill>,
     skipped: &mut Vec<(String, String)>,
 ) {
     if depth > MAX_NAMESPACE_DEPTH {
+        return;
+    }
+    let identity = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    if !visited.insert(identity) {
         return;
     }
     let Ok(entries) = fs::read_dir(directory) else {
@@ -1030,7 +1392,7 @@ fn walk(
         .collect();
     paths.sort();
     for path in paths {
-        let metadata = match fs::symlink_metadata(&path) {
+        let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 // 不记录完整路径：它包含用户主目录或项目位置。作用域加上条目名
@@ -1044,9 +1406,6 @@ fn walk(
                 continue;
             }
         };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
         // 形态在这里由文件系统判定（目录还是普通文件），并显式传给加载器。
         // 下游一律使用这个判定，不再从文件名推断：根目录下直接放置的
         // `SKILL.md` 是单文件技能，按文件名推断会把它当成目录形式的技能。
@@ -1061,6 +1420,10 @@ fn walk(
                 format!("{namespace}:{segment}")
             };
             if file.is_file() {
+                let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !visited.insert(identity) {
+                    continue;
+                }
                 match load_skill(&file, &path, &name, true, scope, max_file_bytes) {
                     Ok(skill) => skills.push(skill),
                     Err(error) => skip(&file, &name, error, skipped),
@@ -1074,6 +1437,7 @@ fn walk(
                 depth + 1,
                 scope,
                 max_file_bytes,
+                visited,
                 skills,
                 skipped,
             );
@@ -1081,6 +1445,10 @@ fn walk(
         }
         let is_markdown = path.extension().is_some_and(|extension| extension == "md");
         if !metadata.is_file() || !is_markdown {
+            continue;
+        }
+        let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited.insert(identity) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -1206,6 +1574,10 @@ fn first_line(content: &str) -> String {
         .map(|line| line.trim_start_matches('#').trim().to_owned())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/catalog/tests.rs"]
+mod tests;
 
 #[derive(Serialize, Deserialize)]
 struct StateFile {

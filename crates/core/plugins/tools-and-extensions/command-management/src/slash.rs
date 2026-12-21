@@ -79,9 +79,9 @@ impl SlashCommandHandler for CommandInvocation {
                     session_id, allow, deny,
                 );
             }
-            // TODO(其他模块)：`policy` 里的 `model`、`effort` 已经解析，但要让它们生效，
-            // 需要对话运行时提供只对一次运行有效的设置。`allowed-tools`、
-            // `disallowed-tools`、`context` 和 `agent` 已经生效，见这里和下面。清单见
+            // `effort` 仍需要对话运行时提供只对一次运行有效的设置。`model` 在
+            // fork 派发时作为显式覆盖传递，`allowed-tools`、`disallowed-tools`、
+            // `context` 和 `agent` 也已经生效。清单见
             // `codeagent_extension_assets::policy` 的说明。
             let arguments = split_arguments(raw_args);
             let command_directory = definition.directory.to_string_lossy().replace('\\', "/");
@@ -131,6 +131,7 @@ impl SlashCommandHandler for CommandInvocation {
                     name: &self.name,
                     description: &definition.summary.description,
                     agent_type: policy.agent.as_deref(),
+                    model: policy.model.as_deref(),
                 },
                 content,
             )

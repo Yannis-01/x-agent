@@ -26,10 +26,21 @@ struct Mounted {
 /// 挂载真实的配置插件，它的主目录在临时目录里。`global_store` 是启动前写好的
 /// 全局状态文件的正文，用来模拟已有的配置。
 async fn mount_store(directory: &Path, global_store: Option<&str>) -> Mounted {
+    mount_store_with_settings(directory, global_store, None).await
+}
+
+async fn mount_store_with_settings(
+    directory: &Path,
+    global_store: Option<&str>,
+    user_settings: Option<&str>,
+) -> Mounted {
     let runtime = Runtime::new(Handle::current());
     let home = settings::Home::new();
     if let Some(text) = global_store {
         std::fs::write(&home.global_store, text).unwrap();
+    }
+    if let Some(text) = user_settings {
+        home.write_user_settings(text);
     }
     home.mount(&runtime.context()).await;
     let context = runtime.context();
@@ -97,10 +108,9 @@ async fn loads_sources_from_the_lowest_to_the_highest_priority() {
     );
     let project = source(&loaded, McpScope::Project);
     assert_eq!(project.servers.len(), 2);
-    assert_eq!(
-        project.config_path.as_deref(),
-        Some(display_path(&directory.path().join(".mcp.json")).as_str())
-    );
+    assert!(project.config_path.as_deref().is_some_and(|path| {
+        codeagent_extension_assets::same_path(Path::new(path), &directory.path().join(".mcp.json"))
+    }));
     assert!(source(&loaded, McpScope::User).servers.is_empty());
     assert!(source(&loaded, McpScope::Local).servers.is_empty());
     assert!(loaded.policy.approve_all_project);
@@ -421,6 +431,119 @@ async fn unreadable_project_files_are_reported_not_hidden() {
     assert!(matches!(error, McpError::Invalid(message) if message.contains("not valid JSON")));
 }
 
+/// SDV for project MCP configuration placement at the Git worktree root.
+///
+/// # Brief
+/// - Start the store from a nested working directory.
+/// - Read an existing root `.mcp.json` and write a new project entry.
+/// - Verify both operations use the Git root instead of the nested directory.
+#[tokio::test]
+async fn sdv_project_mcp_configuration_uses_the_git_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let nested = repository.join("src/deep");
+    std::fs::create_dir_all(repository.join(".git")).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    let path = repository.join(".mcp.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({"mcpServers": {"root": stdio("root")}}).to_string(),
+    )
+    .unwrap();
+    let store = LocalConfigStore::new(&nested, None);
+
+    let loaded = store.load().await.unwrap();
+    assert!(
+        source(&loaded, McpScope::Project)
+            .servers
+            .contains_key("root")
+    );
+    store
+        .set_server(WritableScope::Project, "added", Some(&stdio("added")))
+        .await
+        .unwrap();
+
+    let written = read(&path);
+    assert!(written["mcpServers"].get("root").is_some());
+    assert!(written["mcpServers"].get("added").is_some());
+    assert!(!nested.join(".mcp.json").exists());
+}
+
+/// OpenCode JSONC discovery is completely gated by settings, skips disabled servers, and records
+/// the compatibility source as read-only provenance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_sources_are_discovered_only_when_compatibility_is_enabled() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("opencode.jsonc"),
+        r#"{
+          // compatibility MCP entries
+          "mcp": {
+            "enabled": {"type": "local", "command": ["node", "server.js"]},
+            "disabled": {"type": "local", "command": ["ignored"], "enabled": false}
+          }
+        }"#,
+    )
+    .unwrap();
+    let disabled = mount_store(directory.path(), None).await;
+    assert!(
+        disabled
+            .store
+            .load()
+            .await
+            .unwrap()
+            .compat_sources
+            .is_empty()
+    );
+    drop(disabled);
+
+    let mounted =
+        mount_store_with_settings(directory.path(), None, Some(r#"{"opencodeCompat": true}"#))
+            .await;
+    let loaded = mounted.store.load().await.unwrap();
+    assert_eq!(loaded.compat_sources.len(), 1);
+    assert_eq!(loaded.compat_sources[0].scope, McpScope::Project);
+    assert!(loaded.compat_sources[0].servers.contains_key("enabled"));
+    assert!(!loaded.compat_sources[0].servers.contains_key("disabled"));
+}
+
+/// SDV for isolation between malformed and valid OpenCode MCP files.
+///
+/// # Brief
+/// - Place an invalid higher-priority OpenCode file beside a valid lower-priority file.
+/// - Keep native MCP configuration readable and load the valid compatibility server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdv_malformed_opencode_file_does_not_break_other_mcp_sources() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(".mcp.json"),
+        serde_json::json!({"mcpServers": {"native": stdio("native")}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("opencode.json"), "{ not json").unwrap();
+    std::fs::write(
+        directory.path().join("opencode.jsonc"),
+        serde_json::json!({
+            "mcp": {"compat": {"type": "local", "command": ["compat"]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mounted =
+        mount_store_with_settings(directory.path(), None, Some(r#"{"opencodeCompat": true}"#))
+            .await;
+
+    let loaded = mounted.store.load().await.unwrap();
+    assert!(
+        source(&loaded, McpScope::Project)
+            .servers
+            .contains_key("native")
+    );
+    assert_eq!(loaded.compat_sources.len(), 1);
+    assert_eq!(loaded.compat_sources[0].scope, McpScope::Project);
+    assert!(loaded.compat_sources[0].servers.contains_key("compat"));
+}
+
 #[test]
 fn only_file_scopes_can_be_written() {
     assert_eq!(
@@ -439,8 +562,179 @@ fn only_file_scopes_can_be_written() {
         McpScope::Dynamic,
         McpScope::Enterprise,
         McpScope::Additional,
+        McpScope::OpenCode,
     ] {
         let error: Result<WritableScope, McpError> = scope.try_into();
         assert!(matches!(error, Err(McpError::Unsupported(_))), "{scope:?}");
     }
+}
+
+/// UT for preserving the project/user scope of OpenCode configuration files.
+///
+/// # Brief
+/// - Map project and user discovery markers independently.
+/// - Keep OpenCode as origin metadata rather than replacing the effective scope.
+#[test]
+fn ut_opencode_sources_keep_project_and_user_scope() {
+    assert_eq!(opencode_scope(false), McpScope::Project);
+    assert_eq!(opencode_scope(true), McpScope::User);
+}
+
+/// UT for the compatibility field declaration.
+///
+/// # Brief
+/// - Build the declaration contributed by the MCP plugin.
+/// - Verify the shared owner, user-only scope, and absence of injected defaults.
+#[test]
+fn ut_compatibility_fields_are_user_only_without_defaults() {
+    let registration = compatibility_field_registration();
+    assert_eq!(registration.owner, "compatibility_assets");
+    let fields = registration
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field.path.as_str(),
+                field.writable.as_deref(),
+                field.default.as_ref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        [
+            ("opencodeCompat", Some(&[WritableSource::User][..]), None),
+            ("claudeCompat", Some(&[WritableSource::User][..]), None),
+            ("agentsCompat", Some(&[WritableSource::User][..]), None),
+        ]
+    );
+}
+
+/// Strict mode never opens project files, and a present managed file takes priority even if empty.
+#[tokio::test]
+async fn ut_managed_presence_precedes_strict_and_strict_skips_other_sources() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".mcp.json"), "intentionally invalid").unwrap();
+    let mut store = LocalConfigStore::new(root.path(), None);
+    store.strict = true;
+    store.startup_dynamic = Some(Ok(BTreeMap::from([(
+        "startup".to_owned(),
+        stdio("startup"),
+    )])));
+    store.add_dynamic("runtime", stdio("runtime"));
+    store.add_dynamic("plugin:managed:helper", stdio("plugin"));
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.sources.len(), 1);
+    assert_eq!(source(&loaded, McpScope::Dynamic).servers.len(), 2);
+    store.remove_dynamic("startup");
+    let loaded = store.load().await.unwrap();
+    assert!(
+        !source(&loaded, McpScope::Dynamic)
+            .servers
+            .contains_key("startup")
+    );
+
+    let managed = root.path().join("managed-mcp.json");
+    std::fs::write(&managed, r#"{"mcpServers": {}}"#).unwrap();
+    store.managed_mcp_file = Some(managed);
+    store.startup_dynamic = Some(Err("malformed dynamic".to_owned()));
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.sources.len(), 1);
+    assert!(source(&loaded, McpScope::Enterprise).servers.is_empty());
+}
+
+/// The Additional file loads with its own path and loses a name collision to Project.
+#[tokio::test]
+async fn ut_additional_mcp_file_has_its_own_path_and_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let additional = root.path().join("extra");
+    std::fs::create_dir(&additional).unwrap();
+    let file = additional.join(".mcp.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({ "mcpServers": {
+            "additional": stdio("additional"), "both": stdio("additional")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join(".mcp.json"),
+        serde_json::json!({ "mcpServers": {
+            "both": stdio("project")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut store = LocalConfigStore::new(root.path(), None);
+    store.additional_mcp_file = Some(file.clone());
+    let loaded = store.load().await.unwrap();
+    assert_eq!(
+        source(&loaded, McpScope::Additional).config_path,
+        Some(display_path(&file))
+    );
+    let merged = crate::config::merge(&loaded.sources);
+    assert_eq!(merged.servers["additional"].scope, McpScope::Additional);
+    assert_eq!(merged.servers["both"].scope, McpScope::Project);
+}
+
+/// Concurrent project writers must read, modify, and replace under the same lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ut_concurrent_project_edits_preserve_both_servers() {
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalConfigStore::new(root.path(), None);
+    let one = stdio("one");
+    let two = stdio("two");
+    let (first, second) = tokio::join!(
+        store.set_server(WritableScope::Project, "one", Some(&one)),
+        store.set_server(WritableScope::Project, "two", Some(&two)),
+    );
+    first.unwrap();
+    second.unwrap();
+    let loaded = store.load().await.unwrap();
+    assert_eq!(source(&loaded, McpScope::Project).servers.len(), 2);
+}
+
+/// Plugin registrations keep their wire dynamic scope but never override a manual same-name entry.
+#[tokio::test]
+async fn ut_plugin_registrations_have_the_lowest_native_precedence() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "plugin:example:server";
+    std::fs::write(
+        root.path().join(".mcp.json"),
+        serde_json::json!({"mcpServers": {
+            (name): stdio("project")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let store = LocalConfigStore::new(root.path(), None);
+    store.add_dynamic(name, stdio("plugin"));
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.sources.first().unwrap().scope, McpScope::Dynamic);
+    assert!(loaded.sources.first().unwrap().servers.contains_key(name));
+    assert_eq!(
+        crate::config::merge(&loaded.sources).servers[name].scope,
+        McpScope::Project
+    );
+}
+
+/// Rewriting an unchanged value must not race a Windows reader during rename.
+#[tokio::test]
+async fn ut_unchanged_project_value_does_not_replace_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalConfigStore::new(root.path(), None);
+    store
+        .set_server(WritableScope::Project, "same", Some(&stdio("tool")))
+        .await
+        .unwrap();
+    let path = root.path().join(".mcp.json");
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let before = modified(&path);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    store
+        .set_server(WritableScope::Project, "same", Some(&stdio("tool")))
+        .await
+        .unwrap();
+    assert_eq!(modified(&path), before);
 }

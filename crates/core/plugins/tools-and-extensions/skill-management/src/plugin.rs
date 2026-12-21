@@ -83,7 +83,8 @@ impl Plugin for SkillPlugin {
             connected_mcp: Arc::new(move || connected_mcp_servers(&lookup_context)),
         }));
         crate::builtin::register_all(builtin.as_ref());
-        let catalogue = SkillCatalog::load(config)?;
+        let compat_flags = Arc::new(codeagent_extension_assets::CompatFlags::default());
+        let catalogue = SkillCatalog::load_with_compat(config, compat_flags.clone())?;
         catalogue.register_provider(Arc::new(BuiltinSkillProvider::new(builtin.clone())));
         // 文件头里的钩子在技能被加载时登记。钩子插件晚于本插件挂载，所以这里
         // 只留下查找钩子服务的方式，登记时再查找。
@@ -94,7 +95,7 @@ impl Plugin for SkillPlugin {
 
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
         // 额外的技能目录、始终常驻的名单和技能搜索的开关。设置文件变化后重新读取。
-        let settings = self.apply_settings(&context, &catalog).await;
+        let settings = self.apply_settings(&context, &catalog, &compat_flags).await;
         let usage = settings
             .as_ref()
             .and_then(|provider| self.start_usage_store(&context, provider));
@@ -106,10 +107,11 @@ impl Plugin for SkillPlugin {
                         let provider = provider.clone();
                         let catalog = listener_catalog.clone();
                         let usage = usage.clone();
+                        let compat_flags = compat_flags.clone();
                         async move {
                             match change.target {
                                 ChangeTarget::SettingsLayer(_) => {
-                                    refresh_settings(&provider, &catalog).await;
+                                    refresh_settings(&provider, &catalog, &compat_flags).await;
                                 }
                                 // 技能的配置项都在设置文件里，`~/.cac.json` 的变化只关系到
                                 // 使用记录：它被其他程序改写时重新读取。
@@ -231,6 +233,7 @@ impl SkillPlugin {
         &self,
         context: &PluginRunContext,
         catalog: &Arc<skill_command_contracts::SkillCatalogService>,
+        compat_flags: &Arc<codeagent_extension_assets::CompatFlags>,
     ) -> Option<configuration_and_feature_flags_contracts::services::SettingsProvider> {
         use configuration_and_feature_flags_contracts::services::{
             ConfigSchemaRegistry, SettingsProvider,
@@ -252,6 +255,10 @@ impl SkillPlugin {
             Err(error) => {
                 tracing::warn!(error = %error, "skill settings could not be read");
             }
+        }
+        match crate::settings::read_compat_settings(&provider, None).await {
+            Ok(effective) => compat_flags.apply(&effective),
+            Err(_) => tracing::warn!("compatibility asset settings could not be read"),
         }
         Some(provider)
     }
@@ -297,6 +304,7 @@ impl SkillPlugin {
 async fn refresh_settings(
     provider: &configuration_and_feature_flags_contracts::services::SettingsProvider,
     catalog: &Arc<skill_command_contracts::SkillCatalogService>,
+    compat_flags: &Arc<codeagent_extension_assets::CompatFlags>,
 ) {
     match crate::settings::read_skill_settings(provider, None).await {
         Ok(settings) => {
@@ -308,6 +316,10 @@ async fn refresh_settings(
         Err(error) => {
             tracing::warn!(error = %error, "skill settings could not be read");
         }
+    }
+    match crate::settings::read_compat_settings(provider, None).await {
+        Ok(effective) => compat_flags.apply(&effective),
+        Err(_) => tracing::warn!("compatibility asset settings could not be read"),
     }
 }
 

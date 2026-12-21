@@ -86,10 +86,6 @@
     "std::env::var_os(\"USERPROFILE\")",
     "std::env::var_os(\"HOME\")"
   ],
-  "tools-and-extensions/skill-management/src/catalog.rs": [
-    "std::env::var_os(\"USERPROFILE\")",
-    "std::env::var_os(\"HOME\")"
-  ],
   "tools-and-extensions/skill-management/src/usage_store.rs": [
     "std::env::var_os(\"USERPROFILE\")",
     "std::env::var_os(\"HOME\")"

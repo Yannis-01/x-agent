@@ -285,6 +285,10 @@ impl Plugin for AgentTeamPlugin {
             Arc::<TeamCoordinator>::clone(&team);
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn agent_team_contracts::team::AgentTeam> = Arc::clone(&team_port);
+        // 计划退出拦截：团队成员调 ExitPlanMode 时改成 Ask，由权限插件走审批。
+        if crate::team::plan::register(&context, Arc::clone(&team_port)).is_err() {
+            tracing::warn!("the plan exit listener could not be registered");
+        }
         // HTTP 层还要一份团队端口：工具定义会拿走 `team_port` 的最后一份，路由需要自己的克隆。
         let http_team = Arc::clone(&team_port);
 

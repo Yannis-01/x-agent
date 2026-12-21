@@ -772,9 +772,14 @@ impl CommandBackend for CommandLoader {
                         }
                     })?;
                 let config = match std::env::current_dir() {
-                    Ok(cwd) => codeagent_plugin_command_management::CommandConfig::for_cwd(&cwd),
+                    Ok(cwd) => codeagent_plugin_command_management::CommandConfig::for_data_dir(
+                        &data_dir,
+                        &cwd,
+                    ),
                     Err(_) => {
-                        codeagent_plugin_command_management::CommandConfig::without_project_root()
+                        codeagent_plugin_command_management::CommandConfig::without_project_root_for_data_dir(
+                            &data_dir,
+                        )
                     }
                 };
                 Ok::<_, io::Error>((Arc::new(lock), config))
@@ -1218,9 +1223,14 @@ impl AgentBackend for AgentLoader {
                         }
                     })?;
                 let config = match std::env::current_dir() {
-                    Ok(cwd) => codeagent_plugin_subagent_management::SubagentConfig::for_cwd(&cwd),
+                    Ok(cwd) => codeagent_plugin_subagent_management::SubagentConfig::for_data_dir(
+                        &data_dir,
+                        &cwd,
+                    ),
                     Err(_) => {
-                        codeagent_plugin_subagent_management::SubagentConfig::without_project_root()
+                        codeagent_plugin_subagent_management::SubagentConfig::without_project_root_for_data_dir(
+                            &data_dir,
+                        )
                     }
                 };
                 Ok::<_, io::Error>((Arc::new(lock), config))

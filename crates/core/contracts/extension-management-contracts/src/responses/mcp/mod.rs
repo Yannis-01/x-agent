@@ -343,6 +343,8 @@ pub enum McpStatusDetailTransport {
     Sse,
     #[serde(rename = "http")]
     Http,
+    #[serde(rename = "ws")]
+    Ws,
     #[serde(rename = "codeagent-proxy")]
     CodeagentProxy,
 }

@@ -11,12 +11,12 @@ use configuration_and_feature_flags_contracts::{
 };
 use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::{
-    service::{SessionClosedEvent, SessionCreatedEvent},
-    session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
+    service::session_meta_cwd::SessionCwdChangeEvent,
+    session_meta_cwd::{CwdChangeKind, SessionCwdChangePayload},
 };
 use context_management_contracts::session::{
-    service::session_meta_cwd::SessionCwdChangeEvent,
-    session_meta_cwd::SessionCwdChangePayload,
+    service::{SessionClosedEvent, SessionCreatedEvent},
+    session::{SessionCloseReason, SessionClosedPayload, SessionCreatedPayload},
 };
 use hook_management_contracts::services::SessionReload;
 
@@ -698,6 +698,7 @@ async fn a_real_cwd_change_event_binds_and_runs_the_new_directory_hooks() {
         session_envelope(
             "live",
             SessionCwdChangePayload {
+                kind: CwdChangeKind::SessionDirectory,
                 previous_directory: fixture.root.clone(),
                 directory: nested.clone(),
                 trusted: true,
@@ -766,22 +767,20 @@ async fn managed_plugin_hooks_register_list_and_cleanup() {
     let fixture = Fixture::new_visible().await;
     let host = Arc::new(Host::default());
     let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
-    let registration = |id: &str| {
-        HookRegistration {
-            origin: HookOrigin {
-                dialect: HookDialect::CodeAgent,
-                id: String::new(),
-                level: HookLevel::User,
-                kind: HookSourceKind::Plugin,
-                cwd: PathBuf::new(),
-                session_id: None,
-                content_hash: String::new(),
-                security: false,
-            },
-            settings: json!({"hooks": {"PreToolUse": [
-                {"hooks": [{"id": id, "type": "command", "command": "echo plugin"}]}
-            ]}}),
-        }
+    let registration = |id: &str| HookRegistration {
+        origin: HookOrigin {
+            dialect: HookDialect::CodeAgent,
+            id: String::new(),
+            level: HookLevel::User,
+            kind: HookSourceKind::Plugin,
+            cwd: PathBuf::new(),
+            session_id: None,
+            content_hash: String::new(),
+            security: false,
+        },
+        settings: json!({"hooks": {"PreToolUse": [
+            {"hooks": [{"id": id, "type": "command", "command": "echo plugin"}]}
+        ]}}),
     };
     let global = PluginHookSource {
         plugin_id: "demo@market".into(),
@@ -821,16 +820,8 @@ async fn managed_plugin_hooks_register_list_and_cleanup() {
     let nested = fixture.root.join("nested");
     std::fs::create_dir_all(&nested).unwrap();
     let listed = service.0.list(&nested, "").unwrap();
-    assert!(
-        listed
-            .iter()
-            .any(|entry| entry.config["id"] == "project")
-    );
-    assert!(
-        listed
-            .iter()
-            .all(|entry| entry.config["id"] != "global")
-    );
+    assert!(listed.iter().any(|entry| entry.config["id"] == "project"));
+    assert!(listed.iter().all(|entry| entry.config["id"] != "global"));
 
     service.0.set_disabled(true).unwrap();
     let listed = service.0.list(&nested, "").unwrap();

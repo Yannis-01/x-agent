@@ -237,6 +237,7 @@ pub(super) async fn mount(
     _deletion_fence: SessionDeletionFence,
     acp_session_root: Option<&Path>,
     flag_settings_path: Option<&Path>,
+    mcp_startup: codeagent_plugin_mcp::McpStartup,
     feature_flags: Option<super::startup::FeatureFlagStartupFactory>,
     flag_replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
     skill_replacement: Option<Box<dyn core_bootstrap_plan::HostMount>>,
@@ -299,14 +300,17 @@ pub(super) async fn mount(
         .unwrap_or_else(|| task_jobs.clone())
         .registry()
         .clone();
+    let asset_data_dir = acp_session_root.unwrap_or(data_dir);
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
         Some(jobs_registry),
         data_dir,
+        asset_data_dir,
         Some(storage_service),
         flag_settings_path,
+        mcp_startup,
         state.host.execution_recovery.as_ref(),
     )
     .await?;
@@ -318,13 +322,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, GitService>(GitPlugin, GitPluginConfig::default())
         .await?;
-    mount_context(
-        runtime,
-        state,
-        data_dir,
-        acp_session_root.unwrap_or(data_dir),
-    )
-    .await?;
+    mount_context(runtime, state, data_dir, asset_data_dir).await?;
     if runtime
         .mount_service::<_, cac_llm_contracts::services::RequestLog>(
             codeagent_plugin_cac_llm::LlmRequestPlugin,
@@ -344,15 +342,18 @@ pub(super) async fn mount(
         .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
         .await?;
     runtime
-        .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
+        .mount_service::<_, SkillCatalogService>(
+            SkillPlugin,
+            SkillConfig::for_data_dir(asset_data_dir),
+        )
         .await?;
     // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
     // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
     let command_config = match std::env::current_dir() {
-        Ok(cwd) => CommandConfig::for_cwd(&cwd),
+        Ok(cwd) => CommandConfig::for_data_dir(asset_data_dir, &cwd),
         Err(error) => {
             tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
-            CommandConfig::without_project_root()
+            CommandConfig::without_project_root_for_data_dir(asset_data_dir)
         }
     };
     runtime
@@ -361,13 +362,13 @@ pub(super) async fn mount(
     // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
     // 当前工作目录；解析不出时只停用项目级来源。
     let subagent_config = match std::env::current_dir() {
-        Ok(cwd) => SubagentConfig::for_cwd(&cwd),
+        Ok(cwd) => SubagentConfig::for_data_dir(asset_data_dir, &cwd),
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "current directory unavailable; project-level subagent definitions are disabled"
             );
-            SubagentConfig::without_project_root()
+            SubagentConfig::without_project_root_for_data_dir(asset_data_dir)
         }
     };
     runtime

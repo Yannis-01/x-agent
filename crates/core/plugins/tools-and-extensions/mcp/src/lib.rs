@@ -36,6 +36,52 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tool_execution_contracts::{ScopeKey, ToolAuthority};
 
+/// Invocation-local MCP sources, assembled before the runtime starts.
+#[derive(Clone, Default)]
+pub struct McpStartup {
+    dynamic: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    strict: bool,
+    managed_mcp_file: Option<PathBuf>,
+}
+
+impl McpStartup {
+    /// Merge a native or OpenCode document; later documents win.
+    /// `directory` is the origin for relative references in an OpenCode file.
+    pub fn add_document(
+        &mut self,
+        document: &str,
+        directory: Option<&Path>,
+    ) -> std::io::Result<()> {
+        let servers = config::parse_launch_document(document, directory).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid MCP launch configuration",
+            )
+        })?;
+        self.dynamic
+            .get_or_insert_with(Default::default)
+            .extend(servers);
+        Ok(())
+    }
+
+    /// Restrict discovery to dynamic sources (unless a managed file is present).
+    pub fn set_strict(&mut self) {
+        self.strict = true;
+    }
+
+    /// Use a host-owned managed MCP file. The file, when present, is exclusive.
+    #[must_use]
+    pub fn with_managed_mcp_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.managed_mcp_file = Some(path.into());
+        self
+    }
+
+    /// Whether this invocation requires an isolated service rather than a shared host.
+    pub fn is_active(&self) -> bool {
+        self.strict || self.dynamic.is_some()
+    }
+}
+
 /// 插件的启动参数。
 #[derive(Clone)]
 pub struct McpConfig {
@@ -49,6 +95,8 @@ pub struct McpConfig {
     /// 用户级和项目本地服务器所在的全局状态文件。为空时是用户主目录下的 `.cac.json`。
     /// 它只用于向接口报告配置文件的位置；读写由配置插件完成。
     global_store: Option<PathBuf>,
+    startup: McpStartup,
+    asset_data_dir: Option<PathBuf>,
     receipts: Option<Arc<dyn receipts::ReceiptJournal>>,
     /// Server names the host has locked for this process.
     pub locked_servers: std::collections::BTreeSet<String>,
@@ -63,9 +111,25 @@ impl McpConfig {
             launcher,
             tool_scope: ToolAuthority::new().root_scope(),
             global_store: None,
+            startup: McpStartup::default(),
+            asset_data_dir: None,
             receipts: None,
             locked_servers: Default::default(),
         }
+    }
+
+    /// Bind explicit launch sources without mutating the process environment.
+    #[must_use]
+    pub fn with_startup(mut self, startup: McpStartup) -> Self {
+        self.startup = startup;
+        self
+    }
+
+    /// Bind the primary asset root for Additional directory deduplication.
+    #[must_use]
+    pub fn with_asset_data_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.asset_data_dir = Some(path.into());
+        self
     }
 
     /// Bind the host journal for negotiated operation receipts.

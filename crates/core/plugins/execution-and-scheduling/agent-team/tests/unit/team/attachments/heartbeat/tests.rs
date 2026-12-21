@@ -183,7 +183,8 @@ async fn reports_become_exactly_one_attachment() {
     let team = FakeTeam::with_reports(reports.clone());
     let mut payload = payload(SESSION, context_assembly());
 
-    collect(&identity, &team, &mut payload)
+    let cache = HeartbeatStateCache::default();
+    collect(&identity, &team, &cache, &mut payload)
         .await
         .expect("the identity and the team answer");
 
@@ -219,7 +220,8 @@ async fn an_empty_report_list_yields_nothing() {
     let team = FakeTeam::with_reports(Vec::new());
     let mut payload = payload(SESSION, context_assembly());
 
-    collect(&identity, &team, &mut payload)
+    let cache = HeartbeatStateCache::default();
+    collect(&identity, &team, &cache, &mut payload)
         .await
         .expect("a team without members is not an error");
 
@@ -235,7 +237,8 @@ async fn a_session_without_team_identity_yields_nothing() {
     let team = FakeTeam::with_reports(vec![report("explorer", MemberPhase::Idle, true, None)]);
     let mut payload = payload(OTHER, context_assembly());
 
-    collect(&identity, &team, &mut payload)
+    let cache = HeartbeatStateCache::default();
+    collect(&identity, &team, &cache, &mut payload)
         .await
         .expect("no team identity is not an error");
 
@@ -258,7 +261,8 @@ async fn a_team_that_no_longer_exists_is_silent() {
     });
     let mut payload = payload(SESSION, context_assembly());
 
-    collect(&identity, &team, &mut payload)
+    let cache = HeartbeatStateCache::default();
+    collect(&identity, &team, &cache, &mut payload)
         .await
         .expect("a team that disappeared between two calls is not an error");
 
@@ -279,7 +283,8 @@ async fn another_phase_is_ignored() {
         },
     );
 
-    collect(&identity, &team, &mut payload)
+    let cache = HeartbeatStateCache::default();
+    collect(&identity, &team, &cache, &mut payload)
         .await
         .expect("the wrong phase is skipped, not an error");
 
@@ -301,7 +306,8 @@ async fn a_runtime_failure_is_reported_to_the_mapper() {
     });
     let mut payload = payload(SESSION, context_assembly());
 
-    let error = collect(&identity, &team, &mut payload)
+    let cache = HeartbeatStateCache::default();
+    let error = collect(&identity, &team, &cache, &mut payload)
         .await
         .expect_err("a real runtime failure is not hidden as 'no members'");
 
@@ -343,6 +349,61 @@ async fn the_serializer_sends_every_report_as_one_user_text_message() {
     assert!(
         text.contains("reviewer") && text.contains("idle") && text.contains("90000 ms"),
         "the stale member and its lag are present: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_reports_are_not_reappended() {
+    let identity = FakeIdentity::new(vec![(SessionId::from(SESSION), identity())]);
+    let cache = HeartbeatStateCache::default();
+    let reports = vec![report("explorer", MemberPhase::Querying, true, Some(1_000))];
+    let team = FakeTeam::with_reports(reports);
+
+    let mut first = payload(SESSION, context_assembly());
+    collect(&identity, &team, &cache, &mut first)
+        .await
+        .expect("the first collection succeeds");
+    assert_eq!(first.attachments.len(), 1, "the first status is appended");
+
+    let mut second = payload(SESSION, context_assembly());
+    collect(&identity, &team, &cache, &mut second)
+        .await
+        .expect("the second collection succeeds");
+    assert!(
+        second.attachments.is_empty(),
+        "an unchanged status must not be appended again"
+    );
+
+    // stale_for_ms 的数值变化不算状态变化；只有跨阈值（None <-> Some）才算。
+    let aged = FakeTeam::with_reports(vec![report(
+        "explorer",
+        MemberPhase::Querying,
+        true,
+        Some(9_000),
+    )]);
+    let mut third = payload(SESSION, context_assembly());
+    collect(&identity, &aged, &cache, &mut third)
+        .await
+        .expect("the aged collection succeeds");
+    assert!(
+        third.attachments.is_empty(),
+        "a growing stale duration alone must not append"
+    );
+
+    let changed = FakeTeam::with_reports(vec![report(
+        "explorer",
+        MemberPhase::ToolRunning,
+        true,
+        Some(9_000),
+    )]);
+    let mut fourth = payload(SESSION, context_assembly());
+    collect(&identity, &changed, &cache, &mut fourth)
+        .await
+        .expect("the changed collection succeeds");
+    assert_eq!(
+        fourth.attachments.len(),
+        1,
+        "a phase change appends the new status"
     );
 }
 

@@ -8,7 +8,8 @@
 //! - `session-management/session-meta/create`：新建会话时按会话当前工作目录探测一次；
 //! - `session-management/session/state-restored`：会话恢复（进程重启后重新打开）时按恢复的工作目录刷新一次，
 //!   停摆期间换过的分支不会一直留在元数据里；
-//! - `session-management/session/cwd_change`：`cd` 成功后按新目录重新探测；
+//! - `session-management/session/cwd_change_sync`：`cd` 或 Worktree 切换成功后按新目录同步重新探测，
+//!   发布方等待监听完成后才返回；
 //! - `session-management/session/worktree_enter`：进入隔离 Worktree 时分支由 Worktree 记录直接给出；
 //! - `session-management/session/worktree_exit`：退出后按切回的原始目录重新探测。
 //! - `session-management/message/created`：会话落盘后的第一条消息补写前面因会话尚未落盘而跳过的分支（按值比对，
@@ -24,12 +25,12 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::EventEnvelope;
+use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
-use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeSyncEvent;
 use context_management_contracts::session::service::{
-    MessageCreatedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
-    SessionWorktreeEnterEvent, SessionWorktreeExitEvent,
+    MessageCreatedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
+    SessionStateRestoredEvent, SessionWorktreeEnterEvent, SessionWorktreeExitEvent,
 };
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionStateRestoredPayload,
@@ -40,8 +41,10 @@ use context_management_contracts::session::session_meta_gitbranch::GIT_BRANCH_PL
 use context_management_contracts::session::session_worktree::{
     SessionWorktreeEnterPayload, SessionWorktreeExitPayload,
 };
+use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
-    InjectSpec, Listener, Plugin, PluginRunContext, ResourceError, ServiceLookupError,
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
+    ServiceLookupError,
 };
 use git_contracts::GitService;
 
@@ -98,10 +101,11 @@ impl Plugin for SessionMetaGitBranchPlugin {
         let git = ctx.service_snapshot::<GitService>().ok();
         let branch = SessionMetaGitBranch::new(meta, git, (*pending).clone());
         mount_session_created(&ctx, &branch, &sessions)?;
-        mount_session_restored(&ctx, &branch)?;
+        mount_session_restored(&ctx, &branch, &sessions)?;
         mount_directory_changes(&ctx, &branch)?;
         mount_worktree_changes(&ctx, &branch)?;
         mount_first_message(&ctx, &branch, &sessions)?;
+        mount_session_deleted(&ctx, &branch)?;
         Ok(())
     }
 }
@@ -163,14 +167,20 @@ fn mount_first_message(
 fn mount_session_restored(
     ctx: &PluginRunContext,
     branch: &SessionMetaGitBranch,
+    sessions: &Arc<SessionService>,
 ) -> Result<(), ResourceError> {
     let branch = branch.clone();
+    let sessions = Arc::clone(sessions);
     ctx.on(Listener::<SessionStateRestoredEvent>::new(
         move |_ctx, envelope: EventEnvelope<SessionStateRestoredPayload>| {
             let branch = branch.clone();
+            let sessions = Arc::clone(&sessions);
             async move {
                 let (session_id, payload) = unpack(envelope);
-                branch.refresh(&session_id, &payload.cwd).await;
+                // 会话恢复可能同时由 Worktree 监听器切换到隔离 Worktree；读取当前运行时目录，
+                // 让分支探测与已恢复后的实际目录一致，未切换时回退到恢复载荷里的目录。
+                let directory = sessions.api.get_cwd(&session_id).unwrap_or(payload.cwd);
+                branch.refresh(&session_id, &directory).await;
                 Ok(())
             }
         },
@@ -178,13 +188,31 @@ fn mount_session_restored(
     .map(|_| ())
 }
 
-/// 工作目录切换：按切换后的目录重新探测。
+/// 会话删除后回收它的串行锁槽位：锁表不随会话数无限增长。
+fn mount_session_deleted(
+    ctx: &PluginRunContext,
+    branch: &SessionMetaGitBranch,
+) -> Result<(), ResourceError> {
+    let branch = branch.clone();
+    ctx.on(Listener::<SessionDeletedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
+            let branch = branch.clone();
+            async move {
+                branch.forget_session(&envelope.session_id());
+                Ok(())
+            }
+        },
+    ))
+    .map(|_| ())
+}
+
+/// 工作目录切换的同步刷新：按切换后的目录重新探测，发布方会等待完成后才返回。
 fn mount_directory_changes(
     ctx: &PluginRunContext,
     branch: &SessionMetaGitBranch,
 ) -> Result<(), ResourceError> {
     let branch = branch.clone();
-    ctx.on(Listener::<SessionCwdChangeEvent>::new(
+    ctx.on(Listener::<SessionCwdChangeSyncEvent>::new(
         move |_ctx, envelope: EventEnvelope<SessionCwdChangePayload>| {
             let branch = branch.clone();
             async move {
@@ -193,8 +221,9 @@ fn mount_directory_changes(
                 Ok(())
             }
         },
-    ))
-    .map(|_| ())
+    )
+    .options(ListenerOptions::global()))
+        .map(|_| ())
 }
 
 /// 隔离 Worktree 的进入与退出：进入用 Worktree 记录里的分支，退出按切回的原始目录探测。

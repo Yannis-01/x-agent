@@ -9,7 +9,9 @@ use context_management_contracts::session::service::{SessionMetaService, Session
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, MetaValue, SetSessionMetaParams,
 };
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use context_management_contracts::session::session_worktree::{
     PersistedWorktreeSession, SessionWorktreeApi, SessionWorktreeEnterPayload,
     SessionWorktreeExitPayload, WorktreeError, WorktreeExitAction, WorktreeExitResponse,
@@ -46,6 +48,14 @@ pub trait SessionWorktreeHost: Send + Sync {
     fn is_directory_trusted<'a>(&'a self, directory: &'a Path) -> BoxFuture<'a, bool>;
     /// 三个事件都以 `EventEnvelope` 包裹：会话归属单独传入，业务属性不带 `session_id`。
     fn emit_cwd_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload);
+    /// 同步刷新出口：发布 `session-management/session/cwd_change_sync` 并等待订阅方完成。
+    fn emit_cwd_changed_sync<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _payload: SessionCwdChangePayload,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
     fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload);
     fn emit_worktree_exited(&self, session_id: &SessionId, payload: SessionWorktreeExitPayload);
     fn dispatch_create_hook<'a>(
@@ -235,14 +245,14 @@ impl SessionWorktreeManager {
             return;
         }
         let trusted = self.host.is_directory_trusted(&directory).await;
-        self.host.emit_cwd_changed(
-            session_id,
-            SessionCwdChangePayload {
-                previous_directory,
-                directory,
-                trusted,
-            },
-        );
+        let payload = SessionCwdChangePayload {
+            kind: CwdChangeKind::RuntimeDirectory,
+            previous_directory,
+            directory,
+            trusted,
+        };
+        self.host.emit_cwd_changed(session_id, payload.clone());
+        self.host.emit_cwd_changed_sync(session_id, payload).await;
     }
 
     fn persistent_meta(&self, session_id: &SessionId) -> Option<Arc<SessionMetaService>> {
@@ -368,7 +378,7 @@ impl SessionWorktreeManager {
         } else {
             self.clear_active(session_id);
             self.delete_meta(session_id).await;
-            self.emit_cwd_switch_if_changed(session_id, previous, persisted.original_cwd)
+            self.emit_cwd_switch_if_changed(session_id, previous, persisted.original_cwd.clone())
                 .await;
         }
     }
@@ -755,7 +765,7 @@ impl SessionWorktreeManager {
                         self.emit_cwd_switch_if_changed(
                             session_id,
                             previous,
-                            persisted.original_cwd,
+                            persisted.original_cwd.clone(),
                         )
                         .await;
                     }

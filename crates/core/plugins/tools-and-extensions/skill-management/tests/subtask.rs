@@ -133,6 +133,7 @@ async fn a_forked_skill_hands_its_rendered_body_to_a_subagent() {
                 description: "release description".to_owned(),
                 prompt: "Ship it.".to_owned(),
                 agent_type: Some("code-reviewer".to_owned()),
+                model: None,
             }
         )]
     );

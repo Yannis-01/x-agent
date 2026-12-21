@@ -530,6 +530,8 @@ pub struct McpRemovePath {
 )]
 #[schemars(inline)]
 pub enum McpRemoveQueryScope {
+    #[serde(rename = "opencode")]
+    OpenCode,
     #[serde(rename = "local")]
     Local,
     #[serde(rename = "project")]

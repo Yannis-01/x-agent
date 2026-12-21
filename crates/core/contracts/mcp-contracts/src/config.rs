@@ -6,6 +6,25 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// An imported entry's origin, independent of its persistence scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpConfigOrigin {
+    /// Read-only OpenCode configuration.
+    OpenCode,
+    /// A server registered by Plugin Management.
+    Plugin,
+}
+
+impl McpConfigOrigin {
+    /// Stable name used in status detail.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::Plugin => "plugin",
+        }
+    }
+}
+
 /// 配置所在的作用域。
 ///
 /// 同名的服务器只保留一个，优先级从高到低是 [`Dynamic`](Self::Dynamic)、
@@ -15,6 +34,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpScope {
+    /// Select OpenCode compatibility origin for operations such as explicit remove.
+    /// Effective OpenCode entries retain their actual project or user scope.
+    OpenCode,
     /// 当前项目私有，不提交版本库。
     Local,
     /// 当前项目共享，来自项目根目录的 `.mcp.json`。
@@ -34,6 +56,7 @@ impl McpScope {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::OpenCode => "opencode",
             Self::Local => "local",
             Self::Project => "project",
             Self::User => "user",
@@ -54,6 +77,8 @@ pub enum McpTransport {
     Http,
     /// 远端的 HTTP 与服务器发送事件端点。
     Sse,
+    /// 远端 WebSocket 端点。
+    Ws,
 }
 
 impl McpTransport {
@@ -64,6 +89,7 @@ impl McpTransport {
             Self::Stdio => "stdio",
             Self::Http => "http",
             Self::Sse => "sse",
+            Self::Ws => "ws",
         }
     }
 }
@@ -99,6 +125,14 @@ pub enum McpTransportConfig {
         #[serde(default)]
         headers: BTreeMap<String, String>,
     },
+    /// WebSocket 端点。
+    Ws {
+        /// 端点地址。
+        url: String,
+        /// 握手时附带的请求头，缺省为空。
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
 }
 
 impl McpTransportConfig {
@@ -109,6 +143,7 @@ impl McpTransportConfig {
             Self::Stdio { .. } => McpTransport::Stdio,
             Self::Http { .. } => McpTransport::Http,
             Self::Sse { .. } => McpTransport::Sse,
+            Self::Ws { .. } => McpTransport::Ws,
         }
     }
 
@@ -117,7 +152,7 @@ impl McpTransportConfig {
     pub fn url(&self) -> Option<&str> {
         match self {
             Self::Stdio { .. } => None,
-            Self::Http { url, .. } | Self::Sse { url, .. } => Some(url),
+            Self::Http { url, .. } | Self::Sse { url, .. } | Self::Ws { url, .. } => Some(url),
         }
     }
 }
@@ -146,6 +181,8 @@ pub struct McpServerEntry {
     pub name: String,
     /// 生效配置所在的作用域。
     pub scope: McpScope,
+    /// Compatibility origin, if the effective entry is imported.
+    pub origin: Option<McpConfigOrigin>,
     /// 传输参数。
     pub transport: McpTransportConfig,
     /// 对单个工具的覆盖。

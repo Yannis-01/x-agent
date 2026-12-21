@@ -268,6 +268,13 @@ pub(crate) async fn connect(entry: &McpServerEntry, link: &Link) -> Result<Linke
                     stderr_tail: String::new(),
                 });
             }
+            McpTransportConfig::Ws { .. } => {
+                return Err(ConnectFailure {
+                    message: "the ws transport is not available yet; use \"http\" or \"stdio\""
+                        .to_owned(),
+                    stderr_tail: String::new(),
+                });
+            }
         };
     let connection = established.await?;
     let capabilities = connection

@@ -33,11 +33,25 @@ pub enum CwdError {
     Migration(String),
 }
 
+/// 工作目录变化的类别，区分真实会话目录切换与只影响运行时当前目录的 Worktree 切换。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CwdChangeKind {
+    /// 真实会话工作目录变化（`cd`）：转录迁移、持久 `cwd` 元数据与事件作用域随之变化。
+    SessionDirectory,
+    /// 仅运行时当前目录变化（Worktree 进入/退出/恢复）：真实会话目录、转录位置与作用域不变。
+    RuntimeDirectory,
+}
+
 /// `session-management/session/cwd_change` 事件的业务属性：会话的当前工作目录已切换；会话归属在外层。
 ///
-/// 只陈述目录从哪里切到了哪里，不针对任何消费方：需要响应的插件自行订阅该事件。
+/// 只陈述目录从哪里切到了哪里，不针对任何消费方：需要响应的插件自行订阅该事件。通过
+/// [`SessionCwdChangePayload::kind`] 区分真实会话目录变化与 Worktree 的运行时目录变化；只在
+/// 真实会话目录变化时需要响应的消费方应忽略 `RuntimeDirectory`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCwdChangePayload {
+    /// 目录变化的类别。
+    pub kind: CwdChangeKind,
     /// 变更前的工作目录。
     pub previous_directory: PathBuf,
     /// 切换后的工作目录。

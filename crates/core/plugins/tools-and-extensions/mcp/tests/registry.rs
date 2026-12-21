@@ -12,7 +12,9 @@ use codeagent_plugin_tool_runtime::{
 };
 use context_management_contracts::EventEnvelope;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 use core_contracts::{AgentId, CancellationToken, SessionId};
@@ -94,10 +96,35 @@ async fn mount_with(servers: Value, global_store: Option<Value>) -> Harness {
     .await
 }
 
+async fn mount_with_user_settings(
+    directory: TempDir,
+    servers: Value,
+    user_settings: &str,
+) -> Harness {
+    mount_at_with_user_settings(
+        directory,
+        servers,
+        None,
+        Some(user_settings),
+        Arc::new(stdio_server::TestLauncher),
+    )
+    .await
+}
+
 async fn mount_at(
     directory: TempDir,
     servers: Value,
     global_store: Option<Value>,
+    launcher: Arc<dyn McpStdioLauncher>,
+) -> Harness {
+    mount_at_with_user_settings(directory, servers, global_store, None, launcher).await
+}
+
+async fn mount_at_with_user_settings(
+    directory: TempDir,
+    servers: Value,
+    global_store: Option<Value>,
+    user_settings: Option<&str>,
     launcher: Arc<dyn McpStdioLauncher>,
 ) -> Harness {
     let project_file = directory.path().join(".mcp.json");
@@ -113,6 +140,9 @@ async fn mount_at(
     let home = support::settings::Home::new();
     if let Some(document) = &global_store {
         std::fs::write(&home.global_store, document.to_string()).unwrap();
+    }
+    if let Some(document) = user_settings {
+        home.write_user_settings(document);
     }
     home.mount(&context).await;
     let authority = Arc::new(ToolAuthority::new());
@@ -704,6 +734,81 @@ async fn removing_a_server_deletes_its_configuration_and_connection() {
         .unwrap_err();
     assert!(matches!(error, McpError::NotFound(_)));
 
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// Removing a read-only OpenCode server persists a local disable instead of editing its source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_opencode_server_downgrades_to_disable() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("opencode.jsonc");
+    std::fs::write(
+        &config,
+        r#"{"mcp":{"compat":{"type":"local","command":["missing-program"]}}}"#,
+    )
+    .unwrap();
+    let harness =
+        mount_with_user_settings(directory, json!({}), r#"{"opencodeCompat":true}"#).await;
+
+    let removed = harness.mcp.remove("compat", None).await.unwrap();
+    assert_eq!(removed.scope, McpScope::Project);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        r#"{"mcp":{"compat":{"type":"local","command":["missing-program"]}}}"#
+    );
+    let local_settings = harness._directory.path().join(".cac/settings.local.json");
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(local_settings).unwrap()).unwrap();
+    assert_eq!(value["disabledMcpServers"], json!(["compat"]));
+    assert_eq!(
+        status(&harness, "compat").await.state,
+        McpServerState::Disabled
+    );
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// Removing an explicitly scoped OpenCode server follows the same local-disable path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_explicitly_scoped_opencode_server_downgrades_to_disable() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("opencode.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({
+            "mcp": {
+                "compat": {"type": "local", "command": ["missing-program"]}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let harness =
+        mount_with_user_settings(directory, json!({}), r#"{"opencodeCompat":true}"#).await;
+
+    let removed = harness
+        .mcp
+        .remove("compat", Some(McpScope::OpenCode))
+        .await
+        .unwrap();
+    assert_eq!(removed.scope, McpScope::Project);
+    assert_eq!(
+        status(&harness, "compat").await.origin,
+        Some(mcp_contracts::McpConfigOrigin::OpenCode)
+    );
+    assert!(
+        std::fs::read_to_string(config)
+            .unwrap()
+            .contains("missing-program")
+    );
+    let local_settings = harness._directory.path().join(".cac/settings.local.json");
+    let local: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(local_settings).unwrap()).unwrap();
+    assert_eq!(local["disabledMcpServers"], json!(["compat"]));
+    assert_eq!(
+        status(&harness, "compat").await.state,
+        McpServerState::Disabled
+    );
     harness.fiber.dispose().await.unwrap();
 }
 
@@ -1524,6 +1629,7 @@ mod agent_definition_servers {
 fn change_directory(harness: &Harness, directory: impl AsRef<std::path::Path>, trusted: bool) {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let payload = SessionCwdChangePayload {
+        kind: CwdChangeKind::SessionDirectory,
         previous_directory: std::path::PathBuf::new(),
         directory: directory.as_ref().to_path_buf(),
         trusted,
@@ -1668,5 +1774,74 @@ async fn servers_of_an_untrusted_directory_wait_for_an_explicit_connection() {
     let connected_status = harness.mcp.connect("untrusted").await.unwrap();
     assert_eq!(connected_status.state, McpServerState::Connected);
     assert_eq!(connected_status.tools.len(), 3);
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// A shadowed OpenCode source cannot disable its same-name native winner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdv_removing_shadowed_compat_does_not_disable_native_server() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("opencode.json"),
+        json!({
+            "mcp": { "shared": { "type": "local", "command": ["compat-command"] } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let harness = mount_with_user_settings(
+        directory,
+        json!({"shared": stdio_server::server_config()}),
+        r#"{"opencodeCompat":true}"#,
+    )
+    .await;
+    assert_eq!(status(&harness, "shared").await.origin, None);
+    assert!(matches!(
+        harness.mcp.remove("shared", Some(McpScope::OpenCode)).await,
+        Err(mcp_contracts::McpError::Conflict(_))
+    ));
+    assert!(
+        !harness
+            ._directory
+            .path()
+            .join(".cac/settings.local.json")
+            .exists()
+    );
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// Plugin registration never approves a same-name project entry or starts a duplicate command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdv_plugin_registration_cannot_consent_for_a_manual_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = "plugin:team:shadow";
+    let config = stdio_server::server_config();
+    let harness = mount_with_user_settings(
+        directory,
+        json!({ (name): config.clone() }),
+        r#"{"enableAllProjectMcpServers":false}"#,
+    )
+    .await;
+    assert_eq!(status(&harness, name).await.state, McpServerState::Pending);
+    for plugin in [name, "plugin:team:duplicate-command"] {
+        let outcome = harness
+            .mcp
+            .add(request(plugin, transport_of(&config), false))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status.state, McpServerState::Disabled);
+        assert_eq!(
+            outcome.status.origin,
+            Some(mcp_contracts::McpConfigOrigin::Plugin)
+        );
+        harness
+            .mcp
+            .remove(plugin, Some(McpScope::Dynamic))
+            .await
+            .unwrap();
+    }
+    let manual = status(&harness, name).await;
+    assert_eq!(manual.state, McpServerState::Pending);
+    assert_eq!(manual.scope, McpScope::Project);
     harness.fiber.dispose().await.unwrap();
 }

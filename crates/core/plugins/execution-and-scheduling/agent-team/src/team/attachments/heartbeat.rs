@@ -27,8 +27,9 @@
 //! （见 [`serializer`]）把这段文本作为一条用户侧文本消息发给模型；附件服务对未登记序列化服务
 //! 的附件不做转换，这样的附件不会进入模型请求。
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{AgentTeam, LivenessReport, MemberPhase};
@@ -108,9 +109,62 @@ pub(crate) fn serializer() -> Box<dyn AttachmentSerializeService> {
 ///
 /// 原样返回 [`IdentitySource::resolve_identity`] 或 [`HeartbeatSource::check_heartbeat`] 的其余
 /// 错误；Mapper 负责降级（记 WARN 后继续）。
+/// 上次注入的存活状态指纹：成员名、阶段、是否存活、是否已超阈值。
+///
+/// 故意不包含 `stale_for_ms` 的毫秒数：失联时长持续增长不算状态变化，只有跨过阈值
+/// （`None` ↔ `Some`）才需要再注入一次。
+type HeartbeatFingerprint = Vec<(String, MemberPhase, bool, bool)>;
+
+/// 每个会话上次注入的存活状态，用来避免状态未变时每轮重复追加附件。
+#[derive(Default)]
+pub(crate) struct HeartbeatStateCache {
+    /// 会话标识 → 上次注入的指纹。
+    last: RwLock<HashMap<String, HeartbeatFingerprint>>,
+}
+
+impl HeartbeatStateCache {
+    /// 清掉某个会话的指纹；团队不存在或没有成员时调用。
+    fn forget(&self, session_id: &str) {
+        let mut last = self
+            .last
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        last.remove(session_id);
+    }
+
+    /// 记录并返回是否需要注入：与上次相同返回 `false`，首次或变化返回 `true`。
+    fn record_if_changed(&self, session_id: &str, fingerprint: HeartbeatFingerprint) -> bool {
+        let mut last = self
+            .last
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.get(session_id) == Some(&fingerprint) {
+            return false;
+        }
+        last.insert(session_id.to_owned(), fingerprint);
+        true
+    }
+}
+
+/// 从观测报告算出状态指纹，保持名册顺序。
+fn fingerprint(reports: &[LivenessReport]) -> HeartbeatFingerprint {
+    reports
+        .iter()
+        .map(|report| {
+            (
+                report.member_name.clone(),
+                report.phase,
+                report.alive,
+                report.stale_for_ms.is_some(),
+            )
+        })
+        .collect()
+}
+
 pub(crate) async fn collect(
     identity: &dyn IdentitySource,
     team: &dyn HeartbeatSource,
+    cache: &HeartbeatStateCache,
     payload: &mut AttachmentCollectPayload,
 ) -> Result<(), AgentTeamError> {
     if !matches!(
@@ -120,16 +174,25 @@ pub(crate) async fn collect(
         return Ok(());
     }
     let session_id = payload.session_id.clone();
-    let Some(identity) = identity.resolve_identity(&session_id).await? else {
+    let session_id = payload.session_id.to_string();
+    let Some(identity) = identity.resolve_identity(&payload.session_id).await? else {
         return Ok(());
     };
     let reports = match team.check_heartbeat(&identity.team_name).await {
         Ok(reports) => reports,
         // 身份反查之后团队被解散：预期内的竞态，静默跳过（见模块文档）。
-        Err(AgentTeamError::TeamNotFound { .. }) => return Ok(()),
+        Err(AgentTeamError::TeamNotFound { .. }) => {
+            cache.forget(&session_id);
+            return Ok(());
+        }
         Err(error) => return Err(error),
     };
     if reports.is_empty() {
+        cache.forget(&session_id);
+        return Ok(());
+    }
+    if !cache.record_if_changed(&session_id, fingerprint(&reports)) {
+        // 状态与上次注入相同：不重复追加，避免每轮上下文膨胀。
         return Ok(());
     }
     // 附件只保存渲染好的文本：界面上按文本片段显示，发给模型的消息由序列化服务从它得到。
@@ -157,14 +220,21 @@ pub(crate) fn register(
     team: Arc<dyn AgentTeam>,
 ) -> Result<(), io::Error> {
     let team: Arc<dyn HeartbeatSource> = Arc::new(TeamHeartbeat { team });
+    let cache = Arc::new(HeartbeatStateCache::default());
     context
         .on(
             Listener::<AttachmentCollectEvent>::mapper(move |_, mut payload| {
                 let identity = Arc::clone(&identity);
                 let team = Arc::clone(&team);
+                let cache = Arc::clone(&cache);
                 async move {
-                    if let Err(error) =
-                        collect(identity.as_ref(), team.as_ref(), &mut payload).await
+                    if let Err(error) = collect(
+                        identity.as_ref(),
+                        team.as_ref(),
+                        cache.as_ref(),
+                        &mut payload,
+                    )
+                    .await
                     {
                         tracing::warn!(
                             target: crate::LOG_TARGET,

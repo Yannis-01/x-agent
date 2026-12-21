@@ -377,6 +377,87 @@ pub enum StructuredMessage {
         /// 请求有效期；`None` 表示不过期。
         expires_at: Option<DateTime<Utc>>,
     },
+    /// 成员把一次工具权限询问转给 leader。
+    PermissionRequest {
+        /// 审批请求标识；答复按它匹配。
+        request_id: String,
+        /// 发起询问的成员名。
+        member: String,
+        /// 成员识别色。
+        color: String,
+        /// 工具名。
+        tool: String,
+        /// 工具的有效入参。
+        input: serde_json::Value,
+    },
+    /// leader 对成员权限询问的答复。
+    PermissionResponse {
+        /// 被答复的审批请求标识。
+        request_id: String,
+        /// 答复取值。
+        reply: ApprovalReply,
+    },
+    /// 成员沙箱对非允许主机的访问询问。
+    ExecEnvPermissionRequest {
+        /// 询问标识；答复按它匹配。
+        request_id: String,
+        /// 发起询问的成员名。
+        member: String,
+        /// 被访问的资源（主机或地址）。
+        resource: String,
+    },
+    /// leader 对沙箱网络询问的答复。
+    ExecEnvPermissionResponse {
+        /// 被答复的询问标识。
+        request_id: String,
+        /// 是否允许本次访问。
+        allowed: bool,
+    },
+    /// 计划审批请求：成员把计划交给 leader 审批。
+    PlanApprovalRequest {
+        /// 审批请求标识；答复按它匹配。
+        request_id: String,
+        /// 提交计划的成员名。
+        member: String,
+        /// 计划正文。
+        plan: String,
+    },
+    /// leader 对计划的审批结果。
+    PlanApprovalResponse {
+        /// 被答复的审批请求标识。
+        request_id: String,
+        /// 批准或拒绝。
+        result: PlanApprovalResult,
+        /// 拒绝时的反馈；批准时通常为空。
+        feedback: Option<String>,
+    },
+    /// 成员接受关闭请求的批准消息。
+    ShutdownApproval {
+        /// 被批准的关闭请求标识。
+        request_id: String,
+    },
+}
+
+/// 工具权限询问的答复取值。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalReply {
+    /// 仅本次允许。
+    Allow,
+    /// 始终允许并持久化规则。
+    Always,
+    /// 拒绝。
+    Reject,
+}
+
+/// 计划审批的结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanApprovalResult {
+    /// 批准计划。
+    Approve,
+    /// 拒绝计划。
+    Reject,
 }
 
 /// 成员进入空闲的原因。
@@ -385,8 +466,27 @@ pub enum StructuredMessage {
 pub enum IdleReason {
     /// 这一轮工作正常结束。
     TurnFinished,
+    /// 被用户、负责人或轮次中止打断。
+    Interrupted,
+    /// 这一轮执行失败。
+    Failed,
     /// 被阻塞：缺少输入、依赖或审批，成员无法继续。
     Blocked,
+}
+
+/// 成员退出原因的稳定取值。
+///
+/// 只追加，不改名：`terminated` 表示被强制终止（含失联与崩溃），`disbanded` 表示团队解散，
+/// `normal_exit` 表示成员接受关闭并完成收尾后退出。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminateReason {
+    /// 成员接受关闭，收尾后正常退出。
+    NormalExit,
+    /// 被负责人强制终止，或失联/崩溃后被收场。
+    Terminated,
+    /// 团队解散导致的级联终止。
+    Disbanded,
 }
 
 /// 一轮工作的完成情况。

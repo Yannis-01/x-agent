@@ -11,22 +11,19 @@
 //!
 //! 子代理元数据服务缺席时整条端点按 `unavailable` 拒绝：没有它就无法判断哪些下级会话是子代理，
 //! 返回空数组会把"能力缺席"伪装成"没有子代理"。
+//!
+//! 错误统一使用 `ApiError` 信封：参数非法 400、未鉴别 401、会话不存在 404、能力缺席 503、其余 500。
 
 use super::session::wire_parent_type;
-use super::{ApiResult, Generation, error_response, problem, unauthenticated, valid_session_id};
-use agent_plugin_http::{Json, Path};
-use axum::{
-    extract::Extension,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use super::{Generation, valid_session_id};
+use agent_plugin_http::{ApiError, ApiErrorCode, Json, StatusCode};
+use axum::extract::Extension;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta_title::{FIRST_PROMPT, TITLE_PLUGIN_NAME};
 use context_management_contracts::session::{ForkError, SessionError, SessionResponse};
 use context_management_contracts::session_slug;
 use core_contracts::{AgentId, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::responses::session::{Session, SessionArray, SessionTime};
 use std::sync::Arc;
 use subagent_contracts::SubagentMetadataService;
@@ -41,33 +38,28 @@ pub const SESSION_CHILDREN_SUFFIX: &str = "/session/{session_id}/children";
 pub async fn session_children(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    Path(session_id): Path<String>,
-) -> Response {
+    session_id: String,
+) -> Result<Json<SessionArray>, ApiError> {
     // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
     if principal.is_none() {
-        return error_response(Box::new(unauthenticated()));
+        return Err(unauthorized());
     }
     let Some(generation) = generation else {
-        return error_response(Box::new(unavailable(
+        return Err(unavailable(
             "the session controller generation has been retired",
-        )));
+        ));
     };
-    match children(&generation, &session_id).await {
-        Ok(children) => (StatusCode::OK, Json(children)).into_response(),
-        Err(error) => error_response(error),
-    }
+    children(&generation, &session_id).await.map(Json)
 }
 
 /// 列出会话下的子代理会话，按创建时间升序（同一毫秒按标识定序）。
-async fn children(generation: &Generation, session_id: &str) -> ApiResult<SessionArray> {
+async fn children(generation: &Generation, session_id: &str) -> Result<SessionArray, ApiError> {
     if !valid_session_id(session_id) {
-        return Err(Box::new(problem("validation", "invalid session id", false)));
+        return Err(invalid_request("invalid session id"));
     }
     // 元数据服务晚于本插件挂载：每次请求从根上下文解析，拿到的是当下存活的那一份。
     let Some(metadata_store) = subagent_metadata_store(generation) else {
-        return Err(Box::new(unavailable(
-            "the subagent metadata service is unavailable",
-        )));
+        return Err(unavailable("the subagent metadata service is unavailable"));
     };
     let parent_session_id = SessionId::from(session_id.to_owned());
     let listed = generation
@@ -117,7 +109,7 @@ async fn child_view(
     metadata_store: &dyn SubagentMetadataStore,
     parent_session_id: &SessionId,
     listed: &SessionResponse,
-) -> ApiResult<Option<Session>> {
+) -> Result<Option<Session>, ApiError> {
     let child_session_id = listed.info.id.clone();
     let location = SubagentMetadataLocation {
         parent_session_id: parent_session_id.clone(),
@@ -133,7 +125,7 @@ async fn child_view(
         Ok(detail) => detail,
         // 列目录与读详情之间被删除：不算下级，不报错。
         Err(SessionError::NotFound) => return Ok(None),
-        Err(error) => return Err(Box::new(session_error(error))),
+        Err(error) => return Err(session_error(error)),
     };
     let first_prompt = first_prompt(generation, &child_session_id).await;
     Ok(Some(session_projection(
@@ -287,36 +279,57 @@ async fn first_prompt(generation: &Generation, session_id: &SessionId) -> Option
     }
 }
 
-/// 下级会话查询失败按稳定错误码映射：能力缺席 `unavailable`，不存在 `not_found`，
-/// 入参非法 `validation`，落盘失败 `internal`。
-fn fork_error(error: ForkError) -> Box<ErrorResponse> {
+/// 下级会话查询失败按稳定错误码映射：能力缺席 `service_unavailable`，不存在 `not_found`，
+/// 入参非法 `invalid_request`，落盘失败 `server_error`。
+fn fork_error(error: ForkError) -> ApiError {
     match error {
-        ForkError::Unsupported => Box::new(unavailable(
-            "the session service does not support child session queries",
-        )),
-        ForkError::SessionNotFound => Box::new(problem("not_found", "session not found", false)),
-        ForkError::AnchorNotFound => {
-            Box::new(problem("not_found", "child session not found", false))
+        ForkError::Unsupported => {
+            unavailable("the session service does not support child session queries")
         }
-        ForkError::InvalidInput(_) => Box::new(problem("validation", "invalid session id", false)),
-        ForkError::Persistence(_) => Box::new(problem(
-            "internal",
-            "child sessions could not be read",
-            false,
-        )),
+        ForkError::SessionNotFound => ApiError::not_found("session.not_found", "session not found"),
+        ForkError::AnchorNotFound => {
+            ApiError::not_found("session.not_found", "child session not found")
+        }
+        ForkError::InvalidInput(_) => invalid_request("invalid session id"),
+        ForkError::Persistence(_) => internal("child sessions could not be read"),
     }
 }
 
 /// 会话详情读取失败：入参非法与不存在按可修正问题报，其余按服务不可用。
-fn session_error(error: SessionError) -> ErrorResponse {
+fn session_error(error: SessionError) -> ApiError {
     match error {
-        SessionError::NotFound => problem("not_found", "session not found", false),
-        SessionError::InvalidInput(_) => problem("validation", "invalid session id", false),
+        SessionError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        SessionError::InvalidInput(_) => invalid_request("invalid session id"),
         _ => unavailable("the session service could not read a child session"),
     }
 }
 
-/// 服务能力缺席或代次退役时的固定错误：`detail` 是一句稳定说明，调用方按状态码分流。
-fn unavailable(detail: &str) -> ErrorResponse {
-    problem("unavailable", detail, true).with_status(StatusCode::SERVICE_UNAVAILABLE.as_u16())
+/// 请求未携带宿主鉴别出的调用者身份。
+fn unauthorized() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
+    )
+    .expect("401 allows the unauthorized category")
+    .with_error_code("session.unauthorized")
+}
+
+fn invalid_request(detail: &str) -> ApiError {
+    ApiError::invalid_request("session.invalid_request", detail)
+}
+
+fn internal(detail: &str) -> ApiError {
+    ApiError::internal(detail).with_error_code("session.server_error")
+}
+
+/// 服务能力缺席或代次退役时的固定错误：`detail` 是一句稳定说明，调用方按状态码与错误码分流。
+fn unavailable(detail: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ApiErrorCode::ServiceUnavailable,
+        detail,
+    )
+    .expect("503 allows service_unavailable")
+    .with_error_code("session.unavailable")
 }

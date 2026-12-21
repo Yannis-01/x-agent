@@ -208,6 +208,7 @@ use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
+use super::state::{MemberTrigger, transition};
 use crate::util::permission_mode;
 use crate::util::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
 
@@ -259,6 +260,10 @@ const WAKE_PROMPT: &str = "A teammate finished a turn. Read your mailbox and dec
 /// 只是"尽快让 leader 去看一眼邮箱"，真正排空邮箱仍是 leader 自己的事，调用方不该把唤醒当成可靠的
 /// 通知通道。
 const WAKE_SCAN_LIMIT: usize = 32;
+
+/// 成员被邮箱消息唤醒时提交的固定 prompt；消息正文仍由 `TurnStart` 附件注入。
+const WAKE_MEMBER_PROMPT: &str =
+    "Read your mailbox and continue. Do not reply with only an acknowledgment.";
 /// 结算时"这一轮没有做完"的固定说明（`Failed` 与兜底共用）：上游错误只保留稳定错误码，不带上游
 /// 原文。
 const ROUND_FAILED: &str = "the round failed";
@@ -370,6 +375,18 @@ pub trait MemberLifecycle: Send + Sync {
     /// 档案读取、状态查询、邮箱读取与提交输入的上游错误都照实返回（`QueueFull` 除外，它降级为
     /// `Ok(false)`；档案没有 `leader_session` 也降级为 `Ok(false)` 并记一条 WARN）。调用方据此
     /// 区分"没必要唤醒"与"唤醒失败"。
+    /// 同进程成员的即时唤醒；分屏成员由各自进程的 watcher 处理。
+    ///
+    /// 返回 true 表示本轮已提交（状态已转 running 并入台账），false 表示条件不满足
+    /// （非空闲、运行时空闲、邮箱为空、leader 会话缺失或队列已满）。
+    fn wake_member<'a>(
+        &'a self,
+        team_name: &'a str,
+        member_name: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentTeamError>> {
+        let _ = (team_name, member_name);
+        Box::pin(async { Ok(false) })
+    }
     fn wake_leader<'a>(
         &'a self,
         team_name: &'a str,
@@ -958,7 +975,7 @@ impl LifecycleInner {
                     recipient: LEADER_MAILBOX.to_owned(),
                     body: None,
                     structured: Some(StructuredMessage::IdleReport {
-                        reason: IdleReason::TurnFinished,
+                        reason: idle_reason(completion),
                         completion,
                         failure_reason,
                         task_id: member.task_id,
@@ -1078,6 +1095,125 @@ impl LifecycleInner {
         }
     }
 
+    /// 同进程成员的即时唤醒：确认空闲、运行时空闲、邮箱有未读后提交一轮。
+    ///
+    /// 不建会话、不绑指针；会话与归属指针在派生时已经存在。分屏/跨进程成员不走这里，由各自
+    /// 进程的 watcher 处理（设计 §4.2.11）。
+    async fn wake_member(
+        self: Arc<Self>,
+        team_name: &str,
+        member_name: &str,
+    ) -> Result<bool, AgentTeamError> {
+        let manifest = self.archive.load(team_name).await?;
+        let member = manifest
+            .members
+            .iter()
+            .find(|member| member.name == member_name)
+            .cloned()
+            .ok_or_else(|| AgentTeamError::MemberNotFound {
+                team_name: team_name.to_owned(),
+                member_name: member_name.to_owned(),
+            })?;
+        if member.status != MemberStatus::Idle {
+            return Ok(false);
+        }
+        let session_id = SessionId::from(member.member_agent_id.as_str());
+        let snapshot = self
+            .runtime
+            .api
+            .status(&session_id)
+            .map_err(crate::error::agent_error)?;
+        if snapshot.agent_state.status != VisibilityStatus::Idle {
+            return Ok(false);
+        }
+        let pending = self
+            .mailbox
+            .pending(team_name, &session_id, &member.name, WAKE_SCAN_LIMIT)
+            .await?;
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        // 状态机只允许 idle + RoundStarted 走向 running。
+        if transition(Some(member.status), MemberTrigger::RoundStarted).next
+            != Some(MemberStatus::Running)
+        {
+            return Ok(false);
+        }
+        let Some(leader_session) = manifest.leader_session.clone() else {
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                team_name,
+                member_name,
+                "the team archive does not record the leader session; the member wake-up is skipped"
+            );
+            return Ok(false);
+        };
+        let receipt = match self
+            .runtime
+            .api
+            .run_agent(run_request(
+                session_id.clone(),
+                Prompt::text(WAKE_MEMBER_PROMPT.to_owned()),
+                member_options(&member, &manifest.leader_id, team_name),
+            ))
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(AgentError::QueueFull) => {
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    team_name,
+                    member_name,
+                    "the member input queue is full; the message stays in the mailbox"
+                );
+                return Ok(false);
+            }
+            Err(error) => return Err(crate::error::agent_error(error)),
+        };
+        if let Err(error) = self
+            .set_status(team_name, &member.name, MemberStatus::Running)
+            .await
+        {
+            tracing::warn!(
+                target = crate::LOG_TARGET,
+                team_name,
+                member_name,
+                code = error.code(),
+                "the member status could not be set to running after a wake-up"
+            );
+        }
+        let task_id = self
+            .register_round_task(team_name, &member, &leader_session)
+            .await;
+        self.events.member_status_changed(
+            team_name,
+            &member.name,
+            Some(member.member_agent_id.as_str()),
+            Some(leader_session.as_str()),
+            MemberStatus::Running,
+        );
+        let round = MemberRound {
+            team_name: team_name.to_owned(),
+            member_name: member.name.clone(),
+            session_id,
+            submission_id: receipt.submission_id.to_string(),
+            task_id: task_id.clone(),
+        };
+        let settle = settle_future(&self, &round);
+        let mut ledger = lock(&self.ledger);
+        if let Err(error) = ledger.spawn(round, settle) {
+            drop(ledger);
+            stop_registered_task(
+                self.task_runtime.as_ref(),
+                team_name,
+                &member.name,
+                task_id.as_ref(),
+                CancelOrigin::Shutdown,
+            );
+            return Err(error);
+        }
+        Ok(true)
+    }
     /// 档案状态迁移：按"读 → 改 → 写 → 重读确认"的 CAS 循环改目标成员的状态。
     ///
     /// 与 [`LifecycleLayer::finish`] 共用 [`write_member_status`]：只有它能在版本冲突时把状态写稳，
@@ -1145,6 +1281,15 @@ impl MemberLifecycle for LifecycleLayer {
     }
 
     /// 见 [`MemberLifecycle::wake_leader`] 与模块文档的"唤醒 leader"一节。
+    /// 见 [MemberLifecycle::wake_member]。
+    fn wake_member<'a>(
+        &'a self,
+        team_name: &'a str,
+        member_name: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentTeamError>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.wake_member(team_name, member_name).await })
+    }
     fn wake_leader<'a>(
         &'a self,
         team_name: &'a str,
@@ -1171,6 +1316,17 @@ impl MemberLifecycle for LifecycleLayer {
     }
 }
 
+/// 把一轮的完成情况映射为空闲原因。
+///
+/// 规格要求空闲原因覆盖「可用 / 被打断 / 失败」：正常完成、被中止、执行失败分别对应
+/// `turn_finished`、`interrupted`、`failed`；`blocked` 只用于等待输入或审批。
+fn idle_reason(completion: CompletionStatus) -> IdleReason {
+    match completion {
+        CompletionStatus::Completed => IdleReason::TurnFinished,
+        CompletionStatus::Stopped => IdleReason::Interrupted,
+        CompletionStatus::Failed => IdleReason::Failed,
+    }
+}
 /// 成员的 `AgentOptions`：同一实例的后续提交必须逐字段一致，因此这里只做一次性翻译。
 fn member_options(member: &Member, caller_agent: &AgentId, team_name: &str) -> AgentOptions {
     AgentOptions {

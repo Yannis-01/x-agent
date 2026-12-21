@@ -289,3 +289,84 @@ async fn model_routes_use_the_authenticated_owner_and_the_transcript_workspace()
     ));
     assert!(resolve(None).await.unwrap().0.is_none());
 }
+
+/// 无 workspace 标识的目录型会话：`cd` 之后模型路由按当前工作目录匹配新工作区，
+/// 不再命中创建目录对应的旧工作区。
+#[tokio::test]
+async fn model_routes_match_the_current_directory_after_cd() {
+    use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
+    use core_contracts::{CallContext, ModelRouteScope};
+    use core_runtime_services::{
+        http_server::RequestPrincipal,
+        llm::{SessionModelRoutes, with_model_route_principal},
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let created = directory(home.path(), "created");
+    let moved = directory(home.path(), "moved");
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(
+            "created",
+            "owner",
+            created.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    store
+        .create_workspace("moved", "owner", moved.to_str().unwrap(), "policy", "now")
+        .unwrap();
+    let mut stack = support::mount::mount_stack(home.path(), None, None).await;
+    let root = stack.runtime.context();
+    stack.fibers.push(
+        root.spawn(PreparedPlugin::prepare(SqliteStoragePlugin, store).unwrap())
+            .await
+            .unwrap(),
+    );
+    let sessions = root.get::<SessionService>().unwrap();
+    let session_id = SessionId::from(SESSION);
+    let created_id = session_id.clone();
+    let created_cwd = created.clone();
+    sessions
+        .call_async(|service, _| async move {
+            service
+                .api
+                .create_session(CreateSessionParams {
+                    session_id: Some(created_id),
+                    cwd: Some(created_cwd),
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let moved_cwd = moved.clone();
+    let change_id = session_id.clone();
+    sessions
+        .call_async(|service, _| async move { service.api.change_cwd(&change_id, moved_cwd) })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut call = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        std::time::Instant::now() + Duration::from_secs(1),
+        "internal".into(),
+    );
+    call.session_id = Some(session_id);
+    let routes = with_model_route_principal(
+        Some(RequestPrincipal::Device {
+            owner_id: "owner".into(),
+        }),
+        async move { SessionModelRoutes::resolve(&root, &mut call) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        routes,
+        Some(ModelRouteScope::new("owner", Some("moved".into())))
+    );
+}

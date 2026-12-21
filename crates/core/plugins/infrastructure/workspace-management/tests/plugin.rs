@@ -12,7 +12,9 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::session::{
     SessionCreatedPayload, SessionDeletedPayload, SessionRestoreSource, SessionStateRestoredPayload,
 };
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{
+    CwdChangeKind, SessionCwdChangePayload,
+};
 use core_wire::requests::workspace::{WorkspaceCreateRequest, WorkspacesCreateBody};
 use std::{collections::BTreeMap, sync::Arc};
 use support::{FakeSessions, wait_for};
@@ -58,9 +60,24 @@ fn cwd_changed(
     previous: &std::path::Path,
     directory: &std::path::Path,
 ) -> EventEnvelope<SessionCwdChangePayload> {
+    cwd_changed_with_kind(
+        session,
+        previous,
+        directory,
+        CwdChangeKind::SessionDirectory,
+    )
+}
+
+fn cwd_changed_with_kind(
+    session: &str,
+    previous: &std::path::Path,
+    directory: &std::path::Path,
+    kind: CwdChangeKind,
+) -> EventEnvelope<SessionCwdChangePayload> {
     session_envelope(
         session,
         SessionCwdChangePayload {
+            kind,
             previous_directory: previous.to_path_buf(),
             directory: directory.to_path_buf(),
             trusted: true,
@@ -363,6 +380,26 @@ async fn session_events_maintain_associations() {
         .expect("sessions listed");
     assert!(moved.iter().any(|id| id.as_str() == "session-2"));
 
+    // Worktree 临时切换运行时目录不改变会话的 Workspace 归属：不换绑、不登记临时目录。
+    let worktree = support::directory(&harness, "worktree");
+    context
+        .emit::<SessionCwdChangeEvent>(cwd_changed_with_kind(
+            "session-2",
+            &b,
+            &worktree,
+            CwdChangeKind::RuntimeDirectory,
+        ))
+        .expect("event dispatched");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(ids("ws_1").await.len(), 1);
+    assert_eq!(ids("ws_2").await.len(), 2);
+    let workspaces = service
+        .call_async(|service, _| async move { service.list_workspaces(None).await })
+        .await
+        .expect("service reachable")
+        .expect("workspaces listed");
+    assert_eq!(workspaces.data.len(), 2, "运行时目录不登记新 Workspace");
+
     // 会话恢复不改变关联：已关联的会话保持原样，未关联的会话不会因为恢复而被关联。
     let before = ids("ws_1").await;
     context
@@ -387,7 +424,12 @@ async fn session_events_maintain_associations() {
         .await
         .expect("event dispatched");
     assert_eq!(ids("ws_2").await.len(), 1);
-    assert!(ids("ws_2").await.iter().any(|id| id.as_str() == "session-2"));
+    assert!(
+        ids("ws_2")
+            .await
+            .iter()
+            .any(|id| id.as_str() == "session-2")
+    );
     let after_delete = service
         .call_async(|service, _| async move { service.list_workspaces(None).await })
         .await

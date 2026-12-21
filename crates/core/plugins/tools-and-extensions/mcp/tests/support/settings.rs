@@ -45,6 +45,11 @@ impl Home {
         self.global_store.to_string_lossy().replace('\\', "/")
     }
 
+    /// Replace user settings so the next provider read observes the requested feature flags.
+    pub fn write_user_settings(&self, text: &str) {
+        std::fs::write(&self.user_settings, text).unwrap();
+    }
+
     /// 挂载配置插件，它的用户目录和主目录都在临时目录里。要在挂载 MCP 插件之前调用。
     pub async fn mount(&self, context: &Context) {
         let paths = SettingsPaths {
