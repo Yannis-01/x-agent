@@ -156,6 +156,12 @@ pub struct Member {
     pub updated_at: DateTime<Utc>,
     /// 成员登记的任务编号；任务运行时不可用时为 `None`，不得用 `AgentId` 冒充。
     pub task_id: Option<TaskId>,
+    /// 成员进入计划模式前的权限模式名；`None` 表示不在计划模式或已切回。
+    ///
+    /// 派生时 `force_plan=true` 会先让成员会话进入 `plan`，把请求的权限模式（缺省
+    /// `auto`）记在这里；leader 批准计划后切回该模式并清空，拒绝则保持 `plan`。
+    #[serde(default)]
+    pub pre_plan_mode: Option<String>,
 }
 
 /// 一份团队档案。
@@ -183,10 +189,75 @@ pub struct TeamManifest {
     pub allowed_paths: Vec<String>,
     /// 在界面上隐藏的终端页标识；空列表表示不隐藏。
     pub hidden_terminal_pages: Vec<String>,
+    /// 建档时解析的队友默认模型快照；`None` 表示不指定，交给运行时默认。
+    ///
+    /// 只在建队时读一次配置：之后修改配置不影响已有团队，只影响新建团队。派生成员时
+    /// `CreateMemberRequest.model` 优先于它，两者都没有时成员使用 `None`。
+    #[serde(default)]
+    pub teammate_default_model: Option<MemberModel>,
+    /// 建档时定稿的成员运行后端；旧档案缺字段时按进程内兼容读取。
+    ///
+    /// 后续成员都复用这个值，运行期环境变化不影响已存在的团队。
+    #[serde(default)]
+    pub teammate_backend: TeamBackend,
     /// 档案版本号；每次写入递增，用作原子替换的冲突校验。
     pub revision: u64,
     /// 成员表；leader 不在其中。
     pub members: Vec<Member>,
+}
+
+impl Default for TeamBackend {
+    /// 旧档案没有这个字段时的兼容取值：进程内。
+    fn default() -> Self {
+        Self::InProcess
+    }
+}
+
+impl Default for Member {
+    /// 仅用于结构体字面量的 `..Default::default()`；业务代码必须显式写全部字段。
+    fn default() -> Self {
+        let now = DateTime::<Utc>::UNIX_EPOCH;
+        Self {
+            member_id: String::new(),
+            name: String::new(),
+            member_agent_id: AgentId::from(String::new()),
+            agent_type: None,
+            backend: TeamBackend::InProcess,
+            cwd: PathBuf::new(),
+            initial_task: None,
+            model: None,
+            color: None,
+            force_plan: false,
+            status: MemberStatus::Idle,
+            permission_mode: None,
+            joined_at: now,
+            updated_at: now,
+            task_id: None,
+            pre_plan_mode: None,
+        }
+    }
+}
+
+impl Default for TeamManifest {
+    /// 仅用于结构体字面量的 `..Default::default()`；业务代码必须显式写全部字段。
+    fn default() -> Self {
+        let now = DateTime::<Utc>::UNIX_EPOCH;
+        Self {
+            team_id: String::new(),
+            name: String::new(),
+            description: None,
+            created_at: now,
+            updated_at: now,
+            leader_id: AgentId::from(String::new()),
+            leader_session: None,
+            allowed_paths: Vec::new(),
+            hidden_terminal_pages: Vec::new(),
+            teammate_default_model: None,
+            teammate_backend: TeamBackend::InProcess,
+            revision: 0,
+            members: Vec::new(),
+        }
+    }
 }
 
 /// 团队档案的对外投影。

@@ -1,32 +1,28 @@
-//! Wrong-owner construction is rejected before prepare can perform any work.
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime};
-use std::{convert::Infallible, io};
-struct Foreign;
-impl Plugin for Foreign {
-    type Config = ();
-    type Input = ();
-    type PrepareError = Infallible;
-    type ApplyError = io::Error;
-    fn name(&self) -> &str {
-        "test.foreign.component"
-    }
-    fn prepare(&self, _: ()) -> Result<(), Infallible> {
-        panic!("foreign component must not be prepared")
-    }
-    fn inject(&self, _: &()) -> InjectSpec {
-        InjectSpec::none()
-    }
-    async fn apply(&self, _: PluginRunContext, _: &()) -> Result<(), io::Error> {
-        panic!("foreign component must not be applied")
-    }
+//! Contract tests for the single memory_management logical plugin.
+
+#[test]
+fn memory_management_descriptor_matches_catalog() {
+    assert_eq!(
+        codeagent_plugin_memory_management::PLUGIN_ID,
+        "memory_management"
+    );
+    assert_eq!(
+        codeagent_plugin_memory_management::DESCRIPTOR.plugin_id,
+        "memory_management"
+    );
+    assert_eq!(
+        codeagent_plugin_memory_management::DESCRIPTOR.crate_name,
+        Some("codeagent_plugin_memory_management")
+    );
 }
-#[tokio::test]
-async fn factory_rejects_a_component_from_another_logical_owner_before_prepare() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let error = codeagent_plugin_memory_management::Factory
-        .activate(&runtime.context(), Foreign, ())
-        .await
-        .err()
-        .expect("wrong owner");
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-}
+
+#[path = "contract/memory_global.rs"]
+mod memory_global;
+#[path = "contract/memory_index.rs"]
+mod memory_index;
+#[path = "contract/memory_index_fts5.rs"]
+mod memory_index_fts5;
+#[path = "contract/memory_stats.rs"]
+mod memory_stats;
+#[path = "contract/memory_workspace.rs"]
+mod memory_workspace;

@@ -31,7 +31,19 @@ use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
-use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
+use codeagent_plugin_memory_management::memory_agents::{MemoryAgentsConfig, MemoryAgentsPlugin};
+use codeagent_plugin_memory_management::memory_auto_experience::{AutoExperienceConfig, MemoryAutoExperiencePlugin};
+use codeagent_plugin_memory_management::memory_auto_workspace::{AutoWorkspaceConfig, MemoryAutoWorkspacePlugin};
+use codeagent_plugin_memory_management::memory_dream::{DreamConfig, MemoryDreamPlugin};
+use codeagent_plugin_memory_management::memory_eliminate::MemoryEliminatePlugin;
+use codeagent_plugin_memory_management::memory_experience::{MemoryExperienceConfig, MemoryExperiencePlugin};
+use codeagent_plugin_memory_management::memory_global::{MemoryGlobalConfig, MemoryGlobalPlugin};
+use codeagent_plugin_memory_management::memory_index::MemoryIndexPlugin;
+use codeagent_plugin_memory_management::memory_index_fts5::MemoryIndexFts5Plugin;
+use codeagent_plugin_memory_management::memory_migration::{MemoryMigrationConfig, MemoryMigrationPlugin};
+use codeagent_plugin_memory_management::memory_rules::{MemoryRulesConfig, MemoryRulesPlugin};
+use codeagent_plugin_memory_management::memory_stats::{MemoryStatsConfig, MemoryStatsPlugin};
+use codeagent_plugin_memory_management::memory_workspace::MemoryWorkspacePlugin;
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -45,8 +57,6 @@ use codeagent_plugin_session_management::codeagent::session_worktree::SessionWor
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
-use codeagent_plugin_session_state::SessionStatePlugin;
-use session_state_contracts::SessionStateService;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
@@ -90,6 +100,7 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::EffectLedgerPlugin;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
+use codeagent_plugin_session_state::SessionStatePlugin;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
@@ -114,6 +125,12 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
 };
+use context_management_contracts::memory::{
+    MemoryAgentsService, MemoryAutoExperienceService, MemoryAutoWorkspaceService,
+    MemoryDreamService, MemoryEliminateService, MemoryExperienceService, MemoryGlobalService,
+    MemoryIndexService, MemoryMigrationService, MemoryRulesService, MemoryStatsService,
+    MemoryWorkspaceService,
+};
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
     SessionMetaCwdService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
@@ -131,6 +148,7 @@ use git_contracts::GitService;
 use lightweight_memory_monitor_contracts::services::MemorySamplingService;
 use mcp_contracts::McpService;
 use plugin_management_contracts::PluginManagementService;
+use session_state_contracts::SessionStateService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
@@ -497,9 +515,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, WasiHostService>(WasiHostPlugin, WasmLimits::default())
         .await?;
-    runtime
-        .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
-        .await?;
+    // 旧 SQLite 记忆链路已移除；默认装配只挂载新 memory-workspace 召回链路。
     Ok(())
 }
 
@@ -982,6 +998,77 @@ pub(super) async fn mount_context(
         }),
     );
     execute_segment(runtime, segment, &mut actions).await?;
+    // 记忆管理第一阶段插件：检索契约 → FTS5 → 公共统计 → 工作目录记忆。
+    // 独立上下文栈测试可能未挂载 fs 插件；生产装配会先挂载 fs。
+    if runtime.service::<FileSystemService>().is_ok() {
+        runtime
+            .mount_service::<_, MemoryIndexService>(MemoryIndexPlugin, ())
+            .await?;
+        let fts5_state = runtime
+            .mount(
+                PluginId::from("memory-index-fts5"),
+                MemoryIndexFts5Plugin,
+                (),
+            )
+            .await?;
+        if fts5_state != FiberState::Active {
+            return Err(io::Error::other(format!(
+                "built-in plugin memory-index-fts5 did not become active: {fts5_state:?}"
+            )));
+        }
+        runtime
+            .mount_service::<_, MemoryStatsService>(MemoryStatsPlugin, MemoryStatsConfig::default())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryGlobalService>(
+                MemoryGlobalPlugin,
+                MemoryGlobalConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryRulesService>(MemoryRulesPlugin, MemoryRulesConfig::default())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryWorkspaceService>(MemoryWorkspacePlugin, ())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAgentsService>(
+                MemoryAgentsPlugin,
+                MemoryAgentsConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryExperienceService>(
+                MemoryExperiencePlugin,
+                MemoryExperienceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryMigrationService>(
+                MemoryMigrationPlugin,
+                MemoryMigrationConfig,
+            )
+            .await?;
+        // 记忆管理第三阶段：淘汰 → 自动工作目录提取 → 自动经验提取 → 定时整理。
+        runtime
+            .mount_service::<_, MemoryEliminateService>(MemoryEliminatePlugin, ())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAutoWorkspaceService>(
+                MemoryAutoWorkspacePlugin,
+                AutoWorkspaceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAutoExperienceService>(
+                MemoryAutoExperiencePlugin,
+                AutoExperienceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryDreamService>(MemoryDreamPlugin, DreamConfig::default())
+            .await?;
+    }
     Ok(())
 }
 
@@ -1715,6 +1802,19 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        MemoryDreamService::NAME,
+        MemoryAutoExperienceService::NAME,
+        MemoryAutoWorkspaceService::NAME,
+        MemoryEliminateService::NAME,
+        MemoryMigrationService::NAME,
+        MemoryExperienceService::NAME,
+        MemoryAgentsService::NAME,
+        MemoryRulesService::NAME,
+        MemoryGlobalService::NAME,
+        MemoryWorkspaceService::NAME,
+        MemoryStatsService::NAME,
+        "memory-index-fts5",
+        MemoryIndexService::NAME,
         // 四个 context LLM 服务依赖会话服务、上下文服务与模型目录，先于它们卸载。
         ContextBtwService::NAME,
         ContextRecapService::NAME,
@@ -1735,7 +1835,6 @@ pub(super) async fn retire(
         AgentRuntimeService::NAME,
         CompactService::NAME,
         SessionStateService::NAME,
-        MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,
         WorkerHostService::NAME,

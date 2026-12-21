@@ -154,8 +154,10 @@ async fn a_missing_catalogue_keeps_the_unavailable_response() {
         .await
         .expect("read the error body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error body is JSON");
-    assert_eq!(body["code"], "unavailable");
-    assert_eq!(body["detail"], "subagent catalogue is not mounted");
-    assert_eq!(body["status"], 503);
-    assert_eq!(body["retryable"], false);
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert_eq!(
+        body["error"]["message"],
+        "subagent catalogue is not mounted"
+    );
+    assert_eq!(body["error"]["error_code"], "agent.unavailable");
 }

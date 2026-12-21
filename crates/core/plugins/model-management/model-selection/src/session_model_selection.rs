@@ -31,6 +31,7 @@ pub struct TranscriptModelStore {
     sessions: ServiceRef<SessionService>,
     metadata: ServiceRef<SessionMetaService>,
     writes: Arc<Mutex<()>>,
+    publisher: Option<cordis_plugin_sdk::PluginRunContext>,
     pending: Option<Arc<PendingCheck>>,
     initial: Arc<std::sync::Mutex<HashMap<SessionId, InMemoryChoice>>>,
 }
@@ -46,6 +47,30 @@ impl TranscriptModelReader for TranscriptModelStore {
 }
 
 impl TranscriptModelStore {
+    pub(crate) fn enable_notifications(&mut self, context: cordis_plugin_sdk::PluginRunContext) {
+        self.publisher = Some(context);
+    }
+
+    fn notify_changed(&self, id: &SessionId, model: &ModelRef) {
+        use cac_llm_contracts::events::envelope;
+        use model_selection_contracts::events::{SessionModelChanged, SessionModelChangedEvent};
+        let Some(publisher) = &self.publisher else {
+            return;
+        };
+        let event = envelope::<SessionModelChangedEvent, _>(
+            crate::PLUGIN_ID,
+            SessionModelChanged {
+                model_id: model.model_id.clone(),
+                provider_id: model.provider_id.clone(),
+            },
+        )
+        .with_visibility(SessionModelChangedEvent::VISIBILITY)
+        .with_session_id(id.to_string());
+        if publisher.emit::<SessionModelChangedEvent>(event).is_err() {
+            tracing::warn!("failed to emit session model change");
+        }
+    }
+
     pub fn new(
         sessions: ServiceRef<SessionService>,
         metadata: ServiceRef<SessionMetaService>,
@@ -54,6 +79,7 @@ impl TranscriptModelStore {
             sessions,
             metadata,
             writes: Arc::new(Mutex::new(())),
+            publisher: None,
             pending: None,
             initial: Default::default(),
         }
@@ -243,15 +269,19 @@ impl TranscriptModelSession<'_> {
         model: &ModelRef,
         name: Option<String>,
     ) -> Result<(), TranscriptModelError> {
-        let _serial = self.store.writes.lock().await;
+        let serial = self.store.writes.lock().await;
         // A pending creation may only have an in-memory choice. An explicit
         // selection must still materialize it before the first prompt.
-        if !self.store.choices().contains_key(&self.id)
-            && matches!(self.get().await,Ok(Some(ref saved)) if saved==model)
-        {
+        let unchanged = matches!(self.get().await, Ok(Some(ref saved)) if saved == model);
+        if unchanged && !self.store.choices().contains_key(&self.id) {
             return Ok(());
         }
-        self.commit(model, name, false).await
+        self.commit(model, name, false).await?;
+        drop(serial);
+        if !unchanged {
+            self.store.notify_changed(&self.id, model);
+        }
+        Ok(())
     }
 
     /// 缺省值和创建事件都不能覆盖已经提交的切模，以锁内读到的实际值为准。
@@ -261,11 +291,14 @@ impl TranscriptModelSession<'_> {
         name: Option<String>,
         active_only: bool,
     ) -> Result<ModelRef, TranscriptModelError> {
-        let _serial = self.store.writes.lock().await;
+        let serial = self.store.writes.lock().await;
         if let Some(saved) = self.get().await? {
             return Ok(saved);
         }
         self.commit(&model, name, active_only).await?;
+        // A later materialization only persists this choice and must not notify again.
+        drop(serial);
+        self.store.notify_changed(&self.id, &model);
         Ok(model)
     }
 

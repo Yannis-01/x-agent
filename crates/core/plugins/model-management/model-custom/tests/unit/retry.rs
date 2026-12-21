@@ -117,6 +117,7 @@ async fn retry_reports_hidden_timeout_before_reopening() {
     let chunks: Vec<_> = with_attempt_observer(
         Arc::new(move |event| {
             captured.lock().unwrap().push(match event {
+                AttemptEvent::RetryScheduled(_) => "scheduled",
                 AttemptEvent::RetryTimeout => "timeout",
                 AttemptEvent::Start => "start",
                 _ => "unexpected",
@@ -126,7 +127,7 @@ async fn retry_reports_hidden_timeout_before_reopening() {
     )
     .await;
     assert!(matches!(chunks.last(), Some(ModelChunk::Finish(Ok(_)))));
-    assert_eq!(*events.lock().unwrap(), ["timeout", "start"]);
+    assert_eq!(*events.lock().unwrap(), ["scheduled", "timeout", "start"]);
 }
 
 #[tokio::test]
@@ -137,19 +138,38 @@ async fn retry_hides_abandoned_header_and_delivers_one_final_result() {
         first_failure: || ErrorCategory::RateLimited.into(),
     });
     let adapter = RetryAdapter::wrap(upstream.clone(), 2);
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = observed.clone();
+    let calls = upstream.clone();
+    use cac_llm_contracts::request_log::{AttemptEvent, with_attempt_observer};
     let reopened = Arc::new(AtomicUsize::new(0));
     let observed_reopen = reopened.clone();
-    let chunks: Vec<_> = cac_llm_contracts::request_log::with_attempt_observer(
-        Arc::new(move |event| {
-            if matches!(event, cac_llm_contracts::request_log::AttemptEvent::Start) {
+    let chunks: Vec<_> = with_attempt_observer(
+        Arc::new(move |event| match event {
+            AttemptEvent::Start => {
                 observed_reopen.fetch_add(1, Ordering::SeqCst);
             }
+            AttemptEvent::RetryScheduled(decision) => {
+                assert_eq!(
+                    calls.calls.load(Ordering::SeqCst),
+                    1,
+                    "notify before opening the retry"
+                );
+                capture.lock().unwrap().push(decision);
+            }
+            _ => {}
         }),
         adapter.stream(request(), context()).collect(),
     )
     .await;
     assert_eq!(reopened.load(Ordering::SeqCst), 1);
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].retry_number, 1);
+    assert_eq!(observed[0].max_retries, 2);
+    assert_eq!(observed[0].delay, Duration::ZERO);
+    assert_eq!(observed[0].error_category, ErrorCategory::RateLimited);
     assert!(matches!(
         chunks.as_slice(),
         [

@@ -23,9 +23,9 @@ async fn signed_wasi_manifest_blocks_worker_in_either_assembly_order() {
             async |service| {
                 if worker_first {
                     service.attach_installed_worker(worker, &profile).await?;
-                    service.configure_wasi(&[wasi], None).await
+                    service.configure_wasi(&[wasi]).await
                 } else {
-                    service.configure_wasi(&[wasi], None).await?;
+                    service.configure_wasi(&[wasi]).await?;
                     service
                         .attach_installed_online_worker(worker, &profile)
                         .await

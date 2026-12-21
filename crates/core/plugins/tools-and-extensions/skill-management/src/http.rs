@@ -17,15 +17,15 @@
 //! 使用进程的当前工作目录。
 
 use agent_plugin_http::{
-    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
 };
 use axum::{
     extract::Extension,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::skill::{SkillGetPath, SkillGetQuery, SkillGetQueryScope};
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
 use extension_management_contracts::extensions::SkillDetail;
@@ -132,40 +132,51 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
+    api_error(
+        StatusCode::UNAUTHORIZED,
+        ApiErrorCode::Unauthorized,
+        "Bearer token required",
     )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+}
+
+/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
+/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
+fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
+    ApiError::new(status, code, message)
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .into_response()
 }
 
 fn extension_error(error: skill_command_contracts::ExtensionError) -> Response {
     use skill_command_contracts::ExtensionError;
-    let (status, code) = match &error {
-        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+    // 先取出说明文字，再按错误的种类选择状态码和类别。
+    let message = error.to_string();
+    match error {
+        ExtensionError::NotFound(_) => ApiError::not_found("not_found", message).into_response(),
         ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
-            (StatusCode::FORBIDDEN, "permission_denied")
+            api_error(StatusCode::FORBIDDEN, ApiErrorCode::Forbidden, message)
         }
-        ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
-        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
-        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
-    };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
-        .into_response()
+        ExtensionError::Locked(_) => {
+            api_error(StatusCode::CONFLICT, ApiErrorCode::Conflict, message)
+        }
+        ExtensionError::Invalid(_, _) => {
+            ApiError::invalid_request("validation", message).into_response()
+        }
+        ExtensionError::Unavailable(_) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+            message,
+        ),
+        // 这个来源不提供该操作（例如插件提供的资产不能被删除）。`ApiError`
+        // 对 405 没有固定的类别，与 `method_not_allowed()` 保持一致。
+        ExtensionError::Unsupported(_) => api_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            ApiErrorCode::InvalidRequest,
+            message,
+        ),
+    }
 }
 
 /// enable / disable / remove 共用的回执形状：`{ success, message }`。
@@ -718,13 +729,7 @@ async fn validate(
     .await;
     let errors = match loaded {
         // 阻塞任务 panic 或被取消：按内部错误处理，不把请求挂死。
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new("internal", error.to_string(), true)),
-            )
-                .into_response();
-        }
+        Err(error) => return ApiError::internal(error.to_string()).into_response(),
         Ok(Err(error)) => vec![SkillValidationError {
             field: "path".into(),
             line: None,

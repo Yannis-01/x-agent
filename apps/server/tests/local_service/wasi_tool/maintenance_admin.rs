@@ -61,10 +61,7 @@ async fn a_native_launcher_can_repair_wasi_routing_while_in_operator_maintenance
             .await
             .unwrap();
     service
-        .configure_wasi(
-            &[WasiTextBinding::parse(&format!("uppercase={PLUGIN}@1.0.0")).unwrap()],
-            None,
-        )
+        .configure_wasi(&[WasiTextBinding::parse(&format!("uppercase={PLUGIN}@1.0.0")).unwrap()])
         .await
         .unwrap();
     let devices = service.device_credentials().unwrap();

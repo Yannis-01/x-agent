@@ -16,15 +16,15 @@
 //! 使用进程的当前工作目录。
 
 use agent_plugin_http::{
-    DeclaredRoute, HttpRegistrar, Json, Method, Path, Query, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
 };
 use axum::{
     extract::Extension,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::command::{
     CommandDeletePath, CommandDeleteQuery, CommandDeleteQueryScope, CommandDetailPath,
     CommandDetailQuery, CommandDetailQueryScope, CommandListAllQuery, CommandListQuery,
@@ -92,38 +92,32 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 
+/// 未经授权的响应。`ApiError` 转换为响应时自带 `WWW-Authenticate` 头。
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    let mut response = (
-        status,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    ApiError::bearer_required().into_response()
 }
 
 fn extension_error(error: ExtensionError) -> Response {
     let (status, code) = match &error {
-        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
         ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
-            (StatusCode::FORBIDDEN, "permission_denied")
+            (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden)
         }
-        ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
-        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
-        ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        ExtensionError::Locked(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        ExtensionError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
         // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
-        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
+        ExtensionError::Unsupported(_) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            ApiErrorCode::UnsupportedFeature,
+        ),
     };
-    (
-        status,
-        Json(ErrorResponse::new(code, error.to_string(), false).with_status(status.as_u16())),
-    )
+    ApiError::new(status, code, error.to_string())
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code(format!("command.{}", code.as_str()))
         .into_response()
 }
 
@@ -492,6 +486,17 @@ fn detail_v2(
     .into_response()
 }
 
+// The v2 command deletion contract uses the session domain for missing commands.
+fn delete_error(error: ExtensionError) -> Response {
+    match error {
+        ExtensionError::NotFound(name) => {
+            ApiError::not_found("session.not_found", format!("Command \"{name}\" not found"))
+                .into_response()
+        }
+        other => extension_error(other),
+    }
+}
+
 /// `DELETE /api/v2/command/{commandId}`：v2 的删除。与 v1 一样由目录使用
 /// 磁盘上的原生路径删除；回执里带上被删除文件的位置。
 fn delete_v2(
@@ -508,10 +513,10 @@ fn delete_v2(
     });
     let command = match service.get_at(&path.command_id, Some(&directory)) {
         Ok(value) => value,
-        Err(error) => return extension_error(error),
+        Err(error) => return delete_error(error),
     };
     if wanted.is_some_and(|scope| scope != command.summary.scope) {
-        return extension_error(ExtensionError::NotFound(path.command_id.clone()));
+        return delete_error(ExtensionError::NotFound(path.command_id.clone()));
     }
     // 给出作用域时只删除该作用域里的那一份，不回退到另一个作用域的副本。
     match service.remove_at(
@@ -524,7 +529,7 @@ fn delete_v2(
         })
         .into_response(),
         // 目录里已经没有这个命令：如实报告未删除，不回执成功。
-        Ok(false) => extension_error(ExtensionError::NotFound(path.command_id.clone())),
-        Err(error) => extension_error(error),
+        Ok(false) => delete_error(ExtensionError::NotFound(path.command_id.clone())),
+        Err(error) => delete_error(error),
     }
 }

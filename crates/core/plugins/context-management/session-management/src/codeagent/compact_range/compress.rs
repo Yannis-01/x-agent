@@ -730,7 +730,7 @@ fn produced(value: Value) -> ToolBodyOutput {
     ToolBodyOutput::Produced(ToolRawOutput::new(value))
 }
 
-/// 子 agent 判定：继承树存在且根节点不是当前节点时，调用方是某个 agent 的后代。
+/// 子 agent 判定：身份存在且根节点不是当前节点时，调用方是某个 agent 的后代。
 fn is_subagent(identity: Option<&core_contracts::AgentIdentity>) -> bool {
     identity.is_some_and(core_contracts::AgentIdentity::is_descendant)
 }

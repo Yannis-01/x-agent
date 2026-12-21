@@ -147,9 +147,9 @@ mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
 pub(crate) mod worker_health;
+mod loopback;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
-pub(crate) mod wasi_memory;
 pub(crate) mod wasi_online;
 mod wasi_tool;
 
@@ -250,7 +250,6 @@ pub struct LocalService {
     plugin_inventory: Option<InstalledPluginInventory>,
     installed_worker: Option<InstalledWorkerRuntime>,
     plugin_admin: Option<plugin_admin_runtime::PluginAdminRuntime>,
-    wasi_memory: Option<Arc<crate::wasi_memory::WasiMemory>>,
     wasi_online: Option<wasi_online::WasiOnline>,
     checkpoint_key: Option<CheckpointSealKey>,
     deletion_fence: SessionDeletionFence,

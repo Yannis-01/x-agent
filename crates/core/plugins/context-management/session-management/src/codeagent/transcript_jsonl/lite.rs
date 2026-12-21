@@ -34,6 +34,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, EntryValue, SubSessionSummary, TranscriptError, TranscriptSummary,
 };
@@ -46,6 +47,8 @@ use super::format::{
     record_kind, split_lines,
 };
 use super::layout::{Layout, SUBAGENTS_DIR, validate_session_id};
+use super::raw_scan::{plain_string, skip_json_value, skip_ws};
+use super::time::parse_iso8601_millis;
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -350,6 +353,15 @@ struct FileStats {
 
 /// 顺序读完 `reader`（应位于文件开头）统计 [`FileStats`]。单行可达数百 KB：用 `read_until` 读进
 /// 复用的缓冲；没有 `\n` 结尾的末行仍作为一行参与解析。
+/// 已登记会话恢复摘要用：只读文件 head 窗口（最多 64KiB）提取 `first_prompt`，不做全文件计数扫描。
+pub(crate) fn head_prompt_for_path(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let head = read_head(&mut file, size).ok()?;
+    let parsed = parse_window(&head);
+    first_prompt(&parsed)
+}
+
 fn count_file(mut reader: impl BufRead) -> io::Result<FileStats> {
     let mut stats = FileStats::default();
     let mut line: Vec<u8> = Vec::new();
@@ -358,6 +370,16 @@ fn count_file(mut reader: impl BufRead) -> io::Result<FileStats> {
         // 读到 0 字节即 EOF。
         if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(stats);
+        }
+        // 现代写入端的行不需要整条反序列化：只看行首的 type 与 timestamp 即可计数。
+        if let Some(fast) = fast_count_line(&line) {
+            stats.records += 1;
+            stats.messages += fast.messages;
+            if let Some(millis) = fast.timestamp {
+                stats.first_timestamp.get_or_insert(millis);
+                stats.last_timestamp = Some(millis);
+            }
+            continue;
         }
         let Some(record) = parse_record(&line, 0) else {
             continue;
@@ -371,8 +393,79 @@ fn count_file(mut reader: impl BufRead) -> io::Result<FileStats> {
     }
 }
 
+/// 行首快扫结果：一条可解析记录贡献的消息数与时间戳。
+struct FastLine {
+    messages: u64,
+    timestamp: Option<u64>,
+}
+
+/// 现代写入端产出的行：`type` 在最前，`timestamp` 在 `uuid` 之后紧邻出现。
+///
+/// 只覆盖不需要 `subtype` / `op` 载荷就能判定消息数的普通条目；`system`、`branch`、操作条目、
+/// 旧格式（没有行内修订号或键序不同）、未知类别与损坏行都返回 `None`，交回完整解析。
+fn fast_count_line(line: &[u8]) -> Option<FastLine> {
+    let mut end = line.len();
+    while end > 0 && line[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 || line[end - 1] != b'}' {
+        return None;
+    }
+    let line = &line[..end];
+    let mut at = skip_ws(line, 0);
+    if line.get(at) != Some(&b'{') {
+        return None;
+    }
+    at = skip_ws(line, at + 1);
+    let (key, next) = plain_string(line, at)?;
+    if key != b"type" {
+        return None;
+    }
+    at = skip_ws(line, next);
+    if line.get(at) != Some(&b':') {
+        return None;
+    }
+    at = skip_ws(line, at + 1);
+    let (disk_type, next) = plain_string(line, at)?;
+    let disk_type = std::str::from_utf8(disk_type).ok()?;
+    if matches!(disk_type, "system" | "branch" | "operation" | "op") {
+        return None;
+    }
+    let entry_type = EntryType::from_disk(disk_type, None)?;
+    let messages = u64::from(matches!(entry_type, EntryType::TranscriptMessage));
+    let mut at = skip_ws(line, next);
+    loop {
+        if line.get(at) != Some(&b',') {
+            return None;
+        }
+        at = skip_ws(line, at + 1);
+        let (key, next) = plain_string(line, at)?;
+        at = skip_ws(line, next);
+        if line.get(at) != Some(&b':') {
+            return None;
+        }
+        at = skip_ws(line, at + 1);
+        match key {
+            b"timestamp" => {
+                let (value, next) = plain_string(line, at)?;
+                return Some(FastLine {
+                    messages,
+                    timestamp: std::str::from_utf8(value)
+                        .ok()
+                        .and_then(parse_iso8601_millis),
+                });
+            }
+            b"message" | b"content" => return None,
+            _ => {
+                at = skip_json_value(line, at)?;
+                at = skip_ws(line, at);
+            }
+        }
+    }
+}
+
 /// 一条记录贡献的消息数：消息条目 1 条；操作条目按内联消息数计；其余 0。
-fn message_count(entry: &EntryValue) -> u64 {
+pub(crate) fn message_count(entry: &EntryValue) -> u64 {
     match record_kind(entry) {
         Some(RecordKind::Message) => 1,
         Some(RecordKind::Op) => entry

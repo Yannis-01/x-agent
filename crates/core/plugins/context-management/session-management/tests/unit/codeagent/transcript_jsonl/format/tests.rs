@@ -521,3 +521,29 @@ fn scan_line_tags_bails_out_to_full_parse_when_unsure() {
     assert_eq!(tags.entry_type, Some(EntryType::TranscriptMessage));
     assert!(tags.has_inline_revision);
 }
+
+#[test]
+fn scan_line_type_prefix_matches_full_scan_for_common_shapes() {
+    let lines = [
+        br#"{"type":"user","uuid":"u","_codeagentRevision":1}"#.as_slice(),
+        br#"{"type":"assistant","uuid":"a","_codeagentRevision":2}"#.as_slice(),
+        br#"{"type":"attachment","message":{"type":"image"},"_codeagentRevision":3}"#.as_slice(),
+        br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#.as_slice(),
+        br#"{"type":"system","subtype":"metadata_changed","_codeagentRevision":4}"#.as_slice(),
+        br#"{"type":"summary","_codeagentRevision":5}"#.as_slice(),
+        br#"{"type":"operation","subtype":"replace","_codeagentRevision":6}"#.as_slice(),
+    ];
+    for line in lines {
+        let tags = scan_line_tags(line).expect("line is scannable");
+        assert_eq!(
+            scan_line_type_prefix(line).flatten(),
+            tags.entry_type,
+            "{}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    // 非写入端键序、转义键、非对象：交回完整扫描。
+    assert!(scan_line_type_prefix(br#"{"uuid":"u","type":"user"}"#).is_none());
+    assert!(scan_line_type_prefix(br#"{"\u0074ype":"user"}"#).is_none());
+    assert!(scan_line_type_prefix(b"not json").is_none());
+}

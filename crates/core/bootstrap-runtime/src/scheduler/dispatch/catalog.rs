@@ -24,7 +24,6 @@ pub(in crate::scheduler) struct CatalogDispatch<'a, G> {
     pub catalog: &'a LlmRuntime,
     pub gateway: &'a G,
     pub checkpoint_key: Option<&'a CheckpointSealKey>,
-    pub memory_retrieval_enabled: bool,
 }
 
 impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
@@ -48,8 +47,6 @@ impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
             gateway: self.gateway,
             observer,
             checkpoint_key: self.checkpoint_key,
-            memory_retrieval_enabled: self.memory_retrieval_enabled,
-            memory_ranker: None,
             model_runtime,
         }
     }

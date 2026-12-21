@@ -121,7 +121,7 @@ async fn plugin_routes_require_an_authenticated_identity() {
 
     let (status, body) = request(&fixture.router, Method::GET, "/api/v2/plugin", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -134,7 +134,7 @@ async fn plugin_routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -236,7 +236,9 @@ async fn device_tokens_can_read_but_cannot_write() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "auth.root_token_required");
+    // 类别是 `forbidden`，具体原因与改动前的错误码一致，保存在 `error_code` 里。
+    assert_eq!(body["error"]["code"], "forbidden");
+    assert_eq!(body["error"]["error_code"], "auth.root_token_required");
 
     let (status, body) = request(
         &fixture.router,
@@ -247,5 +249,7 @@ async fn device_tokens_can_read_but_cannot_write() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "auth.root_token_required");
+    // 类别是 `forbidden`，具体原因与改动前的错误码一致，保存在 `error_code` 里。
+    assert_eq!(body["error"]["code"], "forbidden");
+    assert_eq!(body["error"]["error_code"], "auth.root_token_required");
 }

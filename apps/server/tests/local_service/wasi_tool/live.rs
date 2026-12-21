@@ -192,7 +192,7 @@ async fn open(data: &Path, trust: TrustedKeyRing) -> LocalService {
         trust,
         async |service| {
             let binding = WasiTextBinding::parse("uppercase=fixture.online@1.0.0").unwrap();
-            service.configure_wasi(&[binding], None).await
+            service.configure_wasi(&[binding]).await
         },
         |_| Ok(()),
     )

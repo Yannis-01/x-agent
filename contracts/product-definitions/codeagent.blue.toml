@@ -61,10 +61,6 @@ plugin_id = "session_management"
 implementation = "codeagent-plugin-session-management"
 
 [[plugins]]
-plugin_id = "memory_management"
-implementation = "codeagent-plugin-memory-management"
-
-[[plugins]]
 plugin_id = "model_providers"
 implementation = "codeagent-plugin-model-providers"
 

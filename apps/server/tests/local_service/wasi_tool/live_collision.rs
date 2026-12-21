@@ -49,7 +49,7 @@ async fn wasi_then_worker_rejects_collisions_before_opening_its_worker_package()
             trust.clone(),
             async |service| {
                 let configured = WasiTextBinding::parse("uppercase=fixture.online@1.0.0").unwrap();
-                service.configure_wasi(&[configured], None).await?;
+                service.configure_wasi(&[configured]).await?;
                 if online {
                     service
                         .attach_installed_online_worker(worker, &profile)

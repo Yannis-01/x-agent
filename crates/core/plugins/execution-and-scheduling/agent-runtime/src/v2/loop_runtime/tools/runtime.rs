@@ -212,7 +212,7 @@ impl LoopEngine {
         );
         context.session_id = Some(ctx.input.session_id.clone());
         // 发起调用的代理身份随调用传递：工具与审批据此把权限询问路由回主会话，也据此分辨
-        // 自己是不是子代理。继承树字段保留给旧消费方，运行时不再构造它。
+        // 自己是不是子代理。
         context.identity = Some(ctx.agent_context().identity.clone());
         context.turn_id = ctx
             .open_turn_context()

@@ -45,7 +45,6 @@ pub enum WorkerDependencyRole {
     Control,
     TextTool,
     ModelProvider,
-    MemoryRanker,
     ArtifactExecutor,
 }
 
@@ -55,7 +54,6 @@ impl WorkerDependencyRole {
             Self::Control => "control",
             Self::TextTool => "text_tool",
             Self::ModelProvider => "model_provider",
-            Self::MemoryRanker => "memory_ranker",
             Self::ArtifactExecutor => "artifact_executor",
         }
     }

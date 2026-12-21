@@ -20,7 +20,7 @@ pub(super) mod launch;
 pub(in super::super) mod resident;
 
 pub(super) const USAGE: &str = "codeagent <service-install|service-start|service-status|service-stop|service-uninstall> --data-dir <absolute-path>";
-const INSTALL_OPTIONS: &str = "service-install options: [--release-root <absolute-path>] [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--wasm-text-tool <operation=plugin@version>]... [--wasm-memory <plugin@version>]";
+const INSTALL_OPTIONS: &str = "service-install options: [--release-root <absolute-path>] [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--wasm-text-tool <operation=plugin@version>]...";
 
 struct CliHost;
 

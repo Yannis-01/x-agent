@@ -108,6 +108,7 @@ fn kernel_tool(
 /// 按宿主提供的调用主体、模型可见范围和截止时间执行推理。
 pub struct ScopedModelRuntime<'a> {
     request_log: Option<ServiceRef<RequestLog>>,
+    events: Option<crate::model_events::ModelNotifications>,
     source: RouteSource<'a>,
     context: CallContext,
     codecs: CodecRegistry,
@@ -194,6 +195,7 @@ impl<'a> ScopedModelRuntime<'a> {
     ) -> Self {
         Self {
             request_log: None,
+            events: None,
             source: RouteSource::Catalog(CatalogScope {
                 session_default,
                 agent_models: None,
@@ -230,6 +232,11 @@ impl<'a> ScopedModelRuntime<'a> {
         self
     }
 
+    pub(crate) fn with_events(mut self, events: crate::model_events::ModelNotifications) -> Self {
+        self.events = Some(events.for_session(self.context.session_id.as_ref()));
+        self
+    }
+
     /// Provide the database-backed defaults port for catalog-based calls.
     pub fn with_call_defaults(mut self, defaults: Option<ServiceRef<ModelCallDefaults>>) -> Self {
         if let RouteSource::Catalog(scope) = &mut self.source {
@@ -257,6 +264,7 @@ impl<'a> ScopedModelRuntime<'a> {
     ) -> Self {
         Self {
             request_log: None,
+            events: None,
             source: RouteSource::Turn {
                 provider,
                 budget: TurnBudget {
@@ -316,6 +324,37 @@ impl CatalogScope<'_> {
         self.agent_models
             .and_then(|store| store.for_call(context))
             .unwrap_or_default()
+    }
+
+    fn notify_missing(
+        &self,
+        events: Option<&crate::model_events::ModelNotifications>,
+        context: &CallContext,
+        model: Option<&ModelRef>,
+    ) {
+        use model_providers_contracts::events::PermissionLossReason;
+        let (Some(events), Some(session)) = (events, context.session_id.as_ref()) else {
+            return;
+        };
+        let providers = match self.routes {
+            Some(routes) => self.catalog.providers_for(routes),
+            None => self.catalog.providers(),
+        };
+        // An empty first launch or an unconfigured provider is not a fetch failure.
+        let has_routes = providers.iter().any(|provider| !provider.models.is_empty());
+        if has_routes {
+            events.catalog_available(session);
+        }
+        if !has_routes
+            && let Some(defaults) = &self.call_defaults
+            && defaults
+                .call(|reader, _| reader.0.catalog_fetch_failed(self.routes))
+                .unwrap_or(false)
+        {
+            events.empty(session);
+        } else if let Some(model) = model {
+            events.lost(session, model, PermissionLossReason::ModelNotInCatalog);
+        }
     }
 
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
@@ -479,6 +518,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             {
                 return Err(CoreError::InvalidConfig);
             }
+            let session_events = self.events.as_ref().filter(|_| {
+                SessionModelFallback::for_call(&self.context).is_some()
+                    && core_runtime_services::llm::model_call_subagent().is_none()
+            });
             let mut context = self.context.clone();
             let (route, budget, defaults) = match &self.source {
                 RouteSource::Catalog(scope) => {
@@ -487,19 +530,38 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     let config = scope.agent_config(&self.context);
                     preference = config.preference(&controls);
                     let target = config.resolve_target(options.target);
-                    let model = scope.target(target, &self.context).await?;
+                    let selection = target.clone();
+                    let model = match scope.target(target, &self.context).await {
+                        Ok(model) => model,
+                        Err(error) => {
+                            if matches!(error, CoreError::Unavailable { .. }) {
+                                let requested = selection.and_then(|target| {
+                                    Some(ModelRef {
+                                        provider_id: target.route,
+                                        model_id: target.model_id?,
+                                    })
+                                });
+                                scope.notify_missing(
+                                    session_events,
+                                    &self.context,
+                                    requested.as_ref(),
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
                     if let Some(project) = &project {
                         context.subject_id = project.owner_id.clone().into();
                         context.workspace_id = project.workspace_id.clone().map(Into::into);
                     }
                     if let Some(defaults) = &scope.call_defaults {
-                        let provider = scope
-                            .routes
-                            .map_or_else(
-                                || scope.catalog.resolve(&model),
-                                |routes| scope.catalog.resolve_for(routes, &model),
-                            )
-                            .ok_or(MODEL_UNAVAILABLE)?;
+                        let Some(provider) = scope.routes.map_or_else(
+                            || scope.catalog.resolve(&model),
+                            |routes| scope.catalog.resolve_for(routes, &model),
+                        ) else {
+                            scope.notify_missing(session_events, &self.context, Some(&model));
+                            return Err(MODEL_UNAVAILABLE);
+                        };
                         let route = provider.bind_model()?;
                         let identity = provider.identity();
                         let routes = scope.routes.cloned();
@@ -515,7 +577,11 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         let route = match scope.routes {
                             Some(routes) => scope.catalog.bind_model_for(routes, &model),
                             None => scope.catalog.bind_model(&model),
-                        }?;
+                        };
+                        if matches!(route, Err(ErrorCategory::Unavailable)) {
+                            scope.notify_missing(session_events, &self.context, Some(&model));
+                        }
+                        let route = route?;
                         (route, None, ResolvedCallDefaults::default())
                     }
                 }
@@ -559,6 +625,16 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             }
             let model = route.model_ref().clone();
             let request_log = self.request_log.clone();
+            let events = session_events.and_then(|publisher| {
+                if let Some(session) = &context.session_id {
+                    publisher.available(session, &model, false);
+                }
+                crate::model_events::SessionModelEvents::for_call(
+                    publisher.clone(),
+                    &context,
+                    model.clone(),
+                )
+            });
             Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
                     model: model.clone(),
@@ -568,7 +644,8 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |mut call| {
+                events,
+                move |mut call, events| {
                     if let Some(id) = &context.session_id {
                         call.metadata.session_id = Some(id.as_str().to_owned());
                     }
@@ -590,7 +667,9 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                             });
                     // Share the pre-codec request with the writer, including large images.
                     let call = Arc::new(call);
-                    let request_id = uuid::Uuid::new_v4();
+                    let request_id = events
+                        .and_then(|event| uuid::Uuid::parse_str(&event.model_request_id).ok())
+                        .unwrap_or_else(uuid::Uuid::new_v4);
                     let recording = request_log.as_ref().and_then(|log| {
                         let session = context.session_id.as_ref()?;
                         let agent = core_runtime_services::llm::model_call_subagent();
@@ -622,6 +701,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     );
                     let source = match recording {
                         Some(wrap) => wrap(source),
+                        None => source,
+                    };
+                    let source = match events {
+                        Some(events) => events.observe_retries(source),
                         None => source,
                     };
                     let source = crate::reasoning_policy::scope_stream(policy, source);

@@ -52,7 +52,7 @@ async fn replaced_manager_cannot_reopen_online_routes_or_management_handles() {
     .await
     .unwrap();
     let binding = WasiTextBinding::parse("uppercase=fixture.manager@1.0.0").unwrap();
-    service.configure_wasi(&[binding], None).await.unwrap();
+    service.configure_wasi(&[binding]).await.unwrap();
     let online = service.wasi_online.as_ref().unwrap();
     let admin = &online.admins()[0];
     let command = PluginAdminCommand {

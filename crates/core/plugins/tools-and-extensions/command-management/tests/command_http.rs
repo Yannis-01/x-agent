@@ -99,7 +99,8 @@ async fn command_list_requires_a_principal_on_both_versions() {
     for path in ["/api/v1/command", "/api/v2/command"] {
         let (status, body) = call(&router, "GET", path, None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
-        assert_eq!(body["code"], "permission_denied");
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 
         let (status, body) = call(
             &router,
@@ -216,9 +217,17 @@ async fn command_delete_removes_the_file_and_v2_returns_its_path() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "session.not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review")
+    );
 
     let (status, body) = call(&router, "DELETE", "/api/v1/command/review", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 }

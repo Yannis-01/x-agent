@@ -525,6 +525,9 @@ fn merge_manifest(desired: TeamManifest, current: &TeamManifest) -> TeamManifest
         leader_session: current.leader_session.clone(),
         allowed_paths: desired.allowed_paths,
         hidden_terminal_pages: desired.hidden_terminal_pages,
+        // 建档时定稿的配置快照以磁盘为准：并发写入方不能凭一次旧读改写团队模型与后端。
+        teammate_default_model: current.teammate_default_model.clone(),
+        teammate_backend: current.teammate_backend,
         revision: current.revision.saturating_add(1),
         members: current.members.clone(),
     }

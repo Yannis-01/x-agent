@@ -10,6 +10,8 @@ logical_plugins = ["cac_llm"]
 
 [dependencies]
 chrono = "0.4"
+configuration-and-feature-flags-contracts = { workspace = true }
+core-domain-events = { workspace = true }
 context-management-contracts = { workspace = true }
 flate2 = "1"
 same-file = "1"

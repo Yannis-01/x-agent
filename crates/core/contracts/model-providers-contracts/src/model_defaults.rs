@@ -21,6 +21,11 @@ pub type ModelCallDefaultsFuture<'a> =
 
 /// Reads the configured controls for an already authorized and bound model.
 pub trait ModelCallDefaultsReader: Send + Sync {
+    /// A failed discovery in this scope. Callers must independently check for usable routes.
+    fn catalog_fetch_failed(&self, _scope: Option<&ModelRouteScope>) -> bool {
+        false
+    }
+
     /// Looks up defaults for the bound adapter identity and optional workspace scope.
     fn get<'a>(
         &'a self,

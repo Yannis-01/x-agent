@@ -476,9 +476,22 @@ async fn empty_session_returns_empty_structures() {
 async fn diff_rejects_invalid_queries_and_unavailable_worktree() {
     let mounted = mount(true).await;
     assert!(support::http::wait_for_routes(&mounted.routes, ROUTE_COUNT).await);
+    for query in ["format=json", "messageID="] {
+        let (status, body) = get(
+            &mounted.routes,
+            route(DIFF),
+            &format!("/api/v1/session/{SESSION}/diff?{query}"),
+        )
+        .await;
+        assert_eq!(status, 400, "{query} {body}");
+    }
+    let (_, baseline) = get(
+        &mounted.routes,
+        route(DIFF),
+        &format!("/api/v1/session/{SESSION}/diff"),
+    )
+    .await;
     for query in [
-        "format=json",
-        "messageID=",
         "workspace=unknown",
         "directory=relative",
         "workspace=x&directory=y",
@@ -489,7 +502,8 @@ async fn diff_rejects_invalid_queries_and_unavailable_worktree() {
             &format!("/api/v1/session/{SESSION}/diff?{query}"),
         )
         .await;
-        assert_eq!(status, 400, "{query} {body}");
+        assert_eq!(status, 200, "{query} {body}");
+        assert_eq!(body, baseline, "{query} {body}");
     }
     let (status, body) = get(
         &mounted.routes,
