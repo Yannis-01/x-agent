@@ -39,6 +39,44 @@ class SidecarAssetTests(unittest.TestCase):
         self.assertEqual(rejected, [])
 
 
+class DesktopPackageTests(unittest.TestCase):
+    def test_every_desktop_platform_zip_carries_its_own_ripgrep(self):
+        import tempfile
+        import zipfile
+
+        import desktop_common
+        import release_assets
+
+        for platform, (target, _) in sorted(desktop.TARGETS.items()):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as root:
+                core_bin = Path(root) / "codeagent.bin"
+                tui_bin = Path(root) / "codeagent-tui.bin"
+                core_bin.write_bytes(b"core")
+                tui_bin.write_bytes(b"tui")
+                output = Path(root) / f"codeagent-1.0.0-{platform}.zip"
+                desktop_common.package_desktop_zip(
+                    output,
+                    target=target,
+                    core_bin=core_bin,
+                    tui_bin=tui_bin,
+                    sidecar_assets=None,
+                    version="1.0.0",
+                    core_sha="a" * 40,
+                    tui_sha="b" * 40,
+                    compiler="rustc 1.100.0",
+                    instant="2026-01-01T00:00:00Z",
+                )
+                entry, body = release_assets.tui_executable_names(target)
+                ripgrep = release_assets.ripgrep_name(target)
+                with zipfile.ZipFile(output) as bundle:
+                    # The installers copy every member next to the product.
+                    self.assertEqual(bundle.read(ripgrep), release_assets.vendored_ripgrep(target))
+                    self.assertEqual(bundle.read(entry), b"core")
+                    self.assertEqual(bundle.read(body), b"tui")
+                # A package carrying ripgrep must still pass the release checks.
+                release_assets.inspect_archive(output)
+
+
 class DesktopBuildEnvironmentTests(unittest.TestCase):
     def test_pr_and_release_do_not_inherit_each_others_build_identity(self):
         host, pr = "CODEAGENT_BUILD", "CODEAGENT_PR_BUILD"

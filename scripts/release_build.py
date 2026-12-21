@@ -200,6 +200,12 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
                                    tui_environment, target_root / "tui-cargo")
             entry, body = tui_executable_names(target)
             assets = {entry: core["codeagent"], body: tui["codeagent-tui"]}
+            # Platform installers copy every member of a desktop package next
+            # to the product, so it carries the target's ripgrep as well.
+            ripgrep = vendored_ripgrep(target)
+            if ripgrep is None:
+                raise ReleaseError(f"the vendored ripgrep for {target} is missing from vendor/ripgrep")
+            assets[ripgrep_name(target)] = ripgrep
         current_revision, current_status = source_state()
         if current_revision != revision or (current_status and not allow_dirty):
             raise ReleaseError("Git status changed during native compilation")

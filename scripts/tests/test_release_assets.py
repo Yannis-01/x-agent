@@ -401,16 +401,31 @@ time.sleep(20)
             package(archive, self.assets(), self.metadata())
             self.assertNotIn("bin/rg.exe", inspect_archive(archive)["files"])
 
-    def test_a_tui_package_does_not_carry_ripgrep(self):
+    def test_a_desktop_package_carries_the_vendored_ripgrep_for_the_installers(self):
         from release_assets import ripgrep_name, vendored_ripgrep
         with tempfile.TemporaryDirectory() as temporary:
             target = self.metadata()["target"]
             entry, tui = tui_executable_names(target)
+            ripgrep = ripgrep_name(target)
             assets = {entry: b"native core", tui: b"native tui",
-                      ripgrep_name(target): vendored_ripgrep(target)}
+                      ripgrep: vendored_ripgrep(target)}
+            identity = {**self.metadata(), "tui_revision": "a" * 40}
+            archive = Path(temporary, "desktop.zip")
+            package(archive, assets, identity)
+            with zipfile.ZipFile(archive) as bundle:
+                self.assertEqual(bundle.read(ripgrep), vendored_ripgrep(target))
+                self.assertEqual(bundle.read(entry), b"native core")
+
+    def test_a_desktop_package_rejects_a_ripgrep_that_is_not_the_vendored_copy(self):
+        from release_assets import ripgrep_name
+        with tempfile.TemporaryDirectory() as temporary:
+            target = self.metadata()["target"]
+            entry, tui = tui_executable_names(target)
+            assets = {entry: b"native core", tui: b"native tui",
+                      ripgrep_name(target): b"a different ripgrep"}
             identity = {**self.metadata(), "tui_revision": "a" * 40}
             with self.assertRaises(ReleaseError):
-                package(Path(temporary, "tui.zip"), assets, identity)
+                package(Path(temporary, "desktop.zip"), assets, identity)
 
     def test_signed_expiration_is_checked_on_signature_request_and_verification(self):
         with tempfile.TemporaryDirectory() as temporary:

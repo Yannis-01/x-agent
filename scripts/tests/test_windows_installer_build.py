@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -220,6 +221,41 @@ class WindowsInstallerCrossBuildTests(unittest.TestCase):
                     core_bin=None,
                     tui_bin=None,
                 )
+
+
+class BundledRipgrepInstallerTests(unittest.TestCase):
+    def test_stage_payload_keeps_the_ripgrep_shipped_in_the_desktop_zip(self):
+        # The installer copies every desktop-zip member next to the product, so
+        # the ripgrep that Glob and Grep run must survive that copy unchanged.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import release_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = "x86_64-pc-windows-msvc"
+            ripgrep = release_assets.vendored_ripgrep(target)
+            self.assertIsNotNone(ripgrep)
+            desktop_zip = root / "codeagent-2.4.0-windows-x64.zip"
+            with zipfile.ZipFile(desktop_zip, "w") as zf:
+                zf.writestr("bin/codeagent.exe", b"MZcore")
+                zf.writestr("bin/tui/codeagent-tui.exe", b"MZrealtui")
+                zf.writestr("bin/rg.exe", ripgrep)
+
+            payload_dir = root / "payload"
+            MOD.stage_payload(
+                installer_root=ROOT / "packaging/windows-installer",
+                payload_dir=payload_dir,
+                version="2.4.0",
+                profile="external",
+                profile_dir=ROOT / "packaging/windows-installer/profiles/external",
+                desktop_zip=desktop_zip,
+                core_bin=None,
+                tui_bin=None,
+            )
+
+            with zipfile.ZipFile(payload_dir / "core.zip", "r") as core_zf:
+                self.assertEqual(core_zf.read("bin/rg.exe"), ripgrep)
+                self.assertEqual(core_zf.read("bin/codeagent.exe"), b"MZcore")
 
 
 if __name__ == "__main__":
