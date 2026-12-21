@@ -1531,6 +1531,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                     require_current_route: false,
                     has_model_content: codec.has_model_content,
                     sent: std::sync::atomic::AtomicBool::new(false),
+                    json_fallback: std::sync::atomic::AtomicBool::new(false),
                 }),
             };
             codec.codec.decode(
@@ -1732,11 +1733,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let fallback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fallback_requests = fallback_count.clone();
     let release_terminal = Arc::new(tokio::sync::Notify::new());
     let upstream_gate = release_terminal.clone();
     let router = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(request): Json<Value>| {
+            let fallback_requests = fallback_requests.clone();
             let upstream_gate = upstream_gate.clone();
             async move {
                 let messages = request["messages"].as_array().unwrap();
@@ -1769,6 +1773,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                         frames.push(Ok(Event::default().data("[DONE]")));
                     }
                     return Sse::new(futures_util::stream::iter(frames)).into_response();
+                }
+                if messages[0]["content"] == "gateway JSON" {
+                    fallback_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(request["stream"], true);
+                    return Json(json!({
+                        "choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                    })).into_response();
                 }
                 if messages[0]["content"] == "plain JSON" {
                     assert_eq!(request["stream"], false);
@@ -2099,6 +2111,69 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         );
     }
 
+    {
+        use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, PluginRunContext, Runtime};
+        use core_runtime_services::llm::SessionModelFallback;
+        use model_access_contracts::events::StreamingFallbackEvent;
+        let bus = Runtime::new(tokio::runtime::Handle::current());
+        let (send, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut ctx) = tokio::sync::mpsc::unbounded_channel();
+        let _plugin = bus
+            .context()
+            .inject(
+                "test.gateway-json",
+                InjectSpec::none(),
+                move |plugin: PluginRunContext| {
+                    let send = send.clone();
+                    plugin
+                        .on(Listener::<StreamingFallbackEvent>::sync(move |_, event| {
+                            send.send(event.session_id.clone()).unwrap();
+                            Ok(())
+                        })
+                        .options(ListenerOptions::global()))
+                        .unwrap();
+                    tx.send(plugin).unwrap();
+                    async { Ok::<_, std::io::Error>(()) }
+                },
+            )
+            .await
+            .unwrap();
+        let events =
+            crate::model_events::ModelNotifications::new(ctx.recv().await.unwrap()).unwrap();
+        let mut session = context();
+        session.session_id = Some(core_contracts::SessionId::from("gateway"));
+        let selected = crate::ScopedModelRuntime::for_catalog(
+            &catalog,
+            None,
+            None,
+            session.clone(),
+            crate::CodecRegistry {
+                contains: |profile| profile == "openai-chat",
+                register: |_, _| unreachable!(),
+            },
+        )
+        .with_events(events);
+        let mut selected_options = options.clone().unwrap();
+        selected_options.target = Some(model_access_contracts::inference::ModelTargetOptions {
+            route: model.provider_id.clone(),
+            model_id: Some(model.model_id.clone()),
+        });
+        call.messages[0].content = MessageContent::Text("gateway JSON".into());
+        let prepared = SessionModelFallback::Selected(model.clone())
+            .scope(
+                &session,
+                selected.prepare_call(Some(selected_options), None),
+            )
+            .await
+            .unwrap();
+        let reply = prepared.complete(call.clone()).await.unwrap();
+        assert!(
+            matches!(&reply.content[..], [ContentBlock::Text { text, .. }] if text == "recovered")
+        );
+        assert_eq!(fallback_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("gateway"));
+        assert!(rx.try_recv().is_err());
+    }
     call.messages[0].content = MessageContent::Text("plain JSON".into());
     controls.transport = Some(TransportPreference::NonStream);
     let mut unsupported = controls.clone();

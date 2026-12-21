@@ -30,6 +30,30 @@ fn reader(revision: Arc<AtomicUsize>) -> CatalogReader {
     })
 }
 
+#[test]
+fn deployment_notifications_are_owned_until_all_forced_refreshes_release() {
+    let (coord, _rx) = Coordinator::new(None, Some(publisher(Default::default())), None);
+    let activity = coord.deployment_refresh_activity();
+    assert!(!(activity.0)());
+    let deployment = coord.begin(None).unwrap().unwrap();
+    let workspace = coord
+        .begin(Some(ModelRouteScope::new(
+            "owner".to_owned(),
+            Some("workspace".to_owned()),
+        )))
+        .unwrap()
+        .unwrap();
+    assert!((activity.0)());
+    drop(deployment);
+    assert!((activity.0)());
+    drop(workspace);
+    assert!(!(activity.0)());
+
+    let (without_publisher, _rx) = Coordinator::new(None, None, None);
+    let _pending = without_publisher.begin(None).unwrap().unwrap();
+    assert!(!(without_publisher.deployment_refresh_activity().0)());
+}
+
 #[tokio::test(start_paused = true)]
 async fn forced_refresh_coalesces_and_only_completes_after_publication() {
     let release = Arc::new(Notify::new());
