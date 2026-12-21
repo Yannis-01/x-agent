@@ -14,7 +14,7 @@
 //! （`no_response_requested`）不算 API 错误。恢复响应不含 `statusPayload`：契约类型里已经没有
 //! 这个字段。
 
-use agent_plugin_http::{Json, Path};
+use agent_plugin_http::{ApiError, Json, Path};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -66,7 +66,7 @@ pub async fn list_candidates(
             ),
         )
             .into_response(),
-        Err(error) => error_response(coordination_error(error)),
+        Err(error) => recovery_failure(error),
     }
 }
 
@@ -132,7 +132,17 @@ pub async fn resume(
                 .collect(),
         })
         .into_response(),
-        Err(error) => error_response(coordination_error(error)),
+        Err(error) => recovery_failure(error),
+    }
+}
+
+fn recovery_failure(error: subagent_contracts::SubagentError) -> Response {
+    match error {
+        subagent_contracts::SubagentError::SessionNotFound { .. } => {
+            ApiError::not_found("session.subagent_recovery.not_found", "Session not found")
+                .into_response()
+        }
+        other => error_response(coordination_error(other)),
     }
 }
 

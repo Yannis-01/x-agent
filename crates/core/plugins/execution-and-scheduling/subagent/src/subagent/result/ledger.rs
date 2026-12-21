@@ -121,17 +121,24 @@ impl LedgerStoreLayer {
     /// 台账所在目录：`{session_data_dir(父会话)}/subagents`。
     ///
     /// 父会话标识来自调用方，先确认它是单段路径名再交给会话服务：`..` 与路径分隔符都不该混进
-    /// 数据目录的拼接。会话服务回答不了目录时按 [`SubagentError::Meta`] 报出，`detail`
+    /// 数据目录的拼接。父会话不存在时保留 SessionNotFound，其他目录查询错误按 [`SubagentError::Meta`] 报出，`detail`
     /// 只带稳定错误码（见模块文档）。
     fn subagents_dir(&self, parent: &SessionId) -> Result<PathBuf, SubagentError> {
         if !is_single_segment(parent.as_str()) {
             return Err(invalid_segment("session id"));
         }
-        let directory = self
-            .session
-            .api
-            .get_session_data_dir(parent)
-            .map_err(|error| session_error(&error))?;
+        let directory =
+            self.session
+                .api
+                .get_session_data_dir(parent)
+                .map_err(|error| match error {
+                    context_management_contracts::session::SessionError::NotFound => {
+                        SubagentError::SessionNotFound {
+                            session_id: parent.to_string(),
+                        }
+                    }
+                    other => session_error(&other),
+                })?;
         Ok(directory.join(SUBAGENTS_DIR))
     }
 

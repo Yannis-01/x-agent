@@ -429,12 +429,25 @@ pub(crate) struct SkillExistsQueryParams {
     pub directory: Option<String>,
 }
 
+fn required(field: &str) -> Response {
+    ApiError::validation_error(
+        "skill.invalid_request",
+        field,
+        &format!("{field} is required"),
+        &[],
+    )
+    .into_response()
+}
+
 fn exists(
     service: &SkillCatalogService,
     _headers: &HeaderMap,
     request: &RequestDirectory,
     query: &SkillExistsQueryParams,
 ) -> Response {
+    if query.id.trim().is_empty() {
+        return required("id");
+    }
     let directory = directory(query.directory.as_deref(), request);
     // 调用方指明作用域时只查该作用域：项目级和用户级可以各有一份同名技能，
     // “用户级有没有”不能用它“项目级有没有”来回答。
@@ -624,8 +637,11 @@ async fn enable(
     body: Option<Json<SkillEnableRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "id is required");
+        return required("id");
     };
+    if request.id.trim().is_empty() {
+        return required("id");
+    }
     // `state` 省略时恢复为完全启用；给出时使用设计的中间状态。
     let skill_state = match request.state {
         None => SkillState::On,
@@ -643,8 +659,11 @@ async fn disable(
     body: Option<Json<SkillDisableRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "id is required");
+        return required("id");
     };
+    if request.id.trim().is_empty() {
+        return required("id");
+    }
     let directory = directory(request.directory.as_deref(), request_dir);
     set_state(service, &request.id, SkillState::Off, &directory)
 }
@@ -675,8 +694,11 @@ async fn delete(
     body: Option<Json<SkillRemoveRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "id is required");
+        return required("id");
     };
+    if request.id.trim().is_empty() {
+        return required("id");
+    }
     let directory = directory(request.directory.as_deref(), request_dir);
     // 请求指定了作用域时，必须删除该作用域里的那一份。按名称查询得到的是
     // 同名裁决后的胜出者（项目级覆盖用户级），用它来删除会让“删除用户级技能”
@@ -717,8 +739,11 @@ async fn validate(
     body: Option<Json<SkillValidateRequest>>,
 ) -> Response {
     let Some(Json(request)) = body else {
-        return receipt(false, "filePath is required");
+        return required("filePath");
     };
+    if request.file_path.trim().is_empty() {
+        return required("filePath");
+    }
     // 读取和解析放到阻塞线程池：`filePath` 指向的是用户选择的任意文件，
     // 同步读会占住处理请求的执行线程。读取本身由校验器限制在 64 KiB 以内，
     // 所以不会按文件大小分配内存。
@@ -730,6 +755,11 @@ async fn validate(
     let errors = match loaded {
         // 阻塞任务 panic 或被取消：按内部错误处理，不把请求挂死。
         Err(error) => return ApiError::internal(error.to_string()).into_response(),
+        Ok(Err(codeagent_extension_assets::AssetError::Io(error)))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return ApiError::not_found("skill.not_found", "Skill file not found").into_response();
+        }
         Ok(Err(error)) => vec![SkillValidationError {
             field: "path".into(),
             line: None,

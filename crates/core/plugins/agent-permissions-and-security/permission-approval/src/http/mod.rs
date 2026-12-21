@@ -13,7 +13,7 @@ use crate::contracts::permission_approval::{
 use crate::contracts::services::permission_approval::{
     ExplainPermissionService, PermissionApprovalService,
 };
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
+use agent_plugin_http::{ApiError, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
     extract::Extension,
     handler::Handler,
@@ -30,7 +30,9 @@ use codeagent_plugin_permission::contracts::permission_rules::{
 };
 use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
 use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+use context_management_contracts::session::{SessionError, service::session::SessionService};
 use cordis_plugin_sdk::{Context, PluginRunContext};
+use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::permission::{
@@ -186,6 +188,21 @@ macro_rules! permission_call {
 }
 
 impl HttpState {
+    // 独立装配权限插件时可以没有会话服务。完整宿主应先检查会话，再读写目录配置。
+    fn check_directory_session(&self, id: &str) -> Result<(), Response> {
+        let Ok(sessions) = self.context.get::<SessionService>() else {
+            return Ok(());
+        };
+        let id = SessionId::from(id.to_owned());
+        match sessions.call(|service, _| service.api.get_cwd(&id)) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(SessionError::NotFound)) => {
+                Err(ApiError::not_found("session.not_found", "Session not found").into_response())
+            }
+            _ => Err(unavailable()),
+        }
+    }
+
     /// 列出全部待审批请求。
     async fn list(
         &self,
@@ -444,6 +461,9 @@ impl HttpState {
             Ok(value) => value,
             Err(response) => return response,
         };
+        if let Err(response) = self.check_directory_session(&path.session_id) {
+            return response;
+        }
         let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
             manager
                 .add_additional_directory(AddAdditionalDirectory {
@@ -482,6 +502,9 @@ impl HttpState {
             Ok(value) => value,
             Err(response) => return response,
         };
+        if let Err(response) = self.check_directory_session(&path.session_id) {
+            return response;
+        }
         let result = permission_call!(self.context, AdditionalDirectoriesService, |manager| {
             manager
                 .remove_additional_directory(RemoveAdditionalDirectory {
