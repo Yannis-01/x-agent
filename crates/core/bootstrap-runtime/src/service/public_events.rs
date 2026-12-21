@@ -19,7 +19,7 @@ pub(super) fn catalog_for(
             catalog.register(*event_type, mapping.visibility())?;
         }
     }
-    // 模型分片、工具事件与实时流由 agent-runtime 的注册器映射在激活时登记，
+    // 模型分片与工具事件由 agent-runtime 的注册器映射在激活时登记，
     // 经统一信封路径落盘；事件名就是领域事件名，对外 wire 名称在读侧转换时生成。
     // 此处预登记保持启动期目录完整。
     // `message.part.updated` 仍有 wire 写入方（内核投影与 session 映射）。
@@ -31,8 +31,6 @@ pub(super) fn catalog_for(
         "agent-runtime/loop.tool_call_progress",
         "agent-runtime/loop.tool_file_edited",
         "agent-runtime/loop.tool_file_watcher_updated",
-        "agent-runtime/loop.live_token",
-        "agent-runtime/loop.live_tool_phase",
         "agent-runtime/loop.llm_reply_started",
         "agent-runtime/loop.llm_reply_completed",
         "agent-runtime/agent.status_changed",

@@ -177,7 +177,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
             "attempt1:delta:1".into(),
             issued,
             EventAppendInput::new(
-                "message.part.delta",
+                "agent-runtime/loop.llm_chunk_received",
                 child.origin().session.clone(),
                 serde_json::json!({"text": "hello"}),
             ),
@@ -189,7 +189,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
             "attempt1:delta:1".into(),
             issued,
             EventAppendInput::new(
-                "message.part.delta",
+                "agent-runtime/loop.llm_chunk_received",
                 child.origin().session.clone(),
                 serde_json::json!({"text": "hello"}),
             ),
@@ -237,7 +237,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
                 "closed-tool".into(),
                 issued,
                 EventAppendInput::new(
-                    "message.part.delta",
+                    "agent-runtime/loop.llm_chunk_received",
                     child.origin().session.clone(),
                     serde_json::json!({})
                 )
