@@ -20,42 +20,42 @@ pub(in crate::v2::loop_runtime) struct StopState {
 
 impl StopState {
     /// 创建尚未登记任何停止的状态。
-    pub(super) fn new() -> Self {
+    pub(in crate::v2::loop_runtime) fn new() -> Self {
         Self::default()
     }
 
     /// 登记外部中断；它在运行结束时优先于停止和失败。
-    pub(super) fn interrupt(&mut self) {
+    pub(in crate::v2::loop_runtime) fn interrupt(&mut self) {
         self.interrupted = true;
     }
 
     /// 登记扩展或预算要求的停止；已有停止原因时保留先登记的原因。
-    pub(super) fn stop(&mut self, reason: StopReason) {
+    pub(in crate::v2::loop_runtime) fn stop(&mut self, reason: StopReason) {
         self.stop_reason.get_or_insert(reason);
     }
 
     /// 登记失败：本轮出错且不再重试。
-    pub(super) fn fail(&mut self) {
+    pub(in crate::v2::loop_runtime) fn fail(&mut self) {
         self.failed = true;
     }
 
     /// 返回是否不能再开启下一轮或执行下一个阶段。
-    pub(super) fn blocked(&self) -> bool {
+    pub(in crate::v2::loop_runtime) fn blocked(&self) -> bool {
         self.interrupted || self.stop_reason.is_some() || self.failed
     }
 
     /// 返回运行期间是否收到过外部中断。
-    pub(super) fn interrupted(&self) -> bool {
+    pub(in crate::v2::loop_runtime) fn interrupted(&self) -> bool {
         self.interrupted
     }
 
     /// 返回已登记的停止原因。
-    pub(super) fn stop_reason(&self) -> Option<&StopReason> {
+    pub(in crate::v2::loop_runtime) fn stop_reason(&self) -> Option<&StopReason> {
         self.stop_reason.as_ref()
     }
 
     /// 返回本次运行的运行结果。
-    pub(super) fn outcome(&self) -> LoopOutcome {
+    pub(in crate::v2::loop_runtime) fn outcome(&self) -> LoopOutcome {
         if self.interrupted {
             LoopOutcome::Interrupted
         } else if self.stop_reason.is_some() {
@@ -69,5 +69,5 @@ impl StopState {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/loop_runtime/stop_state.rs"]
+#[path = "../../../../tests/unit/v2/loop_runtime/stop_state.rs"]
 mod tests;

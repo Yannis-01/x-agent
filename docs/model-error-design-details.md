@@ -9,7 +9,7 @@
 | 读取响应 | 识别 `ConnectionReset`，保留实际状态 200 | [响应读取](../crates/common/model-management/model-inference-support/src/sse.rs)和[原因识别](../crates/common/model-management/model-inference-support/src/observation.rs) |
 | 模型内部 | `ModelFailure` 保留 `Unavailable / Truncated` 及诊断，和结构化调用的 `CallFailure` 互转 | 契约仓的 `core-contracts` |
 | 模型公开接口 | `public_code()` 给出 `connection_reset`，`public_http_status()` 建议 502。已有的 `to_public_error()` 仍返回三个字段，实际状态未知时省略 `status` | 契约仓的 `ModelFailure` |
-| AgentLoop | `finish_reason` 沿用原来的错误原因和公开码 | [llm_request_invoke.rs](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs) |
+| AgentLoop | `finish_reason` 沿用原来的错误原因和公开码 | [llm_request_invoke.rs](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/phases/model_request.rs) |
 | 会话 | 运行最终失败时，取最后一个 Loop 错误生成公开事件。恢复成功不额外发失败通知 | [public_events.rs](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/plugin/public_events.rs) |
 
 直接使用模型接口的调用方得到
