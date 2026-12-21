@@ -31,6 +31,10 @@ use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
+use codeagent_plugin_memory_management::memory_index::MemoryIndexPlugin;
+use codeagent_plugin_memory_management::memory_index_fts5::MemoryIndexFts5Plugin;
+use codeagent_plugin_memory_management::memory_stats::{MemoryStatsConfig, MemoryStatsPlugin};
+use codeagent_plugin_memory_management::memory_workspace::MemoryWorkspacePlugin;
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -111,6 +115,9 @@ use context_management_contracts::context::service::{
     ContextLoopdetectService, ContextPersistService, ContextPromptOptimizeService,
     ContextPromptService, ContextPromptSuggestionService, ContextRecapService, ContextService,
     ContextTokenMeterService,
+};
+use context_management_contracts::memory::{
+    MemoryIndexService, MemoryStatsService, MemoryWorkspaceService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -496,6 +503,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, WasiHostService>(WasiHostPlugin, WasmLimits::default())
         .await?;
+    // 旧 SQLite 记忆链路已移除；默认装配只挂载新 memory-workspace 召回链路。
     Ok(())
 }
 
@@ -978,6 +986,31 @@ pub(super) async fn mount_context(
         }),
     );
     execute_segment(runtime, segment, &mut actions).await?;
+    // 记忆管理第一阶段插件：检索契约 → FTS5 → 公共统计 → 工作目录记忆。
+    // 独立上下文栈测试可能未挂载 fs 插件；生产装配会先挂载 fs。
+    if runtime.service::<FileSystemService>().is_ok() {
+        runtime
+            .mount_service::<_, MemoryIndexService>(MemoryIndexPlugin, ())
+            .await?;
+        let fts5_state = runtime
+            .mount(
+                PluginId::from("memory-index-fts5"),
+                MemoryIndexFts5Plugin,
+                (),
+            )
+            .await?;
+        if fts5_state != FiberState::Active {
+            return Err(io::Error::other(format!(
+                "built-in plugin memory-index-fts5 did not become active: {fts5_state:?}"
+            )));
+        }
+        runtime
+            .mount_service::<_, MemoryStatsService>(MemoryStatsPlugin, MemoryStatsConfig::default())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryWorkspaceService>(MemoryWorkspacePlugin, ())
+            .await?;
+    }
     Ok(())
 }
 
@@ -1705,6 +1738,10 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        MemoryWorkspaceService::NAME,
+        MemoryStatsService::NAME,
+        "memory-index-fts5",
+        MemoryIndexService::NAME,
         // 四个 context LLM 服务依赖会话服务、上下文服务与模型目录，先于它们卸载。
         ContextBtwService::NAME,
         ContextRecapService::NAME,

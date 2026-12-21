@@ -1892,6 +1892,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-memory-management"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-contracts",
+ "axum",
+ "codeagent-plugin-fs",
+ "codeagent-plugin-http-server",
+ "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "cordis-rs",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "fs-contracts",
+ "model-access-contracts",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-plugin-model-access"
 version = "0.1.0"
 dependencies = [
@@ -3695,6 +3725,7 @@ dependencies = [
  "codeagent-plugin-lightweight-memory-monitor",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-mcp",
+ "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-custom",
  "codeagent-plugin-model-providers",
