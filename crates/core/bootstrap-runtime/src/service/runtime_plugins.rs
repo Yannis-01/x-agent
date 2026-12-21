@@ -31,8 +31,13 @@ use codeagent_plugin_git::{GitPlugin, GitPluginConfig};
 use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
+use codeagent_plugin_memory_management::memory_agents::{MemoryAgentsConfig, MemoryAgentsPlugin};
+use codeagent_plugin_memory_management::memory_experience::{MemoryExperienceConfig, MemoryExperiencePlugin};
+use codeagent_plugin_memory_management::memory_global::{MemoryGlobalConfig, MemoryGlobalPlugin};
 use codeagent_plugin_memory_management::memory_index::MemoryIndexPlugin;
 use codeagent_plugin_memory_management::memory_index_fts5::MemoryIndexFts5Plugin;
+use codeagent_plugin_memory_management::memory_migration::{MemoryMigrationConfig, MemoryMigrationPlugin};
+use codeagent_plugin_memory_management::memory_rules::{MemoryRulesConfig, MemoryRulesPlugin};
 use codeagent_plugin_memory_management::memory_stats::{MemoryStatsConfig, MemoryStatsPlugin};
 use codeagent_plugin_memory_management::memory_workspace::MemoryWorkspacePlugin;
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
@@ -117,7 +122,8 @@ use context_management_contracts::context::service::{
     ContextTokenMeterService,
 };
 use context_management_contracts::memory::{
-    MemoryIndexService, MemoryStatsService, MemoryWorkspaceService,
+    MemoryAgentsService, MemoryExperienceService, MemoryGlobalService, MemoryIndexService,
+    MemoryMigrationService, MemoryRulesService, MemoryStatsService, MemoryWorkspaceService,
 };
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionHistoryService, SessionMediaService,
@@ -1008,7 +1014,34 @@ pub(super) async fn mount_context(
             .mount_service::<_, MemoryStatsService>(MemoryStatsPlugin, MemoryStatsConfig::default())
             .await?;
         runtime
+            .mount_service::<_, MemoryGlobalService>(
+                MemoryGlobalPlugin,
+                MemoryGlobalConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryRulesService>(MemoryRulesPlugin, MemoryRulesConfig::default())
+            .await?;
+        runtime
             .mount_service::<_, MemoryWorkspaceService>(MemoryWorkspacePlugin, ())
+            .await?;
+        runtime
+            .mount_service::<_, MemoryAgentsService>(
+                MemoryAgentsPlugin,
+                MemoryAgentsConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryExperienceService>(
+                MemoryExperiencePlugin,
+                MemoryExperienceConfig::default(),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, MemoryMigrationService>(
+                MemoryMigrationPlugin,
+                MemoryMigrationConfig,
+            )
             .await?;
     }
     Ok(())
@@ -1744,6 +1777,11 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        MemoryMigrationService::NAME,
+        MemoryExperienceService::NAME,
+        MemoryAgentsService::NAME,
+        MemoryRulesService::NAME,
+        MemoryGlobalService::NAME,
         MemoryWorkspaceService::NAME,
         MemoryStatsService::NAME,
         "memory-index-fts5",

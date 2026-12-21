@@ -10,8 +10,8 @@ use std::{
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::memory::{
     MemoryDeletePayload, MemoryError, MemoryFileInfo, MemoryFilesResult, MemoryIndexService,
-    MemoryScanResult, MemoryStats, MemoryStatsService, MemoryToolDecision, MemoryType,
-    MemoryWorkspaceApi, ScanOptions,
+    MemoryRulesService, MemoryScanResult, MemoryStats, MemoryStatsService, MemoryToolDecision,
+    MemoryType, MemoryWorkspaceApi, ScanOptions,
 };
 use tracing::{debug, warn};
 
@@ -38,6 +38,7 @@ pub struct MemoryWorkspace {
     pub(crate) stats: Option<Arc<MemoryStatsService>>,
     pub(crate) events: Arc<dyn MemoryEventEmitter>,
     pub(crate) recall: Arc<RecallState>,
+    pub(crate) rules: Option<Arc<MemoryRulesService>>,
     pub(crate) directory_settings: Arc<Mutex<HashMap<String, DirectorySettingsSnapshot>>>,
 }
 
@@ -50,6 +51,7 @@ impl MemoryWorkspace {
             stats: None,
             events: Arc::new(NoopMemoryEventEmitter),
             recall: Arc::new(RecallState::default()),
+            rules: None,
             directory_settings: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -74,6 +76,12 @@ impl MemoryWorkspace {
     /// Attach an event emitter.
     pub fn with_event_emitter(mut self, emitter: Arc<dyn MemoryEventEmitter>) -> Self {
         self.events = emitter;
+        self
+    }
+
+    /// Attach the optional rule memory service used for conditional injection.
+    pub fn with_rules_service(mut self, rules: Arc<MemoryRulesService>) -> Self {
+        self.rules = Some(rules);
         self
     }
 
@@ -177,6 +185,7 @@ impl MemoryWorkspace {
             stats: self.stats.clone(),
             events: self.events.clone(),
             recall: self.recall.clone(),
+            rules: self.rules.clone(),
             directory_settings: self.directory_settings.clone(),
         }
     }

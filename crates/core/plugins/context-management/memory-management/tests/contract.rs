@@ -16,6 +16,8 @@ fn memory_management_descriptor_matches_catalog() {
     );
 }
 
+#[path = "contract/memory_global.rs"]
+mod memory_global;
 #[path = "contract/memory_index.rs"]
 mod memory_index;
 #[path = "contract/memory_index_fts5.rs"]

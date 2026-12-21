@@ -33,6 +33,8 @@ pub const MAX_SESSION_BYTES: u64 = 61_440;
 pub const ATTACHMENT_RELEVANT_MEMORIES: &str = "relevant_memories";
 /// Attachment subtype for nested memory references.
 pub const ATTACHMENT_NESTED_MEMORY: &str = "nested_memory";
+/// Attachment subtype for conditional rule injection.
+pub const ATTACHMENT_CONDITIONAL_RULES: &str = "conditional_rules";
 
 /// Event emission port.
 pub trait MemoryEventEmitter: Send + Sync {
@@ -63,6 +65,7 @@ pub(crate) struct PendingPrefetch {
 pub(crate) struct RecallState {
     surfaced: Mutex<HashMap<SessionId, SurfacedMemories>>,
     prefetch: Mutex<HashMap<SessionId, PendingPrefetch>>,
+    conditional_surfaced: Mutex<HashMap<SessionId, HashSet<String>>>,
     iteration: AtomicU64,
     first_recall_emitted: AtomicBool,
 }
@@ -110,7 +113,7 @@ fn collect_paths(value: &serde_json::Value, output: &mut HashSet<String>) {
     }
 }
 
-fn read_file_paths(messages: &[Message]) -> HashSet<String> {
+pub(crate) fn read_file_paths(messages: &[Message]) -> HashSet<String> {
     let mut paths = HashSet::new();
     for message in messages {
         for block in message.blocks() {
@@ -119,6 +122,26 @@ fn read_file_paths(messages: &[Message]) -> HashSet<String> {
                 MessageBlock::ToolResult { content, .. } => collect_paths(content, &mut paths),
                 _ => {}
             }
+        }
+    }
+    paths
+}
+
+/// Collect context paths mentioned in messages and the user query.
+pub(crate) fn context_paths_from_turn(query: &str, messages: &[Message]) -> Vec<String> {
+    let mut paths: Vec<String> = read_file_paths(messages).into_iter().collect();
+    for token in query.split_whitespace() {
+        let cleaned = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+        });
+        if cleaned.len() > 2_usize
+            && (cleaned.contains('/') || cleaned.contains('\\') || cleaned.contains('.'))
+            && !paths.iter().any(|path| path == cleaned)
+        {
+            paths.push(cleaned.to_owned());
         }
     }
     paths
@@ -467,6 +490,53 @@ impl MemoryWorkspace {
         }
     }
 
+    /// Build conditional rule attachments matching context paths (deduplicated per session).
+    pub fn conditional_rule_attachments(
+        &self,
+        session_id: &SessionId,
+        directory: &str,
+        context_paths: &[String],
+    ) -> Vec<AttachmentMessage> {
+        if context_paths.is_empty() {
+            return Vec::new();
+        }
+        let Some(rules) = self.rules.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(matched) = rules.match_conditional_rules(directory, context_paths) else {
+            return Vec::new();
+        };
+        let mut surfaced = lock(&self.recall.conditional_surfaced);
+        let seen = surfaced.entry(session_id.clone()).or_default();
+        let mut attachments = Vec::new();
+        for file in matched {
+            let key = path_key(Path::new(&file.path));
+            if !seen.insert(key) {
+                continue;
+            }
+            let content = file.content.trim();
+            if content.is_empty() {
+                continue;
+            }
+            attachments.push(
+                AttachmentMessage::text(ATTACHMENT_CONDITIONAL_RULES, content).with_is_mute(true),
+            );
+        }
+        attachments
+    }
+
+    /// Collect conditional rules from a query and message list.
+    pub fn collect_conditional_rule_attachments(
+        &self,
+        session_id: &SessionId,
+        directory: &str,
+        query: &str,
+        messages: &[Message],
+    ) -> Vec<AttachmentMessage> {
+        let paths = context_paths_from_turn(query, messages);
+        self.conditional_rule_attachments(session_id, directory, &paths)
+    }
+
     /// Mark the turn finished. An unsettled prefetch stays pending for the next
     /// collection point (AR-WS-RP02); ready results are consumed by collection.
     pub fn finish_turn(&self, _session_id: &SessionId) {
@@ -478,5 +548,6 @@ impl MemoryWorkspace {
     pub fn reset_session(&self, session_id: &SessionId) {
         self.cancel_pending_prefetch(session_id);
         lock(&self.recall.surfaced).remove(session_id);
+        lock(&self.recall.conditional_surfaced).remove(session_id);
     }
 }

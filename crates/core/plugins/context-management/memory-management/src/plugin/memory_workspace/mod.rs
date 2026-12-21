@@ -17,8 +17,8 @@ use context_management_contracts::{
     context::service::context_attachments::AttachmentCollectEvent,
     memory::{
         MemoryDeleteEvent, MemoryDeletePayload, MemoryFirstRecallEvent, MemoryFirstRecallPayload,
-        MemoryIndexService, MemoryRecallEvent, MemoryRecallPayload, MemoryStatsService,
-        MemoryWorkspaceService,
+        MemoryIndexService, MemoryRecallEvent, MemoryRecallPayload, MemoryRulesService,
+        MemoryStatsService, MemoryWorkspaceService,
     },
     session::service::{SessionClosedEvent, SessionService},
     session::{AttachmentMessage, SessionError},
@@ -33,7 +33,9 @@ use tracing::{debug, warn};
 
 use crate::memory_workspace::{
     MemoryEventEmitter, MemorySettings, MemoryWorkspace, MemoryWorkspaceConfig,
-    recall::{ATTACHMENT_NESTED_MEMORY, ATTACHMENT_RELEVANT_MEMORIES},
+    recall::{
+        ATTACHMENT_CONDITIONAL_RULES, ATTACHMENT_NESTED_MEMORY, ATTACHMENT_RELEVANT_MEMORIES,
+    },
 };
 
 struct ContextEmitter {
@@ -139,6 +141,7 @@ fn register_listeners(
                     let session_id = payload.session_id.clone();
                     match &payload.phase {
                         AttachmentCollectPhase::UserPromptSubmit { prompt } => {
+                            let mut directory_for_rules: Option<String> = None;
                             if !prompt.text.trim().is_empty()
                                 && let Some(sessions) = sessions
                                 && let Ok(directory) = sessions.api.get_cwd(&session_id)
@@ -157,11 +160,22 @@ fn register_listeners(
                                     &payload.messages,
                                     payload.cancellation.clone(),
                                 );
+                                directory_for_rules = Some(directory_text.into_owned());
                             }
                             payload.attachments.extend(
                                 workspace
                                     .take_ready_relevant_memories(&session_id, &payload.messages),
                             );
+                            if let Some(directory) = directory_for_rules {
+                                payload.attachments.extend(
+                                    workspace.collect_conditional_rule_attachments(
+                                        &session_id,
+                                        &directory,
+                                        &prompt.text,
+                                        &payload.messages,
+                                    ),
+                                );
+                            }
                         }
                         AttachmentCollectPhase::TurnStart { .. }
                         | AttachmentCollectPhase::TurnEnd { .. } => {
@@ -169,6 +183,19 @@ fn register_listeners(
                                 workspace
                                     .take_ready_relevant_memories(&session_id, &payload.messages),
                             );
+                            if let Some(sessions) = sessions.as_ref()
+                                && let Ok(directory) = sessions.api.get_cwd(&session_id)
+                            {
+                                let directory_text = directory.to_string_lossy();
+                                payload.attachments.extend(
+                                    workspace.collect_conditional_rule_attachments(
+                                        &session_id,
+                                        &directory_text,
+                                        "",
+                                        &payload.messages,
+                                    ),
+                                );
+                            }
                             if matches!(payload.phase, AttachmentCollectPhase::TurnEnd { .. }) {
                                 workspace.finish_turn(&session_id);
                             }
@@ -200,7 +227,11 @@ fn register_attachment_serializers(context: &PluginRunContext) {
     let Ok(attachments) = context.service_snapshot::<ContextAttachmentsService>() else {
         return;
     };
-    for subtype in [ATTACHMENT_RELEVANT_MEMORIES, ATTACHMENT_NESTED_MEMORY] {
+    for subtype in [
+        ATTACHMENT_RELEVANT_MEMORIES,
+        ATTACHMENT_NESTED_MEMORY,
+        ATTACHMENT_CONDITIONAL_RULES,
+    ] {
         if attachments
             .api
             .register_attachment_serialize_service(subtype, Box::new(MemoryAttachmentSerializer))
@@ -218,6 +249,7 @@ async fn build_workspace(
     context: &PluginRunContext,
     index: Arc<MemoryIndexService>,
     stats: Arc<MemoryStatsService>,
+    rules: Option<Arc<MemoryRulesService>>,
 ) -> Arc<MemoryWorkspace> {
     let mut settings = MemorySettings::default();
     if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>() {
@@ -237,13 +269,16 @@ async fn build_workspace(
         .is_some(),
         ..MemoryWorkspaceConfig::default()
     };
-    Arc::new(
-        MemoryWorkspace::new(config)
-            .with_services(index, stats)
-            .with_event_emitter(Arc::new(ContextEmitter {
-                context: context.context().clone(),
-            })),
-    )
+    let workspace = MemoryWorkspace::new(config)
+        .with_services(index, stats)
+        .with_event_emitter(Arc::new(ContextEmitter {
+            context: context.context().clone(),
+        }));
+    let workspace = match rules {
+        Some(rules) => workspace.with_rules_service(rules),
+        None => workspace,
+    };
+    Arc::new(workspace)
 }
 
 /// Cordis component publishing workspace memory services.
@@ -275,6 +310,7 @@ impl Plugin for MemoryWorkspacePlugin {
             .optional::<FeatureFlagSdk>()
             .optional::<FeatureRegistry>()
             .optional::<SessionService>()
+            .optional::<MemoryRulesService>()
     }
 
     async fn apply(
@@ -293,7 +329,8 @@ impl Plugin for MemoryWorkspacePlugin {
             .map_err(io::Error::other)?;
         let sessions = context.service_snapshot::<SessionService>().ok();
         let settings_provider = context.service_snapshot::<SettingsProvider>().ok();
-        let workspace = build_workspace(&context, index, stats).await;
+        let rules = context.service_snapshot::<MemoryRulesService>().ok();
+        let workspace = build_workspace(&context, index, stats, rules).await;
         register_listeners(&context, &workspace, sessions, settings_provider.clone())?;
         register_attachment_serializers(&context);
         context

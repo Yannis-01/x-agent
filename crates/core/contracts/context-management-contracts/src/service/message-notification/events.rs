@@ -4,8 +4,8 @@
 //! - [`MessageTextPartEvent`] → `message.part.updated`（用户正文的可持久化片段）
 //! - [`MessageBodyUpdatedEvent`] → `message.updated`（会话写入的整条消息刷新）
 
-use crate::session::message_notification::events::MessageTextPart;
 use crate::session::MessageCreatedPayload;
+use crate::session::message_notification::events::MessageTextPart;
 use cordis_rs::Event;
 use core_domain_events::EventEnvelope;
 
