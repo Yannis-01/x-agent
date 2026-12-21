@@ -126,7 +126,7 @@
     },
     {
       "crate": "crates/core/bootstrap-runtime",
-      "lines": 43738,
+      "lines": 43768,
       "islands": 3,
       "lines_target": 10000,
       "design_ref": "开发视图 §13/§14.1"
@@ -153,7 +153,7 @@
     },
     {
       "crate": "crates/core/contracts/context-management-contracts",
-      "lines": 6220,
+      "lines": 6248,
       "islands": 3
     },
     {
@@ -325,7 +325,7 @@
     },
     {
       "crate": "crates/core/plugins/context-management/session-management",
-      "lines": 90136,
+      "lines": 90654,
       "islands": 3,
       "migration": "开发视图 §14.4：存储引擎归 storage、产品特性外移、非会话表迁出",
       "baseline_review": "!762 preempt-cancel 会话 HTTP 契约对齐；2026-12-20 随 !705 同步 master 核准"
@@ -427,13 +427,13 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/updates-and-operations",
-      "lines": 16349,
+      "lines": 16353,
       "islands": 7,
       "migration": "开发视图 §14.1：运维/通知/凭据职责归位"
     },
     {
       "crate": "crates/core/plugins/infrastructure/workspace-management",
-      "lines": 3115,
+      "lines": 3122,
       "islands": 1
     },
     {
