@@ -73,7 +73,9 @@ pub(crate) fn transition(current: Option<MemberStatus>, trigger: MemberTrigger) 
         (Some(ShutdownRequested), MemberTrigger::CloseRejected) => Transition::to(Some(Running)),
         (Some(ShutdownRequested), MemberTrigger::CloseAccepted) => Transition::to(None),
         (Some(_), MemberTrigger::Terminated | MemberTrigger::Disbanded) => Transition::to(None),
-        (Some(Running), MemberTrigger::OfflineRecovered) => Transition::to(Some(Idle)),
+        (Some(Running | ShutdownRequested), MemberTrigger::OfflineRecovered) => {
+            Transition::to(Some(Idle))
+        }
         _ => Transition::unchanged(current),
     }
 }

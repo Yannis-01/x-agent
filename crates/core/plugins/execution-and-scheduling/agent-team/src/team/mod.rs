@@ -63,6 +63,7 @@ use subagent_contracts::{BoxFuture, CallerContext};
 use uuid::Uuid;
 
 use self::lifecycle::{LEADER_MAILBOX, leader_options, remove_member};
+use self::state::{MemberTrigger, transition};
 use self::types::is_single_segment;
 
 pub mod approval;
@@ -590,7 +591,9 @@ impl TeamCoordinator {
             model: request.model.clone(),
             color: Some(color),
             force_plan: request.force_plan,
-            status: MemberStatus::Running,
+            status: transition(None, MemberTrigger::Spawned)
+                .next
+                .unwrap_or(MemberStatus::Running),
             permission_mode: request.permission_mode.clone(),
             joined_at: now,
             updated_at: now,
