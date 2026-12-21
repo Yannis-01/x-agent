@@ -443,7 +443,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     )
     .await;
     assert_eq!(status, 404, "{body}");
-    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // 格式错误的输入是校验错误，而不是 500。
     let (status, body) = request(
@@ -455,7 +455,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     )
     .await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "validation");
+    assert_eq!(body["error"]["code"], "invalid_request");
 
     // 对不可读的路径，validate 返回结构化的问题列表。
     let (status, body) = request(
@@ -1486,7 +1486,12 @@ async fn the_four_visibility_states_are_served_and_enforced() {
     )
     .await;
     assert_eq!(status, 403, "{answer}");
-    assert_eq!(answer["code"], "command_not_invocable", "{answer}");
+    // The category is `forbidden`; the specific reason is kept in `error_code`.
+    assert_eq!(answer["error"]["code"], "forbidden", "{answer}");
+    assert_eq!(
+        answer["error"]["error_code"], "command_not_invocable",
+        "{answer}"
+    );
 
     // Without `state` the skill is fully enabled again.
     set_skill_state(address, "deploy", None).await;
