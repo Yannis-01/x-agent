@@ -782,21 +782,21 @@ impl GoalService {
             state.unwritten_seconds = state.unwritten_seconds.saturating_add(elapsed_seconds);
             match run {
                 // 换了一次 Run：上一次 Run 留下的记录不能算到这一次上，从头累加。
-                Some(run)
-                    if state
-                        .run
-                        .as_ref()
-                        .is_none_or(|(recorded, _)| recorded != run) =>
-                {
+                Some(run) if state.run.as_ref().is_some_and(|(recorded, _)| recorded != run) => {
                     // 换了一次 Run：上一次 Run 留下的完成声明也不能算到这一次上。
                     state.completion_declared = None;
                     state.run = Some((run.clone(), tokens));
                 }
                 // 同一次 Run 的又一段用量。
-                Some(_) => {
+                Some(_) if state.run.is_some() => {
                     if let Some((_, counted)) = state.run.as_mut() {
                         *counted = counted.saturating_add(tokens);
                     }
+                }
+                // 本 Run 的第一次用量核算：run 可能是在完成声明写入之后才第一次出现，
+                // 不能把这次声明当成“上一次 Run 留下的记录”清掉。
+                Some(run) => {
+                    state.run = Some((run.clone(), tokens));
                 }
                 // 调用方不声明它属于哪次 Run：不动这次 Run 的记录。
                 None => {}
