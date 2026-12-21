@@ -1,16 +1,15 @@
 //! Cordis adapter for memory-auto-workspace.
 //!
-//! TODO(memory-external: 结构化 observability writeStructuredEvent 端口缺失)：
-//! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.7（auto_gate /
-//! memory.scan.* 遥测）；当前以 tracing 固定事件名/字段等价承载。解除阻塞需
-//! observability-service-contracts 提供通用结构化事件端口并替换 emit 逻辑。
+//! 遥测经 tracing 固定事件名与字段承载（如 `auto_gate`）。
 
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration};
 use context_management_contracts::context::context_prompt::PromptSection;
-use context_management_contracts::context::service::ContextPromptService;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPromptService,
+};
 use context_management_contracts::memory::{
     MemoryAutoWorkspaceService, MemoryDeleteEvent, MemoryDeletePayload, MemoryEliminateService,
     MemoryStatsService, MemoryWorkspaceService, MemoryWriteEvent, MemoryWritePayload,
@@ -109,9 +108,7 @@ fn field_registration() -> Registration {
     Registration::new(
         REGISTRANT,
         [
-            FieldSpec::boolean("autoMemoryEnabled"),
             FieldSpec::boolean("memoryExtractEnabled"),
-            FieldSpec::string("autoMemoryDirectory"),
             FieldSpec::integer("memoryExtractInterval"),
             FieldSpec::integer("autoCompactThreshold"),
             FieldSpec::object("autoMemoryGate").properties([
@@ -157,6 +154,7 @@ impl Plugin for MemoryAutoWorkspacePlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SessionService>()
+            .optional::<ContextAttachmentsService>()
             .optional::<SubagentService>()
             .optional::<MemoryWorkspaceService>()
             .optional::<LaunchContextService>()

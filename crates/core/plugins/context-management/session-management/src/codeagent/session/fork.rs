@@ -53,7 +53,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::Session;
-use super::codec::{CwdMetaChange, InitInfo, Projected, cwd_meta_change, init_entry, project};
+use super::codec::{
+    CwdMetaChange, InitInfo, Projected, cwd_meta_change, init_entry, parse_permission_mode,
+    permission_mode_name, project,
+};
 use super::fork_origin::{ForkOrigin, ForkRequestParams};
 use super::ids::{generate_session_id, new_random, now_iso8601};
 use super::lifecycle::{next_generation, replay_records};
@@ -64,6 +67,8 @@ use crate::codeagent::session_meta_title::CUSTOM_TITLE;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
+/// 权限插件写入会话元数据的写入方名：读取来源会话当前生效的权限模式时使用。
+const PERMISSION_MODE_META_PLUGIN: &str = "codeagent.permission";
 
 impl Session {
     /// 读源会话的可达视图；空结果按会话不存在处理。
@@ -94,6 +99,16 @@ impl Session {
         // 分叉继承源会话的真实工作目录：已登记会话取真实目录，未登记的按转录最后一条 cwd
         // 元数据事实回退 init 记录目录；不取 worktree 临时切换后的当前目录，也不取创建目录。
         let source_cwd = self.fork_source_cwd(source_session_id, &records, &init);
+        // 分叉继承来源会话当前生效的权限模式：权限插件写在元数据里的值优先，读不到时回退 init
+        // 条目记录的创建模式。原始模式名继续向下传递，保留权限插件注册的自定义模式。
+        let source_permission_mode = self
+            .fork_source_permission_mode(source_session_id, &init)
+            .await;
+        let inherited_permission_mode = source_permission_mode
+            .as_deref()
+            .and_then(parse_permission_mode)
+            .or(init.permission_mode)
+            .unwrap_or(PermissionMode::Default);
         // 锚点在视图上的修订号：clone 用它作包含边界，branch 用它算排他边界。
         let anchor_revision = match options.at_anchor.as_ref() {
             None => None,
@@ -126,6 +141,7 @@ impl Session {
                 &records,
                 anchor_revision,
                 parent_type,
+                inherited_permission_mode,
             )?;
             (copied, None)
         } else {
@@ -139,6 +155,7 @@ impl Session {
                     anchor_revision,
                     source_next,
                     parent_type,
+                    inherited_permission_mode,
                 )
                 .await?;
             (copied, Some(path))
@@ -161,6 +178,7 @@ impl Session {
                     .into_create_params(ForkRequestParams {
                         title: options.custom_title.as_deref(),
                         disable_persistence: options.disable_persistence,
+                        permission_mode: source_permission_mode.as_deref(),
                     }),
                     parent_session_id: Some(source_session_id.clone()),
                     parent_type,
@@ -208,6 +226,38 @@ impl Session {
         Ok((records, init))
     }
 
+    /// 来源会话当前生效的权限模式：权限插件写入会话元数据里的值优先，读不到时回退 init
+    /// 条目记录的创建模式；两者都没有时返回 `None`。
+    async fn fork_source_permission_mode(
+        &self,
+        source_session_id: &SessionId,
+        init: &InitInfo,
+    ) -> Option<String> {
+        let stored = self
+            .inner
+            .meta
+            .api
+            .get_session_meta(
+                source_session_id,
+                PERMISSION_MODE_META_PLUGIN,
+                permission_contracts::PERMISSION_MODE_META_NAME,
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|mode| !mode.is_empty())
+                    .map(str::to_owned)
+            });
+        stored.or_else(|| {
+            init.permission_mode
+                .map(|mode| permission_mode_name(mode).to_owned())
+        })
+    }
+
     /// 分叉继承的目录：源会话真实工作目录（`session_cwd`）。
     ///
     /// 已登记会话直接取上下文；未登记会话按转录最后一条 cwd 元数据事实取值，没有事实时取
@@ -244,6 +294,7 @@ impl Session {
         anchor_revision: Option<u64>,
         source_next: u64,
         parent_type: ParentType,
+        permission_mode: PermissionMode,
     ) -> Result<(u64, PathBuf), ForkError> {
         let content = match options.mode {
             ForkMode::Clone => TranscriptForkContent::Clone {
@@ -275,7 +326,14 @@ impl Session {
             .await
             .map_err(map_fork_error)?;
         let registered = self
-            .register_forked_session(target_session_id, source_session_id, init, cwd, parent_type)
+            .register_forked_session(
+                target_session_id,
+                source_session_id,
+                init,
+                cwd,
+                parent_type,
+                permission_mode,
+            )
             .await;
         if let Err(error) = registered {
             // 回滚：删除刚建的转录，避免留下无人认领的文件。
@@ -337,6 +395,7 @@ impl Session {
         records: &[EntryRecord],
         cut: Option<u64>,
         parent_type: ParentType,
+        permission_mode: PermissionMode,
     ) -> Result<u64, ForkError> {
         let kept: Vec<&EntryRecord> = records
             .iter()
@@ -381,7 +440,7 @@ impl Session {
             summary: None,
             generation: next_generation(),
             created_at_ms,
-            permission_mode: init.permission_mode.unwrap_or(PermissionMode::Default),
+            permission_mode,
             disable_persistence: true,
             disposed: false,
             // 子代理形态（给出 `agent_id`）仍标 `Parent`：内存里没有转录落点，父子关系只剩注册表
@@ -439,13 +498,12 @@ impl Session {
         source_init: &InitInfo,
         cwd: &Path,
         parent_type: ParentType,
+        permission_mode: PermissionMode,
     ) -> Result<(), SessionError> {
         let entry = init_entry(
             target_session_id,
             cwd,
-            source_init
-                .permission_mode
-                .unwrap_or(PermissionMode::Default),
+            permission_mode,
             source_init.workspace_id.as_ref(),
             Some(source_session_id),
             Some(parent_type),

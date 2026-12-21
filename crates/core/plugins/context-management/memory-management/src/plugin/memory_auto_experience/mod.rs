@@ -2,11 +2,10 @@
 
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
-use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
-use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration};
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::memory::{
     MemoryAutoExperienceService, MemoryDeleteEvent, MemoryDeletePayload, MemoryError,
-    MemoryExperienceService, MemoryWriteEvent, MemoryWritePayload,
+    MemoryExperienceService, MemoryWorkspaceService, MemoryWriteEvent, MemoryWritePayload,
 };
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
@@ -115,16 +114,6 @@ impl ExperienceIndexMaintainer for ExperienceServiceMaintainer {
     }
 }
 
-fn field_registration() -> Registration {
-    Registration::new(
-        REGISTRANT,
-        [
-            FieldSpec::boolean("autoMemoryEnabled"),
-            FieldSpec::boolean("experienceEnabled"),
-        ],
-    )
-}
-
 /// Cordis component publishing auto experience memory.
 pub struct MemoryAutoExperiencePlugin;
 
@@ -146,8 +135,8 @@ impl Plugin for MemoryAutoExperiencePlugin {
         InjectSpec::none()
             .require::<FileSystemService>()
             .optional::<MemoryExperienceService>()
+            .optional::<MemoryWorkspaceService>()
             .optional::<SettingsProvider>()
-            .optional::<ConfigSchemaRegistry>()
             .optional::<SessionService>()
             .optional::<TranscriptService>()
             .optional::<SubagentService>()
@@ -163,11 +152,6 @@ impl Plugin for MemoryAutoExperiencePlugin {
             .service_snapshot::<FileSystemService>()
             .map_err(io::Error::other)?;
         let provider = context.service_snapshot::<SettingsProvider>().ok();
-        if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>()
-            && let Err(error) = registry.register_fields(field_registration())
-        {
-            warn!(error = %error, "memory_auto_experience_settings_registration_failed");
-        }
         let mut resolved = config.clone();
         if let Ok(launch) = context.service_snapshot::<LaunchContextService>() {
             resolved.headless = launch.is_non_interactive();
@@ -175,6 +159,7 @@ impl Plugin for MemoryAutoExperiencePlugin {
         resolved = read_auto_experience_config(provider.as_deref(), &resolved).await;
         let sessions = context.service_snapshot::<SessionService>().ok();
         let transcripts = context.service_snapshot::<TranscriptService>().ok();
+        let memory_workspace = context.service_snapshot::<MemoryWorkspaceService>().ok();
         let maintainer = Arc::new(ExperienceServiceMaintainer {
             service: context.service_snapshot::<MemoryExperienceService>().ok(),
         });
@@ -199,6 +184,7 @@ impl Plugin for MemoryAutoExperiencePlugin {
             provider,
             sessions,
             transcripts,
+            memory_workspace,
             executor,
             Arc::clone(&trackers),
         )?;
