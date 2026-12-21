@@ -5,10 +5,10 @@ use crate::plugin::approval::{
     decision::{ApprovalHttpError as ApprovalError, is_runtime_approval_id},
     renewal::{Renewal, RenewalInput, renewal_candidates, valid_request_key},
 };
+use agent_plugin_http::{Json, Path, Query};
 use authorization_and_approval_contracts::{ApprovalRenewalReceipt, StoredApprovalCheckpoint};
 use axum::{
-    Json,
-    extract::{FromRequest, Path, Query, State, rejection::QueryRejection},
+    extract::{FromRequest, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -124,13 +124,14 @@ struct CandidatesQuery {
 async fn list<B: RenewalHttpBackend>(
     State(backend): State<Arc<B>>,
     headers: HeaderMap,
-    query: Result<Query<CandidatesQuery>, QueryRejection>,
+    query: Result<Query<CandidatesQuery>, Response>,
 ) -> Response {
     if let Err(error) = require_native_operator(backend.as_ref(), &headers) {
         return error.into_response();
     }
-    let Ok(Query(query)) = query else {
-        return invalid_query();
+    let Query(query) = match query {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     if query
         .after

@@ -1,9 +1,9 @@
 //! HTTP forwarding for server lifecycle operations. Handlers only validate,
 //! dispatch Cordis events, collect participant results, and map status codes.
 
+use agent_plugin_http::{Json, Query};
 use axum::{
-    Json,
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };

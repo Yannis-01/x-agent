@@ -3,21 +3,18 @@
 //! 宿主访问中间件在请求到达这里之前完成令牌鉴别，并写入 [`RequestPrincipal`]。
 //! 处理器只读取身份，不重复校验令牌。迁移前的语义逐项保持：
 //!
-//! - `GET /api/v1/notifications`：启动器或设备读身份；分页参数非法返回 400
-//!   `validation`；服务不可用返回 503 `unavailable`；成功返回 200 和 `no-store`。
+//! - `GET /api/v1/notifications`：启动器或设备读身份；分页参数解码失败返回 400
+//!   `invalid_request`，超出范围返回 400 `validation`；服务不可用返回 503 `unavailable`；成功返回 200 和 `no-store`。
 //! - `POST /api/v1/notifications/{notification_id}/acknowledge`：启动器或设备写身份；
 //!   字段非法返回 400；通知不存在返回 404 `not_found`；版本或幂等冲突返回 409
 //!   `conflict`；服务不可用返回 503 `unavailable`。
 //! - 无凭据由宿主中间件返回 401 `permission_denied`；处理器在缺少身份时返回同样响应。
 //! - 插件未挂载时，宿主按 [`HTTP_ROUTES`] 的声明返回 503 `notifications unavailable`。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
-    Extension, Json,
-    extract::{
-        DefaultBodyLimit, Path, Query, Request,
-        rejection::{PathRejection, QueryRejection},
-    },
+    Extension,
+    extract::DefaultBodyLimit,
     handler::Handler,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -29,7 +26,7 @@ use sdk_integration_contracts::{
     InboxNotification, NotificationInbox, NotificationStoreError, OwnerNotificationAck,
     services::NotificationService,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const LIST_PATH: &str = "/api/v1/notifications";
@@ -91,8 +88,7 @@ pub(crate) fn register(
         ctx,
         Method::GET,
         LIST_PATH,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              query: Result<Query<PageQuery>, QueryRejection>| {
+        move |principal: Option<Extension<RequestPrincipal>>, query: Query<PageQuery>| {
             let state = list_state.clone();
             async move {
                 list(
@@ -111,8 +107,8 @@ pub(crate) fn register(
         Method::POST,
         ACKNOWLEDGE_PATH,
         (move |principal: Option<Extension<RequestPrincipal>>,
-               path: Result<Path<String>, PathRejection>,
-               body: WriteJson<Acknowledgement>| {
+               path: Path<String>,
+               body: Json<Acknowledgement>| {
             let state = acknowledge_state.clone();
             async move {
                 acknowledge(
@@ -133,11 +129,8 @@ pub(crate) fn register(
 async fn list(
     state: HttpState,
     principal: Option<RequestPrincipal>,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    Query(query): Query<PageQuery>,
 ) -> Response {
-    let Ok(Query(query)) = query else {
-        return problem(StatusCode::BAD_REQUEST, None);
-    };
     let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) || query.after.as_deref().is_some_and(|id| !valid_id(id)) {
         return problem(StatusCode::BAD_REQUEST, None);
@@ -175,12 +168,9 @@ async fn list(
 async fn acknowledge(
     state: HttpState,
     principal: Option<RequestPrincipal>,
-    path: Result<Path<String>, PathRejection>,
-    body: WriteJson<Acknowledgement>,
+    Path(notification_id): Path<String>,
+    body: Json<Acknowledgement>,
 ) -> Response {
-    let Ok(Path(notification_id)) = path else {
-        return problem(StatusCode::BAD_REQUEST, None);
-    };
     let input = body.0;
     if ![
         &notification_id,
@@ -264,30 +254,4 @@ fn problem(status: StatusCode, request_id: Option<&str>) -> Response {
         problem = problem.with_request_id(request_id);
     }
     (status, [(header::CACHE_CONTROL, "no-store")], Json(problem)).into_response()
-}
-
-/// 与宿主写接口一致的 JSON 请求体：解码失败返回 400 `validation`。
-struct WriteJson<T>(T);
-
-impl<S: Send + Sync, T: DeserializeOwned> axum::extract::FromRequest<S> for WriteJson<T> {
-    type Rejection = (StatusCode, Json<ErrorResponse>);
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let Json(value) = Json::<T>::from_request(request, state)
-            .await
-            .map_err(|error| {
-                let status = match error.status() {
-                    StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                    status => status,
-                };
-                (
-                    status,
-                    Json(
-                        ErrorResponse::new("validation", "invalid JSON request body", false)
-                            .with_status(status),
-                    ),
-                )
-            })?;
-        Ok(Self(value))
-    }
 }

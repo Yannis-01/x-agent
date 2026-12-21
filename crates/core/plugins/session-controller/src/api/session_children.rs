@@ -16,8 +16,8 @@
 
 use super::session::wire_parent_type;
 use super::{Generation, valid_session_id};
-use agent_plugin_http::{ApiError, ApiErrorCode, StatusCode};
-use axum::{Json, extract::Extension};
+use agent_plugin_http::{ApiError, ApiErrorCode, Json, StatusCode};
+use axum::extract::Extension;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta_title::{FIRST_PROMPT, TITLE_PLUGIN_NAME};
 use context_management_contracts::session::{ForkError, SessionError, SessionResponse};

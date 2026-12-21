@@ -1,15 +1,16 @@
 //! 注册表缺席时，任务接口仍返回迁移前的 503 响应。
 
 use super::HttpState;
-use axum::{extract::Query, http::StatusCode};
+use agent_plugin_http::Query;
+use axum::http::StatusCode;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::task::TaskListQuery;
 
-fn query() -> Result<Query<TaskListQuery>, axum::extract::rejection::QueryRejection> {
-    Ok(Query(TaskListQuery {
+fn query() -> Query<TaskListQuery> {
+    Query(TaskListQuery {
         session_id: None,
         status: None,
-    }))
+    })
 }
 
 #[tokio::test]

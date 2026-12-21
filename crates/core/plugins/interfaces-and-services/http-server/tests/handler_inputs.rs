@@ -13,7 +13,7 @@ use codeagent_plugin_http_server::{
 };
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     io,
@@ -129,12 +129,16 @@ async fn registered_handler_validates_arguments_before_business_code() {
         &to_bytes(legacy.into_body(), 64).await.unwrap()[..],
         b"[true,true,true]"
     );
-    for (path, body) in [
-        ("/api/v2/probe/bad", r#"{"count":1}"#),
-        ("/api/v2/probe/7?verbose=bad", r#"{"count":1}"#),
-        (valid, "{"),
-        (valid, "{}"),
-        (valid, r#"{"count":"wrong"}"#),
+    for (path, body, expected_path) in [
+        ("/api/v2/probe/bad", r#"{"count":1}"#, json!(["id"])),
+        (
+            "/api/v2/probe/7?verbose=bad",
+            r#"{"count":1}"#,
+            json!(["verbose"]),
+        ),
+        (valid, "{", json!([])),
+        (valid, "{}", json!(["count"])),
+        (valid, r#"{"count":"wrong"}"#, json!(["count"])),
     ] {
         let res = post(path, json, body).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -142,6 +146,9 @@ async fn registered_handler_validates_arguments_before_business_code() {
             serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(data["error"]["code"], "invalid_request");
         assert_eq!(data["error"]["error_code"], "probe.invalid_request");
+        let issue = &data["error"]["details"]["validation_errors"][0];
+        assert_eq!(issue["path"], expected_path);
+        assert!(issue["message"].is_string());
     }
     assert_eq!(
         post(valid, "text/plain", "{}").await.unwrap().status(),

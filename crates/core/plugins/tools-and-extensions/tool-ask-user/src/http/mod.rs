@@ -8,13 +8,9 @@ use crate::{
     AskUserQuestionService, PendingQuestion, QuestionAnswer, QuestionStoreError, QuestionToolError,
     project_wire_answers,
 };
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
-    Json,
-    extract::{
-        Extension, FromRequest, Path, Query, Request,
-        rejection::{JsonRejection, QueryRejection},
-    },
+    extract::Extension,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -111,8 +107,7 @@ pub(crate) fn register(
             ctx,
             Method::GET,
             path,
-            move |principal: Option<Extension<RequestPrincipal>>,
-                  query: Result<Query<QuestionQuery>, QueryRejection>| {
+            move |principal: Option<Extension<RequestPrincipal>>, query: Query<QuestionQuery>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.list(principal, query).await }
             },
@@ -126,8 +121,8 @@ pub(crate) fn register(
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
                   request_id: Path<String>,
-                  query: Result<Query<QuestionQuery>, QueryRejection>,
-                  body: ReplyJson| {
+                  query: Query<QuestionQuery>,
+                  body: Json<QuestionReplyBody>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.reply(principal, request_id, query, body).await }
             },
@@ -141,7 +136,7 @@ pub(crate) fn register(
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
                   request_id: Path<String>,
-                  query: Result<Query<QuestionRejectQuery>, QueryRejection>| {
+                  query: Query<QuestionRejectQuery>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.reject(principal, request_id, query).await }
             },
@@ -161,11 +156,8 @@ impl QuestionRoutes {
     async fn list(
         &self,
         principal: Option<Extension<RequestPrincipal>>,
-        query: Result<Query<QuestionQuery>, QueryRejection>,
+        Query(query): Query<QuestionQuery>,
     ) -> Response {
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
@@ -187,12 +179,9 @@ impl QuestionRoutes {
         &self,
         principal: Option<Extension<RequestPrincipal>>,
         Path(request_id): Path<String>,
-        query: Result<Query<QuestionQuery>, QueryRejection>,
-        body: ReplyJson,
+        Query(query): Query<QuestionQuery>,
+        body: Json<QuestionReplyBody>,
     ) -> Response {
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
@@ -229,11 +218,8 @@ impl QuestionRoutes {
         &self,
         principal: Option<Extension<RequestPrincipal>>,
         Path(request_id): Path<String>,
-        query: Result<Query<QuestionRejectQuery>, QueryRejection>,
+        Query(query): Query<QuestionRejectQuery>,
     ) -> Response {
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
         let Some(owner) = owner(principal) else {
             return unauthorized();
         };
@@ -364,39 +350,8 @@ fn owner(principal: Option<Extension<RequestPrincipal>>) -> Option<String> {
     }
 }
 
-struct ReplyJson(QuestionReplyBody);
-
-impl<S: Send + Sync> FromRequest<S> for ReplyJson {
-    type Rejection = Response;
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<QuestionReplyBody>::from_request(request, state).await {
-            Ok(Json(body)) => Ok(Self(body)),
-            Err(error) => Err(json_error(error)),
-        }
-    }
-}
-
-/// 与 bootstrap 原来的 `WriteJson` 保持同样的解码错误：语义错误归一为 400，
-/// 媒体类型与正文上限沿用 Axum 的状态码，详情固定，不回显客户端字段。
-fn json_error(error: JsonRejection) -> Response {
-    let status = match error.status() {
-        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-        status => status,
-    };
-    problem(status, "validation", "invalid JSON request body")
-}
-
 fn boolean(value: bool) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
-}
-
-fn invalid_query() -> Response {
-    problem(
-        StatusCode::BAD_REQUEST,
-        "validation",
-        "invalid question query",
-    )
 }
 
 fn unauthorized() -> Response {

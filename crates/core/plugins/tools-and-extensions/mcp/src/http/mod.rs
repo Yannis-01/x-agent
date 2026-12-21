@@ -18,7 +18,7 @@
 //! 接受；`workspace` 无法解析成目录，带了就拒绝。按客户端给出的其他目录读写
 //! 配置不在本次交付内。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 
 /// MCP 接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
@@ -96,9 +96,8 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
 ];
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };

@@ -4,10 +4,10 @@ use super::{
     ApiResult, Generation, agent_error, error_response, problem, runtime_unavailable,
     unauthenticated, valid_session_id,
 };
+use agent_plugin_http::{Json, Path};
 use agent_runtime_contracts::execution_and_scheduling::{AbortDisposition, AgentError, RunId};
 use axum::{
-    Json,
-    extract::{Extension, Path},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
