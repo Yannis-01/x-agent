@@ -1,12 +1,9 @@
-use crate::v2::session_context::session_context;
-use crate::v2::{
-    event_envelope::now,
-    loop_runtime::{
-        LoopContext, LoopEngine,
-        model::types::{LlmOptions, LlmRequest, LlmRequestState},
-        phases::model_request::configured_model,
-    },
+use crate::v2::loop_runtime::{
+    LoopContext, LoopEngine,
+    model::types::{LlmOptions, LlmRequest, LlmRequestState},
+    phases::model_request::configured_model,
 };
+use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use agent_runtime_contracts::execution_and_scheduling::runtime::AgentIdentity;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
@@ -38,7 +35,7 @@ impl LoopEngine {
         let run_id = started.run_id.clone();
         let turn_id = started.turn_id.clone();
         let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(
-            now(ev::ContextAssemblyStartedEvent::NAME, started)
+            ev::EventEnvelope::now(ev::ContextAssemblyStartedEvent::NAME, started)
                 .with_source(ev::SOURCE)
                 .with_session_id(ctx.input.session_id.to_string())
                 .with_visibility(ev::ContextAssemblyStartedEvent::VISIBILITY),
@@ -55,7 +52,7 @@ impl LoopEngine {
             },
         };
         let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(
-            now(
+            ev::EventEnvelope::now(
                 ev::ContextAssemblyCompletedEvent::NAME,
                 ev::ContextAssemblyCompleted {
                     session_id,

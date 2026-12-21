@@ -1,7 +1,5 @@
 //! V2 新增的 Agent Runtime、Agent Loop 。
 
-/// Agent Runtime 事件的统一外层构造。
-mod event_envelope;
 /// 输入来源的标记：会话消息 `meta` 里记下插件生成输入的来源，Runtime 与 Loop 共用。
 mod input_origin;
 /// 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。

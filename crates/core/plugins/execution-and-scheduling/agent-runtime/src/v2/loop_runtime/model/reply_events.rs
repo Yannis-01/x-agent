@@ -13,7 +13,7 @@
 //!
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
-use crate::v2::{event_envelope::now, loop_runtime::LoopEngine};
+use crate::v2::loop_runtime::LoopEngine;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -219,7 +219,7 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         // 对外公开事件：父消息（本轮的用户输入或工具结果）随信封标签带出，读侧整形
         // `message.created` 的 `info.parentID`。
-        let mut started = now(
+        let mut started = ev::EventEnvelope::now(
             ev::LlmReplyStartedEvent::NAME,
             ev::LlmReplyStarted {
                 session_id: self.session_id.clone(),
@@ -260,7 +260,7 @@ impl<'a> ReplyEventEmitter<'a> {
             (outcome, _) => outcome,
         };
         // 对外公开事件：父消息随信封标签带出，读侧整形失败收尾的 `message.updated`。
-        let mut completed = now(
+        let mut completed = ev::EventEnvelope::now(
             ev::LlmReplyCompletedEvent::NAME,
             ev::LlmReplyCompleted {
                 session_id: self.session_id.clone(),
@@ -381,7 +381,7 @@ impl<'a> ReplyEventEmitter<'a> {
             },
         };
         // 公开内容块由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-        let event = now(ev::LlmBlockReceivedEvent::NAME, payload)
+        let event = ev::EventEnvelope::now(ev::LlmBlockReceivedEvent::NAME, payload)
             .with_source(ev::SOURCE)
             .with_session_id(self.session_id.to_string())
             .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
@@ -423,7 +423,7 @@ impl<'a> ReplyEventEmitter<'a> {
             chunk: chunk.to_owned(),
             display_delta,
         };
-        let event = now(ev::LlmChunkReceivedEvent::NAME, payload)
+        let event = ev::EventEnvelope::now(ev::LlmChunkReceivedEvent::NAME, payload)
             .with_source(ev::SOURCE)
             .with_session_id(self.session_id.to_string())
             .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
