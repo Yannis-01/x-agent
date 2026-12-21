@@ -272,3 +272,16 @@ async fn the_helper_returns_the_verified_row_of_the_target_member() {
     );
     assert_eq!(target.status, MemberStatus::ShutdownRequested);
 }
+
+#[test]
+fn a_round_completion_maps_to_the_idle_reason() {
+    assert_eq!(
+        idle_reason(CompletionStatus::Completed),
+        IdleReason::TurnFinished
+    );
+    assert_eq!(
+        idle_reason(CompletionStatus::Stopped),
+        IdleReason::Interrupted
+    );
+    assert_eq!(idle_reason(CompletionStatus::Failed), IdleReason::Failed);
+}
