@@ -149,8 +149,8 @@
 > （`{session_data_dir(父会话)}/subagents/agent-<id>.ledger.json`，`Subagent::query_recovery_candidates`），恢复是
 > `Subagent::batch_recover`——对每个被受理的标识**逐个续跑**（`open_session` + `run_agent`），不是"从任务归档
 > 重建可读记录"。重启后上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`，会出现在候选里。字段按 `core-wire`
-> 的 `RecoveryCandidate` / `RecoveryPipelineResult`；失败一律 `core_wire::ErrorResponse`
-> （`type`/`title`/`status`/`code`/`detail`/`retryable`/`details`，见下方"错误码定义"）。
+> 的 `RecoveryCandidate` / `RecoveryPipelineResult`；失败一律 `ApiError` 信封
+> （`{"error":{"code","error_code","message","details"}}`，见下方"错误码定义"）。
 > 运行期路径前缀为 `/api/v2`（由宿主统一挂载）。文档不再自造 `candidateIds`、`results`、`taskId`、
 > `failureReason` 等字段。
 
@@ -163,7 +163,7 @@
 | URL | /api/v2/session/{sessionID}/subagent-recovery/candidates |
 | 入参 | 路径 `sessionID`；查询 `directory`/`workspace`（契约声明的可选参数，本实现不消费） |
 | 出参 | `RecoveryCandidate[]`（**裸数组**，不是 `{ candidates: [...] }`） |
-| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:read`）；缺宿主身份返回 401。`Device` 身份返回 403 `permission_denied`：本路由只拿到路径里的父会话标识，插件无法证明它属于设备所属用户（`src/http/mod.rs::scoped_principal`），不能替它收窄作用域 |
+| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:read`）；缺宿主身份返回 401。`Device` 身份返回 403 `forbidden`（`error.error_code = session.subagent_recovery.permission_denied`）：本路由只拿到路径里的父会话标识，插件无法证明它属于设备所属用户（`src/http/mod.rs::scoped_principal`），不能替它收窄作用域 |
 | 调用方 | SDK 客户端 / TUI |
 | 备注 | 候选来自持久化派发台账（不是转录扫描），**重启后仍能列出**；每个父会话最多保留 20 条终态记录，被淘汰的不会出现。handler 只按路径里的 `sessionID` 定位父会话，`directory`/`workspace` 不参与求值 |
 
@@ -193,7 +193,7 @@
 | URL | /api/v2/session/{sessionID}/subagent-recovery |
 | 入参 | `{ "agentIds": string[] }`（非空数组，元素非空字符串）；查询 `directory`/`workspace`（契约声明的可选参数，本实现不消费） |
 | 出参 | `RecoveryPipelineResult { attempts, rejectedAgentIds }`（无 `statusPayload`：契约类型里已经没有该字段） |
-| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:write`）；缺宿主身份返回 401。`Device` 身份返回 403 `permission_denied`：路径里的父会话无法被插件证明属于设备所属用户（`src/http/mod.rs::scoped_principal`） |
+| 鉴权方式 | 统一鉴权（宿主/server 承担，scope `sessions:write`）；缺宿主身份返回 401。`Device` 身份返回 403 `forbidden`（`error.error_code = session.subagent_recovery.permission_denied`）：路径里的父会话无法被插件证明属于设备所属用户（`src/http/mod.rs::scoped_principal`） |
 | 调用方 | SDK 客户端 / TUI |
 | 备注 | 逐个对子会话调用 `run_agent` 续跑；单个失败不影响其余；需运行时上下文 |
 
@@ -213,22 +213,24 @@
 | attempts | `RecoveryAttempt[]` | 是 | 每个 agentId 一条：`{ agentId, success, outputFile?, error? }`；续跑不产出新的输出文件位置，`outputFile` 恒缺省 |
 | rejectedAgentIds | string[] | 是 | 未受理的 ID（不在候选中、不属于这个父会话等），**不返回 404** |
 
-**错误码定义**（统一 `core_wire::ErrorResponse`：`{"type","title","status","code","detail","retryable","details":{…}}`；`details.cause` 带协调层的稳定错误码）：
+**错误码定义**（统一 `ApiError` 信封：`{"error":{"code","error_code","message","details"}}`；`code` 是 SDK 错误类别，`error_code` 是稳定原因，`details.cause` 带协调层的领域错误码）：
 
-| HTTP 状态码 | `code` | 含义 | 触发条件 |
-|:---:|------|------|---------|
-| 400 | `validation` | 入参非法 | `agentIds` 为空或元素为空串；请求体不是合法 JSON |
-| 401 | `permission_denied` | 缺宿主鉴别出的调用者身份 | 宿主访问中间件没有注入 `RequestPrincipal` |
-| 403 | `permission_denied` | 设备身份无法定域 | `RequestPrincipal::Device`：两条恢复路由的父会话无法被插件证明属于该设备用户，读取派发台账之前拒绝 |
-| 404 / 409 / 500 等 | `not_found` / `internal` / `unavailable` | 按协调层错误分类 | 端口返回 `AgentNotFound`/`SessionNotFound` → `not_found`；其余内部失败 → `internal`；代次已退役 → `unavailable`（503） |
+| HTTP 状态码 | `error.code` | `error.error_code` | 触发条件 |
+|:---:|---|---|---|
+| 400 | `invalid_request` | `session.subagent_recovery.invalid_request` | `agentIds` 为空或元素为空串；请求体不是合法 JSON |
+| 401 | `unauthorized` | `session.subagent_recovery.unauthorized` | 宿主访问中间件没有注入 `RequestPrincipal` |
+| 403 | `forbidden` | `session.subagent_recovery.permission_denied` | `RequestPrincipal::Device`：两条恢复路由的父会话无法被插件证明属于该设备用户，读取派发台账之前拒绝 |
+| 404 | `not_found` | `session.subagent_recovery.not_found` | 父会话或子代理不存在（如父会话未登记） |
+| 413 | `invalid_request` | `session.subagent_recovery.invalid_request` | 请求体超过 64 KiB |
+| 503 | `service_unavailable` | `session.subagent_recovery.unavailable` | 代次已退役，或宿主暂时提供不了后台/目录能力 |
+| 500 | `server_error` | `session.subagent_recovery.server_error` | 其余内部失败（台账、运行时、任务等） |
 
-> 错误码只有 `validation` / `not_found` / `permission_denied` / `internal` / `unavailable` 五个（`src/http/mod.rs::coordination_error`）；
-> 早期文档里的 `INVALID_INPUT` / `SESSION_NOT_FOUND` / `RECOVERY_PIPELINE_ERROR` 与 `plugin-http` 嵌套信封都不是本实现的写法。
+> `details.cause` 继续携带 `SubagentError::code()` 的稳定值（例如 `session_not_found`、`meta`），用于排障；客户端按 `error.code`/`error.error_code` 分流。早期文档里的五档 `code` 与 `core_wire::ErrorResponse` 顶层字段已不再使用。
 
 **实现归属与前置条件**：
 
 1. 路由与 handler 在 `agent-coordination` 插件内（`src/http/recovery.rs` + `src/http/mod.rs` 的注册表），
-   按代次挂到 `HttpServerService` 上：代次退役后返回 503 `unavailable`；`bootstrap/task_http.rs` 只保留
+   按代次挂到 `HttpServerService` 上：代次退役后返回 503 `service_unavailable`；`bootstrap/task_http.rs` 只保留
    task 列表/查询/取消三条，不再注册恢复路由（避免同 path 双重注册）。
 2. 候选来源：持久化派发台账（`RecoveryLayer::candidates` 列举父会话的 `subagents/` 目录，内存未命中时回读），**不**扫父会话
    转录、**不**查任务运行归档；上一进程遗留的 `Pending`/`Running` 投影为 `Terminated` + `process_crashed`。

@@ -750,7 +750,7 @@ async fn cd_and_worktree_keep_real_and_runtime_directories_separate_across_resum
 
     // cd 到另一个仓库：创建目录不变，当前目录与数据目录跟着走。
     cwd.api
-        .set_cwd(&id, repo_b.path().to_owned(), true)
+        .set_cwd(&id, repo_b.path().to_owned(), Some(true))
         .await
         .unwrap();
     let real_b = sessions.api.get_cwd(&id).unwrap();
@@ -801,7 +801,7 @@ async fn cd_and_worktree_keep_real_and_runtime_directories_separate_across_resum
 
     // 退出后再 cd 回 A：数据目录随之迁回，创建目录仍不变，重开后目录正确。
     cwd.api
-        .set_cwd(&id, created_cwd.clone(), true)
+        .set_cwd(&id, created_cwd.clone(), Some(true))
         .await
         .unwrap();
     let back_a = sessions.api.get_cwd(&id).unwrap();

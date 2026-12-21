@@ -28,7 +28,9 @@ use context_management_contracts::SessionId;
 use context_management_contracts::context::service::{
     ContextPersistService, ContextTokenMeterService,
 };
-use context_management_contracts::session::service::{SessionMediaService, SessionService};
+use context_management_contracts::session::service::{
+    SessionClosedEvent, SessionDeletedEvent, SessionMediaService, SessionService,
+};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -39,6 +41,7 @@ use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::model_selection::ModelSelector;
 
 use crate::codeagent::context_persist::{ContextPersist, LOG_TARGET};
+use crate::codeagent::event_envelope::unpack;
 
 /// `context-persist` 的装配错误。
 #[derive(Debug, thiserror::Error)]
@@ -101,9 +104,42 @@ impl Plugin for ContextPersistPlugin {
 
         mount_lifecycle(&ctx, persist.clone(), meter.clone(), selector)?;
         mount_post_tool_use(&ctx, persist.clone(), meter.clone())?;
+        mount_session_cleanup(&ctx, &persist)?;
         ctx.provide(Arc::new(ContextPersistService))?;
         Ok(())
     }
+}
+
+/// 会话关闭或删除后丢弃该会话的替换状态；未打开的会话删除只发 deleted，因此两个事件都订阅。
+fn mount_session_cleanup(
+    ctx: &PluginRunContext,
+    persist: &ContextPersist,
+) -> Result<(), ResourceError> {
+    let closed = persist.clone();
+    ctx.on(
+        Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let persist = closed.clone();
+            async move {
+                persist.forget_session(session_id.as_str());
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    let deleted = persist.clone();
+    ctx.on(
+        Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+            let (session_id, _) = unpack(envelope);
+            let persist = deleted.clone();
+            async move {
+                persist.forget_session(session_id.as_str());
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
 }
 
 /// 轮次级扫描：`AfterTurnEnd` 时工具结果已进会话，是最可靠的落盘时点。

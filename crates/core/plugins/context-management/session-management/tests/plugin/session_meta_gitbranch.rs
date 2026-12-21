@@ -134,7 +134,7 @@ async fn cd_and_worktree_refresh_git_branch_before_returning() {
         .unwrap();
     wait_branch(&meta, &id, "branch-a").await;
 
-    let change = cwd.api.set_cwd(&id, repo_b, true).await.unwrap();
+    let change = cwd.api.set_cwd(&id, repo_b, Some(true)).await.unwrap();
     assert_eq!(stored_branch(&meta, &id).await.as_deref(), Some("branch-b"));
     assert_eq!(
         change.session.metadata.get(GIT_BRANCH),

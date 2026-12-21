@@ -529,3 +529,22 @@ fn re_registering_a_service_key_overrides_the_previous_service() {
     );
     assert_eq!(second.rollbacks(), vec![json!({ "n": 1 })]);
 }
+
+#[test]
+fn forget_session_clears_memory_effects_and_checkpoints() {
+    let h = Harness::new();
+    let file = FakeService::new("file");
+    h.register(&file);
+    h.record("msg-1", "file", json!({ "n": 1 }))
+        .expect("memory registration succeeds");
+    h.checkpoint("msg-1", Some("step-1"));
+
+    h.history.forget_session(&h.session);
+
+    assert!(h.effects("msg-1", None).is_empty());
+    let report = h.revert("msg-1", None);
+    assert!(
+        report.checkpoint_reason.is_none(),
+        "关闭或删除后检查点历史不再保留"
+    );
+}

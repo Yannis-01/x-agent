@@ -23,11 +23,15 @@
 
 use std::sync::Arc;
 
+use context_management_contracts::session::service::{SessionClosedEvent, SessionDeletedEvent};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::StoreError;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ServiceLookupError};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ServiceLookupError,
+};
 
+use crate::codeagent::event_envelope::unpack;
 use crate::codeagent::transcript_jsonl::{JsonlStore, JsonlStoreConfig, SharedJsonlStore};
 
 /// `transcript-jsonl` 的 Cordis 适配器：`apply` 时把一个 [`JsonlStore`] 注册进 `TranscriptService`。
@@ -103,6 +107,34 @@ impl Plugin for TranscriptJsonl {
         let engine = store.write_engine();
         let shared = SharedJsonlStore::new(Arc::clone(&store));
         transcript.api.register_store(Box::new(shared.clone()))?;
+        let closed_store = Arc::clone(&store);
+        context
+            .on(
+                Listener::<SessionClosedEvent>::observer(move |_, envelope| {
+                    let (session_id, _) = unpack(envelope);
+                    let store = Arc::clone(&closed_store);
+                    async move {
+                        store.forget_session(&session_id).await;
+                        Ok(())
+                    }
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(|error| TranscriptJsonlApplyError::Lifecycle(error.to_string()))?;
+        let deleted_store = Arc::clone(&store);
+        context
+            .on(
+                Listener::<SessionDeletedEvent>::observer(move |_, envelope| {
+                    let (session_id, _) = unpack(envelope);
+                    let store = Arc::clone(&deleted_store);
+                    async move {
+                        store.forget_session(&session_id).await;
+                        Ok(())
+                    }
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(|error| TranscriptJsonlApplyError::Lifecycle(error.to_string()))?;
         let registration = BackendRegistration {
             transcript,
             kind: JSONL_BACKEND_KIND,

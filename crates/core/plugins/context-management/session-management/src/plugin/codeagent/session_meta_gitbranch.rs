@@ -25,12 +25,11 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeSyncEvent;
 use context_management_contracts::session::service::{
-    MessageCreatedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
-    SessionStateRestoredEvent, SessionWorktreeEnterEvent, SessionWorktreeExitEvent,
+    MessageCreatedEvent, SessionClosedEvent, SessionDeletedEvent, SessionMetaService,
+    SessionService, SessionStateRestoredEvent, SessionWorktreeEnterEvent, SessionWorktreeExitEvent,
 };
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionStateRestoredPayload,
@@ -41,6 +40,7 @@ use context_management_contracts::session::session_meta_gitbranch::GIT_BRANCH_PL
 use context_management_contracts::session::session_worktree::{
     SessionWorktreeEnterPayload, SessionWorktreeExitPayload,
 };
+use context_management_contracts::session::{SessionClosedPayload, SessionDeletedPayload};
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
@@ -190,17 +190,29 @@ fn mount_session_deleted(
     ctx: &PluginRunContext,
     branch: &SessionMetaGitBranch,
 ) -> Result<(), ResourceError> {
-    let branch = branch.clone();
+    let deleted_branch = branch.clone();
     ctx.on(Listener::<SessionDeletedEvent>::new(
         move |_ctx, envelope: EventEnvelope<SessionDeletedPayload>| {
-            let branch = branch.clone();
+            let branch = deleted_branch.clone();
             async move {
                 branch.forget_session(&envelope.session_id());
                 Ok(())
             }
         },
     ))
-    .map(|_| ())
+    .map(|_| ())?;
+    let closed_branch = branch.clone();
+    ctx.on(Listener::<SessionClosedEvent>::new(
+        move |_ctx, envelope: EventEnvelope<SessionClosedPayload>| {
+            let branch = closed_branch.clone();
+            async move {
+                branch.forget_session(&envelope.session_id());
+                Ok(())
+            }
+        },
+    ))
+    .map(|_| ())?;
+    Ok(())
 }
 
 /// 工作目录切换的同步刷新：按切换后的目录重新探测，发布方会等待完成后才返回。

@@ -166,6 +166,12 @@ impl SessionRevert {
         );
     }
 
+    /// 会话关闭或删除：丢弃该会话的串行锁槽位与两阶段回退标记。
+    pub fn forget_session(&self, session_id: &SessionId) {
+        self.lock_locks().remove(session_id);
+        self.lock_pending().remove(session_id);
+    }
+
     /// 会话是否正忙：`Busy` 与 `RequiresAction` 都视为不可回退。
     ///
     /// 运行时服务缺席或状态读取失败时按不忙继续：回退不应因为拿不到运行时状态而不可用，

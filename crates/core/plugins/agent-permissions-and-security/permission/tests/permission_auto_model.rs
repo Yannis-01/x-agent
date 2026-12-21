@@ -387,9 +387,10 @@ async fn auto_mode_allows_read_only_operations_when_the_model_fails() {
     mount_permission(&root).await;
 
     set_mode(&root, "auto").await;
+    // 带目标路径的读取才会进入模式判断并调用分类器；没有路径的只读调用在此之前就已放行。
     let read = request(
         "Read",
-        json!({ "file_path": "readme.md", "isReadOnly": true }),
+        json!({ "file_path": "readme.md", "isReadOnly": true, "resolvedFilePath": "/work/project/readme.md" }),
     );
     let allowed = evaluate_request(&root, Default::default(), read).await;
     assert_eq!(code(&allowed), "allow");
