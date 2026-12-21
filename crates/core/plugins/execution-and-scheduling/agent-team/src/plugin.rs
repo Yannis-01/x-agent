@@ -56,6 +56,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use agent_task_jobs_adapter::TaskJobsRuntime;
 use agent_team_contracts::AgentTeamService;
 use configuration_and_feature_flags_contracts::FeatureFlagSdk;
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionDeletedEvent, SessionMetaService, SessionService,
@@ -148,6 +149,7 @@ impl Plugin for AgentTeamPlugin {
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
             .optional::<FeatureFlagSdk>()
+            .optional::<SettingsProvider>()
             // 传输适配器在场时登记 5 条团队事件的公开投影；缺席时团队能力照常可用。
             .optional::<PublicEventMappingService>()
             .optional::<LaunchContextService>()
@@ -177,6 +179,7 @@ impl Plugin for AgentTeamPlugin {
         let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
+        let settings = optional::<SettingsProvider>(&context);
 
         // 2. 一次代次的取消令牌：团队三层、成员台账与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
@@ -240,7 +243,7 @@ impl Plugin for AgentTeamPlugin {
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             agent_runtime.clone(),
-            session,
+            session.clone(),
             archive.clone(),
             mailbox.clone(),
             identity.clone(),
@@ -277,6 +280,8 @@ impl Plugin for AgentTeamPlugin {
                 attachments: attachments.clone(),
                 team_context: team_context.clone(),
                 runtime: agent_runtime,
+                session,
+                settings,
                 paths,
             },
             cache.clone(),
