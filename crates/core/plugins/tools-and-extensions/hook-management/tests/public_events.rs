@@ -14,7 +14,9 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, PublicEventCatalog, SseEventBusConfig, SseEventBusPlugin,
 };
 use cordis_plugin_sdk::Runtime;
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use hook_management_contracts::services::CodeAgentHooksService;
 use hook_management_contracts::*;
 use serde_json::json;
@@ -130,7 +132,10 @@ async fn await_records(journal: &Arc<EventJournal>, view: &EventView, want: usiz
 async fn hook_events_publish_envelopes_through_the_mapping_path() {
     let (_runtime, journal, scopes, service) = mount_envelope_host().await;
     let workspace = workspace("mapping");
-    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("session", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let view = EventView::workspace(workspace.clone());
 
     service
@@ -217,7 +222,7 @@ async fn unbound_sessions_drop_the_envelope_silently() {
 async fn non_startup_events_do_not_publish_hook_output() {
     let (_runtime, journal, scopes, service) = mount_envelope_host().await;
     let workspace = workspace("non-startup");
-    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let _session = scopes.0.bind_session("session", &workspace, 1, SessionVisibility::Public).unwrap();
     let view = EventView::workspace(workspace.clone());
 
     // 挂载的注册是 SessionStart；直接用 PreToolUse 调用，批次为空且不发布 hook_output。
@@ -294,7 +299,7 @@ async fn command_hook_execution_output_is_stdout_stderr_text() {
     )
     .await;
     let workspace = workspace("command-output");
-    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let _session = scopes.0.bind_session("session", &workspace, 1, SessionVisibility::Public).unwrap();
     let view = EventView::workspace(workspace.clone());
 
     service

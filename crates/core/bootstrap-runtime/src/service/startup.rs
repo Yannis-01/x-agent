@@ -1391,6 +1391,7 @@ async fn mount_sse_event_bus_with_journal(
                 contexts: None,
                 // 启动期的临时出口：内核就绪后由生产装配以带完整配置的版本替换。
                 tool_names: None,
+                silent_sessions: None,
             },
         )
         .await?;

@@ -20,6 +20,8 @@ pub struct AgentKernelEventSinkConfig {
     pub contexts: Option<Arc<dyn LoopHostContexts>>,
     /// 按调用编号取「请求执行的工具名称」；None 时审批请求不带工具名称。
     pub tool_names: Option<Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>>,
+    /// 判定会话是否静默（不落盘）；None 时所有会话都按普通会话发布。
+    pub silent_sessions: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 /// 挂载后发布 `agent_kernel.event_sink.v1`。
@@ -54,7 +56,8 @@ impl Plugin for AgentKernelEventSinkPlugin {
             input.workspace.clone(),
         )
         .with_contexts(input.contexts.clone())
-        .with_tool_names(input.tool_names.clone());
+        .with_tool_names(input.tool_names.clone())
+        .with_silent_sessions(input.silent_sessions.clone());
         ctx.provide(Arc::new(AgentKernelEventSinkService {
             api: Box::new(sink),
         }))

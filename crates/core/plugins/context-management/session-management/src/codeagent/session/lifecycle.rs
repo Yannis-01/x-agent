@@ -85,6 +85,7 @@ impl Session {
         let context = entry.context.clone();
         let parent_type = entry.parent_type.unwrap_or_default();
         let generation = entry.generation;
+        let disable_persistence = entry.disable_persistence;
         let session_id = context.session_id.clone();
         let _opening = self.inner.archive_gate.opening(&session_id)?;
         // ④ 同步登记：ID 已登记则拒绝，不登记半初始化条目。
@@ -96,6 +97,7 @@ impl Session {
             context,
             parent_type,
             generation,
+            disable_persistence,
             init,
             create_params,
         )
@@ -281,24 +283,34 @@ impl Session {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "登记参数与调用方已解析的创建事实一一对应"
+    )]
     async fn register_created(
         &self,
         session_id: SessionId,
         context: SessionContext,
         parent_type: ParentType,
         generation: u64,
+        disable_persistence: bool,
         init: Option<EntryInput>,
         params: std::collections::BTreeMap<String, Value>,
     ) -> Result<SessionHandle, SessionError> {
         // 登记成功后立刻打开元数据门闩：此后到达的 `session-management/session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
         let mut gate = self.creation_gate(&session_id, generation);
-        // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
         // 作用域绑定在会话的真实工作目录上：worktree 的临时切换不改它；`cd` 之后由 session-meta-cwd
         // 在切换成功后改绑（同一代次内注册表不允许隐式改绑，改绑要先释放再以同代次绑定）。
+        // 不落盘的会话同时把可见性声明为静默：它的事件不进入公开日志。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
+            .bind_scope(
+                session_id.as_str(),
+                scope_cwd(&context),
+                generation,
+                disable_persistence,
+            )
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
             // 只登记待落盘的 init，不碰磁盘：会话文件在第一次真实写入时才创建（见 `PendingInits`）。
@@ -351,6 +363,7 @@ impl Session {
         let session_id = entry.context.session_id.clone();
         let context = entry.context.clone();
         let generation = entry.generation;
+        let disable_persistence = entry.disable_persistence;
         if self.register(entry)?.is_some() {
             return Err(SessionError::AlreadyExists);
         }
@@ -358,7 +371,12 @@ impl Session {
         // 作用域绑定在会话的真实工作目录上；失败只撤销本次登记（条目尚未发布）。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
+            .bind_scope(
+                session_id.as_str(),
+                scope_cwd(&context),
+                generation,
+                disable_persistence,
+            )
             .map_err(SessionError::Internal)?;
         self.inner.meta.lifecycle.session_opened(&session_id);
         gate.armed = false;
@@ -387,6 +405,7 @@ impl Session {
         // 形态取转录 init 记录的 `parentType`；旧转录没有记录时保持未知，不按父会话反推。
         let parent_type = entry.parent_type;
         let generation = entry.generation;
+        let disable_persistence = entry.disable_persistence;
         // 登记注册表。并发的 create/open 抢先登记了同一会话时幂等返回它的句柄，不重发事件。
         if let Some(existing) = self.register(entry)? {
             return Ok(existing);
@@ -395,7 +414,12 @@ impl Session {
         // 恢复同样由会话所有者绑定真实工作目录，SSE 无需读旧 SQL 行猜测它属于哪个 workspace。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), scope_cwd(&context), generation)
+            .bind_scope(
+                session_id.as_str(),
+                scope_cwd(&context),
+                generation,
+                disable_persistence,
+            )
             .map_err(SessionError::Internal)?;
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。

@@ -9,11 +9,32 @@ use std::{
 
 /// Named event telling clients to reload the provider catalog.
 
+/// 会话事件对公开事件日志的可见性，由会话所有者在绑定时声明。
+///
+/// 取值是会话级事实，不是事件级事实：同一个会话的所有事件取同一个值，发布方不得逐事件改写。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SessionVisibility {
+    /// 普通会话：事件照常写入公开事件日志并推送给客户端。
+    #[default]
+    Public,
+    /// 静默会话（不落盘）：事件只属于进程内，不写入公开日志，也不推给客户端。
+    Silent,
+}
+
+impl SessionVisibility {
+    /// 是否允许事件进入公开事件日志。
+    pub const fn is_public(self) -> bool {
+        matches!(self, Self::Public)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventOrigin {
     pub workspace: Option<String>,
     pub session: Option<String>,
     pub session_generation: Option<u64>,
+    /// 会话可见性；只有会话级绑定才可能是 [`SessionVisibility::Silent`]。
+    pub visibility: SessionVisibility,
     pub turn: Option<String>,
     pub execution: Option<String>,
     pub agent: Option<String>,
@@ -91,6 +112,20 @@ impl EventScopeBinding {
     }
     pub fn scope(&self) -> &EventScope {
         self.context.event_scope()
+    }
+
+    /// 会话可见性；不是会话级绑定时为 [`SessionVisibility::Public`]。
+    pub fn visibility(&self) -> SessionVisibility {
+        self.origin.visibility
+    }
+
+    /// 标记这条绑定的会话可见性。
+    ///
+    /// 只在会话绑定时调用：`turn`、`agent`、`tool` 等派生绑定从父绑定复制来源，
+    /// 因此自动继承这里的取值。
+    pub fn with_visibility(mut self, visibility: SessionVisibility) -> Self {
+        self.origin.visibility = visibility;
+        self
     }
 
     pub fn close(&self) {
@@ -236,11 +271,16 @@ pub type ScopeObserver = Arc<dyn Fn(EventScopeBinding) -> Result<(), String> + S
 pub trait EventScopeRegistry: Send + Sync + 'static {
     fn process(&self) -> EventScopeBinding;
     fn workspace(&self, workspace: &str) -> Result<EventScopeBinding, String>;
+    /// 绑定一个会话并声明它对公开事件日志的可见性。
+    ///
+    /// 可见性是会话级事实，同一代次内不允许隐式改变：重复绑定同一代次时返回既有绑定，
+    /// 可见性不同按错误报告。
     fn bind_session(
         &self,
         session: &str,
         workspace: &str,
         generation: u64,
+        visibility: SessionVisibility,
     ) -> Result<EventScopeBinding, String>;
     fn session(&self, session: &str) -> Option<EventScopeBinding>;
     fn release_session(&self, session: &str, generation: u64);

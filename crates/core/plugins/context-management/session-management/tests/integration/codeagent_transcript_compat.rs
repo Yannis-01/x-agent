@@ -617,6 +617,7 @@ fn session_harness(
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
+        bindings: Arc::default(),
     };
     let session = Session::new(
         service,
@@ -699,6 +700,7 @@ fn jsonl_session(root: &Path) -> Session {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
+        bindings: Arc::default(),
     };
     Session::new(
         service,

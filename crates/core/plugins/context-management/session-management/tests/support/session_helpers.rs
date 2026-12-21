@@ -185,9 +185,25 @@ pub enum RecordedEvent {
 pub struct RecordingEventSink {
     pub events: Arc<Mutex<Vec<RecordedEvent>>>,
     pub fail: Arc<AtomicBool>,
+    /// 会话绑定时声明的可见性：`(session, generation, disable_persistence)`。
+    pub bindings: Arc<Mutex<Vec<(String, u64, bool)>>>,
 }
 
 impl SessionEventSink for RecordingEventSink {
+    fn bind_scope(
+        &self,
+        session: &str,
+        _workspace: &std::path::Path,
+        generation: u64,
+        disable_persistence: bool,
+    ) -> Result<(), String> {
+        self.bindings
+            .lock()
+            .expect("recording event sink poisoned")
+            .push((session.to_owned(), generation, disable_persistence));
+        Ok(())
+    }
+
     fn created<'a>(
         &'a self,
         session_id: &'a SessionId,

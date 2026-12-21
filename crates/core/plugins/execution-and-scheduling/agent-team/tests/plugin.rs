@@ -59,7 +59,9 @@ use core_contracts::{
     AgentId, CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, ToolCallId,
     TraceId, TurnId,
 };
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use fs_contracts::FileSystemService;
 use serde_json::{Value, json};
 use storage_contracts::StorageService;
@@ -393,7 +395,7 @@ impl PluginHarness {
         .map_err(io::Error::other)?;
         scopes
             .0
-            .bind_session(LEADER_SESSION, &workspace, 1)
+            .bind_session(LEADER_SESSION, &workspace, 1, SessionVisibility::Public)
             .map_err(io::Error::other)?;
         self.bus = Some(
             context

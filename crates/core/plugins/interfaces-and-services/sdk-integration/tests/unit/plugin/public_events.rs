@@ -11,7 +11,9 @@ use crate::sse_event_bus::{
 use agent_event_journal::{EventJournal, EventView};
 use codeagent_plugin_plugin_framework::EventScopesPlugin;
 use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use cordis_plugin_sdk::{Event, Runtime};
 use serde_json::json;
 use std::sync::Arc;
@@ -128,7 +130,10 @@ async fn declarative_mapping_publishes_envelope_end_to_end() {
         .await
         .unwrap();
     let workspace = workspace("mapping");
-    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     context
         .parallel::<EnvelopeEvent>(envelope(ENVELOPE_TYPE, UUID, Some("bound"), None))
         .await
@@ -161,7 +166,7 @@ async fn unbound_session_is_dropped_silently() {
     let (_runtime, journal, scopes, _bus) = mount().await;
     let _session = scopes
         .0
-        .bind_session("bound", &workspace("unbound"), 1)
+        .bind_session("bound", &workspace("unbound"), 1, SessionVisibility::Public)
         .unwrap();
     let publisher = Publisher::new(scopes.0.clone()).unwrap();
     publisher
@@ -180,7 +185,7 @@ async fn invalid_envelope_is_rejected() {
     let (_runtime, journal, scopes, _bus) = mount().await;
     let _session = scopes
         .0
-        .bind_session("bound", &workspace("invalid"), 1)
+        .bind_session("bound", &workspace("invalid"), 1, SessionVisibility::Public)
         .unwrap();
     let publisher = Publisher::new(scopes.0.clone()).unwrap();
     let result = publisher
@@ -198,7 +203,10 @@ async fn invalid_envelope_is_rejected() {
 async fn process_envelope_reaches_global_stream() {
     let (_runtime, journal, scopes, _bus) = mount().await;
     let process_workspace = workspace("process");
-    let _session = scopes.0.bind_session("bound", &process_workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &process_workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let publisher = Publisher::new(scopes.0.clone()).unwrap();
     publisher
         .publish_envelope(envelope(GLOBAL_TYPE, UUID, None, None), EventDelivery::Global)
@@ -223,7 +231,10 @@ async fn process_envelope_reaches_global_stream() {
 async fn workspace_envelope_writes_one_workspace_record() {
     let (_runtime, journal, scopes, _bus) = mount().await;
     let scoped = workspace("scoped");
-    let _session = scopes.0.bind_session("bound", &scoped, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &scoped, 1, SessionVisibility::Public)
+        .unwrap();
     let publisher = Publisher::new(scopes.0.clone()).unwrap();
     publisher
         .publish_envelope(
@@ -266,7 +277,7 @@ async fn publication_key_dedups_across_generations_and_separates_receivers() {
     let generation_workspace = workspace("generation");
     let _first = scopes
         .0
-        .bind_session("s1", &generation_workspace, 1)
+        .bind_session("s1", &generation_workspace, 1, SessionVisibility::Public)
         .unwrap();
     let publisher = Publisher::new(scopes.0.clone()).unwrap();
     publisher
@@ -280,7 +291,7 @@ async fn publication_key_dedups_across_generations_and_separates_receivers() {
     // 会话换代重绑（代次 2）：同一编号重发仍命中同一发布键，不重复落盘。
     let _rebound = scopes
         .0
-        .bind_session("s1", &generation_workspace, 2)
+        .bind_session("s1", &generation_workspace, 2, SessionVisibility::Public)
         .unwrap();
     publisher
         .publish_envelope(
@@ -297,7 +308,7 @@ async fn publication_key_dedups_across_generations_and_separates_receivers() {
     // 同一编号发给另一个接收者：键里的接收者不同，各落一条。
     let _second = scopes
         .0
-        .bind_session("s2", &generation_workspace, 1)
+        .bind_session("s2", &generation_workspace, 1, SessionVisibility::Public)
         .unwrap();
     publisher
         .publish_envelope(
@@ -321,7 +332,10 @@ async fn bus_no_longer_self_listens_typed_events() {
     let (runtime, journal, scopes, bus) = mount().await;
     let context = runtime.context();
     let dual_workspace = workspace("dual");
-    let _session = scopes.0.bind_session("bound", &dual_workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &dual_workspace, 1, SessionVisibility::Public)
+        .unwrap();
     bus.register_catalog(ev::LlmChunkReceivedEvent::NAME, EventVisibility::Workspace)
         .unwrap();
     let properties = ev::LlmChunkReceived {
@@ -407,7 +421,7 @@ async fn chunk_envelope_throughput_stays_within_budget() {
     let throughput_workspace = workspace("throughput");
     let _session = scopes
         .0
-        .bind_session("bound", &throughput_workspace, 1)
+        .bind_session("bound", &throughput_workspace, 1, SessionVisibility::Public)
         .unwrap();
     // 生产形态：预览处理器在位，逐条触发进度重建。
     let counter = Arc::new(AtomicUsize::new(0));
@@ -452,5 +466,33 @@ async fn chunk_envelope_throughput_stays_within_budget() {
     assert!(
         elapsed.as_secs() < 30,
         "published {total} chunks in {elapsed:?}"
+    );
+}
+
+/// 静默会话（不落盘）的信封不进入公开日志：发布器在写入之前丢弃。
+#[tokio::test]
+async fn silent_session_envelope_is_not_journaled() {
+    let (_runtime, journal, scopes, _bus) = mount().await;
+    let silent_workspace = workspace("silent-session");
+    let _session = scopes
+        .0
+        .bind_session("silent-child", &silent_workspace, 1, SessionVisibility::Silent)
+        .unwrap();
+    let publisher = Publisher::new(scopes.0.clone()).unwrap();
+    publisher
+        .publish_envelope(
+            envelope(ENVELOPE_TYPE, UUID, Some("silent-child"), None),
+            EventDelivery::Instance,
+        )
+        .await
+        .unwrap();
+    assert_eq!(journal.position(), 0, "a silent session writes nothing");
+    assert!(
+        journal
+            .read(&EventView::workspace(silent_workspace), 0, 64)
+            .unwrap()
+            .records
+            .is_empty(),
+        "the silent session never appears in its workspace view"
     );
 }

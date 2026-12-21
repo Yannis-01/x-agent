@@ -809,7 +809,8 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
-    };
+     bindings: Arc::default(),
+ };
     // 契约要求订阅方可作为 trait 对象共享：RecordingEventSink 必须 Send + Sync。
     let _: Arc<dyn SessionEventSink> = Arc::new(sink.clone());
 

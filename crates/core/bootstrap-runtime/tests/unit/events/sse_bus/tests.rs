@@ -1,4 +1,5 @@
 use super::*;
+use core_runtime_services::event_scopes::SessionVisibility;
 use crate::tests::sse_bus_support as support;
 use axum::{body::Body, http::Request};
 use core_contracts::sse_event::EventAppendInput;
@@ -53,7 +54,10 @@ async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_works
     let _runtime = support::mount(&mut state).await;
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("legacy");
-    let binding = scopes.0.bind_session("legacy-session", &origin, 1).unwrap();
+    let binding = scopes
+        .0
+        .bind_session("legacy-session", &origin, 1, SessionVisibility::Public)
+        .unwrap();
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
         &app,
@@ -277,7 +281,7 @@ async fn typed_model_chunks_reach_the_workspace_stream_without_business_publish_
     let runtime = support::mount(&mut state).await;
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("typed");
-    scopes.0.bind_session("typed-session", &origin, 1).unwrap();
+    scopes.0.bind_session("typed-session", &origin, 1, SessionVisibility::Public).unwrap();
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
         &app,
@@ -526,10 +530,13 @@ async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_view
     let bus = state.sse_event_bus().unwrap();
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("one");
-    let binding = scopes.0.bind_session("native-session", &origin, 1).unwrap();
+    let binding = scopes
+        .0
+        .bind_session("native-session", &origin, 1, SessionVisibility::Public)
+        .unwrap();
     let other = scopes
         .0
-        .bind_session("other-session", &workspace("two"), 1)
+        .bind_session("other-session", &workspace("two"), 1, SessionVisibility::Public)
         .unwrap();
     let key = core_runtime_services::event_scopes::normalize_workspace(&origin).unwrap();
     let journal = bus.journal();

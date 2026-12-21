@@ -59,7 +59,8 @@ fn open_session_stack(home: &std::path::Path) -> Session {
         std::sync::Arc::new(RecordingEventSink {
             events: std::sync::Arc::default(),
             fail: std::sync::Arc::default(),
-        }),
+         bindings: std::sync::Arc::default(),
+     }),
         test_config(home),
         pending,
     )

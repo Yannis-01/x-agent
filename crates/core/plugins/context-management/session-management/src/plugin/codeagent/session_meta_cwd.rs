@@ -212,14 +212,23 @@ impl CwdScopeSwitch for CordisScopeSwitch {
             return Ok(());
         };
         let previous = binding.origin().workspace.clone();
+        // 改绑保持可见性：静默会话 `cd` 之后仍然静默。
+        let visibility = binding.visibility();
         scopes.release_session(session, generation);
-        if let Err(error) = scopes.bind_session(session, &directory.to_string_lossy(), generation) {
+        if let Err(error) = scopes.bind_session(
+            session,
+            &directory.to_string_lossy(),
+            generation,
+            visibility,
+        ) {
             let Some(previous) = previous.as_deref() else {
                 return Err(format!(
                     "session workspace rebind failed and the original workspace is unknown: {error}"
                 ));
             };
-            if let Err(restore_error) = scopes.bind_session(session, previous, generation) {
+            if let Err(restore_error) =
+                scopes.bind_session(session, previous, generation, visibility)
+            {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session,
