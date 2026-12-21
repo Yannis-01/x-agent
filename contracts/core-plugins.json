@@ -551,26 +551,10 @@
       "implementation_owner": "platform"
     },
     {
-      "plugin_id": "command_management",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/command-management",
-      "package": "codeagent-plugin-command-management",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
-    },
-    {
       "plugin_id": "slash_command",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/slash-command",
       "package": "codeagent-plugin-slash-command",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
-    },
-    {
-      "plugin_id": "skill_tool",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/skill-tool",
-      "package": "codeagent-plugin-skill-tool",
       "delivery": "mvp",
       "implementation_owner": "platform"
     },

@@ -13,6 +13,7 @@ use cordis_rs::{
 use core_assembly::{Batch, PlanEntry};
 use core_bootstrap::{AssemblyContext, HostAssembly, HostMount, LocalService};
 use core_contracts::PluginId;
+use skill_command_contracts::SkillCatalogService;
 use std::{
     collections::BTreeSet,
     convert::Infallible,
@@ -31,10 +32,11 @@ use tokio::{
     sync::{oneshot, watch},
     time::timeout,
 };
+use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolName, ToolRuntimeService};
 
 const PROVIDER_ID: &str = "test.host-assembly.provider";
 const CONSUMER_ID: &str = "test.host-assembly.consumer";
-const REPLACEMENT_SKILL_TOOL_NAME: &str = "test.host-assembly.replacement-skill-tool";
+const REPLACEMENT_SKILL_CATALOG_NAME: &str = "test.host-assembly.replacement-skill-catalog";
 const REPLACEMENT_FEATURE_FLAGS_NAME: &str = "test.host-assembly.replacement-feature-flags";
 const REPLACEMENT_SESSION_CONTROLLER_NAME: &str =
     "test.host-assembly.replacement-session-controller";
@@ -195,16 +197,16 @@ impl HostMount for NoopMount {
     }
 }
 
-struct ReplacementSkillTool;
+struct ReplacementSkillCatalog;
 
-impl Plugin for ReplacementSkillTool {
+impl Plugin for ReplacementSkillCatalog {
     type Config = ();
     type Input = ();
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
     fn name(&self) -> &str {
-        REPLACEMENT_SKILL_TOOL_NAME
+        REPLACEMENT_SKILL_CATALOG_NAME
     }
 
     fn prepare(&self, _: ()) -> Result<(), Infallible> {
@@ -216,9 +218,9 @@ impl Plugin for ReplacementSkillTool {
     }
 }
 
-struct MountReplacementSkillTool;
+struct MountReplacementSkillCatalog;
 
-impl HostMount for MountReplacementSkillTool {
+impl HostMount for MountReplacementSkillCatalog {
     fn mount<'a>(
         self: Box<Self>,
         context: &'a mut AssemblyContext<'_>,
@@ -226,8 +228,8 @@ impl HostMount for MountReplacementSkillTool {
         Box::pin(async move {
             let handle = context
                 .mount(
-                    PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
-                    ReplacementSkillTool,
+                    PluginId::from(SkillCatalogService::NAME),
+                    ReplacementSkillCatalog,
                     (),
                 )
                 .await?;
@@ -536,6 +538,28 @@ async fn missing_required_service_fails_startup() {
     assert!(message.contains("test.host-assembly.missing-service"));
 }
 
+/// The two tools the default skill plugin registers, as `runtime` lists them for
+/// a caller of the root scope.
+fn registered_skill_tool_names(
+    runtime: &std::sync::Arc<ToolRuntimeService>,
+    authority: &std::sync::Arc<tool_execution_contracts::ToolAuthority>,
+) -> Vec<&'static str> {
+    let caller = authority
+        .caller("host-assembly".into(), "session".into(), Vec::new())
+        .unwrap();
+    let access =
+        ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default()).unwrap();
+    ["Skill", "skill_search"]
+        .into_iter()
+        .filter(|name| {
+            runtime
+                .lookup(&ToolName::new(*name).unwrap(), &access)
+                .unwrap()
+                .is_some()
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn replacement_mounts_host_skill_implementation_at_default_id() {
     let default_dir = tempfile::tempdir().unwrap();
@@ -553,13 +577,25 @@ async fn replacement_mounts_host_skill_implementation_at_default_id() {
         .into_iter()
         .map(|entry| entry.plugin_name.to_string())
         .collect();
+    // Both fields are `Arc`s behind an `Arc`, so they are cloned rather than moved out.
+    let default_tools = default_service
+        .tool_runtime()
+        .expect("the default assembly mounts the tool runtime");
+    let (default_runtime, default_authority) =
+        (default_tools.service.clone(), default_tools.authority.clone());
+    // The open phase has mounted the default plugins, among them the skill
+    // plugin, which registers the two tools the model loads assets with.
+    assert_eq!(
+        registered_skill_tool_names(&default_runtime, &default_authority),
+        ["Skill", "skill_search"]
+    );
     default_service
         .serve_until(std::future::ready(()))
         .await
         .unwrap();
     assert!(
-        default_names.contains("codeagent.skill.tool"),
-        "skill tool must be part of the default assembly, saw {default_names:?}"
+        default_names.contains(SkillCatalogService::NAME),
+        "the skill catalogue must be part of the default assembly, saw {default_names:?}"
     );
 
     let data_dir = tempfile::tempdir().unwrap();
@@ -568,13 +604,15 @@ async fn replacement_mounts_host_skill_implementation_at_default_id() {
         "127.0.0.1:0".parse().unwrap(),
         "local-test-token",
         &Profile::default(),
-        HostAssembly::default().with_replacement(
-            codeagent_plugin_skill_tool::PLUGIN_ID,
-            MountReplacementSkillTool,
-        ),
+        HostAssembly::default()
+            .with_replacement(SkillCatalogService::NAME, MountReplacementSkillCatalog),
     )
     .await
     .unwrap();
+    let tools = service
+        .tool_runtime()
+        .expect("the replacement host mounts the tool runtime");
+    let (runtime, authority) = (tools.service.clone(), tools.authority.clone());
     let loader = service.native_plugin_loader().unwrap();
     let address = service.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -593,19 +631,25 @@ async fn replacement_mounts_host_skill_implementation_at_default_id() {
         .map(|entry| entry.plugin_name.to_string())
         .collect();
     assert!(
-        names.contains(REPLACEMENT_SKILL_TOOL_NAME),
+        names.contains(REPLACEMENT_SKILL_CATALOG_NAME),
         "replacement implementation must be mounted, saw {names:?}"
     );
     assert!(
-        !names.contains("codeagent.skill.tool"),
+        !names.contains(SkillCatalogService::NAME),
         "default implementation must be absent, saw {names:?}"
     );
     assert!(
         entries.iter().any(|entry| {
-            entry.key.as_ref() == codeagent_plugin_skill_tool::PLUGIN_ID
-                && entry.plugin_name.as_ref() == REPLACEMENT_SKILL_TOOL_NAME
+            entry.key.as_ref() == SkillCatalogService::NAME
+                && entry.plugin_name.as_ref() == REPLACEMENT_SKILL_CATALOG_NAME
         }),
         "replacement must keep the default plugin ID"
+    );
+    // The slot replaces the skill plugin as a whole: the two tools it registers
+    // leave with it, and the replacement decides what to provide instead.
+    assert!(
+        registered_skill_tool_names(&runtime, &authority).is_empty(),
+        "the tools of the default skill plugin must be gone"
     );
 
     let _ = stop.send(());
@@ -743,8 +787,8 @@ async fn replacing_the_same_default_plugin_twice_fails_startup() {
         "local-test-token",
         &Profile::default(),
         HostAssembly::default()
-            .with_replacement(codeagent_plugin_skill_tool::PLUGIN_ID, NoopMount)
-            .with_replacement(codeagent_plugin_skill_tool::PLUGIN_ID, NoopMount),
+            .with_replacement(SkillCatalogService::NAME, NoopMount)
+            .with_replacement(SkillCatalogService::NAME, NoopMount),
     )
     .await
     .err()
@@ -752,7 +796,7 @@ async fn replacing_the_same_default_plugin_twice_fails_startup() {
 
     let message = error.to_string();
     assert!(
-        message.contains(codeagent_plugin_skill_tool::PLUGIN_ID),
+        message.contains(SkillCatalogService::NAME),
         "error must name the duplicated plugin ID: {message}"
     );
 }
@@ -892,8 +936,8 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
         HostAssembly::default()
             .with_pre_assembly(ObserveMounts(mounts.clone()))
             .with_replacement(
-                codeagent_plugin_skill_tool::PLUGIN_ID,
-                CountMount(MountReplacementSkillTool, skill_calls.clone()),
+                SkillCatalogService::NAME,
+                CountMount(MountReplacementSkillCatalog, skill_calls.clone()),
             )
             .with_replacement(
                 codeagent_plugin_session_controller::PLUGIN_ID,
@@ -922,7 +966,7 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
         .map(|entry| entry.plugin_name.to_string())
         .collect();
     assert!(
-        names.contains(REPLACEMENT_SKILL_TOOL_NAME),
+        names.contains(REPLACEMENT_SKILL_CATALOG_NAME),
         "open-phase replacement must be mounted, saw {names:?}"
     );
     assert!(
@@ -930,7 +974,7 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
         "serve-phase replacement must be mounted, saw {names:?}"
     );
     assert!(
-        !names.contains("codeagent.skill.tool"),
+        !names.contains(SkillCatalogService::NAME),
         "open-phase default must be unmounted, saw {names:?}"
     );
     assert!(
@@ -941,7 +985,7 @@ async fn replacements_cover_open_and_serve_phase_defaults() {
     {
         let mounts = mounts.lock().unwrap();
         for (default, replacement) in [
-            ("codeagent.skill.tool", REPLACEMENT_SKILL_TOOL_NAME),
+            (SkillCatalogService::NAME, REPLACEMENT_SKILL_CATALOG_NAME),
             (
                 codeagent_plugin_session_controller::PLUGIN_ID,
                 REPLACEMENT_SESSION_CONTROLLER_NAME,
@@ -1099,7 +1143,7 @@ async fn invalid_host_plans_do_not_enter_any_mount_hook() {
 
     let path = tempfile::tempdir().unwrap();
     let path = path.path().canonicalize().unwrap();
-    let slot = codeagent_plugin_skill_tool::PLUGIN_ID;
+    let slot = SkillCatalogService::NAME;
     let plans = [
         (
             HostAssembly::default().with_mount(

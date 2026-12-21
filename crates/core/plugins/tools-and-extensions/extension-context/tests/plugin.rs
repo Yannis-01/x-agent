@@ -13,12 +13,11 @@ use agent_runtime_contracts::execution_and_scheduling::AgentContext;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     AgentDisposedEvent, AgentLifecycle, AgentLoopStart, AgentLoopStartEvent, EventEnvelope,
 };
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_extension_context::{
     AGENT_SECTION_NAME, DEFINITION_SECTION_NAME, ExtensionContextPlugin, MCP_SECTION_NAME,
     SECTION_NAME,
 };
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_skill_management::{CommandConfig, SkillConfig, SkillPlugin};
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_attachments::{
@@ -239,8 +238,26 @@ struct Fixture {
     _project: tempfile::TempDir,
 }
 
-/// 挂载附件服务 → 两个目录 → MCP 服务替身 → 本插件。MCP 服务与本插件的真实
-/// 挂载顺序相同：先有 MCP 服务，扩展上下文插件再激活。
+/// 技能插件的配置：`with_commands` 时再带上命令目录，两个目录由同一个插件发布。
+fn skill_config(
+    skills: &Path,
+    commands: &Path,
+    project: &Path,
+    with_commands: bool,
+) -> SkillConfig {
+    let config = SkillConfig::new(skills, project);
+    if with_commands {
+        config.with_commands(CommandConfig::new(commands, project))
+    } else {
+        config
+    }
+}
+
+/// 挂载附件服务 → 目录（技能目录，以及可选的命令目录）→ MCP 服务替身 → 本插件。
+/// MCP 服务与本插件的真实挂载顺序相同：先有 MCP 服务，扩展上下文插件再激活。
+///
+/// 命令目录由技能插件在同一个插件里发布，所以带命令目录时挂载的也是技能
+/// 插件，配置上多一份命令目录。
 async fn fixture_with(
     with_commands: bool,
     with_skills: bool,
@@ -262,15 +279,15 @@ async fn fixture_with(
     root.plugin(FakeAttachmentsPlugin(Arc::clone(&state)), ())
         .await
         .unwrap();
-    if with_skills {
-        root.plugin(SkillPlugin, SkillConfig::new(skills.path(), project.path()))
-            .await
-            .unwrap();
-    }
-    if with_commands {
+    if with_skills || with_commands {
         root.plugin(
-            CommandPlugin,
-            CommandConfig::new(commands.path(), project.path()),
+            SkillPlugin,
+            skill_config(
+                skills.path(),
+                commands.path(),
+                project.path(),
+                with_commands,
+            ),
         )
         .await
         .unwrap();
@@ -921,12 +938,10 @@ async fn fixture_with_agents(
         .await
         .unwrap();
     if with_extensions {
-        root.plugin(SkillPlugin, SkillConfig::new(skills.path(), project.path()))
-            .await
-            .unwrap();
+        // 技能目录和命令目录由同一个技能插件发布。
         root.plugin(
-            CommandPlugin,
-            CommandConfig::new(commands.path(), project.path()),
+            SkillPlugin,
+            skill_config(skills.path(), commands.path(), project.path(), true),
         )
         .await
         .unwrap();

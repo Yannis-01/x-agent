@@ -67,15 +67,22 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 };
                 (input, active_run.principal.clone())
             };
-            if recovery::checkpoint(
+            if let Err(error) = recovery::checkpoint(
                 &agent_instance.ctx,
                 &input.session_id,
                 &input.submission_id,
                 Some(&input.run_id),
                 RecoveryPhase::Running,
-            )
-            .is_err()
-            {
+            ) {
+                // 结算成“会话不可用”之前留下恢复端口的上游失败：运行报告只带稳定错误码。
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    session_id = input.session_id.as_str(),
+                    submission_id = input.submission_id.as_str(),
+                    reason = "run_checkpoint_failed",
+                    error = ?error,
+                    "session_unavailable"
+                );
                 settle_run(&agent_instance, Err(AgentError::SessionUnavailable)).await;
                 continue;
             }

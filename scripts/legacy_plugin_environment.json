@@ -67,7 +67,7 @@
   "model-management/model-custom/src/settings.rs": [
     "std::env::var(variable)"
   ],
-  "tools-and-extensions/command-management/src/catalog.rs": [
+  "tools-and-extensions/skill-management/src/command/catalog.rs": [
     "std::env::var_os(\"USERPROFILE\")",
     "std::env::var_os(\"HOME\")"
   ],

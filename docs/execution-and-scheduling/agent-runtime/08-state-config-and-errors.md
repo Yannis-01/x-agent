@@ -207,3 +207,19 @@ pub enum AgentError {
 | `ReportExpired` / `UnknownId` | `agent.runtime.report_expired` / `.unknown_id` | 完成记录已回收或标识未知 |
 
 错误只透出分类、稳定的对外码和关联标识，原始依赖细节留在内部诊断。所有错误都是"对本次调用的确定回答"：不存在既没有错误也没有终态的被受理输入。
+
+`SessionUnavailable` 是「本次输入需要的服务或会话暂时不可用」的兜底分类，本身不携带原因。每个产生点在返回之前写一条正文固定为 `session_unavailable` 的 WARN 日志，用 `reason` 给出稳定原因、`session_id` 给归属；能取到上游对象时再带 `error`（框架查找／服务调用／恢复端口错误）或 `code` / `message`（内核错误）。稳定原因：
+
+| `reason` | 产生点 |
+|---|---|
+| `model_profile_service_unavailable` / `model_profile_service_call_failed` | 模型档案服务取不到／调用代次失效 |
+| `model_profile_lookup_missing` / `model_profile_unknown` | 会话已登记档案但查不到绑定，或绑定指向的档案已下线 |
+| `model_profile_catalog_unavailable` / `model_profile_principal_unauthorized` | 档案没有可用的模型目录／档案不属于当前主体 |
+| `context_service_unavailable` / `context_service_call_failed` | 新实例准备会话时取不到上下文服务／调用代次失效 |
+| `recovery_service_call_failed` / `recovery_api_failed` | 恢复端口调用失败／恢复 API 自身失败 |
+| `recovery_claim_missing` / `recovery_phase_unexpected` | 认领恢复键却查不到执行边界／恢复阶段与运行时判断不一致 |
+| `run_checkpoint_failed` | worker 开始执行前写恢复检查点失败 |
+| `kernel_error_mapped` | 内核可用性错误（`NotReady` 等）在门面被映射成会话不可用 |
+| `run_store_read_seam_missing` | 组装终态报告时缺少只读 RunStore 接缝 |
+
+这些日志是定位「为什么报会话不可用」的唯一入口：错误码不区分上述原因，调用方只拿得到稳定错误码。

@@ -687,7 +687,7 @@ impl LocalService {
             let mut flag_replacement = assembly_plan::take_replacement(&mut schedule, flag_slot);
             let mut skill_replacement = assembly_plan::take_replacement(
                 &mut schedule,
-                codeagent_plugin_skill_tool::PLUGIN_ID,
+                skill_command_contracts::SkillCatalogService::NAME,
             );
             let mut pending_replacements = Vec::new();
             for entry in schedule {

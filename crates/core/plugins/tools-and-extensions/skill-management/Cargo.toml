@@ -29,6 +29,9 @@ core-contracts = { workspace = true }
 core-wire = { workspace = true }
 skill-command-contracts = { workspace = true }
 permission-contracts = { workspace = true }
+# The `Skill` and `skill_search` tools the model loads assets with are registered
+# into the Tool Runtime, which owns the discovery entry for deferrable tools.
+codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }
@@ -44,10 +47,17 @@ name = "crud_demo"
 path = "examples/crud_demo.rs"
 
 [dev-dependencies]
-codeagent-plugin-command-management = { path = "../command-management" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-http-server = { path = "../../interfaces-and-services/http-server" }
 codeagent-plugin-slash-command = { path = "../slash-command" }
+# The registration tests mount the real Tool Runtime, which records its operations.
+codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
+observability-service-contracts = { workspace = true }
+# The frontmatter hooks of a loaded asset are registered through the real hook plugin.
+codeagent-plugin-hook-management = { path = "../hook-management" }
+hook-management-contracts = { workspace = true }
+# The inline commands of a body run through a stand-in shell executor.
+shell-contracts = { workspace = true }
 # The tool restriction tests send model requests through the runtime's request event.
 model-access-contracts = { workspace = true }
 tempfile = "3"

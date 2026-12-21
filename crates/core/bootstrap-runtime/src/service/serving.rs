@@ -1631,8 +1631,8 @@ fn declared_http_routes(maintenance: bool) -> &'static [agent_plugin_http::Decla
         routes.extend_from_slice(codeagent_plugin_permission_approval::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_subagent_management::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_tool_ask_user::HTTP_ROUTES);
+        // 技能插件的声明里包含命令接口的声明（命令目录由技能插件提供）。
         routes.extend_from_slice(codeagent_plugin_skill_management::HTTP_ROUTES);
-        routes.extend_from_slice(codeagent_plugin_command_management::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_slash_command::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_mcp::HTTP_ROUTES);
         routes.extend_from_slice(codeagent_plugin_task_jobs::HTTP_ROUTES);

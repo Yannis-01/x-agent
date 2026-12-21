@@ -3,12 +3,11 @@
 //! 并且只列可以作为子代理派发的定义。
 
 use codeagent_extension_assets::usage::{Recorded, UsageStat};
-use codeagent_plugin_command_management::{CommandCatalog, CommandConfig};
 use codeagent_plugin_extension_context::{
     Entry, MAX_AGENT_LISTING_CHARS, MAX_LISTING_CHARS, MAX_LISTING_DESC_CHARS, apply_budget,
     collect, collect_agents, describe, listing_budget, render, render_agents, render_mcp,
 };
-use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig};
+use codeagent_plugin_skill_management::{CommandCatalog, CommandConfig, SkillCatalog, SkillConfig};
 use codeagent_plugin_subagent_management::{AgentCatalog, SubagentConfig};
 use mcp_contracts::McpServerSummary;
 use skill_command_contracts::{

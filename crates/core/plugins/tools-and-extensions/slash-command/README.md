@@ -88,11 +88,12 @@ async fn apply(&self, ctx: PluginRunContext, input: &Input) -> Result<(), Error>
 ## 当前的贡献方
 
 - `skill-management` → 每个技能一条命令：`/<skillname>`（提交正文）
-- `command-management` → 每个资产一条命令：`/<name>`，子目录构成 `:` 命名空间
-  （`team/fix.md` → `/team:fix`）
+- `skill-management`（命令目录）→ 每个资产一条命令：`/<name>`，子目录构成 `:`
+  命名空间（`team/fix.md` → `/team:fix`）
 
-两个插件每秒轮询各自的目录，随文件出现或消失注册/注销命令，因此 `/<name>`
-无需重启即可跟随文件变化。
+技能目录和命令目录由同一个插件提供，各自每秒轮询自己的目录，随文件出现或
+消失注册/注销命令，因此 `/<name>` 无需重启即可跟随文件变化。同名的技能和命令
+由注册表保留先登记的一方：技能目录先同步，命令目录后同步。
 
 ## 命令名
 

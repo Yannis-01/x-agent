@@ -200,7 +200,7 @@ impl ReloadCoordinatorService {
 | 类型 | 建议 participant | 当前 Rust 能力 | 需要补充 |
 | --- | --- | --- | --- |
 | `skills` | `skill-management` | `SkillCatalogService` 启动时加载；配置变化会刷新设置 | 增加显式 `reload`：重新扫描目录、重建后端、保留状态；优先原位刷新已有 `SkillCatalogService`，避免旧 `Arc` 持有者继续使用旧目录 |
-| `commands` | `command-management` | `CommandCatalogService` 启动时加载 | 增加显式 `reload`：重建 provider/catalog，刷新 slash 同步 |
+| `commands` | `skill-management`（命令目录由它在同一个插件里提供） | `CommandCatalogService` 启动时加载 | 增加显式 `reload`：重建 provider/catalog，刷新 slash 同步 |
 | `agents` | `subagent-management` | `SubagentCatalogService` 启动时加载 | 增加显式 `reload`：重新扫描 agent 定义并发布新目录 |
 | `extensions` | **当前没有直接对应物** | 旧 `extensions` 是 TypeScript 扩展运行时（dispose/load/hooks/event subscriptions）；Rust 的 `extension-management` 是插件包安装、签名、路由和激活管理，不是 TS 扩展运行时 | 在补齐扩展运行时前返回 `failed: 1, errors: ["extension runtime unavailable"]`；不能静默当作成功，也不能把它误写成 `extension-management`。映射到 `plugins` 会改变语义，本方案不采用 |
 | `mcp` | MCP 客户端/管理 crate（当前仓内未找到独立实现） | 仅有 MCP 契约和状态响应 | 需要确认 MCP 运行时 owner；提供按 scope 过滤的 `refresh_all` |
@@ -528,7 +528,7 @@ flowchart TD
 
 | 事件 | 载荷 | 返回/完成 | 订阅方与职责 |
 | --- | --- | --- | --- |
-| `reload.requested`（可选，内部） | `{ reload_id, scope, types, directory, workspace }` | 无返回值；只负责触发 | 各 reload participant：skill-management、command-management、subagent-management、plugin-framework/extension-management、MCP 客户端（待确认）、extension runtime（待实现） |
+| `reload.requested`（可选，内部） | `{ reload_id, scope, types, directory, workspace }` | 无返回值；只负责触发 | 各 reload participant：skill-management（技能和命令）、subagent-management、plugin-framework/extension-management、MCP 客户端（待确认）、extension runtime（待实现） |
 | `reload.completed`（使用事件方案时必需） | `{ reload_id, participant_id, type, success, failed, errors }` | 每个 `(participant, type)` 必须回一条；coordinator 按 `reload_id` 等待全部预期参与者 | coordinator 聚合；缺参与者时由 coordinator 插入失败结果 |
 | `reload.finished`（可选通知） | `{ reload_id, results }` | 无返回值；仅通知 | SSE/可观测性/客户端；不是等待条件 |
 
