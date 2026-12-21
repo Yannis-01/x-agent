@@ -140,7 +140,7 @@ impl Agent {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 Ok(
-                    json!({"protocolVersion":1,"agentInfo":{"name":"codeagentcli","title":"CodeAgentCLI","version":self.version},"agentCapabilities":{"_meta":{"codeAgentCLI":{"promptQueueing":true}},"promptCapabilities":{"image":true,"embeddedContext":true},"loadSession":true,"sessionCapabilities":{"additionalDirectories":{},"fork":{},"list":{},"resume":{},"close":{}},"mcpCapabilities":{"http":true,"sse":false}}}),
+                    json!({"protocolVersion":1,"agentInfo":{"name":"codeagentcli","title":"CodeAgentCLI","version":self.version},"agentCapabilities":{"_meta":{"codeAgentCLI":{"promptQueueing":true}},"promptCapabilities":{"image":self.kernel.supports_image_prompts(),"embeddedContext":true},"loadSession":true,"sessionCapabilities":{"additionalDirectories":{},"fork":{},"list":{},"resume":{},"close":{}},"mcpCapabilities":{"http":true,"sse":self.kernel.supports_mcp_sse()}}}),
                 )
             }
             "authenticate" => Ok(json!({})),
@@ -235,6 +235,15 @@ impl Agent {
         method: &str,
         p: &Value,
     ) -> io::Result<(Value, CommandRefresh)> {
+        self.open_session(method, p, true).await
+    }
+
+    async fn open_session(
+        &self,
+        method: &str,
+        p: &Value,
+        replay_fork: bool,
+    ) -> io::Result<(Value, CommandRefresh)> {
         let cwd = required(p, "cwd")?;
         let requested = match method {
             "session/new" => None,
@@ -266,7 +275,7 @@ impl Agent {
             } else {
                 None
             };
-            let configs = mcp(&p["mcpServers"]);
+            let configs = mcp(&p["mcpServers"], self.kernel.supports_mcp_sse());
             let config = optional(self.kernel.as_ref(), AcpOperation::ConfigGet, json!({})).await;
             let cli_mode = crate::env_access::ENVIRONMENT
                 .var("ACP_PERMISSION_MODE")
@@ -339,7 +348,7 @@ impl Agent {
             // Read history before publishing a loaded session or registering its MCP servers.
             let replay = match method {
                 "session/load" => Some((self.history(&id, cwd).await?, cwd.to_owned())),
-                "session/fork" => match self.history(&id, cwd).await {
+                "session/fork" if replay_fork => match self.history(&id, cwd).await {
                     Ok(messages) => Some((messages, cwd.to_owned())),
                     Err(error) => {
                         tracing::warn!(kind = ?error.kind(), "acp_history_read_failed");
@@ -449,21 +458,20 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut item = json!({"sessionId":s["id"],"cwd":cwd,"title":if title.encode_utf16().count()>256 {let units=title.encode_utf16().take(255).collect::<Vec<_>>();format!("{}…",String::from_utf16_lossy(&units))}else{title}});
-            if let Some(timestamp) = ["updated", "created"]
+            let timestamp = ["updated", "created"]
                 .iter()
                 .find_map(|key| session_timestamp(&s["time"][key]))
-            {
-                item["updatedAt"] = json!(format!(
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                    timestamp.year(),
-                    timestamp.month() as u8,
-                    timestamp.day(),
-                    timestamp.hour(),
-                    timestamp.minute(),
-                    timestamp.second(),
-                    timestamp.millisecond()
-                ));
-            }
+                .unwrap_or_else(time::OffsetDateTime::now_utc);
+            item["updatedAt"] = json!(format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                timestamp.year(),
+                timestamp.month() as u8,
+                timestamp.day(),
+                timestamp.hour(),
+                timestamp.minute(),
+                timestamp.second(),
+                timestamp.millisecond()
+            ));
             sessions.push(item);
         }
         Ok(json!({"sessions":sessions}))
@@ -545,11 +553,20 @@ impl Agent {
         if parts.is_empty() {
             return Ok(stopped("end_turn"));
         }
-        if let Some(line) = parts
-            .first()
-            .and_then(|p| p["text"].as_str())
-            .map(str::trim)
-            .filter(|v| v.starts_with('/'))
+        // Text-only input is coalesced into one part. Never execute a command
+        // from the text portion of a multimodal prompt.
+        if parts.len() > 1 && !self.kernel.supports_image_prompts() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Core does not support image prompts",
+            ));
+        }
+        if parts.len() == 1
+            && let Some(line) = parts
+                .first()
+                .and_then(|p| p["text"].as_str())
+                .map(str::trim)
+                .filter(|v| v.starts_with('/'))
         {
             use core_runtime_services::acp::AcpCommandOutcome;
             let outcome = tokio::select! {biased;_=cancel.changed()=>return Ok(stopped("cancelled")),r=self.command(id,line)=>r?};
@@ -563,11 +580,13 @@ impl Agent {
                     id: new_id,
                     message,
                 } => {
-                    self.copy_session(id, new_id)?;
+                    self.copy_session(id, new_id.clone())?;
                     if let Some(msg) = message.filter(|s| !s.is_empty()) {
                         self.text(id, &msg).await;
                     }
-                    return Ok(stopped("end_turn"));
+                    let mut reply = stopped("end_turn");
+                    reply["_meta"]["codeAgentCLI"] = json!({"sessionId":new_id});
+                    return Ok(reply);
                 }
                 AcpCommandOutcome::Unhandled => {}
             }
@@ -611,14 +630,12 @@ impl Agent {
             r=async{
                 let value = self.kernel.call(AcpOperation::PromptAsync,args).await?;
                 if value["status"] == "queued" {
-                    let command = required(&value, "commandUuid")?;
+                    // This receipt belongs to a future turn. Do not relay the
+                    // current owner's events or inject synthetic assistant text.
                     if let Some(s) = self.sessions.lock().unwrap().get_mut(id) {
                         s.turn = None;
                     }
-                    self.text(id, "Prompt queued by Core.").await;
-                    let mut reply = stopped("end_turn");
-                    reply["_meta"]["codeAgentCLI"] = json!({"status":"queued", "commandUuid":command});
-                    return Ok(reply);
+                    return Ok(stopped("end_turn"));
                 }
                 if let Some(s) = self.sessions.lock().unwrap().get_mut(id) {
                     let run = value["prompt_id"].as_str().filter(|s| !s.is_empty());

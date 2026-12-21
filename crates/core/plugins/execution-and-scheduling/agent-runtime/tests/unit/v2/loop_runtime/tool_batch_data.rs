@@ -1,8 +1,8 @@
 //! 工具批次数据与模型结局查询方法的单元测试。
 
 use crate::v2::loop_runtime::{
-    llm::{LlmOutcome, LlmStatus},
-    tool_batch::ToolBatch,
+    model::types::{LlmOutcome, LlmStatus},
+    tools::batch::ToolBatch,
 };
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use core_contracts::structured_model::ContentBlock;

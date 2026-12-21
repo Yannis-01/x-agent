@@ -88,6 +88,14 @@ impl Window {
             )
             .await;
         assert_eq!(init["result"]["protocolVersion"], 1);
+        assert_eq!(
+            init["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+            false
+        );
+        assert_eq!(
+            init["result"]["agentCapabilities"]["mcpCapabilities"]["sse"],
+            false
+        );
         let (new, _) = self
             .rpc("session/new", json!({"cwd":root,"mcpServers":[]}))
             .await;
@@ -114,6 +122,64 @@ impl Window {
             .unwrap();
         assert!(status.success(), "{status}");
     }
+}
+
+#[tokio::test]
+async fn acp_session_commands_keep_the_original_and_only_fork_replays_history() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (gateway, _) = start_model(&root).await;
+        let mut window = Window::launch(&root);
+        let original = window.session(&root).await;
+        let (unsupported, _) = window
+            .rpc(
+                "session/prompt",
+                json!({
+                    "sessionId":original,"prompt":[{"type":"text","text":"/clear"},
+                    {"type":"image","mimeType":"image/png","data":"YQ=="}]
+                }),
+            )
+            .await;
+        assert_eq!(unsupported["error"]["code"], -32602, "{unsupported}");
+        window.prompt(&original, "before branching").await;
+        for command in ["/fork", "/clear"] {
+            let (reply, text) = window
+                .rpc(
+                    "session/prompt",
+                    json!({
+                        "sessionId":original,"prompt":[{"type":"text","text":command}]
+                    }),
+                )
+                .await;
+            let new_id = &reply["result"]["_meta"]["codeAgentCLI"]["sessionId"];
+            assert!(new_id.is_string(), "{reply}");
+            assert_ne!(new_id, &original);
+            assert_eq!(
+                text,
+                format!("Created session {}", new_id.as_str().unwrap())
+            );
+            let (loaded, updates) = window
+                .rpc_updates(
+                    "session/load",
+                    json!({"sessionId":new_id,"cwd":root,"mcpServers":[]}),
+                )
+                .await;
+            assert!(loaded["error"].is_null(), "{loaded}");
+            assert_eq!(
+                updates
+                    .iter()
+                    .any(|u| u["content"]["text"] == "before branching"),
+                command == "/fork",
+                "{updates:?}"
+            );
+        }
+        window.prompt(&original, "after branching").await;
+        window.close().await;
+        gateway.abort();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

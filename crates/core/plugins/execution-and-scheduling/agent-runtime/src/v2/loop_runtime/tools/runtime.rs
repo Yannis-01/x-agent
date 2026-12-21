@@ -3,9 +3,11 @@
 //! 一个调用分两步：`prepare_tool` 校验调用并交给工具运行时，得到待执行的调用或已经
 //! 确定的结果；`invoke_tool` 执行一个待执行的调用。何时执行由工具执行阶段按判定结果决定。
 
-use super::{
-    LoopContext, LoopEngine,
-    tool_batch::{CallEffect, PreparedSlot},
+use crate::v2::loop_runtime::{
+    LOG_TARGET, LoopContext, LoopEngine,
+    policy::allow_background,
+    session::settlement::session_service,
+    tools::batch::{CallEffect, PreparedSlot},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     ToolFailureKind, ToolResult, ToolResultData,
@@ -23,6 +25,7 @@ const TOOL_DEADLINE: Duration = Duration::from_secs(600);
 
 /// 执行工具需要的运行时服务与宿主签发的权限域；任一缺失时内置工具之外全部拒绝。
 struct ToolRuntimeAccess {
+    /// 由宿主提供的工具运行时服务。
     service: cordis_plugin_sdk::ServiceRef<ToolRuntimeService>,
 }
 
@@ -35,7 +38,7 @@ impl LoopEngine {
     ///
     /// 运行时后端对这一次调用返回不可用是另一种情况：运行时正常回答了，只是这次调用
     /// 没有得到执行。它只影响这一个调用，结果与其他准备错误一样转换，后面的调用照常准备。
-    pub(super) async fn prepare_tool(
+    pub(in crate::v2::loop_runtime) async fn prepare_tool(
         &self,
         ctx: &LoopContext,
         id: &str,
@@ -73,7 +76,7 @@ impl LoopEngine {
         let directory = self
             .plugin_ctx
             .as_ref()
-            .and_then(|plugin| super::session_append_invoke::session_service(plugin).ok())
+            .and_then(|plugin| session_service(plugin).ok())
             .and_then(|sessions| {
                 sessions
                     .call(|service, _| service.api.get_cwd(&ctx.input.session_id))
@@ -154,7 +157,7 @@ impl LoopEngine {
     /// 服务的情况，只在准备之后、执行之前权限域被移除，或者服务已经无法查找时才会出现；
     /// 这时这个调用没有办法再取得结果。
     /// 执行已准备的调用，返回结果与钩子改写后实际生效的输入（仅用于展示终态）。
-    pub(super) async fn invoke_tool(
+    pub(in crate::v2::loop_runtime) async fn invoke_tool(
         &self,
         prepared: ToolPreparedCall,
     ) -> (ToolResult, Option<serde_json::Value>) {
@@ -187,7 +190,7 @@ impl LoopEngine {
         match plugin_ctx.get::<ToolRuntimeService>() {
             Ok(service) => Some(ToolRuntimeAccess { service }),
             Err(error) => {
-                tracing::debug!(target: super::LOG_TARGET, error = ?error, "tool_runtime_service_lookup_failed");
+                tracing::debug!(target: LOG_TARGET, error = ?error, "tool_runtime_service_lookup_failed");
                 None
             }
         }
@@ -195,7 +198,7 @@ impl LoopEngine {
 
     /// 调用背景：会话、轮次、代理实例和消息位置。工具运行时用它为运行中的调用
     /// 定位公开事件；`message_id` 为空表示这次调用不在任何消息里。
-    pub(super) fn tool_request_context(
+    pub(in crate::v2::loop_runtime) fn tool_request_context(
         &self,
         ctx: &LoopContext,
         message_id: Option<&str>,
@@ -219,7 +222,7 @@ impl LoopEngine {
         context.tool_message_id = message_id.map(str::to_owned);
         context.cancellation_token = ctx.control.cancellation.clone();
         // 工具策略关闭后台能力时（后台与 fork 子代理），工具调用不得转后台。
-        context.allow_background = super::allow_background(&ctx.input);
+        context.allow_background = allow_background(&ctx.input);
         context
     }
 }
