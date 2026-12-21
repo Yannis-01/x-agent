@@ -94,6 +94,29 @@ async fn body_json(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn skill_toggle_reports_missing_id_on_both_versions() {
+    let (_runtime, router, _user, _project) = start().await;
+    for version in ["v1", "v2"] {
+        for action in ["enable", "disable"] {
+            let path = format!("/api/{version}/skill/{action}");
+            let (status, body) = call(
+                &router,
+                "POST",
+                &path,
+                Some(RequestPrincipal::Launcher),
+                Some("{}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_request", "{path}: {body}");
+            let issue = &body["error"]["details"]["validation_errors"][0];
+            assert_eq!(issue["path"], json!(["id"]), "{path}: {body}");
+            assert_eq!(issue["message"], "Required", "{path}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn skill_list_requires_a_principal_on_both_versions() {
     let (_runtime, router, user, _project) = start().await;
     write_skill(user.path(), "safe-edit", "Edit with care.");

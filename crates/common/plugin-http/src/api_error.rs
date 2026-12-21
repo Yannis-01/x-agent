@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 macro_rules! error_codes {
     ($($variant:ident => $wire:literal,)+) => {
@@ -166,6 +166,50 @@ pub struct ApiError {
     details: Map<String, Value>,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum FieldSegment {
+    Key(String),
+    Index(usize),
+}
+
+/// Field information shared by the HTTP extractors and business validation.
+#[derive(Default)]
+pub(crate) struct Validation {
+    pub message: Option<&'static str>,
+    pub path: Vec<FieldSegment>,
+    pub expected: Option<Value>,
+}
+
+impl Validation {
+    pub(crate) fn field_path(field: Option<&str>) -> Vec<FieldSegment> {
+        match field {
+            Some(name)
+                if !name.is_empty() && name.len() <= 256 && !name.contains(char::is_control) =>
+            {
+                vec![FieldSegment::Key(name.to_owned())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_error(self, code: impl Into<String>, message: &str) -> ApiError {
+        let issue_message = self.message.unwrap_or(message);
+        let mut issue = json!({"path": self.path, "message": issue_message});
+        let mut summary = message.to_owned();
+        if let Some(expected) = self.expected {
+            if let Value::Array(options) = &expected {
+                let names = options.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                summary = format!("{issue_message}: expected one of {}", names.join("|"));
+            }
+            issue["expected"] = expected;
+        }
+        let mut details = Map::new();
+        details.insert("validation_errors".into(), Value::Array(vec![issue]));
+        ApiError::invalid_request(code, summary).with_details(details)
+    }
+}
+
 impl ApiError {
     /// Validates the status and category. The default reason is `server.error`
     /// unless the category has a fixed alias or a request path is supplied.
@@ -208,6 +252,22 @@ impl ApiError {
             message,
         )
         .with_error_code(error_code)
+    }
+
+    /// Returns a 400 for a body field. Pass only public option names, or `&[]`
+    /// for a validation rule without a fixed list of choices.
+    pub fn validation_error(
+        error_code: impl Into<String>,
+        field: &str,
+        message: &str,
+        options: &[&str],
+    ) -> Self {
+        Validation {
+            message: None,
+            path: Validation::field_path(Some(field)),
+            expected: (!options.is_empty()).then(|| json!(options)),
+        }
+        .into_error(error_code, message)
     }
 
     pub fn not_found(error_code: impl Into<String>, message: impl Into<String>) -> Self {

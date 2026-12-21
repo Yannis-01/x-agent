@@ -16,11 +16,11 @@
 //! 使用进程的当前工作目录。
 
 use agent_plugin_http::{
-    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
 };
 use axum::{
-    Json,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };

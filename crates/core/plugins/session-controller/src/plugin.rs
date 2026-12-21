@@ -6,6 +6,7 @@
 //! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATHS};
+use agent_plugin_http::{Path, Query};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionMetaTagService;
@@ -164,10 +165,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>,
-                  query: axum::extract::Query<
-                core_wire::requests::prompt::SessionPromptAsyncQuery,
-            >,
+                  path: Path<String>,
+                  query: Query<core_wire::requests::prompt::SessionPromptAsyncQuery>,
                   body: axum::body::Body| {
                 let generation = Arc::clone(&generation);
                 async move {
@@ -185,7 +184,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, ABORT_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  path: axum::extract::Path<String>, headers: axum::http::HeaderMap| {
+                  path: Path<String>, headers: axum::http::HeaderMap| {
                 let generation = Arc::clone(&generation);
                 async move { api::abort::abort(generation.active(), principal, path, headers).await }
             }
@@ -211,7 +210,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             registrar.register(&ctx, agent_plugin_http::Method::GET, &path, {
                 let generation = Arc::clone(&generation);
                 move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                      path: agent_plugin_http::Path<String>| {
+                      path: Path<String>| {
                     let generation = Arc::clone(&generation);
                     async move {
                         api::session_children::session_children(

@@ -8,14 +8,14 @@ use super::{
     runtime_unavailable, unauthenticated, valid_session_id,
 };
 use crate::agent_definition::{self, DefinitionError};
+use agent_plugin_http::{Json, Path, Query};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, ModelRef, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
     RunDisposition, ToolPolicy,
 };
 use axum::{
-    Json,
     body::Body,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

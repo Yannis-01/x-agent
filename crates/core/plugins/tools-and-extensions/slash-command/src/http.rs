@@ -13,7 +13,7 @@
 //! 技能、命令目录与提交端口都在请求时经契约服务解析，不依赖它们的实现 crate。
 
 use agent_plugin_http::{
-    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, RequestDirectory,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
@@ -21,8 +21,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
 use axum::{
-    Json,
-    extract::{Extension, Path, rejection::JsonRejection},
+    extract::Extension,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -212,7 +211,7 @@ pub(crate) fn register(
               Path(session_id): Path<String>,
               headers: HeaderMap,
               request_dir: RequestDirectory,
-              body: Result<Json<SessionCommandRequest>, JsonRejection>| {
+              body: Json<SessionCommandRequest>| {
             let dispatching = dispatching.clone();
             async move {
                 session_command(
@@ -408,11 +407,8 @@ async fn session_command(
     session_id: &str,
     _headers: &HeaderMap,
     request_dir: &RequestDirectory,
-    body: Result<Json<SessionCommandRequest>, JsonRejection>,
+    Json(request): Json<SessionCommandRequest>,
 ) -> Response {
-    let Ok(Json(request)) = body else {
-        return invalid("invalid JSON request body");
-    };
     if principal.is_none() {
         return unauthorized();
     }

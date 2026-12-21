@@ -1,9 +1,10 @@
 //! 本机短期凭据注销和可信启动器的设备撤销入口。
 
 use crate::{CredentialError, DeviceCredentials, LocalDeviceRevocationError, revoke_local_device};
+use agent_plugin_http::{Json, Path};
 use axum::{
-    Extension, Json,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    Extension,
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -54,7 +55,7 @@ pub fn routes(
 struct WriteJson<T>(T);
 
 impl<T: serde::de::DeserializeOwned> FromRequest<RevocationState> for WriteJson<T> {
-    type Rejection = (StatusCode, Json<ErrorResponse>);
+    type Rejection = Response;
 
     async fn from_request(
         request: Request,
@@ -65,17 +66,10 @@ impl<T: serde::de::DeserializeOwned> FromRequest<RevocationState> for WriteJson<
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => {
                 let status = StatusCode::SERVICE_UNAVAILABLE;
-                Err((status, Json(ErrorResponse::new("unavailable", "local service is shutting down", true).with_status(status))))
+                Err((status, Json(ErrorResponse::new("unavailable", "local service is shutting down", true).with_status(status))).into_response())
             }
             result = Json::<T>::from_request(request, state) => result
-                .map(|Json(value)| Self(value))
-                .map_err(|error| {
-                    let status = match error.status() {
-                        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                        status => status,
-                    };
-                    (status, Json(ErrorResponse::new("validation", "invalid JSON request body", false).with_status(status)))
-                }),
+                .map(|Json(value)| Self(value)),
         }
     }
 }

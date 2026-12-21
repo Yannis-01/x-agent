@@ -27,11 +27,12 @@
 //! 名为 `add` 或 `enable` 的插件无法通过详情和卸载的路径访问，因为静态路径
 //! 优先于路径参数。
 
-use agent_plugin_http::{ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+};
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

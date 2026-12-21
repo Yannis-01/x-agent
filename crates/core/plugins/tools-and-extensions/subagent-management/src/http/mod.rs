@@ -17,12 +17,12 @@
 //! 不重复校验令牌；缺少身份时保持原有的 401 响应。
 
 use agent_plugin_http::{
-    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method, RequestDirectory,
+    ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
+    RequestDirectory,
 };
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

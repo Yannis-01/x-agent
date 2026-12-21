@@ -8,10 +8,9 @@
 //! 只读取请求扩展里的 `RequestPrincipal`，不重复校验令牌。任务注册表随本插件同代次
 //! 发布，路由只在注册表存在时登记；处理器仍保留注册表缺席时的 503 响应。
 
-use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
+use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
-    Json,
-    extract::{Extension, Path, Query},
+    extract::Extension,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -67,12 +66,10 @@ impl HttpState {
     async fn list(
         &self,
         principal: Option<RequestPrincipal>,
-        query: Result<Query<TaskListQuery>, axum::extract::rejection::QueryRejection>,
+        query: Query<TaskListQuery>,
     ) -> Response {
         // 与迁移前一致：查询解析失败先于身份判断返回 400。
-        let Ok(Query(query)) = query else {
-            return invalid_query();
-        };
+        let Query(query) = query;
         if let Err(response) = require_read(principal) {
             return response;
         }
@@ -191,10 +188,6 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
         .into_response()
 }
 
-fn invalid_query() -> Response {
-    problem(StatusCode::BAD_REQUEST, "validation", "invalid task query")
-}
-
 fn unauthorized() -> Response {
     problem(
         StatusCode::UNAUTHORIZED,
@@ -228,8 +221,7 @@ pub(crate) fn register(
         ctx,
         Method::GET,
         LIST_PATH,
-        move |principal: Option<Extension<RequestPrincipal>>,
-              query: Result<Query<TaskListQuery>, axum::extract::rejection::QueryRejection>| {
+        move |principal: Option<Extension<RequestPrincipal>>, query: Query<TaskListQuery>| {
             let jobs = jobs.clone();
             async move {
                 jobs.list(principal.map(|Extension(principal)| principal), query)
