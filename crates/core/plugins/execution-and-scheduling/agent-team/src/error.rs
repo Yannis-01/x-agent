@@ -22,7 +22,8 @@ use subagent_contracts::ports::TaskError;
 
 /// 映射 `AgentRuntimeService` 的调用错误。
 ///
-/// `CancelledBeforeStart` 是取消而不是失败，单独保留；其余变体一律归到
+/// `CancelledBeforeStart` 是取消而不是失败，单独保留；`InstanceLimit` 是容量拒绝，
+/// 单独保留给团队工具，让它能给模型一句可执行说明；其余变体一律归到
 /// [`AgentTeamError::Runtime`]，并以 `AgentError::code`（上游承诺的稳定标识）作为
 /// `detail`。
 ///
@@ -34,6 +35,7 @@ use subagent_contracts::ports::TaskError;
 pub(crate) fn agent_error(error: AgentError) -> AgentTeamError {
     match error {
         AgentError::CancelledBeforeStart => AgentTeamError::Cancelled,
+        AgentError::InstanceLimit => AgentTeamError::InstanceLimit,
         other => AgentTeamError::Runtime {
             detail: other.code().to_owned(),
         },

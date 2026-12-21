@@ -20,13 +20,27 @@ fn a_payloadless_runtime_error_maps_to_the_runtime_family() {
 }
 
 #[test]
+fn a_capacity_rejection_keeps_its_own_variant() {
+    // 容量拒绝要走到固定的“别重试”文案，因此不能落进通用 `Runtime`：`Runtime` 的码只会
+    // 让模型看到「the agent run failed」，无法判断重试是否还有意义。
+    assert_eq!(
+        agent_error(AgentError::InstanceLimit),
+        SubagentError::InstanceLimit
+    );
+    assert_eq!(
+        agent_error(AgentError::InstanceLimit).code(),
+        "instance_limit"
+    );
+}
+
+#[test]
 fn a_new_runtime_variant_falls_back_to_its_stable_code() {
     // 通配分支是有意的：上游 `code()` 才是契约。
     assert_eq!(
-        agent_error(AgentError::InstanceLimit),
+        agent_error(AgentError::WorkerFaulted),
         SubagentError::Runtime {
-            detail: "agent.runtime.instance_limit".into(),
-            cause: Some("agent.runtime.instance_limit".into()),
+            detail: "agent.runtime.worker_faulted".into(),
+            cause: Some("agent.runtime.worker_faulted".into()),
         }
     );
 }

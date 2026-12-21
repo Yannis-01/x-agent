@@ -120,8 +120,9 @@
      `parentID` 链推导兜底；两者冲突取父链结果并记 WARN。子会话 `parent_session_id` 必须指向父 agent 的子会话。
    - **工具暴露（C3）**：非 fork 且 `depth < 上限` 时，若 `tool_policy.allow` 为 `Some`，自动追加 `Agent`
      （去重后排序）；`deny` 含 `Agent` 或 fork 形态不追加。
-   - **全局上限（C16）**：Runtime 另有全局 `max_instances`（默认 128）；`InstanceLimit/QueueFull` 映射为
-     “子代理容量不足（可重试）”，不伪装成深度/并发超限。
+   - **全局上限（C16）**：Runtime 另有全局 `max_instances`（默认 128）；`InstanceLimit/QueueFull` 是容量拒绝，
+     不伪装成深度/并发超限。`InstanceLimit` 有独立的 `instance_limit` 错误码，派发工具据此告诉模型
+     停止重复派发；`QueueFull` 仍归入运行失败。
    - **并发/嵌套计数归属**：计数由派发层的 `DispatchGate` 自持——一张
      **每父会话**台账（运行中子代理数）加一张**每子代理深度**台账；不再由任务注册表维护
      `reserve_slot/release_slot`。任务注册表接通后，配额在登记簿 `start` 内按 `owner`（父/leader 会话）
