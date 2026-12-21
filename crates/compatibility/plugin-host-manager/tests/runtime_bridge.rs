@@ -3029,7 +3029,10 @@ async fn ut_extension_registration_rejects_directory_mismatch() {
     assert!(matches!(error.kind, SidecarErrorKind::InvalidRequest));
     // 后写者的失败回滚不能清掉先写者的登记。
     assert!(bridge.has_registered_plugins());
-    assert_eq!(bridge.plugin_root("plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts"), Some(root));
+    assert_eq!(
+        bridge.plugin_root("plugin-extension:demo@team:1.0.0:user:abc:extensions/a.ts"),
+        Some(root)
+    );
 }
 
 #[tokio::test]

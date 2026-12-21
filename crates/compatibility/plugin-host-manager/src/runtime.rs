@@ -268,12 +268,13 @@ fn plugin_disabled_error() -> SidecarError {
 }
 
 /// 单元对 plugin/unload 的 "not loaded" 回执：重试卸载时按幂等成功处理。
-fn is_not_loaded_error(error: &SidecarError) -> bool {
+pub(crate) fn is_not_loaded_error(error: &SidecarError) -> bool {
     // 只认单元按 PLUGIN_FAILED 约定回的 "not loaded"；本地 detail 或其他错误码
     // 即使包含同样文字也不能当作幂等成功。
-    error.json_rpc.as_ref().is_some_and(|rpc| {
-        rpc.message.contains("not loaded") && rpc.code == wire::PLUGIN_FAILED
-    })
+    error
+        .json_rpc
+        .as_ref()
+        .is_some_and(|rpc| rpc.message.contains("not loaded") && rpc.code == wire::PLUGIN_FAILED)
 }
 
 /// 插件扩展的基础 ID：`名称@市场`。安全集合按基础 ID 配置。
@@ -1599,6 +1600,95 @@ impl SidecarBridge {
     }
 
     /// 有没有已登记的插件声明了这个事件与阶段的 hook。只读内存里的清单，不拉起单元。
+    pub async fn register_legacy_entry(
+        &self,
+        request: PluginLoadRequest,
+    ) -> Result<(), SidecarError> {
+        let entry = request.entry.clone();
+        self.shared
+            .reloaded_legacy_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(entry.clone());
+        if let Err(error) = self.register_plugin(request.clone()).await {
+            self.forget_reloaded_entry(&entry);
+            return Err(error);
+        }
+        if self.shared.is_ready().await
+            && let Err(error) = self.load_plugin(request).await
+        {
+            // 登记保留：下一次 reconcile 或单元重启会重新装载。
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn forget_reloaded_entry(&self, entry: &str) {
+        self.shared
+            .reloaded_legacy_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(entry);
+    }
+
+    /// 重载时注销一个消失的旧扩展。单元就绪且插件已装载时先发送 `plugin/unload`；
+    /// 单元未就绪时只删除本地状态，不为了卸载而拉起单元。旧扩展没有策略，
+    /// 这里不触碰插件扩展的策略与入口白名单。
+    pub async fn unregister_legacy_extension(&self, plugin_id: &str) -> Result<(), SidecarError> {
+        let ready = self.shared.is_ready().await;
+        let loaded = ready && self.shared.registry.lock().await.contains(plugin_id);
+        let entry = self
+            .shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|request| request.plugin_id == plugin_id)
+            .map(|request| request.entry.clone());
+        if loaded {
+            let params = PluginUnloadRequest {
+                plugin_id: plugin_id.to_owned(),
+            };
+            let unloaded = self
+                .request_now::<PluginUnloadRequest, Value>(
+                    METHOD_PLUGIN_UNLOAD,
+                    &params,
+                    self.shared.policy.request_timeout,
+                    None,
+                )
+                .await;
+            // 上一次卸载请求超时但单元侧已经卸载时，重试会收到 "not loaded"：
+            // 按幂等成功处理，继续本地清理。
+            if let Err(error) = unloaded
+                && !is_not_loaded_error(&error)
+            {
+                return Err(error);
+            }
+        }
+        if let Some(entry) = entry {
+            self.forget_reloaded_entry(&entry);
+        }
+        self.shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|request| request.plugin_id != plugin_id);
+        self.shared.event_cursors.lock().await.remove(plugin_id);
+        self.shared.dropped_events.lock().await.remove(plugin_id);
+        self.shared
+            .disabled_plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(plugin_id);
+        if let Ok(mut declared) = self.shared.declared_hooks.write() {
+            declared.remove(plugin_id);
+        }
+        let mut capabilities = self.shared.capabilities.lock().await;
+        capabilities.retain(|_, report| report.plugin_id.as_deref() != Some(plugin_id));
+        drop(capabilities);
+        self.shared.registry.lock().await.unload(plugin_id).ok();
+        Ok(())
+    }
     pub fn listens(&self, event: &str, phase: HookPhase) -> bool {
         self.listens_for_session(event, phase, "", HookAudience::All)
     }
@@ -3450,52 +3540,7 @@ fn truncate_oversized_value(value: &mut Value) -> bool {
     }
     truncated
 }
+
 #[cfg(test)]
-mod not_loaded_tests {
-    use super::*;
-
-    #[test]
-    fn local_timeout_detail_is_not_treated_as_not_loaded() {
-        let error = SidecarError::kind(SidecarErrorKind::RequestTimeout)
-            .with_detail("plugin not loaded after timeout");
-        assert!(!is_not_loaded_error(&error));
-    }
-
-    #[test]
-    fn unit_not_loaded_reply_is_idempotent() {
-        let error = SidecarError {
-            kind: SidecarErrorKind::Internal,
-            detail: None,
-            json_rpc: Some(Box::new(JsonRpcError {
-                code: wire::PLUGIN_FAILED,
-                message: "plugin is not loaded".to_owned(),
-                data: wire::JsonRpcErrorData {
-                    code: wire::REASON_PLUGIN_FAILED.to_owned(),
-                    limit_bytes: None,
-                    read_bytes: None,
-                    extra: Default::default(),
-                },
-            })),
-        };
-        assert!(is_not_loaded_error(&error));
-    }
-
-    #[test]
-    fn other_error_codes_are_not_idempotent() {
-        let error = SidecarError {
-            kind: SidecarErrorKind::Internal,
-            detail: None,
-            json_rpc: Some(Box::new(JsonRpcError {
-                code: wire::INTERNAL_ERROR,
-                message: "plugin is not loaded".to_owned(),
-                data: wire::JsonRpcErrorData {
-                    code: "internal".to_owned(),
-                    limit_bytes: None,
-                    read_bytes: None,
-                    extra: Default::default(),
-                },
-            })),
-        };
-        assert!(!is_not_loaded_error(&error));
-    }
-}
+#[path = "../tests/unit/not_loaded.rs"]
+mod not_loaded_tests;

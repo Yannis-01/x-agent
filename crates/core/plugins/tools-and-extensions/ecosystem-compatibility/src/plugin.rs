@@ -1,12 +1,16 @@
 //! CodeAgent 扩展脚本的 Cordis 适配器。
 
 mod activation;
+pub mod discovery;
 pub mod extensions;
 mod factory;
 mod hooks;
+mod reload;
 mod tools;
 
+pub use discovery::DiscoverySources;
 pub use factory::{Activation, Factory};
+pub use reload::{LegacyReloadSources, LegacySessionGrants};
 
 use codeagent_compatibility_plugin_host_manager::{
     ActiveSession as WireActiveSession, SidecarBridge,
@@ -31,6 +35,10 @@ pub struct ExtensionSidecarConfig {
     pub bridge: SidecarBridge,
     pub scope: ScopeKey,
     pub workspace: Arc<str>,
+    /// 旧扩展的发现来源；`server.reload` 的扩展重载按它重新扫描。
+    pub discovery: DiscoverySources,
+    /// 会话范围的桥接上按它裁剪新登记扩展的授权；非会话范围时为空。
+    pub legacy_grants: Option<LegacySessionGrants>,
 }
 
 pub struct ExtensionSidecarPlugin;
@@ -58,6 +66,8 @@ impl Plugin for ExtensionSidecarPlugin {
             .require::<ToolRuntimeService>()
             .require::<SseEventBusService>()
             .optional::<ActiveSessionService>()
+            // npm 扩展的安装走子进程服务；没有挂载时跳过 npm 扩展。
+            .optional::<subprocess_contracts::SubprocessExecutorService>()
             // 插件管理先于本插件挂载；它没有挂载时扩展服务仍然发布，只是没人登记。
             .optional::<PluginManagementService>()
     }
@@ -175,6 +185,24 @@ impl Plugin for ExtensionSidecarPlugin {
         }
         if let Err(error) = hooks::install_shell_env(&context, &config.bridge) {
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar shell env setup failed");
+            return Err(error);
+        }
+        let mut discovery = config.discovery.clone();
+        if let Ok(subprocess) =
+            context.service_snapshot::<subprocess_contracts::SubprocessExecutorService>()
+        {
+            discovery = discovery.with_subprocess((*subprocess).clone());
+        }
+        if let Err(error) = reload::mount(
+            &context,
+            LegacyReloadSources {
+                bridge: config.bridge.clone(),
+                workspace: Arc::clone(&config.workspace),
+                discovery,
+                grants: config.legacy_grants.clone(),
+            },
+        ) {
+            tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar reload setup failed");
             return Err(error);
         }
 
