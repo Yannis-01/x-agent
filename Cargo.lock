@@ -3022,6 +3022,7 @@ dependencies = [
 name = "codeagent-plugin-tool-runtime"
 version = "0.1.0"
 dependencies = [
+ "agent-observation",
  "agent-runtime-contracts",
  "chrono",
  "codeagent-plugin-agent-kernel",
@@ -3034,6 +3035,7 @@ dependencies = [
  "core-runtime-services",
  "futures-util",
  "observability-service-contracts",
+ "opentelemetry_sdk",
  "rusqlite",
  "serde",
  "serde_json",
