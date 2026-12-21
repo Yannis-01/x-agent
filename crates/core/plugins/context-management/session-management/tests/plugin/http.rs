@@ -142,9 +142,15 @@ async fn list_excludes_the_current_session_without_shortening_the_page() {
     let mut created = Vec::new();
     for _ in 0..2_usize {
         let id = create_session(&runtime).await;
-        // 打开一次详情，让会话的 init 落盘：列表只扫描已落盘的转录。
-        let (status, body) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
-        assert_eq!(status, 200_u16, "{body}");
+        // 写入首条 user 消息让会话落盘：列表只扫描已落盘的转录。
+        runtime
+            .context()
+            .service_snapshot::<SessionService>()
+            .unwrap()
+            .api
+            .append_message(&id, support::user_message("m1", "hello"), None)
+            .await
+            .unwrap();
         created.push(id);
     }
     // 先看不剔除的列表，确定排序里的第一条，再把它设成当前会话。
@@ -205,6 +211,24 @@ async fn get_and_list_return_the_session_response_shape() {
         );
     }
     assert_eq!(fetched["id"], id.as_str(), "{fetched}");
+
+    // 只有元数据、还没有首条 user 消息的会话未落盘：GET 仍可查到，但列表不列出。
+    let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
+    assert_eq!(status, 200_u16, "{listed}");
+    assert!(
+        !listed
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == id.as_str())),
+        "pending session should not be listed: {listed}"
+    );
+    runtime
+        .context()
+        .service_snapshot::<SessionService>()
+        .unwrap()
+        .api
+        .append_message(&id, support::user_message("m1", "hello"), None)
+        .await
+        .unwrap();
 
     let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
     assert_eq!(status, 200_u16, "{listed}");
@@ -474,6 +498,11 @@ async fn restoring_a_session_publishes_state_restored_and_waits_for_its_subscrib
         .service_snapshot::<SessionService>()
         .unwrap();
     let id = create_session(&runtime).await;
+    sessions
+        .api
+        .append_message(&id, support::user_message("m1", "hello"), None)
+        .await
+        .unwrap();
     sessions.api.close_session(&id, None).await.unwrap();
 
     // 订阅方先让出执行权再记录：发布方若不等待，`open_session` 会在它记录之前返回。

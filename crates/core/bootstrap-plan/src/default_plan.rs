@@ -31,8 +31,8 @@
 //! 没有单独的 §8.1 条目时，归入最接近的逻辑插件批次。
 
 use cordis_rs::Service;
-use session_state_contracts::SessionStateService;
 use core_assembly::{AssemblyPlan, Batch, PlanEntry};
+use session_state_contracts::SessionStateService;
 
 use agent_runtime_contracts::services::{
     AgentRuntimeService, PrimaryWatchService, TurnContextService, TurnLifecycleService,
@@ -305,7 +305,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
         service::<SessionMetaCwdService>(Batch::Domain)
             .requires(SessionService::NAME)
             .requires(TranscriptService::NAME)
-            .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME)
             .requires(WorkspaceService::NAME),
     );
@@ -324,7 +323,6 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         PlanEntry::new("codeagent.session-meta-gitbranch", Batch::Domain)
             .requires(SessionService::NAME)
-            .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME),
     );
     plan.push(

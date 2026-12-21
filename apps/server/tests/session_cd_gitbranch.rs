@@ -173,6 +173,18 @@ async fn create_materialized_session(service: &LocalService, work: &Path, sessio
         .unwrap();
 }
 
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(*byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 async fn wait_for_branch(server: &Server, session_id: &str, expected: Option<&str>) -> Value {
     let expected = expected.map(|branch| json!(branch));
     timeout(DEADLINE, async {
@@ -284,6 +296,64 @@ async fn cd_refreshes_git_branch_in_metadata_and_response() {
     .await;
     assert_eq!(status, 200_u16, "{cd}");
     assert_eq!(cd["session"]["gitBranch"], json!("branch-a"), "{cd}");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_and_get_return_git_branch_before_first_message() {
+    let data = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let repo = repos.path().join("repo");
+    init_repo(&repo, "branch-a");
+
+    let service = LocalService::open(data.path(), loopback(), TOKEN)
+        .await
+        .unwrap();
+    let server = Server::start(service).await;
+    let path = format!(
+        "/api/v2/session?directory={}",
+        percent_encode(&repo.to_string_lossy())
+    );
+    let (status, created) = request(server.addr, "POST", &path, "{}").await;
+    assert_eq!(status, 200_u16, "{created}");
+    let sid = created["id"]
+        .as_str()
+        .expect("created session id")
+        .to_owned();
+    assert_eq!(created["gitBranch"], json!("branch-a"), "{created}");
+    assert_eq!(
+        created["metadata"]["git_branch"],
+        json!("branch-a"),
+        "{created}"
+    );
+
+    let (status, detail) = server.get_session(&sid).await;
+    assert_eq!(status, 200_u16, "{detail}");
+    assert_eq!(detail["gitBranch"], json!("branch-a"), "{detail}");
+    assert_eq!(
+        detail["metadata"]["git_branch"],
+        json!("branch-a"),
+        "{detail}"
+    );
+
+    // 仅修改标题让会话落盘后，元数据里的分支仍然保留。
+    let (status, patched) = request(
+        server.addr,
+        "PATCH",
+        &format!("/api/v2/session/{sid}"),
+        &json!({"title": "branch check"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{patched}");
+    let (status, detail) = server.get_session(&sid).await;
+    assert_eq!(status, 200_u16, "{detail}");
+    assert_eq!(detail["gitBranch"], json!("branch-a"), "{detail}");
+    assert_eq!(
+        detail["metadata"]["git_branch"],
+        json!("branch-a"),
+        "{detail}"
+    );
 
     server.shutdown().await;
 }
