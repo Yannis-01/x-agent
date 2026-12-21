@@ -16,11 +16,15 @@ use context_management_contracts::{BoxFuture, SessionId};
 /// 接收 `session` 插件发布的生命周期事件。
 pub trait SessionEventSink: Send + Sync {
     // 生命周期所有者先绑定公开事件的作用域，传代次以便失败回收时不误伤新会话。
+    //
+    // `disable_persistence` 是会话自身的持久化事实：不落盘的会话（静默 fork）只存在于进程内，
+    // 它的事件不得进入公开事件日志。适配器据此声明绑定的可见性，业务侧不重复判断。
     fn bind_scope(
         &self,
         _session: &str,
         _workspace: &std::path::Path,
         _generation: u64,
+        _disable_persistence: bool,
     ) -> Result<(), String> {
         Ok(())
     }

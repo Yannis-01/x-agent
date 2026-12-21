@@ -5,7 +5,7 @@ use super::*;
 use crate::ServerState;
 use crate::tests::sse_bus_support as support;
 use agent_event_journal::EventView;
-use core_runtime_services::event_scopes::normalize_workspace;
+use core_runtime_services::event_scopes::{ SessionVisibility, normalize_workspace };
 use serde_json::Value;
 
 fn workspace(name: &str) -> String {
@@ -71,7 +71,7 @@ async fn process_envelope_publication_lands_once_and_reaches_workspace_views() {
     let origin = workspace("delivery");
     scopes
         .0
-        .bind_session("delivery-session", &origin, 1)
+        .bind_session("delivery-session", &origin, 1, SessionVisibility::Public)
         .unwrap();
     let bound = normalize_workspace(&origin).unwrap();
     let other = normalize_workspace(&workspace("delivery-other")).unwrap();
@@ -114,7 +114,7 @@ async fn process_envelope_events_keep_the_legacy_global_frame_and_reach_instance
     let _runtime = support::mount(&mut state).await;
     let scopes = state.event_scopes().unwrap();
     let origin = workspace("frames");
-    scopes.0.bind_session("frames-session", &origin, 1).unwrap();
+    scopes.0.bind_session("frames-session", &origin, 1, SessionVisibility::Public).unwrap();
     let (_host, app) = support::router(state).await;
     let mut instance = support::open(
         &app,

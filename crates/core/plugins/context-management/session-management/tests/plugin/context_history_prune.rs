@@ -505,7 +505,8 @@ async fn real_session_projection_never_reaches_the_transcript() {
             Arc::new(crate::support::RecordingEventSink {
                 events: Arc::default(),
                 fail: Arc::default(),
-            }),
+             bindings: Arc::default(),
+         }),
             crate::support::test_config(dir.path()),
             pending,
         ),

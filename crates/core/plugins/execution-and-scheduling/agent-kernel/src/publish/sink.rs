@@ -43,6 +43,8 @@ pub struct SseEventSink {
     contexts: Option<Arc<dyn LoopHostContexts>>,
     /// 按调用编号取「请求执行的工具名称」：审批请求据此告诉用户是哪个工具在请求执行。
     tool_names: Option<Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>>,
+    /// 判定会话是否静默（不落盘）：静默会话的持久事件不写 journal。
+    silent_sessions: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     preview: Mutex<broadcast::Sender<EphemeralDelta>>,
     audit: Mutex<Vec<RequestAuditRecord>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -72,6 +74,7 @@ impl SseEventSink {
             workspace,
             contexts: None,
             tool_names: None,
+            silent_sessions: None,
             preview: Mutex::new(preview),
             audit: Mutex::new(Vec::new()),
             clock,
@@ -91,6 +94,29 @@ impl SseEventSink {
     ) -> Self {
         self.tool_names = tool_names;
         self
+    }
+
+    /// 注入「这个会话是否静默」的判定（生产装配用）。
+    ///
+    /// 静默会话（不落盘，例如静默 fork 的子会话）只存在于进程内：内核不替它写公开日志。
+    /// 没有注入时一律按普通会话处理。
+    pub fn with_silent_sessions(
+        mut self,
+        silent_sessions: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    ) -> Self {
+        self.silent_sessions = silent_sessions;
+        self
+    }
+
+    /// 事件所属的会话是否静默：登记簿缺席或事件未登记会话时按普通会话处理。
+    fn is_silent_event(&self, event: &DurableEvent) -> bool {
+        let Some(silent) = &self.silent_sessions else {
+            return false;
+        };
+        self.contexts
+            .as_ref()
+            .and_then(|contexts| contexts.context_for(&event.turn_id, &event.run_id))
+            .is_some_and(|context| silent(context.session_id.as_str()))
     }
 
     /// 解析一条持久事件的工作区：优先按 turn_id／run_id 取宿主绑定的 workspace，
@@ -252,6 +278,16 @@ impl EventSink for SseEventSink {
             if !self.projector.is_registered(&event.payload.event_type)
                 || event.payload.projection_version != PROJECTION_VERSION
             {
+                return Ok(EventPublishReceipt {
+                    publish_key: event.publish_key,
+                    payload_digest: event.payload_digest,
+                    journal_identity: None,
+                    journal_fact_id: None,
+                    cursor: None,
+                });
+            }
+            // 静默会话：事件不进入公开日志，回执三个 journal 字段为空（与"未登记类型"同一种抑制）。
+            if self.is_silent_event(&event) {
                 return Ok(EventPublishReceipt {
                     publish_key: event.publish_key,
                     payload_digest: event.payload_digest,

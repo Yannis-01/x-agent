@@ -309,6 +309,19 @@ pub async fn mount<H: KernelHost>(
     });
     if let Some(bus) = bus {
         let sink_id = PluginId::from(AgentKernelEventSinkService::NAME);
+        // 静默会话（不落盘，例如静默 fork 的子会话）只存在于进程内：内核不替它写公开事件日志，
+        // 也不产生实时预览。判定向当前这一代会话服务查询，业务插件不参与。
+        let silent_sessions: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>> =
+            host.service::<context_management_contracts::session::service::SessionService>()
+                .ok()
+                .map(|sessions| {
+                    Arc::new(move |session: &str| {
+                        sessions
+                            .api
+                            .is_persistence_disabled(&SessionId::from(session.to_owned()))
+                            .unwrap_or(false)
+                    }) as Arc<dyn Fn(&str) -> bool + Send + Sync>
+                });
         // 撤销启动期以 None workspace 装配的旧 sink，改以带解析器的代次替换。
         let _ = host.unmount(&sink_id).await?;
         host.mount(
@@ -318,6 +331,7 @@ pub async fn mount<H: KernelHost>(
                 bus,
                 workspace: None,
                 contexts: Some(host_contexts.clone()),
+                silent_sessions,
                 // 审批请求写明是哪个工具在请求执行：向当前这一代权限服务查询。
                 tool_names: Some({
                     let ownership = assembly.tool.ownership.clone();

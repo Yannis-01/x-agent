@@ -12,7 +12,9 @@ use codeagent_plugin_task_jobs::plugin::jobs::{
     TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties,
 };
 use cordis_plugin_sdk::Runtime;
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use std::{sync::Arc, time::Duration};
 use task_jobs_contracts::{EventEnvelope, TaskEvent, TaskEventRouting};
 
@@ -109,7 +111,10 @@ async fn registers_task_mappings_and_publishes_public_events() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let bus = context
         .get::<SseEventBusService>()
         .unwrap()
@@ -264,7 +269,10 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let properties = |session_id: &str| TaskProgressProperties {
         session_id: session_id.into(),
         task_id: "task-1".into(),

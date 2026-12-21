@@ -37,7 +37,7 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::event_scopes::{
-    EventScopeBinding, EventScopesService, normalize_workspace,
+    EventScopeBinding, EventScopesService, SessionVisibility, normalize_workspace,
 };
 use tokio::runtime::Handle;
 use tokio::time::timeout;
@@ -275,7 +275,7 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
     let from_key = normalize_workspace(&from.to_string_lossy()).unwrap();
     scopes
         .0
-        .bind_session(session_id.as_str(), &from_key, 1)
+        .bind_session(session_id.as_str(), &from_key, 1, SessionVisibility::Public)
         .unwrap();
 
     let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
@@ -440,7 +440,7 @@ async fn a_rejected_scope_rebind_fails_cd_and_allows_retry() {
     let to_key = normalize_workspace(&to.to_string_lossy()).unwrap();
     scopes
         .0
-        .bind_session(session_id.as_str(), &from_key, 1)
+        .bind_session(session_id.as_str(), &from_key, 1, SessionVisibility::Public)
         .unwrap();
     let reject_key = to_key.clone();
     let reject = scopes

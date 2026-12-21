@@ -17,7 +17,9 @@ use codeagent_plugin_tool_task_list::{
     TodoUpdatedProperties,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use observability_service_contracts::OperationRecorder;
 use serde_json::json;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
@@ -146,7 +148,10 @@ async fn registers_todo_mappings_and_publishes_public_events() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("bound", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let properties = |session_id: &str| TodoUpdatedProperties {
         session_id: session_id.into(),
         todos: vec![TodoUpdatedItem {

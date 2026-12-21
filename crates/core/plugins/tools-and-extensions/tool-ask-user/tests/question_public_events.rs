@@ -16,7 +16,9 @@ use codeagent_plugin_tool_ask_user::{
 };
 use cordis_plugin_sdk::Runtime;
 use core_contracts::sse_event::ServerEvent;
-use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+use core_runtime_services::event_scopes::{
+    EventScopesService, SessionVisibility, normalize_workspace,
+};
 use core_wire::events::question::{
     EventQuestionAskedProperties, EventQuestionRejectedProperties, EventQuestionRepliedProperties,
 };
@@ -88,7 +90,10 @@ async fn registers_question_mappings_and_publishes_public_events() {
             .to_string_lossy(),
     )
     .unwrap();
-    let _session = scopes.0.bind_session("session", &workspace, 1).unwrap();
+    let _session = scopes
+        .0
+        .bind_session("session", &workspace, 1, SessionVisibility::Public)
+        .unwrap();
     let bus = context
         .get::<SseEventBusService>()
         .unwrap()

@@ -56,6 +56,8 @@ struct Harness {
     meta: FakeMetaApi,
     /// 会话生命周期事件出口的记录：fork 经由 `Session` 自己的 sink 发布 `session-management/session/created`。
     sink_events: Arc<Mutex<Vec<RecordedEvent>>>,
+    /// 会话绑定作用域时声明的可见性：`(session, generation, disable_persistence)`。
+    bindings: Arc<Mutex<Vec<(String, u64, bool)>>>,
 }
 
 impl Harness {
@@ -121,9 +123,11 @@ fn build(root: &Path, dir: Option<tempfile::TempDir>) -> Harness {
     });
     let (meta_service, meta) = meta_service();
     let sink_events: Arc<Mutex<Vec<RecordedEvent>>> = Arc::default();
+    let bindings: Arc<Mutex<Vec<(String, u64, bool)>>> = Arc::default();
     let sink = RecordingEventSink {
         events: Arc::clone(&sink_events),
         fail: Arc::new(AtomicBool::new(false)),
+        bindings: Arc::clone(&bindings),
     };
     let session = Session::new(
         Arc::clone(&service),
@@ -142,6 +146,7 @@ fn build(root: &Path, dir: Option<tempfile::TempDir>) -> Harness {
         session,
         meta,
         sink_events,
+        bindings,
     }
 }
 
@@ -786,7 +791,8 @@ fn real_meta_harness(root: &Path) -> (Session, Arc<SessionMeta>, Arc<Mutex<Vec<R
         Arc::new(RecordingEventSink {
             events: Arc::clone(&events),
             fail: Arc::new(AtomicBool::new(false)),
-        }),
+         bindings: Arc::default(),
+     }),
         test_config(root),
         pending,
     );
@@ -1123,6 +1129,24 @@ async fn an_in_memory_fork_writes_no_transcript_and_copies_the_source_view() {
         Some(&serde_json::Value::String(source.as_str().to_owned()))
     );
     assert!(is_persistence_disabled(&created));
+    // 绑定时声明为静默：公开出口据此不写日志、不推送（静默 fork 的"静默"边界）。
+    assert!(
+        h.bindings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(session, _, disable)| session == outcome.session_id.as_str() && *disable),
+        "the silent fork declares its scope as silent"
+    );
+    // 普通会话（源会话）仍然按公开绑定登记。
+    assert!(
+        h.bindings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(session, _, disable)| session == source.as_str() && !*disable),
+        "an ordinary session keeps its public binding"
+    );
     // 目标会话既没有主转录，也没有自己的数据目录。
     let project_dir =
         test_config(&h.root).session_project_dir(&h.session.get_cwd(&source).unwrap());
