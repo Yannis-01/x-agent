@@ -7,23 +7,34 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use context_management_contracts::context::context_attachments::{
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSerializeService,
+};
+use context_management_contracts::context::service::ContextAttachmentsService;
+use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
 use context_management_contracts::memory::{MemoryTranscriptMessage, TriggerSource};
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::{AttachmentMessage, SessionError};
 use context_management_contracts::session_management::compact::CompactCompletedArgs;
 use context_management_contracts::session_management::service::compact::{
     CompactCompletedEvent, CompactPreCompactEvent,
 };
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope, SessionId};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
+use model_access_contracts::inference::{AdapterMessage, MessageContent, Role};
 use tracing::{debug, warn};
 
 use super::executor::SubagentForkExecutor;
 use crate::memory_auto_workspace::tracker::Trackers;
 use crate::memory_auto_workspace::{
     MemoryAutoWorkspace, TurnEndRequest, read_workspace_config,
-    session_memory::compact_session_notes,
+    session_memory::{
+        ATTACHMENT_SESSION_MEMORY_PROMPT, SessionMemoryInjectionState, compact_session_notes,
+        session_memory_prompt_attachment,
+    },
     transcript::{raw_delta_for_session, session_messages_to_transcript},
 };
+use crate::memory_experience::is_main_query_source;
 
 fn is_subagent_context(hook: &LoopLifecycleHook) -> bool {
     let context = &hook.payload.agent_context;
@@ -47,6 +58,7 @@ pub(super) fn register_turn_listeners(
     executor: Option<Arc<SubagentForkExecutor>>,
     trackers: Arc<Trackers>,
 ) -> io::Result<()> {
+    let injections = Arc::new(SessionMemoryInjectionState::default());
     register_turn_end_listener(
         context,
         Arc::clone(&workspace),
@@ -64,7 +76,95 @@ pub(super) fn register_turn_listeners(
         Arc::clone(&trackers),
     )?;
     register_compact_completed_listener(context, Arc::clone(&workspace), sessions.clone())?;
-    register_session_closed_listener(context, workspace, trackers)
+    register_attachment_listeners(
+        context,
+        Arc::clone(&workspace),
+        provider,
+        Arc::clone(&injections),
+    )?;
+    register_session_closed_listener(context, workspace, trackers, injections)?;
+    register_attachment_serializers(context);
+    Ok(())
+}
+
+fn register_attachment_listeners(
+    context: &PluginRunContext,
+    workspace: Arc<MemoryAutoWorkspace>,
+    provider: Option<Arc<SettingsProvider>>,
+    injections: Arc<SessionMemoryInjectionState>,
+) -> io::Result<()> {
+    context
+        .on(Listener::<AttachmentCollectEvent>::mapper(
+            move |_, mut payload: AttachmentCollectPayload| {
+                let workspace = Arc::clone(&workspace);
+                let provider = provider.clone();
+                let injections = Arc::clone(&injections);
+                async move {
+                    if matches!(
+                        payload.phase,
+                        AttachmentCollectPhase::UserPromptSubmit { .. }
+                    ) && is_main_query_source(&payload.query_source.0)
+                    {
+                        let fresh =
+                            read_workspace_config(provider.as_deref(), &workspace.config()).await;
+                        let enabled = fresh.auto_memory_enabled;
+                        workspace.update_config(fresh);
+                        if enabled && injections.claim(payload.session_id.as_str()) {
+                            payload
+                                .attachments
+                                .push(session_memory_prompt_attachment(None));
+                        }
+                    }
+                    Ok(payload)
+                }
+            },
+        )
+        .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+struct SessionMemoryAttachmentSerializer;
+
+impl AttachmentSerializeService for SessionMemoryAttachmentSerializer {
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let text = attachment
+            .content
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "session memory attachment subtype {:?} has no text content",
+                    attachment.subtype
+                ))
+            })?;
+        Ok(AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned()),
+        })
+    }
+}
+
+fn register_attachment_serializers(context: &PluginRunContext) {
+    let Ok(attachments) = context.service_snapshot::<ContextAttachmentsService>() else {
+        return;
+    };
+    if attachments
+        .api
+        .register_attachment_serialize_service(
+            ATTACHMENT_SESSION_MEMORY_PROMPT,
+            Box::new(SessionMemoryAttachmentSerializer),
+        )
+        .is_err()
+    {
+        warn!(
+            attachment_subtype = ATTACHMENT_SESSION_MEMORY_PROMPT,
+            "memory_auto_workspace_attachment_serializer_register_failed"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,6 +390,7 @@ fn register_session_closed_listener(
     context: &PluginRunContext,
     workspace: Arc<MemoryAutoWorkspace>,
     trackers: Arc<Trackers>,
+    injections: Arc<SessionMemoryInjectionState>,
 ) -> io::Result<()> {
     context
         .on(
@@ -297,11 +398,13 @@ fn register_session_closed_listener(
                 let session_id: SessionId = SessionEventEnvelope::session_id(&envelope);
                 let workspace = Arc::clone(&workspace);
                 let trackers = Arc::clone(&trackers);
+                let injections = Arc::clone(&injections);
                 async move {
                     let tracker = trackers.get(session_id.as_str());
                     tracker.drain(Duration::from_millis(60_000)).await;
                     trackers.remove(session_id.as_str());
                     workspace.reset_session(session_id.as_str());
+                    injections.clear(session_id.as_str());
                     Ok(())
                 }
             })

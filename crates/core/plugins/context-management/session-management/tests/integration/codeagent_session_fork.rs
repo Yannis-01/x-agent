@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::fork_origin::{
-    FORK_FLAG, FORK_SOURCE, FORK_TITLE, ForkOrigin, is_persistence_disabled,
+    FORK_FLAG, FORK_PERMISSION_MODE, FORK_SOURCE, FORK_TITLE, ForkOrigin, is_persistence_disabled,
 };
 use codeagent_plugin_session_management::codeagent::session::{Clock, Random, Session};
 use codeagent_plugin_session_management::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
@@ -29,6 +29,7 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig, SharedJsonlStore,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session::{
     CreateSessionParams, ForkError, ForkMode, ForkOptions, ForkOutcome, MessageView, SessionApi,
@@ -42,7 +43,7 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    ReadParams, TranscriptApi, TranscriptTarget,
+    EntryType, ReadParams, TranscriptApi, TranscriptTarget,
 };
 use core_contracts::SessionId;
 
@@ -182,6 +183,25 @@ async fn create(h: &Harness, id: &str) -> SessionId {
         .create_session(CreateSessionParams {
             session_id: Some(SessionId::from(id)),
             cwd: Some(h.cwd.clone()),
+            ..CreateSessionParams::default()
+        })
+        .await
+        .unwrap();
+    handle.context.session_id
+}
+
+/// 在测试台的工作目录下按指定权限模式创建会话。
+async fn create_with_permission(
+    h: &Harness,
+    id: &str,
+    permission_mode: PermissionMode,
+) -> SessionId {
+    let handle = h
+        .session
+        .create_session(CreateSessionParams {
+            session_id: Some(SessionId::from(id)),
+            cwd: Some(h.cwd.clone()),
+            permission_mode: Some(permission_mode),
             ..CreateSessionParams::default()
         })
         .await
@@ -791,8 +811,8 @@ fn real_meta_harness(root: &Path) -> (Session, Arc<SessionMeta>, Arc<Mutex<Vec<R
         Arc::new(RecordingEventSink {
             events: Arc::clone(&events),
             fail: Arc::new(AtomicBool::new(false)),
-         bindings: Arc::default(),
-     }),
+            bindings: Arc::default(),
+        }),
         test_config(root),
         pending,
     );
@@ -1244,4 +1264,150 @@ async fn an_in_memory_subagent_fork_is_closed_with_its_parent() {
         h.session.get_session(&child).await,
         Err(SessionError::NotFound)
     ));
+}
+
+#[tokio::test]
+async fn an_in_memory_fork_carries_the_source_current_permission_mode() {
+    let h = harness();
+    let source = create(&h, "11111111-1111-4111-8111-111111111111").await;
+    append(&h, &source, "msg-1").await;
+    h.meta.insert_with_plugin(
+        &source,
+        "codeagent.permission",
+        "permission_mode",
+        serde_json::json!("bypassPermissions"),
+    );
+
+    let child = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap();
+
+    let created = h
+        .created_params(&child.session_id)
+        .expect("session/created 已补发");
+    assert_eq!(
+        created.get(FORK_PERMISSION_MODE),
+        Some(&serde_json::json!("bypassPermissions")),
+        "不落盘分叉把来源会话当前生效的权限模式交给订阅方"
+    );
+    assert!(is_persistence_disabled(&created));
+}
+
+#[tokio::test]
+async fn a_fork_falls_back_to_the_source_init_permission_mode() {
+    let h = harness();
+    let source = create_with_permission(
+        &h,
+        "22222222-2222-4222-8222-222222222222",
+        PermissionMode::BypassPermissions,
+    )
+    .await;
+    append(&h, &source, "msg-1").await;
+
+    let child = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap();
+
+    let created = h
+        .created_params(&child.session_id)
+        .expect("session/created 已补发");
+    assert_eq!(
+        created.get(FORK_PERMISSION_MODE),
+        Some(&serde_json::json!("bypassPermissions")),
+        "会话元数据没有记录时回退 init 条目的权限模式"
+    );
+}
+
+#[tokio::test]
+async fn an_in_memory_fork_keeps_a_custom_permission_mode() {
+    let h = harness();
+    let source = create(&h, "33333333-3333-4333-8333-333333333333").await;
+    append(&h, &source, "msg-1").await;
+    h.meta.insert_with_plugin(
+        &source,
+        "codeagent.permission",
+        "permission_mode",
+        serde_json::json!("customer-review"),
+    );
+
+    let child = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap();
+
+    let created = h
+        .created_params(&child.session_id)
+        .expect("session/created 已补发");
+    assert_eq!(
+        created.get(FORK_PERMISSION_MODE),
+        Some(&serde_json::json!("customer-review")),
+        "自定义权限模式名原样传给订阅方"
+    );
+}
+
+#[tokio::test]
+async fn a_persisted_fork_records_the_source_effective_permission_mode() {
+    let h = harness();
+    let source = create(&h, "44444444-4444-4444-8444-444444444444").await;
+    append(&h, &source, "msg-1").await;
+    h.meta.insert_with_plugin(
+        &source,
+        "codeagent.permission",
+        "permission_mode",
+        serde_json::json!("acceptEdits"),
+    );
+
+    let child = h
+        .session
+        .fork_session(&source, options(ForkMode::Clone))
+        .await
+        .unwrap();
+
+    let created = h
+        .created_params(&child.session_id)
+        .expect("session/created 已补发");
+    assert_eq!(
+        created.get(FORK_PERMISSION_MODE),
+        Some(&serde_json::json!("acceptEdits"))
+    );
+    let params = ReadParams {
+        select: Some(vec![EntryType::SessionInit]),
+        ..ReadParams::default()
+    };
+    let records = h
+        .transcript_api()
+        .read_events(
+            &TranscriptTarget::Session(child.session_id.clone()),
+            &params,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        records[0].entry.get("permissionMode"),
+        Some(&serde_json::json!("acceptEdits")),
+        "落盘分叉的 init 条目记录继承后的有效权限模式"
+    );
 }

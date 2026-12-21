@@ -1,15 +1,7 @@
 //! Cordis adapter for memory-dream.
 //!
-//! TODO(memory-external: 进程启动 dream 调度入口待定时后台服务另行设计)：
-//! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.1/3.1.6.4（“进程启动调度入口待定时
-//! 后台服务另行设计”）；当前仓 `SchedulerService` 是 Turn 调度器而非通用定时服务，故仅接入
-//! turn_end 后台任务触发，不新增伪调度器。解除阻塞需宿主定时后台服务提供周期任务端口并在进程
-//! 启动装配后注册 dream 调度。
-//!
-//! TODO(memory-external: 结构化 observability writeStructuredEvent 端口缺失)：
-//! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.7（auto_dream.* / eviction.*
-//! 遥测）；当前以 tracing 固定事件名/字段等价承载。解除阻塞需 observability-service-contracts
-//! 提供通用结构化事件端口后替换 emit 逻辑。
+//! Wires settings projection, public events, turn-end triggers and the periodic
+//! background scheduler, then publishes the dream service.
 
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -43,6 +35,7 @@ use crate::memory_dream::{
 
 mod executor;
 mod listeners;
+pub mod scheduler;
 
 /// Settings registrant name.
 pub const REGISTRANT: &str = "memory_dream";
@@ -129,14 +122,13 @@ impl DreamEventEmitter for ContextDreamEvents {
     }
 }
 
-fn field_registration() -> Registration {
-    Registration::new(
-        REGISTRANT,
-        [
-            FieldSpec::boolean("autoMemoryEnabled"),
-            FieldSpec::boolean("autoDreamEnabled"),
-        ],
-    )
+/// Field registration owned by memory-dream.
+///
+/// `autoMemoryEnabled` is owned by `memory_workspace`; registering it again
+/// would make the whole registration fail and hide `autoDreamEnabled` from the
+/// settings projection.
+pub fn field_registration() -> Registration {
+    Registration::new(REGISTRANT, [FieldSpec::boolean("autoDreamEnabled")])
 }
 
 fn register_public_events(context: &PluginRunContext, registry: &PublicEventMappingService) {
@@ -225,15 +217,15 @@ impl Plugin for MemoryDreamPlugin {
                     sessions: sessions.clone(),
                 })
             });
-        listeners::register_turn_listener(
-            &context,
-            Arc::clone(&workspace),
+        let schedule_deps = scheduler::DreamScheduleDeps {
+            workspace: Arc::clone(&workspace),
             provider,
             sessions,
             transcripts,
             executor,
-            non_interactive,
-        )?;
+        };
+        listeners::register_turn_listener(&context, schedule_deps.clone(), non_interactive)?;
+        scheduler::register_scheduler(&context, schedule_deps, non_interactive)?;
         context
             .provide(Arc::new(MemoryDreamService::new(Box::new(
                 (*workspace).clone(),

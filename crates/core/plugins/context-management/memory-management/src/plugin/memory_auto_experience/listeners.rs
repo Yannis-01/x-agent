@@ -7,7 +7,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
-use context_management_contracts::memory::MemoryTranscriptMessage;
+use context_management_contracts::memory::{MemoryTranscriptMessage, MemoryWorkspaceService};
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::{EventEnvelope, SessionEventEnvelope, SessionId};
@@ -27,12 +27,14 @@ fn is_subagent_context(hook: &LoopLifecycleHook) -> bool {
 }
 
 /// Register turn-end and session-closed listeners.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn register_listeners(
     context: &PluginRunContext,
     workspace: Arc<MemoryAutoExperience>,
     provider: Option<Arc<SettingsProvider>>,
     sessions: Option<Arc<SessionService>>,
     transcripts: Option<Arc<TranscriptService>>,
+    memory_workspace: Option<Arc<MemoryWorkspaceService>>,
     executor: Option<Arc<SubagentExperienceExecutor>>,
     trackers: Arc<Trackers>,
 ) -> io::Result<()> {
@@ -42,6 +44,7 @@ pub(super) fn register_listeners(
         provider,
         sessions.clone(),
         transcripts,
+        memory_workspace,
         executor,
         Arc::clone(&trackers),
     )?;
@@ -55,6 +58,7 @@ fn register_turn_end_listener(
     provider: Option<Arc<SettingsProvider>>,
     sessions: Option<Arc<SessionService>>,
     transcripts: Option<Arc<TranscriptService>>,
+    memory_workspace: Option<Arc<MemoryWorkspaceService>>,
     executor: Option<Arc<SubagentExperienceExecutor>>,
     trackers: Arc<Trackers>,
 ) -> io::Result<()> {
@@ -65,6 +69,7 @@ fn register_turn_end_listener(
                 let provider = provider.clone();
                 let sessions = sessions.clone();
                 let transcripts = transcripts.clone();
+                let memory_workspace = memory_workspace.clone();
                 let executor = executor.clone();
                 let trackers = Arc::clone(&trackers);
                 Box::pin(async move {
@@ -89,7 +94,13 @@ fn register_turn_end_listener(
                             transcript_messages
                         };
                         spawn_experience_extraction(
-                            workspace, provider, executor, trackers, session_id, directory,
+                            workspace,
+                            provider,
+                            memory_workspace,
+                            executor,
+                            trackers,
+                            session_id,
+                            directory,
                             messages,
                         );
                     }
@@ -115,9 +126,11 @@ async fn collect_transcript(
     read_transcript_file(&path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_experience_extraction(
     workspace: Arc<MemoryAutoExperience>,
     provider: Option<Arc<SettingsProvider>>,
+    memory_workspace: Option<Arc<MemoryWorkspaceService>>,
     executor: Option<Arc<SubagentExperienceExecutor>>,
     trackers: Arc<Trackers>,
     session_id: String,
@@ -140,8 +153,12 @@ fn spawn_experience_extraction(
             return;
         };
         let fresh = read_auto_experience_config(provider.as_deref(), &workspace.config()).await;
+        let memory_dir = crate::memory_auto_experience::paths::resolve_memory_dir(
+            memory_workspace.as_deref(),
+            &directory,
+            fresh.auto_memory_directory.as_deref(),
+        );
         workspace.update_config(fresh);
-        let memory_dir = crate::memory_auto_experience::derive_memory_dir(&directory);
         let request = ExperienceRunRequest {
             session_id,
             directory,

@@ -180,6 +180,71 @@ async fn sdv_mode_from_session_creation_decides() {
     assert_eq!(code(&decide(&root, "ask-tool", write).await), "deny");
     plugin.dispose().await.unwrap();
 }
+
+/// 没有转录的静默 fork 子会话：首次权限判断继承父会话模式且不写会话元数据，Write 因此放行。
+#[tokio::test]
+async fn a_silent_fork_allows_write_without_metadata_persistence() {
+    use codeagent_plugin_permission::permission_evaluate::config::StoreSessionPermissionMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct FailingModeStore {
+        saves: AtomicUsize,
+    }
+    impl StoreSessionPermissionMode for FailingModeStore {
+        fn load_permission_mode(&self, _: &str) -> PermissionFuture<'_, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn save_permission_mode(&self, _: &str, _: &str) -> PermissionFuture<'_, ()> {
+            Box::pin(async move {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                Err(PermissionError::StoreFailure(
+                    "transcript backend unavailable".into(),
+                ))
+            })
+        }
+    }
+
+    let runtime = runtime();
+    let root = runtime.context();
+    let environment = mount_environment(&root).await;
+    let store = Arc::new(FailingModeStore::default());
+    let permission_config = PermissionConfig {
+        default_working_directory: Some(std::path::PathBuf::from(WORKSPACE)),
+        mode_store: Some(store.clone()),
+        ..config()
+    };
+    let plugin = mount_permission_with(&root, permission_config.clone()).await;
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("disablePersistence".to_owned(), json!(true));
+    params.insert("permission_mode".to_owned(), json!("bypassPermissions"));
+    root.emit::<SessionCreatedEvent>(
+        EventEnvelope::new(
+            "00000000-0000-7000-8000-000000000000",
+            "test",
+            "1970-01-01T00:00:00.000Z",
+            SessionCreatedPayload {
+                cwd: WORKSPACE.into(),
+                params,
+                parent_session_id: None,
+                parent_type: Default::default(),
+            },
+        )
+        .with_session_id("s"),
+    )
+    .unwrap();
+
+    let write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let result = evaluate_request(&root, permission_config, request("Write", write)).await;
+    assert_eq!(code(&result), "allow");
+    assert_eq!(
+        store.saves.load(Ordering::SeqCst),
+        0,
+        "an in-memory session never persists its permission mode"
+    );
+    plugin.dispose().await.unwrap();
+    environment.dispose().await.unwrap();
+}
 /// SDV for the auto mode without a classifier.
 /// # Brief
 /// Without a classifier, read-only operations are allowed and writes are handed to the user.

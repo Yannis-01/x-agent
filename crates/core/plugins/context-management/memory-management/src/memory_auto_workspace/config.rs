@@ -4,7 +4,9 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsNumber, SettingsValue,
 };
-use context_management_contracts::memory::{DEFAULT_FORK_IDLE_TIMEOUT_MS, GateConfigParams};
+use context_management_contracts::memory::{
+    DEFAULT_AUTO_COMPACT_THRESHOLD, DEFAULT_FORK_IDLE_TIMEOUT_MS, GateConfigParams,
+};
 
 /// Runtime configuration snapshot for memory-auto-workspace.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,9 +30,7 @@ pub struct AutoWorkspaceConfig {
 impl Default for AutoWorkspaceConfig {
     fn default() -> Self {
         let mut gate = GateConfigParams::default();
-        gate.compute_thresholds(0_i64);
-        gate.normal_delta_tokens = 20_000_i64;
-        gate.high_delta_tokens = 40_000_i64;
+        gate.compute_thresholds(DEFAULT_AUTO_COMPACT_THRESHOLD);
         Self {
             auto_memory_enabled: true,
             memory_extract_enabled: true,
@@ -123,9 +123,9 @@ pub fn apply_settings_document(document: &Document, config: &mut AutoWorkspaceCo
     if let Some(value) = value_i64(document, "memoryExtractInterval") {
         config.gate.memory_extract_interval = value as i32;
     }
-    if let Some(threshold) = value_i64(document, "autoCompactThreshold") {
-        config.gate.compute_thresholds(threshold);
-    }
+    let auto_compact_threshold =
+        value_i64(document, "autoCompactThreshold").unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD);
+    config.gate.compute_thresholds(auto_compact_threshold);
 }
 
 /// Apply environment-only auto-memory disable overrides to a config snapshot.
