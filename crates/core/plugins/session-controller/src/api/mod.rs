@@ -17,7 +17,6 @@ use agent_plugin_http::{ApiError, ApiErrorCode};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use axum::{
-    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -120,10 +119,7 @@ fn problem(code: &str, detail: &str, retryable: bool) -> ErrorResponse {
 
 /// 按错误响应自带的状态码生成 HTTP 响应。
 pub fn error_response(error: Box<ErrorResponse>) -> Response {
-    // `ErrorResponse` 只会产生合法的 HTTP 状态码；越界值说明契约类型被误用。
-    let status =
-        StatusCode::from_u16(error.status).expect("ErrorResponse carries a valid HTTP status");
-    (status, Json(error)).into_response()
+    agent_plugin_http::ApiError::from(*error).into_response()
 }
 
 /// 读取并解码 JSON 请求体；超过 `limit` 或无法解码时返回固定文案的 `ErrorResponse`。

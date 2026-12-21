@@ -77,9 +77,37 @@ fn admission_receipt(status: axum::http::StatusCode, bytes: &[u8]) -> UserTurnRe
     } else {
         UserTurnReceipt::Rejected {
             status: status.as_u16(),
-            body: serde_json::from_slice(bytes).unwrap_or(serde_json::Value::Null),
+            body: admission_error(status, bytes),
         }
     }
+}
+
+// Turn 接纳与 WebSocket 共用内部错误体，只在 HTTP 命令端口转换为 SDK 错误。
+fn admission_error(status: axum::http::StatusCode, bytes: &[u8]) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let mut body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    if body["error"]["code"].is_string() && body["error"]["message"].is_string() {
+        return body;
+    }
+    let Some(problem) = body.as_object_mut() else {
+        return json!({"error": agent_plugin_http::ApiError::from_status(status, "unavailable", "Turn admission unavailable")});
+    };
+    let mut details = match problem.remove("details") {
+        Some(Value::Object(map)) => map,
+        _ => Default::default(),
+    };
+    for key in ["request_id", "instance", "retryable", "retry_after"] {
+        if let Some(value) = problem.remove(key).filter(|value| !value.is_null()) {
+            details.insert(key.into(), value);
+        }
+    }
+    let error = agent_plugin_http::ApiError::from_status(
+        status,
+        body["code"].as_str().unwrap_or("server.error"),
+        body["detail"].as_str().unwrap_or("Turn admission failed"),
+    )
+    .with_details(details);
+    json!({"error": error})
 }
 
 #[cfg(test)]

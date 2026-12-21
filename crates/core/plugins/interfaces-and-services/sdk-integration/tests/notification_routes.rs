@@ -174,8 +174,8 @@ async fn missing_identity_is_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
-    assert_eq!(body["detail"], "Bearer token required");
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["message"], "Bearer token required");
 
     let (status, body) = request(
         &fixture.router,
@@ -186,8 +186,8 @@ async fn missing_identity_is_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
-    assert_eq!(body["detail"], "Bearer token required");
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["message"], "Bearer token required");
 }
 
 #[tokio::test]
@@ -277,8 +277,8 @@ async fn invalid_pagination_keeps_the_validation_response() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["code"], "validation");
-    assert_eq!(body["detail"], "invalid notification request");
+    assert_eq!(body["error"]["error_code"], "validation");
+    assert_eq!(body["error"]["message"], "invalid notification request");
 }
 
 #[tokio::test]
@@ -304,6 +304,6 @@ async fn retired_plugin_answers_the_declared_503() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unavailable");
-    assert_eq!(body["detail"], "notifications unavailable");
+    assert_eq!(body["error"]["error_code"], "unavailable");
+    assert_eq!(body["error"]["message"], "notifications unavailable");
 }

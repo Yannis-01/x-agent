@@ -6,7 +6,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_wire::ErrorResponse;
 use identity_and_credentials_contracts::identity::{
     BROWSER_NONCE_TTL, CredentialError, IssuedBrowserNonce, IssuedToken, MAX_TOKEN_TTL, TokenScope,
 };
@@ -272,7 +271,8 @@ fn error(status: StatusCode, code: &str, detail: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status.is_server_error()),
     )
         .into_response()
 }

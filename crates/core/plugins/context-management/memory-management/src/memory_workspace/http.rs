@@ -14,7 +14,6 @@ use context_management_contracts::memory::{
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::requests::memory::{MemoryFileDelete, MemoryFilesQuery};
 use core_wire::responses::memory::{
     MemoryFile, MemoryFileArray, MemoryFileType, MemoryFilesDeleteResponse200,
@@ -43,10 +42,8 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
 ];
 
 fn error_response(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, false).with_status(status.as_u16())),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(false)
         .into_response()
 }
 

@@ -178,7 +178,7 @@ async fn provider_routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let (status, body) = request(
         &fixture.router,
@@ -189,7 +189,7 @@ async fn provider_routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 }
 
 #[tokio::test]
@@ -237,7 +237,7 @@ async fn probe_requires_identity_and_reports_a_missing_service() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     for principal in [RequestPrincipal::Launcher, device()] {
         let (status, body) = request(

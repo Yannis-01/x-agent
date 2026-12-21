@@ -2,7 +2,7 @@
 //!
 //! 路由由本插件在激活时登记，随插件代次一起撤销；鉴权由宿主访问中间件完成，
 //! 处理器只读取请求扩展里的 `RequestPrincipal`。这里负责查询参数与请求体解码、
-//! 提问归属校验，以及把问答工具的错误映射成稳定的 Problem Details。
+//! 提问归属校验，以及把问答工具的错误映射为 SDK 的 `ApiError`。
 
 use crate::{
     AskUserQuestionService, PendingQuestion, QuestionAnswer, QuestionStoreError, QuestionToolError,
@@ -11,12 +11,11 @@ use crate::{
 use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query};
 use axum::{
     extract::Extension,
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use core_wire::events::question::{QuestionInfo, QuestionOption, QuestionTool};
 use core_wire::requests::question::{QuestionRejectQuery, QuestionReplyBody};
 use core_wire::responses::question::{QuestionListResponse200, QuestionRequest};
@@ -355,15 +354,7 @@ fn boolean(value: bool) -> Response {
 }
 
 fn unauthorized() -> Response {
-    let mut response = problem(
-        StatusCode::UNAUTHORIZED,
-        "permission_denied",
-        "Bearer token required",
-    );
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn unavailable() -> Response {
@@ -406,10 +397,8 @@ fn tool_error(error: QuestionToolError) -> Response {
 }
 
 fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
-    (
-        status,
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(status.is_server_error())
         .into_response()
 }
 

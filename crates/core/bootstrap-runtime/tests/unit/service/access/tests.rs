@@ -320,7 +320,7 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
             assert_eq!(body["error"]["code"], code);
             assert_eq!(body["error"]["error_code"], "auth.invalid_request");
         } else {
-            assert_eq!(body["code"], code);
+            assert_eq!(body["error"]["error_code"], code);
         }
     }
 }

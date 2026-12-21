@@ -188,6 +188,7 @@ dependencies = [
  "axum",
  "cordis-rs",
  "core-openapi",
+ "core-wire",
  "serde",
  "serde_json",
  "serde_path_to_error",

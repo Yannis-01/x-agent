@@ -464,7 +464,10 @@ async fn requests_that_break_the_rules_are_rejected() {
         let (actual, response) =
             request(address, method, path, Some(LAUNCHER), body.as_ref()).await;
         assert_eq!(actual, status, "{method} {path}: {response}");
-        assert_eq!(response["code"], code, "{method} {path}: {response}");
+        assert_eq!(
+            response["error"]["error_code"], code,
+            "{method} {path}: {response}"
+        );
     }
 }
 

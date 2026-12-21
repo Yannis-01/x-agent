@@ -18,17 +18,14 @@ use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Json, Method, Path, Query}
 use axum::{
     body::Bytes,
     extract::Extension,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use cordis_plugin_sdk::{Context, PluginRunContext, ServiceRef};
 use core_contracts::ModelRouteScope;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
-use model_providers_contracts::{
-    requests::provider::ProviderTestRequest, responses::provider::ProviderCrudResponse,
-};
+use model_providers_contracts::requests::provider::ProviderTestRequest;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{future::Future, io, pin::Pin, sync::Arc};
@@ -969,7 +966,7 @@ impl HttpState {
         let scope = match validated {
             Ok(Ok(scope)) => scope,
             Ok(Err(error)) => return Err(scope_error(error)),
-            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+            Err(_) => return Err(unavailable()),
         };
         let Ok(runtime) = self
             .context
@@ -1032,14 +1029,14 @@ impl HttpState {
             Err(error) => return error.into_response(),
         };
         if body.len() > PROBE_BODY_LIMIT {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            return body_error(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let request = if body.is_empty() {
             ProbeRequest::default()
         } else {
             match serde_json::from_slice::<ProbeRequest>(body) {
                 Ok(request) => request,
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                Err(_) => return invalid_body(),
             }
         };
         let principal = match principal {
@@ -1064,7 +1061,13 @@ impl HttpState {
                 "text": text,
                 "elapsed_ms": elapsed_ms,
             })),
-            Err(ProbeError::InvalidModel) => StatusCode::BAD_REQUEST.into_response(),
+            Err(ProbeError::InvalidModel) => agent_plugin_http::ApiError::validation_error(
+                "provider.invalid_request",
+                "model",
+                "invalid model",
+                &[],
+            )
+            .into_response(),
             Err(ProbeError::Failed(reason)) => failed(reason),
             Err(ProbeError::CallFailed(public)) => report(json!({
                 "ok": false,
@@ -1109,18 +1112,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 fn unauthorized() -> Response {
-    let mut response = (
-        StatusCode::UNAUTHORIZED,
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(StatusCode::UNAUTHORIZED),
-        ),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn unavailable() -> Response {
@@ -1136,13 +1128,7 @@ fn invalid_body() -> Response {
 }
 
 fn body_error(status: StatusCode) -> Response {
-    (
-        status,
-        Json(
-            ErrorResponse::new("validation", "invalid JSON request body", false)
-                .with_status(status),
-        ),
-    )
+    agent_plugin_http::ApiError::from_status(status, "validation", "invalid JSON request body")
         .into_response()
 }
 
@@ -1191,23 +1177,18 @@ fn v2_management_error(error: ProviderManagementError) -> Response {
         StoreError::InvalidRequest => StatusCode::BAD_REQUEST,
         StoreError::InvalidDocument => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(ProviderCrudResponse {
-            success: false,
-            message: error.reason().into(),
-            data: None,
-        }),
-    )
-        .into_response()
+    failure(status, error.code(), error.reason())
 }
 
 fn failure(status: StatusCode, code: &'static str, reason: &'static str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"ok": false, "code": code, "reason": reason})),
+        if status.is_success() {
+            Json(json!({"ok": false, "code": code, "reason": reason})).into_response()
+        } else {
+            agent_plugin_http::ApiError::from_status(status, code, reason).into_response()
+        },
     )
         .into_response()
 }
@@ -1228,13 +1209,8 @@ fn scope_error(error: ModelWorkspaceError) -> Response {
             "model service is unavailable",
         ),
     };
-    (
-        status,
-        Json(
-            ErrorResponse::new(code, detail, status == StatusCode::SERVICE_UNAVAILABLE)
-                .with_status(status),
-        ),
-    )
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(status == StatusCode::SERVICE_UNAVAILABLE)
         .into_response()
 }
 

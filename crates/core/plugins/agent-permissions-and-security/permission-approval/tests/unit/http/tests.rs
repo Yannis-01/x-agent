@@ -213,6 +213,7 @@ fn pending_request_carries_extras() {
         completed_at: None,
         allowed_replies: vec![ReplyChoice::Once, ReplyChoice::Reject],
         requested_reply: None,
+        reply_message: None,
         effective_reply: None,
         was_downgraded: false,
         effect_state: AlwaysEffectState::NotRequested,
@@ -228,18 +229,25 @@ fn pending_request_carries_extras() {
     assert_eq!(requests[0]["extras"]["subagent"]["team"], "blue");
 }
 
-/// 错误响应体里的状态码与 HTTP 状态码一致，只有服务端错误才标记为可重试。
+/// 错误类别与 HTTP 状态码一致，只有服务端错误才标记为可重试。
 #[tokio::test]
 async fn request_failed_body_matches_http_status() {
-    for (status, retryable) in [(400u16, false), (404, false), (500, true)] {
+    for (status, category, retryable) in [
+        (400u16, "invalid_request", false),
+        (404, "not_found", false),
+        (500, "server_error", true),
+    ] {
         let response = request_failed(status, "detail").into_response();
         assert_eq!(response.status().as_u16(), status);
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["status"], serde_json::json!(status));
-        assert_eq!(json["retryable"], serde_json::json!(retryable));
+        assert_eq!(json["error"]["code"], category);
+        assert_eq!(
+            json["error"]["details"]["retryable"],
+            serde_json::json!(retryable)
+        );
     }
 }
 

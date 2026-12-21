@@ -556,7 +556,7 @@ async fn catalog_outage_is_no_update_and_query_timeout_is_reported() {
             assert!(!check.force_update_cleared);
         } else {
             let body: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(body["code"], "update_timeout");
+            assert_eq!(body["error"]["error_code"], "update_timeout");
         }
 
         stop.send(()).unwrap();

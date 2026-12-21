@@ -1509,7 +1509,10 @@ async fn preempt_cancel_rejects_invalid_request_body() {
             .send(axum::http::Method::POST, PREEMPT_CANCEL_PATH, body)
             .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["code"], "validation");
+        assert_eq!(
+            body_json(response).await["error"]["error_code"],
+            "validation"
+        );
     }
 }
 
@@ -2172,8 +2175,8 @@ async fn capacity_exhaustion_is_reported_as_resource_exhausted() {
         .await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let body = body_json(response).await;
-    assert_eq!(body["code"], "resource_exhausted");
-    assert_eq!(body["retryable"], true);
+    assert_eq!(body["error"]["error_code"], "resource_exhausted");
+    assert_eq!(body["error"]["details"]["retryable"], true);
 }
 
 /// 普通 HTTP Abort 通过 State 命中 Run，不借助 Runtime 回执。
@@ -2454,8 +2457,8 @@ async fn an_unknown_agent_type_is_rejected_before_the_runtime() {
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response).await;
-    assert_eq!(body["code"], "validation");
-    assert_eq!(body["detail"], "unknown agent type");
+    assert_eq!(body["error"]["error_code"], "validation");
+    assert_eq!(body["error"]["message"], "unknown agent type");
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }
 
@@ -2474,7 +2477,7 @@ async fn an_agent_type_without_a_catalogue_is_unavailable() {
         .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(response).await;
-    assert_eq!(body["code"], "unavailable");
+    assert_eq!(body["error"]["error_code"], "unavailable");
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 
     let response = host
@@ -2640,7 +2643,10 @@ async fn status_reports_an_unavailable_instance_directory() {
     host.mount().await;
     let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body_json(response).await["code"], "unavailable");
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "unavailable"
+    );
 }
 
 /// `cd` 在 v1 和 v2 都已注册：成功时返回更新后的会话、原目录与新目录。
@@ -3501,7 +3507,10 @@ async fn prompt_async_reports_unavailable_when_the_permission_service_is_missing
         .await;
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body_json(response).await["code"], "unavailable");
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "unavailable"
+    );
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }
 
@@ -3525,6 +3534,9 @@ async fn prompt_async_reports_validation_when_the_permission_plugin_rejects_the_
         .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(response).await["code"], "validation");
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "validation"
+    );
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }

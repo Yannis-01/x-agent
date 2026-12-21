@@ -264,3 +264,32 @@ async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
 }
+
+#[tokio::test]
+async fn blank_skill_inputs_are_rejected_before_catalog_lookup() {
+    let (_runtime, router, _user, _project) = start().await;
+    for version in ["v1", "v2"] {
+        for (method, suffix, body, field) in [
+            ("GET", "/exists", None, "id"),
+            ("POST", "/enable", Some(r#"{"id":""}"#), "id"),
+            ("POST", "/disable", Some(r#"{"id":" "}"#), "id"),
+            ("DELETE", "", Some(r#"{"id":""}"#), "id"),
+            ("POST", "/validate", Some(r#"{"filePath":""}"#), "filePath"),
+        ] {
+            let path = format!("/api/{version}/skill{suffix}");
+            let (status, body) = call(
+                &router,
+                method,
+                &path,
+                Some(RequestPrincipal::Launcher),
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(
+                body["error"]["details"]["validation_errors"][0]["path"],
+                json!([field])
+            );
+        }
+    }
+}

@@ -1,11 +1,11 @@
 use super::authorize_reader;
 use crate::{
-    ErrorResponse, RequestIdentity, ServerState,
+    RequestIdentity, ServerState,
     device_credentials::TokenScope,
     service::{ShutdownSignal, wait_for_shutdown},
 };
 use agent_event_journal::{EventView, JournalError};
-use agent_plugin_http::{Json, Query};
+use agent_plugin_http::Query;
 use axum::{
     Extension,
     extract::State,
@@ -269,7 +269,9 @@ fn sse_response(mut response: Response) -> Response {
 }
 
 fn problem(status: StatusCode, code: &str, detail: &str, retryable: bool) -> Response {
-    (status, Json(ErrorResponse::new(code, detail, retryable))).into_response()
+    agent_plugin_http::ApiError::from_status(status, code, detail)
+        .with_retryable(retryable)
+        .into_response()
 }
 
 fn unavailable() -> Response {

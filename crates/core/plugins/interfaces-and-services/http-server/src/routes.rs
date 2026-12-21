@@ -157,9 +157,10 @@ impl PluginHttpRoutes {
     }
 
     pub async fn dispatch(&self, request: Request) -> Response {
-        self.dispatch_if_matched(request)
-            .await
-            .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+        self.dispatch_if_matched(request).await.unwrap_or_else(|| {
+            agent_plugin_http::ApiError::not_found("route.not_found", "Route not found")
+                .into_response()
+        })
     }
 
     fn resolve_operation(&self, path: &str) -> Option<Response> {

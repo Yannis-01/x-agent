@@ -108,7 +108,7 @@ async fn notifications_are_owner_scoped_and_browser_acknowledgement_is_idempoten
         ));
     }
     let invalid = get(address, &format!("{LIST}?unknown=1"), &read_headers).await;
-    assert_eq!(response(&invalid, 400)["code"], "validation");
+    assert_eq!(response(&invalid, 400)["error"]["error_code"], "validation");
 
     let notice = &first["notifications"][0];
     let path = format!(
@@ -152,7 +152,7 @@ async fn notifications_are_owner_scoped_and_browser_acknowledgement_is_idempoten
         &foreign_command.to_string(),
     )
     .await;
-    assert_eq!(response(&rejected, 404)["code"], "not_found");
+    assert_eq!(response(&rejected, 404)["error"]["error_code"], "not_found");
 
     let first_ack = request(address, "POST", &path, &headers, &command.to_string()).await;
     let first_ack = response(&first_ack, 200);

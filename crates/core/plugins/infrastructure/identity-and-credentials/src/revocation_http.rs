@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_wire::ErrorResponse;
 use serde::Deserialize;
 use std::{fs::File, sync::Arc};
 use tokio::sync::watch;
@@ -66,7 +65,7 @@ impl<T: serde::de::DeserializeOwned> FromRequest<RevocationState> for WriteJson<
             biased;
             _ = shutdown.wait_for(|stopped| *stopped) => {
                 let status = StatusCode::SERVICE_UNAVAILABLE;
-                Err((status, Json(ErrorResponse::new("unavailable", "local service is shutting down", true).with_status(status))).into_response())
+                Err(agent_plugin_http::ApiError::from_status(status, "unavailable", "local service is shutting down").with_retryable(true).into_response())
             }
             result = Json::<T>::from_request(request, state) => result
                 .map(|Json(value)| Self(value)),
@@ -185,7 +184,8 @@ fn failure(status: StatusCode, code: &str, detail: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(ErrorResponse::new(code, detail, status.is_server_error()).with_status(status)),
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status.is_server_error()),
     )
         .into_response()
 }

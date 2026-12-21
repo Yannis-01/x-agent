@@ -103,7 +103,12 @@ async fn admit_request(
     next: Next,
 ) -> Response {
     if edge.generation.is_cancelled() {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
+        agent_plugin_http::ApiError::from_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "service unavailable",
+        )
+        .into_response()
     } else {
         request
             .extensions_mut()
@@ -119,7 +124,8 @@ async fn admit_request(
                 .get::<core_runtime_services::edge::ManagedUpgrade>()
                 .is_none()
         {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return agent_plugin_http::ApiError::internal("upgrade owner unavailable")
+                .into_response();
         }
         response
     }

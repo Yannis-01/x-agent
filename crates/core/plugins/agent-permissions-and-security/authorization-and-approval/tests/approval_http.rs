@@ -440,7 +440,7 @@ async fn approval_routes_require_an_authenticated_identity() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["code"], "unauthorized");
 
     let mut decision = capability();
     decision["decision"] = json!("approved");
@@ -486,7 +486,7 @@ async fn launcher_and_device_keep_the_legacy_approval_boundary() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["error_code"], "permission_denied");
 
     let (status, body) = request(
         &fixture.router,
@@ -519,7 +519,7 @@ async fn launcher_and_device_keep_the_legacy_approval_boundary() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "permission_denied");
+    assert_eq!(body["error"]["error_code"], "permission_denied");
 }
 
 #[tokio::test]

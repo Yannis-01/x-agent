@@ -420,15 +420,13 @@ fn request_source(
             .any(|name| name.as_str().starts_with("sec-fetch-"));
     if !expected_host || !expected_origin {
         let status = StatusCode::FORBIDDEN;
-        return Err((
+        return Err(agent_plugin_http::ApiError::from_status(
             status,
-            Json(
-                ErrorResponse::new("permission_denied", "local origin or host rejected", false)
-                    .with_status(status),
-            ),
+            "permission_denied",
+            "local origin or host rejected",
         )
-            .into_response()
-            .into());
+        .into_response()
+        .into());
     }
     Ok((native_request, browser_origin.is_some()))
 }
@@ -518,15 +516,12 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
     let mut audit_actor = None;
     if is_exchange {
         if !has_origin {
-            return (
+            return agent_plugin_http::ApiError::from_status(
                 StatusCode::FORBIDDEN,
-                Json(ErrorResponse::new(
-                    "permission_denied",
-                    "browser origin required",
-                    false,
-                )),
+                "permission_denied",
+                "browser origin required",
             )
-                .into_response();
+            .into_response();
         }
         // 未认证的引导兑换使用独立桶，失败尝试不会挤占现有客户端的写额度。
         if let Err(rejection) =
@@ -590,7 +585,12 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .gate
             .enter_request(kind, access.state.host.handoff.as_deref())
         else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return agent_plugin_http::ApiError::from_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "service unavailable",
+            )
+            .into_response();
         };
         Some(lease)
     };
@@ -883,16 +883,13 @@ async fn authorize_bearer(
         return Err(crate::model_http::missing_catalog_scope().into());
     }
     if needs_providers_write && authenticated_scope != scope {
-        return Err((
+        return Err(agent_plugin_http::ApiError::from_status(
             StatusCode::FORBIDDEN,
-            Json(ErrorResponse::new(
-                "permission_denied",
-                "providers:write is required",
-                false,
-            )),
+            "permission_denied",
+            "providers:write is required",
         )
-            .into_response()
-            .into());
+        .into_response()
+        .into());
     }
     if (is_revoke_device && !is_launcher)
         || (is_logout && !matches!(&identity, RequestIdentity::Device { .. }))
@@ -936,16 +933,13 @@ async fn authorize_bearer(
         && authenticated_scope == scope
     {
         if is_write && has_origin && !browser_auth::csrf_matches(&access.state, &parts.headers) {
-            return Err((
+            return Err(agent_plugin_http::ApiError::from_status(
                 StatusCode::FORBIDDEN,
-                Json(ErrorResponse::new(
-                    "permission_denied",
-                    "browser CSRF proof required",
-                    false,
-                )),
+                "permission_denied",
+                "browser CSRF proof required",
             )
-                .into_response()
-                .into());
+            .into_response()
+            .into());
         }
         if let Some(rejection) =
             resources::check_device_route(&access.state, parts, owner_id.clone()).await
@@ -1078,14 +1072,13 @@ fn primary_fault_rejection() -> WriteRejection {
 }
 
 fn write_rejection((status, problem): WriteRejection) -> Response {
-    match problem.retry_after {
-        Some(retry_after) => (
-            status,
-            [(header::RETRY_AFTER, retry_after.to_string())],
-            Json(problem),
-        )
-            .into_response(),
-        None => (status, Json(problem)).into_response(),
+    let retry_after = problem.retry_after;
+    let error = agent_plugin_http::ApiError::from((*problem).with_status(status));
+    match retry_after {
+        Some(retry_after) => {
+            ([(header::RETRY_AFTER, retry_after.to_string())], error).into_response()
+        }
+        None => error.into_response(),
     }
 }
 

@@ -5,7 +5,7 @@
 //! the plugin receives through callbacks.
 
 use crate::{
-    ErrorResponse, RequestIdentity, ServerState,
+    RequestIdentity, ServerState,
     device_credentials::TokenScope,
     model_scope::{
         CatalogScopeResolution, ModelScopeError, authorize_desktop_catalog_scope,
@@ -13,9 +13,8 @@ use crate::{
     },
 };
 use axum::{
-    Json,
     extract::{Query, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 pub use codeagent_plugin_model_selection::ModelCatalogQuery;
@@ -401,21 +400,9 @@ impl IntoResponse for ModelHttpError {
                 "model service is unavailable",
             ),
         };
-        let mut response = (
-            status,
-            Json(
-                ErrorResponse::new(code, detail, status == Status::SERVICE_UNAVAILABLE)
-                    .with_status(status),
-            ),
-        )
-            .into_response();
-        if status == Status::UNAUTHORIZED {
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                header::HeaderValue::from_static("Bearer"),
-            );
-        }
-        response
+        agent_plugin_http::ApiError::from_status(status, code, detail)
+            .with_retryable(status == Status::SERVICE_UNAVAILABLE)
+            .into_response()
     }
 }
 

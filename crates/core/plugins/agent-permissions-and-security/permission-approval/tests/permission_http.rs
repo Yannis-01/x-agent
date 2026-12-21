@@ -419,7 +419,7 @@ async fn plugin_routes_require_an_authenticated_identity() {
     for (method, path, body) in cases {
         let (status, body) = request(&fixture.router, method, path, None, body).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
-        assert_eq!(body["code"], "permission_denied", "{path}: {body}");
+        assert_eq!(body["error"]["code"], "unauthorized", "{path}: {body}");
     }
 }
 
@@ -552,6 +552,9 @@ async fn absent_dependency_services_keep_the_unavailable_response() {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
-        assert_eq!(body["code"], "permission.unavailable", "{path}: {body}");
+        assert_eq!(
+            body["error"]["error_code"], "permission.unavailable",
+            "{path}: {body}"
+        );
     }
 }

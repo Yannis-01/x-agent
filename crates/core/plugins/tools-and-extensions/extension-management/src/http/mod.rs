@@ -1,7 +1,7 @@
 //! 已安装插件清单的 HTTP 边界。
 
 //! 宿主访问中间件在请求到达这里之前完成令牌校验与浏览器来源检查；处理器只读取
-//! `RequestPrincipal`，不接触令牌。响应形状与迁移前保持一致。
+//! `RequestPrincipal`，不接触令牌。失败时返回 SDK 的 `ApiError`。
 
 use crate::PluginInventoryService;
 use agent_plugin_http::{DeclaredRoute, HttpRegistrar, Method};
@@ -12,7 +12,6 @@ use axum::{
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::ErrorResponse;
 use serde_json::{Value, json};
 use std::io;
 
@@ -25,28 +24,17 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[DeclaredRoute {
 }];
 
 fn unauthorized() -> Response {
-    let status = StatusCode::UNAUTHORIZED;
-    (
-        status,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
-        Json(
-            ErrorResponse::new("permission_denied", "Bearer token required", false)
-                .with_status(status),
-        ),
-    )
-        .into_response()
+    agent_plugin_http::ApiError::bearer_required().into_response()
 }
 
 fn unavailable() -> Response {
-    (
+    agent_plugin_http::ApiError::from_status(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new(
-            "unavailable",
-            "plugin inventory is unavailable",
-            true,
-        )),
+        "unavailable",
+        "plugin inventory is unavailable",
     )
-        .into_response()
+    .with_retryable(true)
+    .into_response()
 }
 
 fn no_store(body: Json<Value>) -> Response {
