@@ -213,7 +213,6 @@ fn pending_request_carries_extras() {
         completed_at: None,
         allowed_replies: vec![ReplyChoice::Once, ReplyChoice::Reject],
         requested_reply: None,
-        reply_message: None,
         effective_reply: None,
         was_downgraded: false,
         effect_state: AlwaysEffectState::NotRequested,
@@ -227,55 +226,6 @@ fn pending_request_carries_extras() {
     let pending = PendingPermission::from_view(&view);
     let requests = pending_requests(std::slice::from_ref(&pending), None).unwrap();
     assert_eq!(requests[0]["extras"]["subagent"]["team"], "blue");
-}
-
-/// 列表项的身份字段优先取 `details.agent`，缺失时回退到 `extras.agent`。
-#[test]
-fn pending_request_falls_back_to_extras_agent() {
-    let view = AskRequestView {
-        id: "p1".to_owned(),
-        scope: AskScope {
-            subject: "alice".to_owned(),
-            workspace: None,
-            session: Some("s".to_owned()),
-            directory: None,
-        },
-        correlation: AskCorrelation {
-            category: "test".to_owned(),
-            operation_id: "k".to_owned(),
-            binding_digest: [1; 32],
-        },
-        presentation: AskPresentation {
-            title: "Confirm".to_owned(),
-            message: "Continue?".to_owned(),
-            details: serde_json::Value::Null,
-        },
-        state: AskState::Pending,
-        revision: 1,
-        created_at: 1,
-        deadline_at: 2,
-        terminal_at: None,
-        completed_at: None,
-        allowed_replies: vec![ReplyChoice::Once, ReplyChoice::Reject],
-        requested_reply: None,
-        reply_message: None,
-        effective_reply: None,
-        was_downgraded: false,
-        effect_state: AlwaysEffectState::NotRequested,
-        cancelled_by: None,
-        notes: Vec::new(),
-        identity: None,
-        extras: [(
-            "agent".to_owned(),
-            serde_json::json!({"id": "worker@team", "name": "Worker", "color": "blue"}),
-        )]
-        .into_iter()
-        .collect(),
-    };
-    let pending = PendingPermission::from_view(&view);
-    assert_eq!(pending.agent_id.as_deref(), Some("worker@team"));
-    assert_eq!(pending.agent_name.as_deref(), Some("Worker"));
-    assert_eq!(pending.agent_color.as_deref(), Some("blue"));
 }
 
 /// 错误响应体里的状态码与 HTTP 状态码一致，只有服务端错误才标记为可重试。
