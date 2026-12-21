@@ -337,6 +337,66 @@ async fn clone_copies_the_whole_context_and_keeps_the_source_intact() {
     );
 }
 
+/// 源会话 `cd` 之后分叉：新会话继承源会话的真实工作目录（不是 init 的创建目录），
+/// `created.cwd` 与落盘目录一致，不落盘分叉同样继承。
+#[tokio::test]
+async fn fork_inherits_the_source_real_directory_after_cd() {
+    let h = harness();
+    let source = create(&h, "33333333-3333-4333-8333-333333333333").await;
+    append(&h, &source, "msg-1").await;
+    let next = h.root.join("next");
+    std::fs::create_dir_all(&next).unwrap();
+    let next = stored_cwd(&next);
+    h.transcript_api()
+        .relocate_transcript(&source, &next)
+        .await
+        .unwrap();
+    h.session.change_cwd(&source, next.clone()).unwrap();
+
+    let persisted = h
+        .session
+        .fork_session(&source, options(ForkMode::Clone))
+        .await
+        .unwrap();
+    assert_eq!(h.session.get_cwd(&persisted.session_id).unwrap(), next);
+    assert_eq!(
+        h.session.get_create_cwd(&persisted.session_id).unwrap(),
+        next
+    );
+    let project = test_config(&h.root).session_project_dir(&next);
+    assert_eq!(
+        transcript_path(&persisted).parent(),
+        Some(project.as_path()),
+        "分叉转录应落在新工作目录的项目目录"
+    );
+
+    let in_memory = h
+        .session
+        .fork_session(
+            &source,
+            ForkOptions {
+                disable_persistence: true,
+                ..options(ForkMode::Clone)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.session.get_cwd(&in_memory.session_id).unwrap(), next);
+
+    let created = h
+        .sink_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::Created(session_id, payload) if *session_id == persisted.session_id => {
+                Some(payload.cwd.clone())
+            }
+            _ => None,
+        });
+    assert_eq!(created, Some(next));
+}
+
 #[tokio::test]
 async fn branch_reads_the_parent_baseline_then_its_own_records() {
     let h = harness();

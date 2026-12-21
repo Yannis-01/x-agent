@@ -3,11 +3,13 @@ use configuration_and_feature_flags_contracts::services::settings_events::{
     ChangeTarget, ConfigChanged, SettingsChange,
 };
 use configuration_and_feature_flags_contracts::settings::ConfigSource;
+use context_management_contracts::session::service::session_meta_cwd::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionMetaTitleService, SessionService,
     SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::ParentType;
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session::{
     ConversationMessage, ConversationMessageExt, Message, MessageBlock, SessionClosedPayload,
@@ -110,8 +112,8 @@ pub(super) fn register(
     gate: std::sync::Arc<SessionStartGate>,
 ) -> io::Result<()> {
     let titles = ctx.get::<SessionMetaTitleService>().ok();
-    // SessionClosedEvent 在注册表移除后发射且载荷仅 session_id（cwd/reason 待 owning 补），
-    // 故在此缓存会话 cwd，供 SessionEnd 使用。
+    // 缓存会话当前工作目录，供 SessionCompacted 的 SessionStart 等无法回读会话的场景使用；
+    // 创建、恢复与 cwd_change 都更新缓存，确保 `cd` / worktree 切换后不是创建目录。
     let cwd_cache: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -157,6 +159,23 @@ pub(super) fn register(
                 )
                 .await;
                 let _ = done.send(true);
+                Ok(())
+            }
+        },
+    )
+    .options(ListenerOptions::global()))
+        .map_err(io::Error::other)?;
+
+    // 会话当前工作目录切换（`cd` 与 worktree 临时切换）同步刷新缓存。
+    let moved_cwd_cache = cwd_cache.clone();
+    ctx.on(Listener::<SessionCwdChangeEvent>::observer(
+        move |_, envelope: EventEnvelope<SessionCwdChangePayload>| {
+            let cwd_cache = moved_cwd_cache.clone();
+            async move {
+                cwd_cache.lock().unwrap().insert(
+                    envelope.session_id().as_str().to_owned(),
+                    envelope.properties.directory,
+                );
                 Ok(())
             }
         },
