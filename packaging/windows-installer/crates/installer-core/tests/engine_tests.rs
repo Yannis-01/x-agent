@@ -969,3 +969,72 @@ fn profile_and_component_env_vars_expand_and_filter_by_platform() {
 
     let _ = engine.execute_uninstall(&install_dir);
 }
+
+#[test]
+fn missing_manifest_after_engine_init_fails_payload_verification() {
+    let temp = TempDir::new().unwrap();
+    let payload_dir = temp.path().join("payload");
+    let install_dir = temp.path().join("install");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&payload_dir).unwrap();
+    build_fixture_payload(&payload_dir);
+
+    // Engine loads payload-manifest.json at startup, then external cleanup removes it before install.
+    let engine = InstallerEngine::with_defaults(payload_dir.clone()).unwrap();
+    fs::remove_file(payload_dir.join("payload-manifest.json")).unwrap();
+
+    let options = InstallOptions {
+        install_dir: install_dir.clone(),
+        data_dir,
+        scope: InstallScope::CurrentUser,
+        selected_components: vec![],
+        desktop_shortcut: false,
+        add_to_path: false,
+        auto_start: false,
+        upgrade: false,
+        silent: true,
+        register_uninstaller: false,
+    };
+
+    let err = engine
+        .execute_install(&options, &MemoryProgressSink::new())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("missing payload manifest"),
+        "unexpected error: {err}"
+    );
+    assert!(!install_dir.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_execute_wait_blocks_until_child_completes_and_returns_exit_code() {
+    let temp = TempDir::new().unwrap();
+    let marker = temp.path().join("elevated_child_done.txt");
+    let escaped_marker = marker.display().to_string().replace('\'', "''");
+    let ps_script = format!(
+        "Start-Sleep -Milliseconds 150; [System.IO.File]::WriteAllText('{escaped_marker}', 'done'); exit 37"
+    );
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let ps_exe = std::path::PathBuf::from(system_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+
+    let args = vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-WindowStyle".to_string(),
+        "Hidden".to_string(),
+        "-Command".to_string(),
+        ps_script,
+    ];
+
+    let child =
+        installer_core::integration::spawn_shell_process_for_wait(&ps_exe, &args, None).unwrap();
+    let exit_code = child.wait();
+    assert_eq!(exit_code, 37);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "done");
+}
+
