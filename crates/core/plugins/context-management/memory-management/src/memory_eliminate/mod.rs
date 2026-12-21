@@ -1,7 +1,7 @@
 //! Memory elimination plugin.
 //!
 //! Directory count self-checks, tiered background eviction, synchronous
-//! pre-extraction limit enforcement and `memory.delete` event emission.
+//! pre-extraction limit enforcement and `memory-management/memory.delete` event emission.
 
 pub(crate) mod config;
 pub(crate) mod env_access;
@@ -35,7 +35,7 @@ pub use telemetry::dir_hash;
 
 /// Event emission port for memory elimination.
 pub trait MemoryEliminateEventEmitter: Send + Sync {
-    /// Emit `memory.delete`.
+    /// Emit `memory-management/memory.delete`.
     fn emit_delete(&self, payload: MemoryDeletePayload);
 }
 

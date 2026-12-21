@@ -1,6 +1,6 @@
 //! Session memory template, prompts, empty detection, compact truncation and notes files.
 //!
-//! TODO(memory-phase3-external: 无通用 session post-sampling hook 专用事件)：
+//! TODO(memory-external: 无通用 session post-sampling hook 专用事件)：
 //! 设计依据《详细设计-内核-上下文-记忆管理.md》3.1.6.3 sr.memory-auto-workspace.inject_first_turn /
 //! AR-AWS-I04（session-memory 由 post-sampling hook 触发）；当前以
 //! `LoopLifecycleWaterfall::AfterTurnEnd` 等价接入并按设计将 `SESSION_MEMORY_GATE_ENABLED`

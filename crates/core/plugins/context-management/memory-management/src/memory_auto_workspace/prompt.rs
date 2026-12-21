@@ -356,7 +356,7 @@ pub fn session_start_inject(
     Ok(Some(build_memory_prompt(memory_dir, "auto memory")))
 }
 
-/// Read frontmatter type label from a memory file for `memory.write` events.
+/// Read frontmatter type label from a memory file for `memory-management/memory.write` events.
 pub fn memory_type_of_file(path: &Path) -> String {
     fs::read_to_string(path)
         .ok()

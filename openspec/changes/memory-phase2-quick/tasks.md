@@ -2,7 +2,7 @@
 
 ## 1. 契约扩展与 memory_global 子模块
 
-- [x] 1.1 Write tests：在 `context-management-contracts/tests/memory_phase2_contracts.rs` 与 `memory-management/tests/`（`memory_global`） 覆盖服务槽名称、类型/事件 serde、Managed/User 发现、损坏跳过、`@include` 展开、`agents_md` 段落、Managed 路径保护、提示词段落注册注销与工厂归属，确认 RED。
+- [x] 1.1 Write tests：在 `context-management-contracts/tests/memory_layer_contracts.rs` 与 `memory-management/tests/`（`memory_global`） 覆盖服务槽名称、类型/事件 serde、Managed/User 发现、损坏跳过、`@include` 展开、`agents_md` 段落、Managed 路径保护、提示词段落注册注销与工厂归属，确认 RED。
 - [x] 1.2 Implement：扩展 `context-management-contracts::memory` 五组件类型/事件/服务槽；在已有 `memory-management` crate 内新增 `memory_global` 子模块（发现、解析、保护、env_access、settings 适配、`agents_md` 段落注册、服务发布）。
 - [x] 1.3 Verify：运行契约与 memory-global 测试、fmt/clippy 局部检查，确认 GREEN 并提交。
 

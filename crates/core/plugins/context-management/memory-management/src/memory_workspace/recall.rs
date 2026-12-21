@@ -38,11 +38,11 @@ pub const ATTACHMENT_CONDITIONAL_RULES: &str = "conditional_rules";
 
 /// Event emission port.
 pub trait MemoryEventEmitter: Send + Sync {
-    /// Emit `memory.delete`.
+    /// Emit `memory-management/memory.delete`.
     fn emit_delete(&self, payload: MemoryDeletePayload);
-    /// Emit `memory.recall`.
+    /// Emit `memory-management/memory.recall`.
     fn emit_recall(&self, payload: MemoryRecallPayload);
-    /// Emit `memory.search.first_recall`.
+    /// Emit `memory-management/memory.search.first_recall`.
     fn emit_first_recall(&self, payload: MemoryFirstRecallPayload);
 }
 

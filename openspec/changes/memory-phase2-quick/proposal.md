@@ -18,7 +18,7 @@
 - 在既有单一 `crates/core/plugins/context-management/memory-management` crate（package `codeagent-plugin-memory-management`，`plugin_id = "memory_management"`，`logical_plugins = ["memory_management"]`）内新增 `memory_global`/`memory_rules`/`memory_agents`/`memory_experience`/`memory_migration` 五个子模块，共享顶层 `src/plugin.rs`/`src/plugin/factory.rs` 适配入口、`tests/` 布局、`environment-management-contracts` 环境变量声明、`configuration-and-feature-flags-contracts` 配置读取、Cordis `ServiceRef::call` 调用约定与插件边界。
 - `contracts/core-plugins.json` 保持单一 `memory_management` 条目（不新增五个/13 个 plugin_id），重新生成 `core-plugin-catalog`；Cargo workspace 保持单一 `memory-management` member，`bootstrap-runtime` 从 `codeagent_plugin_memory_management` 引入五组件，接入默认装配与 `bootstrap-plan` 声明顺序（无晚发布重启）。
 - 对第一阶段 `memory_workspace` 子模块做最小协同扩展：召回入参 `exclude_types`、条件规则按需注入与序列化器注册，保持既有测试全部通过。
-- 按真实外部能力缺口记录 `TODO(memory-phase2-external: ...)`，不留范围内 TODO。
+- 按真实外部能力缺口记录 `TODO(memory-external: ...)`，不留范围内 TODO。
 
 ## 非目标
 

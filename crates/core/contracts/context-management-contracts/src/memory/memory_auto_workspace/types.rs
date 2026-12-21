@@ -1,119 +1,14 @@
-//! Memory phase 3 data types shared by eliminate, auto-workspace, auto-experience and dream.
+//! memory-auto-workspace gate, coverage, extraction and session memory types.
 
 use serde::{Deserialize, Serialize};
 
-use super::constants_phase3::{
+use crate::memory::common::constants::{
     DEFAULT_CONTEXT_PRESSURE_RATIO, DEFAULT_COOLDOWN_MS, DEFAULT_HIGH_DELTA_RATIO,
-    DEFAULT_HIGH_DELTA_TOKENS_CAP, DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_FILES,
-    DEFAULT_MEMORY_EXTRACT_INTERVAL, DEFAULT_MIN_RECALL_COUNT, DEFAULT_NORMAL_DELTA_RATIO,
-    DEFAULT_NORMAL_DELTA_TOKENS_CAP, DEFAULT_PROTECTION_DAYS,
-    DEFAULT_TOOL_CALLS_BETWEEN_EXTRACTIONS, SESSION_MEMORY_CHAPTERS,
-    SESSION_MEMORY_MAX_SECTION_TOKENS, SESSION_MEMORY_MAX_TOTAL_TOKENS,
+    DEFAULT_HIGH_DELTA_TOKENS_CAP, DEFAULT_MEMORY_EXTRACT_INTERVAL, DEFAULT_NORMAL_DELTA_RATIO,
+    DEFAULT_NORMAL_DELTA_TOKENS_CAP, DEFAULT_TOOL_CALLS_BETWEEN_EXTRACTIONS,
+    SESSION_MEMORY_CHAPTERS, SESSION_MEMORY_MAX_SECTION_TOKENS, SESSION_MEMORY_MAX_TOTAL_TOKENS,
 };
-
-/// Memory eviction configuration (`autoMemoryEviction`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct EvictionConfig {
-    /// Tier 1 max age in days.
-    pub max_age_days: i32,
-    /// Tier 1 low recall threshold.
-    pub min_recall_count: i32,
-    /// Protection window in days (never evict younger files).
-    pub protection_days: i32,
-    /// Automatic eviction trigger threshold.
-    pub max_files: i32,
-}
-
-impl Default for EvictionConfig {
-    fn default() -> Self {
-        Self {
-            max_age_days: DEFAULT_MAX_AGE_DAYS,
-            min_recall_count: DEFAULT_MIN_RECALL_COUNT,
-            protection_days: DEFAULT_PROTECTION_DAYS,
-            max_files: DEFAULT_MAX_FILES,
-        }
-    }
-}
-
-impl EvictionConfig {
-    /// Validate ranges and fall back to defaults for invalid fields.
-    pub fn sanitized(self) -> Self {
-        let default = Self::default();
-        Self {
-            max_age_days: if self.max_age_days > 0_i32 {
-                self.max_age_days
-            } else {
-                default.max_age_days
-            },
-            min_recall_count: if self.min_recall_count >= 0_i32 {
-                self.min_recall_count
-            } else {
-                default.min_recall_count
-            },
-            protection_days: if self.protection_days > 0_i32 {
-                self.protection_days
-            } else {
-                default.protection_days
-            },
-            max_files: if self.max_files > 0_i32 {
-                self.max_files
-            } else {
-                default.max_files
-            },
-        }
-    }
-}
-
-/// Eviction operation result for one directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvictionResult {
-    /// Number of evicted files.
-    pub evicted_count: u32,
-    /// Relative filenames of evicted files.
-    pub evicted_files: Vec<String>,
-    /// Per-file failures.
-    pub errors: Vec<String>,
-}
-
-/// Synchronous pre-extraction limit result.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnforceLimitResult {
-    /// Number of evicted files.
-    pub evicted_count: u32,
-    /// Tier numbers (1/2/3) that evicted at least one file.
-    pub tiers_used: Vec<u8>,
-}
-
-/// Aggregate eviction decision counts for telemetry.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvictionStats {
-    /// Files scanned.
-    pub scanned_count: u32,
-    /// Candidate count across decision passes.
-    pub candidate_count: u32,
-    /// Evicted count.
-    pub evicted_count: u32,
-    /// Delete failures.
-    pub delete_failed_count: u32,
-    /// Files protected by the protection window.
-    pub protected_count: u32,
-    /// Files skipped because recall count was high.
-    pub high_recall_count: u32,
-    /// Files skipped because they were too young.
-    pub young_count: u32,
-}
-
-/// Single-file eviction decision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvictDecision {
-    /// Whether to evict.
-    pub should_evict: bool,
-    /// Eviction tier when eligible.
-    pub tier: Option<u8>,
-    /// Stable reason label.
-    pub reason: String,
-}
+use crate::memory::common::types::MemoryTranscriptMessage;
 
 /// Gate decision enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,7 +149,7 @@ impl GateConfigParams {
         let threshold = if auto_compact_threshold > 0_i64 {
             auto_compact_threshold
         } else {
-            super::constants_phase3::DEFAULT_AUTO_COMPACT_THRESHOLD
+            crate::memory::common::constants::DEFAULT_AUTO_COMPACT_THRESHOLD
         };
         let normal = ((threshold as f64) * self.normal_delta_ratio).floor() as i64;
         let high = ((threshold as f64) * self.high_delta_ratio).floor() as i64;
@@ -281,24 +176,6 @@ impl GateConfigParams {
             && self.memory_extract_interval > 0_i32
     }
 }
-
-/// Default gate configuration value.
-pub const DEFAULT_GATE_CONFIG: GateConfigParams = GateConfigParams {
-    adaptive_gate_enabled: true,
-    ordinary_turn_extraction_enabled: true,
-    compact_hard_attempt_enabled: true,
-    cooldown_ms: DEFAULT_COOLDOWN_MS,
-    context_pressure_ratio: DEFAULT_CONTEXT_PRESSURE_RATIO,
-    tool_calls_between_extractions: DEFAULT_TOOL_CALLS_BETWEEN_EXTRACTIONS,
-    compact_barrier_timeout_ms: 0_i64,
-    normal_delta_ratio: DEFAULT_NORMAL_DELTA_RATIO,
-    high_delta_ratio: DEFAULT_HIGH_DELTA_RATIO,
-    normal_delta_tokens_cap: DEFAULT_NORMAL_DELTA_TOKENS_CAP,
-    high_delta_tokens_cap: DEFAULT_HIGH_DELTA_TOKENS_CAP,
-    normal_delta_tokens: DEFAULT_NORMAL_DELTA_TOKENS_CAP,
-    high_delta_tokens: DEFAULT_HIGH_DELTA_TOKENS_CAP,
-    memory_extract_interval: DEFAULT_MEMORY_EXTRACT_INTERVAL,
-};
 
 /// Gate input snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -420,58 +297,6 @@ pub struct CircuitBreakerState {
     pub breaker_tripped_at: Option<i64>,
 }
 
-/// Message role for memory transcript messages.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageRole {
-    #[default]
-    User,
-    Assistant,
-    System,
-    Tool,
-    Attachment,
-    Extension,
-    CompactBoundary,
-    RevertBoundary,
-}
-
-impl MessageRole {
-    /// Whether the message is kept by the runtime wrapper filter.
-    pub fn is_user_or_assistant(self) -> bool {
-        matches!(self, Self::User | Self::Assistant)
-    }
-}
-
-/// A tool call recorded in a transcript message.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryToolCall {
-    /// Tool name, e.g. `Write` / `Edit`.
-    pub name: String,
-    /// Target file path when the tool carries one.
-    #[serde(default)]
-    pub file_path: Option<String>,
-}
-
-/// Transcript message used by gate/delta/experience/dream processing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryTranscriptMessage {
-    /// Stable message id or UUID.
-    pub id: String,
-    /// Message role.
-    pub role: MessageRole,
-    /// Plain text content.
-    pub text: String,
-    /// Timestamp in Unix milliseconds.
-    #[serde(default)]
-    pub timestamp_ms: i64,
-    /// Optional subtype (e.g. `memory_saved`).
-    #[serde(default)]
-    pub subtype: Option<String>,
-    /// Tool calls carried by the message.
-    #[serde(default)]
-    pub tool_calls: Vec<MemoryToolCall>,
-}
-
 /// Session memory template descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMemoryTemplate {
@@ -503,173 +328,4 @@ pub struct TruncationResult {
     pub truncated_content: String,
     /// Whether truncation happened.
     pub was_truncated: bool,
-}
-
-/// Pending experience extraction context coalesced per session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingContext {
-    /// Session id.
-    pub session_id: String,
-    /// Memory directory.
-    pub memory_dir: String,
-    /// Session working directory.
-    pub directory: String,
-    /// Captured messages.
-    pub messages: Vec<MemoryTranscriptMessage>,
-    /// Trigger reason label.
-    pub reason: String,
-    /// Queue timestamp in Unix milliseconds.
-    pub queued_at_ms: i64,
-}
-
-/// Per-session experience extraction state.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExperienceExtractionState {
-    /// In-progress flag.
-    pub in_progress: bool,
-    /// Coalesced pending context.
-    pub pending_context: Option<PendingContext>,
-    /// Trailing run counter (capped by MAX_TRAILING_RUNS).
-    pub trailing_run_count: u32,
-}
-
-/// Experience frontmatter closed field set.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExperienceFrontmatter {
-    pub name: String,
-    pub description: String,
-    #[serde(rename = "type")]
-    pub experience_type: String,
-    pub recall_count: u32,
-    pub category: String,
-    pub nature: String,
-    pub tier: String,
-    pub quality_score: u32,
-    pub keywords: Vec<String>,
-    pub problem_patterns: Vec<String>,
-    pub related_experiences: Vec<String>,
-}
-
-/// Experience extraction product.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExperienceProduct {
-    pub name: String,
-    pub frontmatter: ExperienceFrontmatter,
-    pub sections: Vec<String>,
-    pub entrypoint_pointer: String,
-}
-
-/// Dream activity data (report input).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DreamActivity {
-    /// Extracted count.
-    pub extracted: u32,
-    /// Extracted files.
-    pub extracted_files: Vec<String>,
-    /// Refined count.
-    pub refined: u32,
-    /// Merged count (archive referencing a newly added file).
-    pub merged: u32,
-    /// Archived count.
-    pub archived: u32,
-    /// Skipped low-quality experiences.
-    pub skipped: Vec<String>,
-    /// Files touched by consolidation.
-    pub files: Vec<String>,
-    /// Positive feedback count.
-    pub feedback_positive: u32,
-    /// Negative feedback count.
-    pub feedback_negative: u32,
-    /// Experiences affected by feedback.
-    pub feedback_affected: Vec<String>,
-}
-
-/// Dream phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DreamPhase {
-    Starting,
-    Updating,
-}
-
-/// Dream task status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DreamTaskStatus {
-    Running,
-    Completed,
-    Failed,
-    Killed,
-}
-
-/// Dream single turn summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DreamTurn {
-    pub text: String,
-    pub tool_use_count: u32,
-}
-
-/// Dream background task state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DreamTaskState {
-    pub task_type: String,
-    pub phase: DreamPhase,
-    pub files: u32,
-    pub turns: Vec<DreamTurn>,
-    pub reviewing_sessions: Vec<String>,
-    pub status: DreamTaskStatus,
-}
-
-/// Dream schedule configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DreamScheduleConfig {
-    /// Minimum interval hours.
-    pub min_hours: u32,
-    /// Minimum touched sessions.
-    pub min_sessions: u32,
-}
-
-impl Default for DreamScheduleConfig {
-    fn default() -> Self {
-        Self {
-            min_hours: super::constants_phase3::DEFAULT_DREAM_MIN_HOURS,
-            min_sessions: super::constants_phase3::DEFAULT_DREAM_MIN_SESSIONS,
-        }
-    }
-}
-
-/// Dream schedule gate reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DreamGateReason {
-    Disabled,
-    Subagent,
-    NonInteractive,
-    NotEnoughHours,
-    NotEnoughSessions,
-    LockHeld,
-    Allowed,
-}
-
-impl DreamGateReason {
-    /// Stable snake_case label.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Subagent => "subagent",
-            Self::NonInteractive => "non_interactive",
-            Self::NotEnoughHours => "not_enough_hours",
-            Self::NotEnoughSessions => "not_enough_sessions",
-            Self::LockHeld => "lock_held",
-            Self::Allowed => "allowed",
-        }
-    }
-}
-
-/// Dream schedule decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DreamGateDecision {
-    pub allowed: bool,
-    pub reason: DreamGateReason,
 }

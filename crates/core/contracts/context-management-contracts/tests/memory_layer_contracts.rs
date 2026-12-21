@@ -1,4 +1,4 @@
-//! Contract tests for memory phase 2 types, events and service slots.
+//! Contract tests for memory layer types, events and service slots.
 
 use context_management_contracts::memory::{
     AgentMemoryScope, ExperienceCategory, ExperienceIndex, ExperienceIndexEntry, ExperienceNature,
@@ -88,7 +88,7 @@ fn experience_index_roundtrips_and_tracks_corruption() {
 }
 
 #[test]
-fn phase2_enums_and_events_match_design_names() {
+fn memory_layers_enums_and_events_match_design_names() {
     assert_eq!(
         serde_json::to_string(&AgentMemoryScope::User).unwrap(),
         "\"user\""
@@ -107,18 +107,18 @@ fn phase2_enums_and_events_match_design_names() {
     );
     assert_eq!(
         context_management_contracts::memory::MemoryExperienceInjectCompletedEvent::NAME,
-        "memory.experience_inject.completed"
+        "memory-management/memory.experience_inject.completed"
     );
     assert_eq!(
         context_management_contracts::memory::MemoryExperienceFeedbackAppliedEvent::NAME,
-        "memory.experience_feedback.applied"
+        "memory-management/memory.experience_feedback.applied"
     );
     let report = MigrationReport::default();
     assert_eq!(report.migrated_count, 0_u32);
 }
 
 #[test]
-fn phase2_service_slots_use_stable_names() {
+fn memory_layers_service_slots_use_stable_names() {
     use context_management_contracts::memory::{
         MemoryAgentsService, MemoryExperienceService, MemoryGlobalService, MemoryMigrationService,
         MemoryRulesService,
@@ -129,4 +129,45 @@ fn phase2_service_slots_use_stable_names() {
     assert_eq!(MemoryAgentsService::NAME, "codeagent.memory.agents");
     assert_eq!(MemoryExperienceService::NAME, "codeagent.memory.experience");
     assert_eq!(MemoryMigrationService::NAME, "codeagent.memory.migration");
+}
+
+/// SDV for memory layer events: six events keep the unified envelope shape.
+#[test]
+fn memory_layers_memory_events_use_envelopes() {
+    use context_management_contracts::memory::{
+        MemoryDeleteEvent, MemoryDeletePayload, MemoryExperienceFeedbackAppliedEvent,
+        MemoryExperienceFeedbackAppliedPayload, MemoryExperienceInjectCompletedEvent,
+        MemoryExperienceInjectCompletedPayload, MemoryFirstRecallEvent, MemoryFirstRecallPayload,
+        MemoryRecallEvent, MemoryRecallPayload, MemoryWriteEvent, MemoryWritePayload,
+    };
+    fn assert_envelope<E, P>()
+    where
+        E: Event<Args = context_management_contracts::EventEnvelope<P>, Output = ()>,
+    {
+    }
+    assert_envelope::<MemoryWriteEvent, MemoryWritePayload>();
+    assert_envelope::<MemoryDeleteEvent, MemoryDeletePayload>();
+    assert_envelope::<MemoryRecallEvent, MemoryRecallPayload>();
+    assert_envelope::<MemoryFirstRecallEvent, MemoryFirstRecallPayload>();
+    assert_envelope::<MemoryExperienceInjectCompletedEvent, MemoryExperienceInjectCompletedPayload>(
+    );
+    assert_envelope::<MemoryExperienceFeedbackAppliedEvent, MemoryExperienceFeedbackAppliedPayload>(
+    );
+    let payload = MemoryExperienceInjectCompletedPayload {
+        injected_count: 1_usize,
+        text_length: 10_usize,
+    };
+    let envelope = context_management_contracts::EventEnvelope::new(
+        "event-id",
+        <MemoryExperienceInjectCompletedEvent as Event>::NAME,
+        "2026-01-01T00:00:00.000Z",
+        payload.clone(),
+    )
+    .with_source("memory-management");
+    assert_eq!(
+        envelope.r#type,
+        "memory-management/memory.experience_inject.completed"
+    );
+    assert_eq!(envelope.source.as_deref(), Some("memory-management"));
+    assert_eq!(envelope.properties, payload);
 }

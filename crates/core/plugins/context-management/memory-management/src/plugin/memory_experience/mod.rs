@@ -53,14 +53,23 @@ struct ContextEmitter {
 
 impl MemoryExperienceEventEmitter for ContextEmitter {
     fn emit_recall(&self, payload: MemoryRecallPayload) {
-        if self.context.emit::<MemoryRecallEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryRecallEvent>(crate::event_envelope::envelope_for::<MemoryRecallEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_experience_recall_dispatch_failed");
         }
     }
     fn emit_inject_completed(&self, payload: MemoryExperienceInjectCompletedPayload) {
         if self
             .context
-            .emit::<MemoryExperienceInjectCompletedEvent>(payload)
+            .emit::<MemoryExperienceInjectCompletedEvent>(crate::event_envelope::envelope_for::<
+                MemoryExperienceInjectCompletedEvent,
+                _,
+            >(payload))
             .is_err()
         {
             debug!("memory_experience_inject_event_dispatch_failed");
@@ -69,14 +78,23 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
     fn emit_feedback_applied(&self, payload: MemoryExperienceFeedbackAppliedPayload) {
         if self
             .context
-            .emit::<MemoryExperienceFeedbackAppliedEvent>(payload)
+            .emit::<MemoryExperienceFeedbackAppliedEvent>(crate::event_envelope::envelope_for::<
+                MemoryExperienceFeedbackAppliedEvent,
+                _,
+            >(payload))
             .is_err()
         {
             debug!("memory_experience_feedback_event_dispatch_failed");
         }
     }
     fn emit_delete(&self, payload: MemoryDeletePayload) {
-        if self.context.emit::<MemoryDeleteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryDeleteEvent>(crate::event_envelope::envelope_for::<MemoryDeleteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_experience_delete_dispatch_failed");
         }
     }
