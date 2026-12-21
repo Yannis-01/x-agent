@@ -16,6 +16,14 @@ static MOUNT_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 建一个带 SSE 总线与工具运行时的宿主，并返回可挂载的运行时与状态。
 async fn mountable_host() -> (BuiltinRuntime, ServerState) {
     let mut runtime = BuiltinRuntime::new();
+    // 旧扩展的发现通过环境服务读取覆盖变量；它需要宿主先挂载环境管理。
+    runtime
+        .mount_service::<_, codeagent_plugin_environment_management::EnvironmentProvider>(
+            codeagent_plugin_environment_management::EnvironmentManagementPlugin,
+            codeagent_plugin_environment_management::EnvironmentManagementPlugin::process_config(),
+        )
+        .await
+        .unwrap();
     mount_sse_bus(&mut runtime).await;
     let handle = super::super::tool_runtime::mount(&mut runtime)
         .await
@@ -54,217 +62,6 @@ fn published_service(runtime: &BuiltinRuntime) -> bool {
         .get::<plugin_management_contracts::PluginExtensionService>()
         .is_ok()
 }
-
-#[test]
-fn ut_discovery_accepts_only_existing_configured_scripts() {
-    let entries = paths_from_list("missing.ts;;demo.ts");
-    assert!(entries.is_empty());
-}
-
-#[test]
-fn ut_directory_discovery_sorts_supported_scripts() {
-    let directory = TempDir::new().unwrap();
-    fs::write(directory.path().join("b.ts"), "").unwrap();
-    fs::write(directory.path().join("a.mjs"), "").unwrap();
-    fs::write(directory.path().join("ignored.txt"), "").unwrap();
-    let entries = scan_extensions(directory.path().to_path_buf()).unwrap();
-    assert_eq!(entries.len(), 2);
-    assert!(entries[0].ends_with("a.mjs"));
-    assert!(entries[1].ends_with("b.ts"));
-}
-
-#[test]
-fn ut_load_request_uses_file_stem_and_parent() {
-    let directory = TempDir::new().unwrap();
-    let entry = directory.path().join("demo.ts");
-    fs::write(&entry, "").unwrap();
-    let request = load_request(&entry, "test-workspace", "demo".to_owned());
-    assert_eq!(request.plugin_id, "demo");
-    assert_eq!(request.directory, directory.path().to_string_lossy());
-    assert_eq!(request.worktree, directory.path().to_string_lossy());
-}
-
-#[test]
-fn ut_plugin_ids_load_user_and_project_duplicates() {
-    let user = TempDir::new().unwrap();
-    let project = TempDir::new().unwrap();
-    let user_entry = user.path().join("demo.ts");
-    let project_entry = project.path().join("demo.ts");
-    fs::write(&user_entry, "").unwrap();
-    fs::write(&project_entry, "").unwrap();
-    let ids = plugin_ids(&[user_entry, project_entry]);
-    assert_eq!(ids.len(), 2);
-    assert_eq!(ids[0].0, "demo@local");
-    assert_eq!(ids[1].0, "demo@local-2");
-}
-
-#[test]
-fn ut_plugin_ids_use_package_and_npm_names() {
-    let local = TempDir::new().unwrap();
-    fs::create_dir_all(local.path().join("pkg")).unwrap();
-    fs::write(
-        local.path().join("pkg/package.json"),
-        r#"{"name":"@scope/demo"}"#,
-    )
-    .unwrap();
-    fs::write(local.path().join("pkg/index.ts"), "").unwrap();
-    let npm = TempDir::new().unwrap();
-    let npm_entry = npm
-        .path()
-        .join("extensions/packages/demo/node_modules/@scope/demo/index.js");
-    fs::create_dir_all(npm_entry.parent().unwrap()).unwrap();
-    fs::write(&npm_entry, "").unwrap();
-
-    let ids = plugin_ids(&[local.path().join("pkg/index.ts"), npm_entry]);
-
-    assert_eq!(ids[0].0, "demo@local");
-    assert_eq!(ids[1].0, "demo@npm");
-}
-
-#[test]
-fn ut_discovery_collects_user_and_project_scripts() {
-    let user = TempDir::new().unwrap();
-    let project = TempDir::new().unwrap();
-    fs::create_dir_all(user.path().join("extensions")).unwrap();
-    fs::create_dir_all(project.path().join(".cac/extensions")).unwrap();
-    fs::write(user.path().join("extensions/user.ts"), "").unwrap();
-    fs::write(project.path().join(".cac/extensions/project.ts"), "").unwrap();
-    let entries = scan_extension_directories(vec![
-        user.path().join("extensions"),
-        project.path().join(".cac/extensions"),
-    ]);
-    assert_eq!(entries.len(), 2);
-    assert!(entries[0].ends_with("user.ts"));
-    assert!(entries[1].ends_with("project.ts"));
-}
-
-#[test]
-fn ut_configured_extensions_reads_local_entries() {
-    let root = TempDir::new().unwrap();
-    let script = root.path().join("demo.ts");
-    fs::write(&script, "").unwrap();
-    let config = root.path().join("extensions.json");
-    fs::write(
-        &config,
-        serde_json::json!({
-            "extensions": [
-                "./demo.ts",
-                ["./demo.ts", { "answer": 42 }],
-                { "path": "./demo.ts", "options": { "answer": 42 } },
-                "npm-package",
-                "missing.ts"
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let entries = configured_extensions(vec![(config, root.path().to_path_buf())]);
-
-    assert_eq!(entries.len(), 3);
-    assert!(entries.iter().all(|entry| entry == &script));
-}
-
-#[test]
-fn ut_configured_entries_are_deduplicated_after_auto_scan() {
-    let root = TempDir::new().unwrap();
-    let script = root.path().join("demo.ts");
-    fs::write(&script, "").unwrap();
-
-    let entries = deduplicate_extension_paths(vec![
-        script.clone(),
-        root.path().join("./demo.ts"),
-        script.clone(),
-    ]);
-
-    assert_eq!(entries, vec![script]);
-}
-
-#[test]
-fn ut_extension_meta_records_first_updated_and_same_states() {
-    let directory = TempDir::new().unwrap();
-    let entry = directory.path().join("demo.ts");
-    fs::write(&entry, "").unwrap();
-    let meta_dir = directory.path().join("meta");
-    let entries = vec![("demo".to_owned(), entry)];
-
-    assert_eq!(touch_extension_meta(&entries, &meta_dir), vec!["first"]);
-    assert_eq!(touch_extension_meta(&entries, &meta_dir), vec!["same"]);
-
-    let path = meta_dir.join("extension-meta.json");
-    let mut store = read_extension_meta(&path);
-    store
-        .get_mut("demo")
-        .unwrap()
-        .as_object_mut()
-        .unwrap()
-        .insert("fingerprint".to_owned(), serde_json::json!("stale"));
-    fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
-
-    assert_eq!(touch_extension_meta(&entries, &meta_dir), vec!["updated"]);
-}
-
-#[test]
-fn ut_npm_entries_and_entrypoints_are_resolved() {
-    let root = TempDir::new().unwrap();
-    let config = root.path().join("extensions.json");
-    fs::write(
-        &config,
-        serde_json::json!({
-            "extensions": [
-                "demo-extension",
-                ["demo-extension", { "version": "1.2.3", "registry": "https://example.invalid" }],
-                "./demo.ts"
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let entries = npm_extensions(vec![(config, root.path().to_path_buf())]);
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].spec, "demo-extension");
-    assert_eq!(
-        entries[1].options.get("version"),
-        Some(&serde_json::json!("1.2.3"))
-    );
-    assert_eq!(entries[1].spec, "demo-extension");
-
-    let package = root.path().join("node_modules/demo-extension");
-    fs::create_dir_all(package.join("dist")).unwrap();
-    fs::write(
-        package.join("package.json"),
-        serde_json::json!({"version": "1.2.3", "main": "./dist/entry.js"}).to_string(),
-    )
-    .unwrap();
-    fs::write(package.join("dist/entry.js"), "export {}\n").unwrap();
-
-    assert_eq!(package_version(&package).as_deref(), Some("1.2.3"));
-    assert_eq!(
-        npm_entrypoint(&package),
-        Some(package.join("dist/entry.js"))
-    );
-    assert_eq!(bare_package_name("demo-extension"), "demo-extension");
-    assert_eq!(bare_package_name("@scope/demo@1.2.3"), "@scope/demo");
-}
-
-#[test]
-fn ut_npm_entrypoint_resolves_conditional_exports() {
-    let root = TempDir::new().unwrap();
-    fs::create_dir_all(root.path().join("dist")).unwrap();
-    fs::write(root.path().join("dist/index.mjs"), "").unwrap();
-    fs::write(
-        root.path().join("package.json"),
-        r#"{"name":"pkg","exports":{".":{"import":"./dist/index.mjs"}}}"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        npm_entrypoint(root.path()),
-        Some(root.path().join("dist/index.mjs"))
-    );
-}
-
 #[test]
 fn ut_idle_exit_accepts_only_the_configured_range() {
     let _guard = MOUNT_ENV.lock().unwrap();
@@ -275,20 +72,6 @@ fn ut_idle_exit_accepts_only_the_configured_range() {
     assert_eq!(idle_exit(), Duration::from_secs(DEFAULT_IDLE_EXIT_SECS));
     unsafe { std::env::remove_var(IDLE_EXIT_ENV) };
     assert_eq!(idle_exit(), Duration::from_secs(DEFAULT_IDLE_EXIT_SECS));
-}
-
-#[test]
-fn ut_legacy_prefixed_id_is_skipped() {
-    let directory = TempDir::new().unwrap();
-    let colliding = directory.path().join("plugin-extension:x.ts");
-    let ordinary = directory.path().join("demo.ts");
-    fs::write(&colliding, "").unwrap();
-    fs::write(&ordinary, "").unwrap();
-
-    let ids = plugin_ids(&[colliding, ordinary]);
-
-    assert_eq!(ids.len(), 1);
-    assert_eq!(ids[0].0, "demo@local");
 }
 
 #[test]

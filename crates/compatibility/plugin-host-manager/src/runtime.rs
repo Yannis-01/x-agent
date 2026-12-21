@@ -174,8 +174,12 @@ struct RuntimeShared {
     extension_policies: std::sync::RwLock<HashMap<String, ExtensionPolicy>>,
     /// 插件扩展的入口白名单：插件 ID 到（入口、安装根目录）。
     extension_entries: std::sync::RwLock<HashMap<String, (String, PathBuf)>>,
+    /// 同 ID 并发注册的互斥：先写者的 check_entry 不能读到后写者的入口白名单。
+    extension_register_lock: Mutex<()>,
     /// 由安全插件的基础 ID 映射出来的插件扩展 ID。
     runtime_security_ids: std::sync::RwLock<HashSet<String>>,
+    /// 重载时新增的旧扩展入口：启动白名单之外的补充，与它一起参与入口校验。
+    reloaded_legacy_entries: std::sync::RwLock<HashSet<String>>,
     /// 会话工作目录，由会话创建、恢复、cwd 变更与活跃会话同步写入。
     session_cwd: std::sync::RwLock<HashMap<String, PathBuf>>,
     capabilities: Mutex<HashMap<CapabilityKey, CapabilityReport>>,
@@ -261,6 +265,16 @@ fn write_timeout() -> SidecarError {
 fn plugin_disabled_error() -> SidecarError {
     SidecarError::kind(SidecarErrorKind::WorkerGone)
         .with_detail(wire::CAPABILITY_REASON_PLUGIN_DISABLED)
+}
+
+/// 单元对 plugin/unload 的 "not loaded" 回执：重试卸载时按幂等成功处理。
+pub(crate) fn is_not_loaded_error(error: &SidecarError) -> bool {
+    // 只认单元按 PLUGIN_FAILED 约定回的 "not loaded"；本地 detail 或其他错误码
+    // 即使包含同样文字也不能当作幂等成功。
+    error
+        .json_rpc
+        .as_ref()
+        .is_some_and(|rpc| rpc.message.contains("not loaded") && rpc.code == wire::PLUGIN_FAILED)
 }
 
 /// 插件扩展的基础 ID：`名称@市场`。安全集合按基础 ID 配置。
@@ -670,7 +684,9 @@ impl SidecarBridge {
             disabled_plugins: std::sync::RwLock::new(HashSet::new()),
             extension_policies: std::sync::RwLock::new(HashMap::new()),
             extension_entries: std::sync::RwLock::new(HashMap::new()),
+            extension_register_lock: Mutex::new(()),
             runtime_security_ids: std::sync::RwLock::new(HashSet::new()),
+            reloaded_legacy_entries: std::sync::RwLock::new(HashSet::new()),
             session_cwd: std::sync::RwLock::new(HashMap::new()),
             capabilities: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
@@ -727,8 +743,18 @@ impl SidecarBridge {
         request: PluginLoadRequest,
         policy: ExtensionPolicy,
     ) -> Result<(), SidecarError> {
+        // 同 ID 并发注册串行化：后写者的白名单不能影响先写者的 check_entry。
+        let _register = self.shared.extension_register_lock.lock().await;
         self.check_extension_entry(&policy.root, &request.entry)?;
         let root = policy.root.clone();
+        let previous_policy = self.shared.extension_policy(&request.plugin_id);
+        let previous_entry = self.shared.extension_entry(&request.plugin_id);
+        let previous_security = self
+            .shared
+            .runtime_security_ids
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&request.plugin_id);
         self.shared
             .disabled_plugins
             .write()
@@ -767,7 +793,48 @@ impl SidecarBridge {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(request.plugin_id.clone());
             }
-            self.clear_extension_state(&request.plugin_id);
+            // 恢复登记前的状态：同 ID 重注册失败时不能把先写者的白名单一并清掉。
+            if let Some(ref policy) = previous_policy {
+                self.shared
+                    .extension_policies
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(request.plugin_id.clone(), policy.clone());
+            }
+            if let Some(ref entry) = previous_entry {
+                self.shared
+                    .extension_entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(request.plugin_id.clone(), entry.clone());
+            }
+            if previous_security {
+                self.shared
+                    .runtime_security_ids
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(request.plugin_id.clone());
+            } else {
+                self.shared
+                    .runtime_security_ids
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&request.plugin_id);
+            }
+            if previous_policy.is_none() {
+                self.shared
+                    .extension_policies
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&request.plugin_id);
+            }
+            if previous_entry.is_none() {
+                self.shared
+                    .extension_entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&request.plugin_id);
+            }
             return Err(error);
         }
         if self.shared.is_ready().await
@@ -789,14 +856,21 @@ impl SidecarBridge {
             let params = PluginUnloadRequest {
                 plugin_id: plugin_id.to_owned(),
             };
-            let _: Value = self
+            let unloaded = self
                 .request_now::<PluginUnloadRequest, Value>(
                     METHOD_PLUGIN_UNLOAD,
                     &params,
                     self.shared.policy.request_timeout,
                     None,
                 )
-                .await?;
+                .await;
+            // 上一次卸载请求超时但单元侧已经卸载时，重试会收到 "not loaded"：
+            // 按幂等成功处理，继续本地清理，避免条目永久卡在 PendingRemove。
+            if let Err(error) = unloaded
+                && !is_not_loaded_error(&error)
+            {
+                return Err(error);
+            }
         }
         self.shared
             .load_requests
@@ -1213,6 +1287,12 @@ impl SidecarBridge {
 
     fn check_entry(&self, request: &PluginLoadRequest) -> Result<(), SidecarError> {
         if let Some((entry, root)) = self.shared.extension_entry(&request.plugin_id) {
+            // 请求里的目录必须与登记的安装根目录一致，防止同 ID 并发注册时
+            // 先写者借用后写者的白名单。
+            if normalize_absolute(Path::new(&request.directory)) != normalize_absolute(&root) {
+                return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
+                    .with_detail("plugin extension directory does not match the policy root"));
+            }
             // 插件扩展的入口白名单：即使启动 allowlist 为空也始终校验，注册后入口被
             // 替换成指向根目录外的符号链接时在下一次装载前拒绝。
             if entry != request.entry {
@@ -1234,18 +1314,28 @@ impl SidecarBridge {
                     .with_detail("unscoped extension grant"));
             }
         }
-        if !self.shared.policy.allowed_entries.is_empty()
-            && !self
-                .shared
-                .policy
-                .allowed_entries
-                .iter()
-                .any(|entry| entry.as_ref() == request.entry.as_str())
-        {
+        if !self.shared.policy.allowed_entries.is_empty() && !self.entry_allowed(&request.entry) {
             return Err(SidecarError::kind(SidecarErrorKind::InvalidRequest)
                 .with_detail("plugin entry is not allowed"));
         }
         Ok(())
+    }
+
+    /// 入口在启动白名单里，或者是重载时新增并已登记的旧扩展入口。
+    fn entry_allowed(&self, entry: &str) -> bool {
+        if self
+            .shared
+            .policy
+            .allowed_entries
+            .iter()
+            .any(|allowed| allowed.as_ref() == entry)
+        {
+            return true;
+        }
+        self.shared
+            .reloaded_legacy_entries
+            .read()
+            .is_ok_and(|entries| entries.contains(entry))
     }
 
     /// 插件扩展的入口必须位于插件安装根目录内，并且是一个普通文件。
@@ -1510,6 +1600,95 @@ impl SidecarBridge {
     }
 
     /// 有没有已登记的插件声明了这个事件与阶段的 hook。只读内存里的清单，不拉起单元。
+    pub async fn register_legacy_entry(
+        &self,
+        request: PluginLoadRequest,
+    ) -> Result<(), SidecarError> {
+        let entry = request.entry.clone();
+        self.shared
+            .reloaded_legacy_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(entry.clone());
+        if let Err(error) = self.register_plugin(request.clone()).await {
+            self.forget_reloaded_entry(&entry);
+            return Err(error);
+        }
+        if self.shared.is_ready().await
+            && let Err(error) = self.load_plugin(request).await
+        {
+            // 登记保留：下一次 reconcile 或单元重启会重新装载。
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn forget_reloaded_entry(&self, entry: &str) {
+        self.shared
+            .reloaded_legacy_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(entry);
+    }
+
+    /// 重载时注销一个消失的旧扩展。单元就绪且插件已装载时先发送 `plugin/unload`；
+    /// 单元未就绪时只删除本地状态，不为了卸载而拉起单元。旧扩展没有策略，
+    /// 这里不触碰插件扩展的策略与入口白名单。
+    pub async fn unregister_legacy_extension(&self, plugin_id: &str) -> Result<(), SidecarError> {
+        let ready = self.shared.is_ready().await;
+        let loaded = ready && self.shared.registry.lock().await.contains(plugin_id);
+        let entry = self
+            .shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|request| request.plugin_id == plugin_id)
+            .map(|request| request.entry.clone());
+        if loaded {
+            let params = PluginUnloadRequest {
+                plugin_id: plugin_id.to_owned(),
+            };
+            let unloaded = self
+                .request_now::<PluginUnloadRequest, Value>(
+                    METHOD_PLUGIN_UNLOAD,
+                    &params,
+                    self.shared.policy.request_timeout,
+                    None,
+                )
+                .await;
+            // 上一次卸载请求超时但单元侧已经卸载时，重试会收到 "not loaded"：
+            // 按幂等成功处理，继续本地清理。
+            if let Err(error) = unloaded
+                && !is_not_loaded_error(&error)
+            {
+                return Err(error);
+            }
+        }
+        if let Some(entry) = entry {
+            self.forget_reloaded_entry(&entry);
+        }
+        self.shared
+            .load_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|request| request.plugin_id != plugin_id);
+        self.shared.event_cursors.lock().await.remove(plugin_id);
+        self.shared.dropped_events.lock().await.remove(plugin_id);
+        self.shared
+            .disabled_plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(plugin_id);
+        if let Ok(mut declared) = self.shared.declared_hooks.write() {
+            declared.remove(plugin_id);
+        }
+        let mut capabilities = self.shared.capabilities.lock().await;
+        capabilities.retain(|_, report| report.plugin_id.as_deref() != Some(plugin_id));
+        drop(capabilities);
+        self.shared.registry.lock().await.unload(plugin_id).ok();
+        Ok(())
+    }
     pub fn listens(&self, event: &str, phase: HookPhase) -> bool {
         self.listens_for_session(event, phase, "", HookAudience::All)
     }
@@ -3361,3 +3540,7 @@ fn truncate_oversized_value(value: &mut Value) -> bool {
     }
     truncated
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/not_loaded.rs"]
+mod not_loaded_tests;
