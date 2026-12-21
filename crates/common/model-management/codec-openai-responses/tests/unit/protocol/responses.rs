@@ -372,6 +372,58 @@ async fn cancellation_between_events_never_publishes_a_successful_terminal() {
 }
 
 #[tokio::test]
+async fn output_limit_in_json_and_sse_preserves_usage_even_with_only_pending_tools() {
+    let tools = ToolSet::Declared(["echo".to_owned()].into());
+    for with_text in [true, false] {
+        let mut response = reply("partial");
+        response["status"] = "incomplete".into();
+        response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        let output = response["output"].as_array_mut().unwrap();
+        if !with_text {
+            output.clear();
+        }
+        output.push(json!({
+            "type":"function_call", "id":"fc_1", "call_id":"call_1", "status":"in_progress",
+            "name":"echo", "arguments":"{"
+        }));
+        let (events, expected) = decode(
+            &serde_json::to_vec(&response).unwrap(),
+            &tools,
+            header_for_test(),
+        )
+        .unwrap();
+        assert_eq!(expected.finish, StopReason::MaxTokens);
+        assert_eq!(expected.usage.input_tokens, 11);
+        assert_eq!(expected.usage.output_tokens, 4);
+        assert_eq!(expected.usage.cached_input_tokens, 3);
+        assert_eq!(expected.content.len(), usize::from(with_text));
+        assert_eq!(text_of(&expected), if with_text { "partial" } else { "" });
+        let frames = body_frames(
+            body(&[json!({"type":"response.incomplete","response":response})]),
+            context(),
+            SseTimers::start(),
+            has_model_content,
+        );
+        let chunks: Vec<_> = decode_frames(frames, tools.clone(), header_for_test())
+            .collect()
+            .await;
+        assert!(matches!(chunks.last(), Some(Chunk::Finish(Ok(reply))) if reply == &expected));
+        assert_eq!(chunks.len(), events.len() + 1);
+        for stream in [&chunks, &events] {
+            assert!(stream.iter().any(|chunk| matches!(chunk,
+                Chunk::Extension {kind, ..} if kind == agent_model_inference_support::tools::TRUNCATED_TOOL_CALL)));
+            assert!(!stream.iter().any(|chunk| matches!(
+                chunk,
+                Chunk::BlockCompleted {
+                    block: ContentBlock::ToolUse { .. },
+                    ..
+                }
+            )));
+        }
+    }
+}
+
+#[tokio::test]
 async fn validated_output_limit_keeps_text_but_never_runs_a_pending_tool() {
     let mut response = reply("partial");
     response["status"] = "incomplete".into();

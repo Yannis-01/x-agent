@@ -1,5 +1,6 @@
 //! Agent 配置只在本次运行内生效。提交进入 Loop 后才有可供推理请求匹配的运行标识。
 
+use crate::output_recovery::OutputRecovery;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentIdentity, AgentPresenter, AgentPresenterEffort, RunId, SubmissionId,
 };
@@ -9,10 +10,14 @@ use core_runtime_services::llm::SessionModelFallback;
 use model_access_contracts::inference::{
     CallControls, EffortValue, ModelTargetOptions, ThinkingConfig,
 };
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct AgentModelConfig {
+    pub(crate) recovery: Option<Arc<OutputRecovery>>,
     target: Option<ModelTargetOptions>,
     effort: Option<EffortValue>,
 }
@@ -34,7 +39,11 @@ impl AgentModelConfig {
             })
             .or_else(|| model?.reasoning_effort.clone())
             .map(EffortValue);
-        Self { target, effort }
+        Self {
+            target,
+            effort,
+            recovery: Some(Arc::default()),
+        }
     }
 
     /// 来源必须在合并目录默认值前确定，不能通过比较两个 effort 字符串推断。
@@ -76,10 +85,8 @@ impl AgentModelConfigs {
         if agent.identity.session_id != start.session_id {
             return;
         }
+        // 继承会话默认模型的 Agent 也需要为本次运行隔离续写预算。
         let config = AgentModelConfig::from_presenter(&agent.presenter);
-        if config.target.is_none() && config.effort.is_none() {
-            return;
-        }
         self.0.lock().unwrap().pending.insert(
             (start.session_id.clone(), start.submission_id.clone()),
             Entry {
@@ -106,11 +113,15 @@ impl AgentModelConfigs {
             .run_id
             .as_deref()
             .unwrap_or(context.trace_id.as_str());
+        self.active(session, &RunId::new(run))
+    }
+
+    pub(crate) fn active(&self, session: &SessionId, run: &RunId) -> Option<AgentModelConfig> {
         self.0
             .lock()
             .unwrap()
             .active
-            .get(&(session.clone(), RunId::new(run)))
+            .get(&(session.clone(), run.clone()))
             .map(|entry| entry.config.clone())
     }
 

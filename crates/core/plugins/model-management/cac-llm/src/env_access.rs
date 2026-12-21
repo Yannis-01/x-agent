@@ -1,7 +1,24 @@
 use environment_management_contracts::Field;
 
 const REQUEST_LOG: &str = "CODEAGENT3_LLM_REQUEST_LOG";
-environment_management_contracts::declare!("cac_llm", Field::new(REQUEST_LOG));
+const DISABLE_EMPTY_RETRY: &str = "CODEAGENT3_DISABLE_STREAM_API_AUTO_RETRY";
+environment_management_contracts::declare!(
+    "cac_llm",
+    Field::new(REQUEST_LOG),
+    Field::new(DISABLE_EMPTY_RETRY),
+);
+
+pub(crate) fn empty_retry_disabled() -> bool {
+    ENVIRONMENT
+        .var_os(DISABLE_EMPTY_RETRY)
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
 
 pub(crate) fn request_log_enabled() -> bool {
     enabled(

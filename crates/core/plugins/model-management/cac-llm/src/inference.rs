@@ -501,6 +501,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             let options = options.unwrap_or_default();
             let controls = options.controls.unwrap_or_default();
             let mut preference = None;
+            let mut recovery = None;
             if controls.tool_choice.is_some() {
                 return Err(CoreError::Unavailable {
                     code: "TOOL_CHOICE_UNSUPPORTED",
@@ -528,6 +529,12 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     let project = scope.local_project(&self.context).await?;
                     let scope = scope.with_project(&project);
                     let config = scope.agent_config(&self.context);
+                    if !context.model_single_shot() {
+                        recovery = config
+                            .recovery
+                            .as_ref()
+                            .and_then(|state| state.bind(&context));
+                    }
                     preference = config.preference(&controls);
                     let target = config.resolve_target(options.target);
                     let selection = target.clone();
@@ -624,6 +631,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 });
             }
             let model = route.model_ref().clone();
+            let capabilities = route.model_capabilities().clone();
             let request_log = self.request_log.clone();
             let events = session_events.and_then(|publisher| {
                 if let Some(session) = &context.session_id {
@@ -638,7 +646,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
                     model: model.clone(),
-                    capabilities: route.model_capabilities().clone(),
+                    capabilities: capabilities.clone(),
                 },
                 RetryHint {
                     max_attempts: route.retry_max_attempts(),
@@ -652,6 +660,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     let purpose = call.purpose;
                     let call_signal = call.signal.clone();
                     let mut controls = controls;
+                    let recovery = recovery.filter(|_| purpose == CallPurpose::Primary);
+                    if let Some(bound) = &recovery {
+                        bound.adjust_effort(&capabilities, &mut controls, &mut preference);
+                    }
                     let policy =
                         preference
                             .filter(|_| purpose == CallPurpose::Primary)
@@ -708,14 +720,18 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                         None => source,
                     };
                     let source = crate::reasoning_policy::scope_stream(policy, source);
-                    crate::call_log::observe_stream(
+                    let source = crate::call_log::observe_stream(
                         source,
                         model,
                         context,
                         purpose,
                         call_signal,
                         request_id,
-                    )
+                    );
+                    match recovery {
+                        Some(recovery) => recovery.observe(&capabilities, source),
+                        None => source,
+                    }
                 },
             ))
         })
