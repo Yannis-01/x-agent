@@ -109,3 +109,34 @@ class DesktopBuildEnvironmentTests(unittest.TestCase):
             Path("."), env={"SOURCE_DATE_EPOCH": "1765000000"}, run_cmd=fail_cmd
         )
         self.assertEqual(instant, "2025-12-06T05:46:40Z")
+
+    def test_arm64_cross_check_zig_toolchain_fallback_is_configured_and_executable(self):
+        import tomllib
+
+        repo_root = Path(__file__).resolve().parents[2]
+        cargo_cfg = tomllib.loads((repo_root / ".cargo/config.toml").read_text(encoding="utf-8"))
+        env_table = cargo_cfg.get("env", {})
+        expected = {
+            "CC_aarch64_unknown_linux_gnu": ".ci/zig-toolchain/aarch64-linux-gnu-cc",
+            "CXX_aarch64_unknown_linux_gnu": ".ci/zig-toolchain/aarch64-linux-gnu-c++",
+            "AR_aarch64_unknown_linux_gnu": ".ci/zig-toolchain/aarch64-linux-gnu-ar",
+            "RANLIB_aarch64_unknown_linux_gnu": ".ci/zig-toolchain/aarch64-linux-gnu-ranlib",
+        }
+        for key, rel_script in expected.items():
+            entry = env_table.get(key)
+            self.assertIsInstance(entry, dict, msg=f"missing [env].{key}")
+            self.assertEqual(entry.get("value"), rel_script)
+            self.assertIs(entry.get("relative"), True)
+            self.assertFalse(entry.get("force", False), msg=f"{key} must not override cargo-zigbuild env")
+            script = repo_root / rel_script
+            self.assertTrue(script.is_file(), msg=f"missing wrapper {script}")
+            raw = script.read_bytes()
+            self.assertNotIn(b"\r", raw, msg=f"CRLF found in {rel_script}")
+            self.assertTrue(raw.startswith(b"#!/bin/sh\n"))
+            self.assertIn(b"unset RUSTC_WRAPPER", raw)
+            if os.name != "nt":
+                self.assertTrue(os.access(script, os.X_OK), msg=f"{rel_script} is not executable")
+
+        gitattributes = (repo_root / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("/.ci/zig-toolchain/* text eol=lf", gitattributes)
+

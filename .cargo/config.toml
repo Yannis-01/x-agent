@@ -22,3 +22,12 @@ rustflags = [
 
 [net]
 git-fetch-with-cli = true
+
+[env]
+# 为裸 `cargo check --target aarch64-unknown-linux-gnu`（如 PR 门禁跨平台编译校验）
+# 提供 zig / cargo-zigbuild 的 C/ASM 编译器与归档器兜底；Cargo `[env]` 默认 `force = false`，
+# 不会覆盖 `cargo zigbuild` 或外部显式注入的同名环境变量。
+CC_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-cc", relative = true }
+CXX_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-c++", relative = true }
+AR_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-ar", relative = true }
+RANLIB_aarch64_unknown_linux_gnu = { value = ".ci/zig-toolchain/aarch64-linux-gnu-ranlib", relative = true }
