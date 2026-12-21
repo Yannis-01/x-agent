@@ -206,7 +206,7 @@ fn unavailable() -> Response {
 }
 
 fn not_found() -> Response {
-    ApiError::not_found("task.not_found", "task not found").into_response()
+    ApiError::not_found("task.not_found", "Task not found").into_response()
 }
 
 /// 为当前代次登记全部任务路由。任何一条登记失败都会阻止插件激活。

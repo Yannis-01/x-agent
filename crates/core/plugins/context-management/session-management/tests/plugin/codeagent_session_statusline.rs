@@ -326,6 +326,7 @@ async fn an_unknown_session_is_404_and_a_malformed_id_is_400() {
     .await;
     assert_eq!(status, 404_u16, "{body}");
     assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["message"], "Session not found");
 
     let (status, body) = call(
         &mounted.routes,

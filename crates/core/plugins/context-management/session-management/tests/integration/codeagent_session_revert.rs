@@ -1831,6 +1831,17 @@ async fn http_revert_endpoint_returns_the_reverted_session() {
     assert_eq!(history.revert_calls(), vec![(MessageId("m2".into()), None)]);
 
     // 目标消息不存在 → 404。
+    let (status, body) = send(
+        v1.clone(),
+        "/api/v1/session/s/revert",
+        r#"{"operation":"conversation"}"#,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["error"]["details"]["validation_errors"][0]["path"][0], "messageID",
+        "{body}"
+    );
     let (status, body) = send(v1, "/api/v1/session/s/revert", r#"{"messageID":"missing"}"#).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"], "not_found");

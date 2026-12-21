@@ -210,7 +210,7 @@ async fn bearer_required_returns_sdk_auth_error_and_challenge() {
             "error": {
                 "code": "unauthorized",
                 "error_code": "auth.invalid_request",
-                "message": "Bearer token required"
+                "message": "Missing authentication token"
             }
         })
     );

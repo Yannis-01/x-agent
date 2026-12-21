@@ -845,9 +845,18 @@ async fn authorize_bearer(
     let Some((identity, authenticated_scope)) = identity else {
         let path = parts.uri.path();
         if path.starts_with("/api/v1/") || path.starts_with("/api/v2/") {
-            return Err(Box::new(
-                agent_plugin_http::ApiError::bearer_required().into_response(),
-            ));
+            let error = if parts.headers.contains_key(header::AUTHORIZATION) {
+                agent_plugin_http::ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    agent_plugin_http::ApiErrorCode::Unauthorized,
+                    "Bearer token required",
+                )
+                .expect("401 allows unauthorized")
+                .with_error_code("auth.invalid_request")
+            } else {
+                agent_plugin_http::ApiError::bearer_required()
+            };
+            return Err(Box::new(error.into_response()));
         }
         let status = StatusCode::UNAUTHORIZED;
         return Err((

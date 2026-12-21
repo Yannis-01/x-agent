@@ -485,6 +485,17 @@ fn detail_v2(
     .into_response()
 }
 
+// The v2 command deletion contract uses the session domain for missing commands.
+fn delete_error(error: ExtensionError) -> Response {
+    match error {
+        ExtensionError::NotFound(name) => {
+            ApiError::not_found("session.not_found", format!("Command \"{name}\" not found"))
+                .into_response()
+        }
+        other => extension_error(other),
+    }
+}
+
 /// `DELETE /api/v2/command/{commandId}`：v2 的删除。与 v1 一样由目录使用
 /// 磁盘上的原生路径删除；回执里带上被删除文件的位置。
 fn delete_v2(
@@ -501,10 +512,10 @@ fn delete_v2(
     });
     let command = match service.get_at(&path.command_id, Some(&directory)) {
         Ok(value) => value,
-        Err(error) => return extension_error(error),
+        Err(error) => return delete_error(error),
     };
     if wanted.is_some_and(|scope| scope != command.summary.scope) {
-        return extension_error(ExtensionError::NotFound(path.command_id.clone()));
+        return delete_error(ExtensionError::NotFound(path.command_id.clone()));
     }
     // 给出作用域时只删除该作用域里的那一份，不回退到另一个作用域的副本。
     match service.remove_at(
@@ -517,7 +528,7 @@ fn delete_v2(
         })
         .into_response(),
         // 目录里已经没有这个命令：如实报告未删除，不回执成功。
-        Ok(false) => extension_error(ExtensionError::NotFound(path.command_id.clone())),
-        Err(error) => extension_error(error),
+        Ok(false) => delete_error(ExtensionError::NotFound(path.command_id.clone())),
+        Err(error) => delete_error(error),
     }
 }

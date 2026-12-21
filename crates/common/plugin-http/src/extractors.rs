@@ -310,6 +310,21 @@ impl<S: Send + Sync, T: DeserializeOwned> OptionalFromRequest<S> for Json<T> {
 }
 
 impl<T: DeserializeOwned> Json<T> {
+    /// Decodes a size-limited body with the same field diagnostics as the JSON extractor.
+    pub fn decode(bytes: &[u8], error_code: &str) -> Result<T, ApiError> {
+        Self::from_bytes(bytes).map(|json| json.0).map_err(|error| {
+            let details = serde_details::<serde_json::Error>(&error);
+            let message = match &details.expected {
+                Some(Value::Array(_)) => "Invalid option",
+                Some(Value::String(ty)) if matches!(ty.as_str(), "f32" | "f64") => {
+                    "Invalid type: expected number"
+                }
+                _ => "Invalid JSON request body",
+            };
+            details.into_error(error_code, message)
+        })
+    }
+
     /// Deserializes JSON bytes outside the handler extraction flow.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, JsonRejection> {
         axum::Json::from_bytes(bytes).map(|v| Self(v.0))

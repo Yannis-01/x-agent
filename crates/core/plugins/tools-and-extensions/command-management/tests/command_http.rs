@@ -218,7 +218,13 @@ async fn command_delete_removes_the_file_and_v2_returns_its_path() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
-    assert_eq!(body["error"]["error_code"], "command.not_found");
+    assert_eq!(body["error"]["error_code"], "session.not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review")
+    );
 
     let (status, body) = call(&router, "DELETE", "/api/v1/command/review", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");

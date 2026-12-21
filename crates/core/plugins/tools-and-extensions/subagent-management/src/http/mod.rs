@@ -485,7 +485,10 @@ fn validation(message: impl Into<String>) -> Response {
 
 fn catalogue_error(error: AgentCatalogError) -> Response {
     let (status, code) = match &error {
-        AgentCatalogError::NotFound(_) => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
+        AgentCatalogError::NotFound(name) => {
+            return ApiError::not_found("agent.not_found", format!("Agent \"{name}\" not found"))
+                .into_response();
+        }
         AgentCatalogError::Invalid(_, _) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
         AgentCatalogError::Conflict(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
         AgentCatalogError::Unsupported(_) => {

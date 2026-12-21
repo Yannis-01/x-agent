@@ -402,6 +402,7 @@ async fn requests_that_break_the_rules_are_rejected() {
     for (method, path, body) in [
         ("GET", "/api/v1/session", None),
         ("GET", "/api/v2/permission", None),
+        ("GET", "/api/v1/mcp", None),
         ("GET", "/api/v2/event", None),
         ("GET", "/api/v2/plugin", None),
         (
@@ -417,7 +418,7 @@ async fn requests_that_break_the_rules_are_rejected() {
             serde_json::json!({
                 "code": "unauthorized",
                 "error_code": "auth.invalid_request",
-                "message": "Bearer token required"
+                "message": "Missing authentication token"
             }),
             "{method} {path}"
         );

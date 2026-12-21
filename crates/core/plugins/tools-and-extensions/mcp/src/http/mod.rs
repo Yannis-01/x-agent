@@ -135,6 +135,10 @@ fn require_write(principal: Option<RequestPrincipal>) -> Result<(), Response> {
 }
 
 fn mcp_error(error: McpError) -> Response {
+    if let McpError::NotFound(name) = &error {
+        return ApiError::not_found("mcp.not_found", format!("MCP server {name} not found"))
+            .into_response();
+    }
     let (status, code) = match error.kind() {
         McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
         McpErrorKind::NotFound => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
@@ -160,6 +164,48 @@ fn mcp_error(error: McpError) -> Response {
 
 fn validation(message: impl Into<String>) -> Response {
     ApiError::invalid_request("mcp.invalid_request", message).into_response()
+}
+
+// The untagged union cannot report which branch failed. Only inspect rejected
+// bodies, and never include credentials or arbitrary input in the message.
+fn add_validation(body: &[u8]) -> Response {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(body) else {
+        return validation("Invalid JSON request body");
+    };
+    let required: &[&str] = match fields.get("source").and_then(serde_json::Value::as_str) {
+        Some("market") => &["mcpId"],
+        Some("config") => &["name", "config"],
+        _ => {
+            return ApiError::validation_error(
+                "mcp.invalid_request",
+                "source",
+                "Invalid discriminator value",
+                &["market", "config"],
+            )
+            .into_response();
+        }
+    };
+    let missing: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|name| !fields.contains_key(*name))
+        .collect();
+    if missing.is_empty() {
+        return validation("Invalid MCP configuration");
+    }
+    let issues = missing
+        .iter()
+        .map(|name| serde_json::json!({"path": [name], "message": "Required"}))
+        .collect();
+    ApiError::invalid_request(
+        "mcp.invalid_request",
+        format!("Required: {}", missing.join(", ")),
+    )
+    .with_details(serde_json::Map::from_iter([(
+        "validation_errors".into(),
+        serde_json::Value::Array(issues),
+    )]))
+    .into_response()
 }
 
 /// 处理过程可能直接以 HTTP 响应结束。响应占用的空间较大，装箱后传递。
@@ -433,9 +479,9 @@ impl HttpState {
             return *rejected;
         }
         self.follow_directory(query.directory.as_deref()).await;
-        let request = match parse_body::<McpAddBody>(&body) {
+        let request = match serde_json::from_slice::<McpAddBody>(&body) {
             Ok(request) => request,
-            Err(rejected) => return *rejected,
+            Err(_) => return add_validation(&body),
         };
         let request = match request {
             McpAddBody::Market(_) => {

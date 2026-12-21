@@ -187,9 +187,11 @@ async fn get(
 fn map_error(error: WorkspaceError) -> ApiError {
     match error {
         WorkspaceError::NotDirectory | WorkspaceError::UnresolvablePath => {
-            ApiError::invalid_request(
+            ApiError::validation_error(
                 "workspace.invalid_directory",
-                "Workspace directory is not an existing directory",
+                "cwd",
+                "cwd must be an existing directory",
+                &[],
             )
         }
         WorkspaceError::InvalidQuery => invalid("limit must be a positive integer"),
