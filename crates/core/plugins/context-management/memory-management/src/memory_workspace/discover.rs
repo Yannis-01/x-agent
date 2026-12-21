@@ -29,7 +29,7 @@ struct Discovery<'a> {
 
 impl<'a> Discovery<'a> {
     fn external_allowed(&self, is_user: bool) -> bool {
-        // TODO(memory-phase1-external: AR-WS-FP05 requires @include external approval
+        // TODO(memory-external: AR-WS-FP05 requires @include external approval
         // from getCurrentProjectConfig(directory) keyed by the request directory's git
         // root; no current configuration/project-config contract exposes an
         // includeExternal approval field. Current workaround: the caller-supplied

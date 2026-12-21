@@ -20,7 +20,7 @@ use model_access_contracts::{
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
         ModelInfo, ModelReply, ModelTargetOptions, PROTOCOL_PROFILE_UNREGISTERED,
         PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role,
-        RuntimeFuture, StopReason, ThinkingConfig, TransportPreference,
+        RuntimeFuture, StopReason, ThinkingConfig, ToolChoice, TransportPreference,
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
@@ -502,16 +502,6 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             let controls = options.controls.unwrap_or_default();
             let mut preference = None;
             let mut recovery = None;
-            if controls.tool_choice.is_some() {
-                return Err(CoreError::Unavailable {
-                    code: "TOOL_CHOICE_UNSUPPORTED",
-                });
-            }
-            if controls.output_format.is_some() {
-                return Err(CoreError::Unavailable {
-                    code: "OUTPUT_FORMAT_UNSUPPORTED",
-                });
-            }
             if controls.max_output_tokens_override == Some(0)
                 || controls.stop.as_ref().is_some_and(|sequences| {
                     sequences.is_empty() || sequences.iter().any(String::is_empty)
@@ -625,6 +615,40 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             }
             let explicit_thinking = controls.thinking;
             let controls = merge_controls(controls, defaults);
+            // Only these profiles carry RequestOverrides through to the encoder.
+            let supported = supports_request_controls(route.protocol_profile());
+            let features = &route.model_capabilities().protocol;
+            if let Some(choice) = &controls.tool_choice {
+                if !supported || !features.tool_choice {
+                    return Err(CoreError::Unavailable {
+                        code: "TOOL_CHOICE_UNSUPPORTED",
+                    });
+                }
+                let parallel = match choice {
+                    ToolChoice::Auto {
+                        disable_parallel_tool_use,
+                    }
+                    | ToolChoice::Any {
+                        disable_parallel_tool_use,
+                    }
+                    | ToolChoice::Tool {
+                        disable_parallel_tool_use,
+                        ..
+                    } => disable_parallel_tool_use.is_some(),
+                    ToolChoice::None => false,
+                    _ => return Err(CoreError::InvalidConfig),
+                };
+                if parallel && !features.parallel_tool_calls {
+                    return Err(CoreError::Unavailable {
+                        code: "PARALLEL_TOOL_CALLS_UNSUPPORTED",
+                    });
+                }
+            }
+            if controls.output_format.is_some() && (!supported || !features.structured_outputs) {
+                return Err(CoreError::Unavailable {
+                    code: "OUTPUT_FORMAT_UNSUPPORTED",
+                });
+            }
             if controls.stop.is_some() && !route.supports_stop_sequences() {
                 return Err(CoreError::Unavailable {
                     code: "STOP_SEQUENCES_UNSUPPORTED",
@@ -859,7 +883,7 @@ fn stream_route(
             (Some(limit), Some(maximum)) => Some(limit.min(maximum)),
             _ => output_limit,
         };
-        let supports_controls = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
+        let supports_controls = supports_request_controls(route.protocol_profile());
         let explicit_output = controls.max_output_tokens_override.is_some();
         let checked_output = if turn.is_some_and(|budget| budget.tokens == 0) {
             Some(0)
@@ -877,8 +901,11 @@ fn stream_route(
             RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
         let has_tools = !call.tools.is_empty();
-        let structured_profile = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
-        for control in unsupported_controls(&controls, supports_controls) {
+        if supports_controls && let Err(error) = agent_model_inference_support::openai::validate_constraints(&call, &controls) {
+            yield Chunk::Finish(Err(error.into()));
+            return;
+        }
+        for control in unsupported_controls(&controls, supports_controls, &call) {
             yield Chunk::Extension {
                 block_index: None,
                 kind: "control.degraded".into(),
@@ -886,7 +913,7 @@ fn stream_route(
             };
         }
         // Bound Turns use the kernel request to preserve their admitted tool set and budget.
-        let use_structured = turn.is_none() && (has_tools || structured_profile);
+        let use_structured = turn.is_none() && (has_tools || supports_controls);
         if use_structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)
@@ -895,7 +922,7 @@ fn stream_route(
                 yield Chunk::Finish(Err(failure));
                 return;
             }
-            if call.task_budget.is_some() {
+            if !supports_controls && call.task_budget.is_some() {
                 yield Chunk::Finish(Err(ErrorCategory::Validation.into()));
                 return;
             }
@@ -1254,9 +1281,31 @@ fn require_text(capabilities: &ModelCapabilities, has_text: bool) -> Result<(), 
     Ok(())
 }
 
+fn supports_request_controls(profile: Option<&str>) -> bool {
+    matches!(profile, Some("openai-chat" | "openai-responses"))
+}
+
+fn has_cache_hint(content: &MessageContent) -> bool {
+    let MessageContent::Blocks(blocks) = content else {
+        return false;
+    };
+    blocks.iter().any(|block| match block {
+        ContentBlock::Text { cache_control, .. }
+        | ContentBlock::Image { cache_control, .. }
+        | ContentBlock::ToolUse { cache_control, .. } => cache_control.is_some(),
+        ContentBlock::ToolResult {
+            cache_control,
+            content,
+            ..
+        } => cache_control.is_some() || content.as_ref().is_some_and(has_cache_hint),
+        _ => false,
+    })
+}
+
 fn unsupported_controls(
     controls: &CallControls,
     supports_controls: bool,
+    call: &AdapterCall,
 ) -> impl Iterator<Item = &'static str> {
     [
         (
@@ -1272,8 +1321,25 @@ fn unsupported_controls(
             "prompt_caching",
         ),
         (controls.speed.is_some(), "speed"),
-        (controls.tool_choice.is_some(), "tool_choice"),
-        (controls.output_format.is_some(), "output_format"),
+        (
+            supports_controls
+                && (call.tools.iter().any(|t| t.cache_control.is_some())
+                    || call.system.iter().any(|s| s.cache_control.is_some())
+                    || call.messages.iter().any(|m| has_cache_hint(&m.content))),
+            "cache_control",
+        ),
+        (
+            supports_controls && call.tools.iter().any(|t| t.defer_loading == Some(true)),
+            "defer_loading",
+        ),
+        (
+            supports_controls
+                && call
+                    .tools
+                    .iter()
+                    .any(|t| t.eager_input_streaming == Some(true)),
+            "eager_input_streaming",
+        ),
         (
             match controls.transport {
                 Some(TransportPreference::Stream | TransportPreference::NonStream) => {

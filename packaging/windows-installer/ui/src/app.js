@@ -46,6 +46,7 @@
       addToPath: true,
     },
     installing: false,
+    elevating: false,
     installProgress: 0,
     installStageZh: "正在初始化安装事务...",
     installStageEn: "Starting installation...",
@@ -1043,11 +1044,15 @@
     const opts = buildInstallOptions();
 
     if (needsElevation()) {
+      if (state.elevating) return;
+      state.elevating = true;
       showToast("需要管理员权限才能安装到所选目录或范围，正在请求 UAC 授权...");
       try {
+        // Backend hides this window once UAC succeeds and blocks until the elevated child exits
+        // before calling app.exit(code), preventing NSIS from deleting $PLUGINSDIR\payload early.
         await Bridge.requestElevation(opts);
-        await Bridge.closeWindow();
       } catch (err) {
+        state.elevating = false;
         showToast("用户取消了 UAC 提权");
       }
       return;

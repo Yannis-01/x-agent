@@ -1,6 +1,7 @@
 /migrations/*.sql text eol=lf
 *.sh text eol=lf
 /.ci/mr-cargo-bin/cargo text eol=lf
+/.ci/zig-toolchain/* text eol=lf
 /dev text eol=lf
 *.toml text eol=lf
 /.githooks/commit-msg text eol=lf

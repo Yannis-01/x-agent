@@ -407,6 +407,31 @@ async fn prepare_rejects_unsupported_request_constraints_before_dispatch() {
     assert_eq!(sends.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test]
+async fn parallel_control_requires_its_own_capability() {
+    let mut capabilities = ModelCapabilities::default();
+    capabilities.protocol.tool_choice = true;
+    let (catalog, _, sends) = configured_fixture(capabilities, Some("openai-chat"));
+    let mut controls = CallControls::default();
+    controls.tool_choice = Some(ToolChoice::Auto {
+        disable_parallel_tool_use: Some(true),
+    });
+    let options = PrepareCallOptions {
+        target: None,
+        controls: Some(controls),
+    };
+    assert_eq!(
+        runtime(&catalog)
+            .prepare_call(Some(options), None)
+            .await
+            .err(),
+        Some(CoreError::Unavailable {
+            code: "PARALLEL_TOOL_CALLS_UNSUPPORTED"
+        })
+    );
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn chat_codec_encodes_custom_tool_history() {
     use model_access_contracts::inference::{EncodeContext, ToolSchema};

@@ -109,20 +109,25 @@ async fn sdv_plugin_buffers_recalls_and_flushes_on_shutdown() {
     let service = context.get::<MemoryStatsService>().unwrap();
     for _ in 0..2_usize {
         context
-            .emit::<MemoryRecallEvent>(MemoryRecallPayload {
-                memory_dir: dir.path().to_string_lossy().into_owned(),
-                filename: "a.md".into(),
-                source: "workspace".into(),
-            })
+            .emit::<MemoryRecallEvent>(
+                codeagent_plugin_memory_management::event_envelope::envelope_for::<
+                    MemoryRecallEvent,
+                    _,
+                >(MemoryRecallPayload {
+                    memory_dir: dir.path().to_string_lossy().into_owned(),
+                    filename: "a.md".into(),
+                    source: "workspace".into(),
+                }),
+            )
             .unwrap();
     }
     // Non-markdown / MEMORY.md events are ignored.
     context
-        .emit::<MemoryRecallEvent>(MemoryRecallPayload {
+        .emit::<MemoryRecallEvent>(codeagent_plugin_memory_management::event_envelope::envelope_for::<MemoryRecallEvent, _>(MemoryRecallPayload {
             memory_dir: dir.path().to_string_lossy().into_owned(),
             filename: "MEMORY.md".into(),
             source: "workspace".into(),
-        })
+        }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     let stats = service
@@ -133,11 +138,11 @@ async fn sdv_plugin_buffers_recalls_and_flushes_on_shutdown() {
     assert!(!stats.contains_key("MEMORY.md"));
 
     context
-        .emit::<MemoryRecallEvent>(MemoryRecallPayload {
+        .emit::<MemoryRecallEvent>(codeagent_plugin_memory_management::event_envelope::envelope_for::<MemoryRecallEvent, _>(MemoryRecallPayload {
             memory_dir: dir.path().to_string_lossy().into_owned(),
             filename: "b.md".into(),
             source: "workspace".into(),
-        })
+        }))
         .unwrap();
     stats_fiber.dispose().await.unwrap();
     let stats = read_memory_stats(dir.path().to_str().unwrap()).unwrap();
@@ -240,11 +245,15 @@ async fn sdv_cleanup_remove_merge_and_event_handlers() {
     )
     .unwrap();
     context
-        .emit::<MemoryWriteEvent>(MemoryWritePayload {
-            memory_dir: dir2.path().to_string_lossy().into_owned(),
-            filename: "keep.md".into(),
-            memory_type: "project".into(),
-        })
+        .emit::<MemoryWriteEvent>(
+            codeagent_plugin_memory_management::event_envelope::envelope_for::<MemoryWriteEvent, _>(
+                MemoryWritePayload {
+                    memory_dir: dir2.path().to_string_lossy().into_owned(),
+                    filename: "keep.md".into(),
+                    memory_type: "project".into(),
+                },
+            ),
+        )
         .unwrap();
     let stats = service
         .call(|svc, _| svc.read_memory_stats(dir2.path().to_str().unwrap()))
@@ -253,11 +262,11 @@ async fn sdv_cleanup_remove_merge_and_event_handlers() {
     assert!(stats.contains_key("keep.md"));
     assert!(!stats.contains_key("gone.md"));
     context
-        .emit::<MemoryDeleteEvent>(MemoryDeletePayload {
+        .emit::<MemoryDeleteEvent>(codeagent_plugin_memory_management::event_envelope::envelope_for::<MemoryDeleteEvent, _>(MemoryDeletePayload {
             memory_dir: dir2.path().to_string_lossy().into_owned(),
             filename: "keep.md".into(),
             reason: "delete".into(),
-        })
+        }))
         .unwrap();
     let stats = read_memory_stats(dir2.path().to_str().unwrap()).unwrap();
     assert!(!stats.contains_key("keep.md"));

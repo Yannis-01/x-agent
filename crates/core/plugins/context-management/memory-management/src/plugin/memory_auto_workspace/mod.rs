@@ -1,6 +1,6 @@
 //! Cordis adapter for memory-auto-workspace.
 //!
-//! TODO(memory-phase3-external: 结构化 observability writeStructuredEvent 端口缺失)：
+//! TODO(memory-external: 结构化 observability writeStructuredEvent 端口缺失)：
 //! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.7（auto_gate /
 //! memory.scan.* 遥测）；当前以 tracing 固定事件名/字段等价承载。解除阻塞需
 //! observability-service-contracts 提供通用结构化事件端口并替换 emit 逻辑。
@@ -48,12 +48,24 @@ struct ContextEmitter {
 
 impl MemoryAutoWorkspaceEventEmitter for ContextEmitter {
     fn emit_write(&self, payload: MemoryWritePayload) {
-        if self.context.emit::<MemoryWriteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryWriteEvent>(crate::event_envelope::envelope_for::<MemoryWriteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_auto_workspace_write_event_dispatch_failed");
         }
     }
     fn emit_delete(&self, payload: MemoryDeletePayload) {
-        if self.context.emit::<MemoryDeleteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryDeleteEvent>(crate::event_envelope::envelope_for::<MemoryDeleteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             debug!("memory_auto_workspace_delete_event_dispatch_failed");
         }
     }

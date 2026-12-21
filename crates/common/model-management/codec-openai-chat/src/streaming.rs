@@ -1,7 +1,10 @@
 //! Chat Completions SSE 只在终止标记和用量回执齐全后产生最终动作。
 
 use super::finalize;
-use super::{Usage, reasoning_text};
+use super::{
+    Usage,
+    reasoning::{Fields, Tags},
+};
 use agent_model_inference_support::completed_block;
 use agent_model_inference_support::observation::{self, Truncation};
 use agent_model_inference_support::{UpstreamError, WireFrames, protocol_failure, tools::WireCall};
@@ -36,8 +39,8 @@ struct Choice {
 struct Delta {
     role: Option<String>,
     content: Option<String>,
-    reasoning_content: Option<serde_json::Value>,
-    reasoning: Option<serde_json::Value>,
+    #[serde(flatten)]
+    reasoning: Fields,
     tool_calls: Option<Vec<ToolDelta>>,
     function_call: Option<IgnoredAny>,
 }
@@ -84,6 +87,8 @@ pub(super) struct ReplyFragments {
     pub(super) finish_reason: Option<String>,
     pub(super) usage: Option<Usage>,
     usage_is_final: bool,
+    tags: Tags,
+    native_reasoning: bool,
 }
 
 // Reserve the first two indices for text and reasoning.
@@ -104,7 +109,7 @@ pub fn decode_frames<'a>(
     usage_mode: UsageMode,
     check_active: impl Fn() -> Result<(), ErrorCategory> + Send + 'a,
 ) -> ModelChunkStream<'a> {
-    let mut events = read_sse(frames, usage_mode, true, check_active);
+    let mut events = read_sse(frames, usage_mode, None, check_active);
     Box::pin(async_stream::stream! {
         while let Some(event) = events.next().await {
             let result = match event {
@@ -136,11 +141,12 @@ pub fn decode_frames<'a>(
 pub(super) fn read_sse<'a>(
     mut frames: WireFrames<'a>,
     usage_mode: UsageMode,
-    fixed_text_tools: bool,
+    structured_tags: Option<Tags>,
     check_active: impl Fn() -> Result<(), ErrorCategory> + Send + 'a,
 ) -> BoxStream<'a, Result<SseEvent, ModelFailure>> {
     Box::pin(async_stream::try_stream! {
-        let mut reply = ReplyFragments::default();
+        let fixed_text_tools = structured_tags.is_none();
+        let mut reply = ReplyFragments { tags: structured_tags.unwrap_or_default(), ..Default::default() };
         let mut started = false;
         let mut bytes = 0usize;
         loop {
@@ -223,7 +229,7 @@ fn record_usage(
     Ok(())
 }
 
-/// Metadata, usage and reasoning do not reset the visible-content deadline.
+/// Recognized reasoning text counts as model activity. Metadata and usage do not.
 pub fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bool {
     serde_json::from_slice::<Chunk>(&frame.data).is_ok_and(|chunk| {
         chunk.choices.iter().any(|choice| {
@@ -233,6 +239,7 @@ pub fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bo
                     .content
                     .as_ref()
                     .is_some_and(|text| !text.is_empty())
+                    || choice.delta.reasoning.text().is_some()
                     || choice.delta.tool_calls.iter().flatten().any(|call| {
                         call.function
                             .as_ref()
@@ -324,9 +331,19 @@ impl ReplyFragments {
             }
         }
         // Match the structured stream order when one upstream frame carries both fields.
-        if !fixed_text_tools
-            && let Some(text) = reasoning_text(delta.reasoning_content, delta.reasoning)
-        {
+        // 长度截断时，未闭合的推理标签仍属于推理内容，不能按正常结束校验。
+        let finished = self
+            .finish_reason
+            .as_deref()
+            .is_some_and(|reason| reason != "length");
+        let (content, tagged) = self.tags.split(delta.content, finished)?;
+        let native = if fixed_text_tools {
+            None
+        } else {
+            delta.reasoning.text()
+        };
+        self.native_reasoning |= native.is_some();
+        if let Some(text) = native.or_else(|| tagged.filter(|_| !self.native_reasoning)) {
             self.reasoning.push_str(&text);
             chunks.push(OutputChunk::ReasoningDelta {
                 block_index: *self
@@ -338,7 +355,7 @@ impl ReplyFragments {
                 },
             });
         }
-        if let Some(text) = delta.content {
+        if let Some(text) = content {
             let accumulated = self.text.get_or_insert_with(String::new);
             if fixed_text_tools {
                 append(accumulated, &text, MAX_MODEL_TEXT_BYTES)?;
@@ -360,6 +377,7 @@ impl ReplyFragments {
                 .checked_add(FIRST_TOOL_INDEX)
                 .ok_or(ErrorCategory::Validation)?;
             let state = self.tools.entry(block_index).or_default();
+            let repeated_header = tool.kind.is_some() && !state.kind.is_empty();
             if let Some(kind) = tool.kind {
                 if kind != "function" {
                     return Err(ErrorCategory::Validation);
@@ -378,19 +396,24 @@ impl ReplyFragments {
             } else {
                 MAX_STREAM_BYTES
             };
-            if let Some(id) = &tool.id {
-                append(&mut state.id, id, max_identifier)?;
-            }
-            if let Some(name) = &function.name {
-                append(&mut state.name, name, max_identifier)?;
-            }
+            let snapshot = repeated_header
+                || tool
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && id == &state.id)
+                || function
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| !name.is_empty() && name == &state.name);
+            let id = merge_identifier(&mut state.id, tool.id, snapshot, max_identifier)?;
+            let name = merge_identifier(&mut state.name, function.name, snapshot, max_identifier)?;
             append(&mut state.arguments, &partial_json, max_arguments)?;
-            if !fixed_text_tools {
+            if !fixed_text_tools && (id.is_some() || name.is_some() || !partial_json.is_empty()) {
                 chunks.push(OutputChunk::ToolCallDelta {
                     block_index,
                     delta: ToolCallDelta {
-                        id: tool.id,
-                        name: function.name,
+                        id,
+                        name,
                         partial_json,
                     },
                 });
@@ -424,6 +447,29 @@ impl ToolFragments {
     pub(super) fn into_wire(self) -> WireCall {
         WireCall::from_fragments(self.id, self.kind, self.name, self.arguments)
     }
+}
+
+/// Return only the newly appended bytes so replaying deltas reconstructs the final identifier.
+/// An explicit repeated header or matching sibling identifies a snapshot, not a new suffix.
+fn merge_identifier(
+    current: &mut String,
+    incoming: Option<String>,
+    snapshot: bool,
+    limit: usize,
+) -> Result<Option<String>, ErrorCategory> {
+    let Some(mut part) = incoming.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if part.starts_with(current.as_str()) {
+        part.drain(..current.len());
+    } else if snapshot {
+        return Err(ErrorCategory::Validation);
+    }
+    if part.is_empty() {
+        return Ok(None);
+    }
+    append(current, &part, limit)?;
+    Ok(Some(part))
 }
 
 fn append(output: &mut String, value: &str, max: usize) -> Result<(), ErrorCategory> {

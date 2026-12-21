@@ -393,6 +393,9 @@ class Generator:
         elif not nullable and props is not None:
             redacted = {"api_key", "key", "password", "token", "x_auth_token", "refresh_token",
                         "access_token", "secret", "client_secret", "env", "authorization", "headers"}
+            if name in {"ConfigInfo", "ConfigPatch"}:
+                # Open server entries can carry credentials in any nested field.
+                redacted.update({"mcp_servers", "allowed_mcp_servers", "denied_mcp_servers"})
             if name.startswith("MfaLoginRequest"):
                 redacted.add("code")
             debug_fields = []

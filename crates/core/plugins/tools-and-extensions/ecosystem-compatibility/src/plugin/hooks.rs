@@ -2290,7 +2290,7 @@ pub(crate) fn install_event_notify(
 }
 
 async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
-    // 账本保存的是领域事件名（例如 agent-runtime/loop.live_token）与业务载荷，
+    // 账本保存的是领域事件名（例如 agent-runtime/loop.llm_chunk_received）与业务载荷，
     // 而扩展只认契约登记的对外事件名（例如 message.part.delta）。SDK 的 SSE 输出
     // 已经在读侧做了这层翻译；扩展事件通路必须走同一套翻译，否则领域名会被
     // 契约校验判为未登记而丢弃。

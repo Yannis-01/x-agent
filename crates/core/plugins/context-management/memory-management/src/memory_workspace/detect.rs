@@ -1,6 +1,6 @@
 //! Memory path normalization and detection predicates.
 //!
-//! TODO(memory-phase1-external: tool-domain consumers in tool-fs, tool-fs-search
+//! TODO(memory-external: tool-domain consumers in tool-fs, tool-fs-search
 //! and tool-shell are not wired to this memory_detection interface because those
 //! crates belong to another responsibility domain; AR-MEM-MD01..AR-MEM-MD05 define
 //! collapse/badge and Read/shell command recognition calls there. Current

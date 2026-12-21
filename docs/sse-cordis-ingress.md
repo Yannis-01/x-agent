@@ -24,7 +24,6 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
 | 工具调用结束 `loop.tool_call_completed` | 广播 + 投影二次发布 | **已迁**：同上 |
 | 工具进度 `loop.tool_call_progress` | 投影直写 | **已迁**：tool-runtime 纯发布，ingress 落盘并驱动实时预览 |
 | 文件变更 `loop.tool_file_edited` / `loop.tool_file_watcher_updated` | 投影直写 | **已迁**：同上，一次变更两个视角各一条 |
-| 模型实时流 `loop.live_token` / `loop.live_tool_phase` | transient 挂在 scope 上的 publish_sync | **已迁**：宿主只 emit，接收边界投影成原 wire 形态，客户端零感知 |
 | 全局 / 配置事件 | Scope 直发 | 待迁（宿主统一发布口） |
 
 ## 已落地（增量 2：内容块、工具调用结束与 Scope 穿线拆除）
@@ -58,26 +57,24 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
 - **契约**：`RuntimePublicEvent` 删除 `Chunk` 变体。
 - 测试改造：agent-runtime `scoped.rs` 分片断言改为「类型化事件已发布」。
 
-## 已落地（增量 5：实时流脱离 Scope 直写）
+## 实时预览与 WebSocket 订阅
 
-- **模型实时流不再挂在 Scope 上**：transient 的持久腿从 `binding.publish_sync`
-  改为发布两个类型化事件（契约仓 `loop.live_token` / `loop.live_tool_phase`），
-  接收边界投影回与原 wire 逐字段一致的属性（turnID/attemptID/streamSequence/
-  occurredAt），发布键沿用 `{attempt}:{id}` 保留去重语义。
-- **发布失败语义**：从「取消执行」改为记日志（与分片同决策）。
+- V2 通过 `loop.llm_chunk_received` 发布模型分片，通过 `loop.tool_call_progress`
+  和 `loop.tool_call_completed` 发布工具进度与结果。
+- 宿主的 `TransientHub` 只向 WebSocket 订阅转发本次执行的文本和工具阶段信号，
+  不再将这些信号发布到 Cordis 或写入 Journal。
 - **实时预览**：`live_progress` 的工具进度摄入从旧投影的 `record()` 搬进
   `AcceptedProgress::ToolProgress`，投影闭包只负责落盘投影。
-- 依赖契约提交 `248defb`（在 `f68e98c` 之上），合入后锁文件指向新提交。
 
 ## 已落地（增量 6：账本存信封，翻译归出口）
 
-- **写入侧不再投影**（本次架构纠正）：总线 8 个领域监听（分片、内容块、
-  工具结束 / 进度、文件变更双视角、实时流）收到的 `EventEnvelope<P>`
+- **写入侧不再投影**（本次架构纠正）：总线的领域监听（分片、内容块、
+  工具结束 / 进度、文件变更双视角）收到的 `EventEnvelope<P>`
   原样落盘——journal 记录的事件名是领域事件名（`agent-runtime/loop.*`），
   载荷是业务载荷，wire 格式不再固化进账本。总线对业务零知识：入口只做
   信封门禁（可见性、会话归属、目录解析），不看载荷内容。
 - **读侧 SDK 转换**（sdk-integration `conversions/runtime.rs`）：按记录的
-  事件名分发，8 个领域名各配一个转换函数——反序列化业务载荷、复用 wire
+  事件名分发，每个领域名各配一个转换函数——反序列化业务载荷、复用 wire
   投影、产出 SDK 帧。投影无输出的事实（被跳过、结果未知的工具调用）
   在这里跳过（入账但不外发）；旧 wire 名记录没有对应转换，保持原样直通，
   历史数据回放输出不变。
@@ -90,7 +87,7 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
   旧 wire 路径保留（内核投影与 session 映射仍是 wire 写入方）。
 - **目录登记换血**：准入目录不再登记无写入方的 wire 名
   （`message.part.delta`、`session.next.tool.progress`、`file.edited`、
-  `file.watcher.updated`），改为 8 个领域事件名；`message.part.updated`
+  `file.watcher.updated`），改为相应的领域事件名；`message.part.updated`
   与 hook 两名保留（仍有 wire 写入方）。
 - **验收**：`typed_model_chunks_reach_the_workspace_stream` e2e——业务只
   emit 领域信封，账本记领域名，SSE 出口输出逐字段与迁移前一致的 SDK 帧。
@@ -158,9 +155,10 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
   校验」。会话未绑定的分片直接丢弃，不降级为全局。
 - **可靠性语义已变**：落盘失败不再停止执行（已拍板，报警器保留）。重开
   后的去重靠发布键（事件 uuid）。
-- **兼容**：journal 里新旧格式并存（8 个领域事件存信封；内核投影、session
-  映射、hook 与 permission 旧路径仍写 wire 名），读侧按事件名分流：领域名
-  走翻译、wire 名直通，混合历史回放输出一致（由现有测试覆盖）。
+- **兼容**：journal 里新旧格式并存（领域事件存信封；内核投影、session
+  映射、hook 与 permission 旧路径仍写 wire 名），读侧按事件名分流：已登记的领域名走翻译，wire 名直通。
+  若旧账本仍含 V1 文本或工具阶段的领域记录，SDK 转换层按未登记的事件原样转发，
+  不再将其转换为 `message.part.delta` 或 `message.part.updated`。
 
 ## 验收要点（全量迁移完成时）
 
@@ -168,4 +166,4 @@ journal（序号 / 水位 / 游标）→ 各连接按视图读取 → SDK 转换
 - 同源事件序号严格递增；断线按游标续读不重不漏；
 - 关闭重开 journal 后，发布键去重生效，事件不丢不重；
 - 全局事件一条记录、三处订阅各见一次；
-- 混合新旧格式的历史回放输出一致。
+- 仍支持的事件混合新旧格式回放时输出一致。

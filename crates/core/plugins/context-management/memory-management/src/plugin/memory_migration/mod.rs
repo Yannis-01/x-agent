@@ -44,7 +44,8 @@ impl Plugin for MemoryMigrationPlugin {
         let listener_migration = Arc::clone(&migration);
         context
             .on(
-                Listener::<MemoryFirstRecallEvent>::observer_sync(move |_, payload| {
+                Listener::<MemoryFirstRecallEvent>::observer_sync(move |_, envelope| {
+                    let payload = envelope.properties;
                     match listener_migration.migrate_contextfs_to_legacy(&payload.memory_dir, false)
                     {
                         Ok(report) => {

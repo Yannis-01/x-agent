@@ -27,8 +27,41 @@ impl<'de> Deserialize<'de> for ProviderCredential {
     }
 }
 
+// 配置文件允许用数字 0 显式关闭重试。非零次数仍须写在 maxRetries 中。
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RetryValue {
+    Number(u32),
+    Options {
+        enabled: Option<bool>,
+        #[serde(rename = "maxRetries")]
+        max_retries: Option<u32>,
+    },
+}
+
+impl TryFrom<RetryValue> for ProviderRetry {
+    type Error = &'static str;
+
+    fn try_from(value: RetryValue) -> Result<Self, Self::Error> {
+        match value {
+            RetryValue::Number(0) => Ok(Self {
+                enabled: None,
+                max_retries: Some(0),
+            }),
+            RetryValue::Number(_) => Err("expected retry options or zero"),
+            RetryValue::Options {
+                enabled,
+                max_retries,
+            } => Ok(Self {
+                enabled,
+                max_retries,
+            }),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", try_from = "RetryValue")]
 pub struct ProviderRetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -45,6 +78,12 @@ pub struct ProviderPatch {
     pub credential_ref: Option<ProviderCredential>,
     pub disabled: Option<bool>,
     pub retry: Option<ProviderRetry>,
+    #[serde(rename = "extraBody")]
+    pub extra_body: Option<Document>,
+    #[serde(rename = "extraMetadata")]
+    pub extra_metadata: Option<Document>,
+    #[serde(rename = "metadataPassthrough")]
+    pub metadata_passthrough: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -874,6 +913,17 @@ fn edit(
             entry.insert("maxRetries".into(), max_retries.into());
         }
         provider.insert("retry".into(), SettingsValue::Object(entry));
+    }
+    for (key, value) in [
+        ("extraBody", patch.extra_body),
+        ("extraMetadata", patch.extra_metadata),
+    ] {
+        if let Some(fields) = value {
+            provider.insert(key.into(), SettingsValue::Object(fields));
+        }
+    }
+    if let Some(enabled) = patch.metadata_passthrough {
+        provider.insert("metadataPassthrough".into(), enabled.into());
     }
     match patch.disabled {
         Some(true) => {

@@ -43,6 +43,7 @@ pub struct InstallerEngine {
     pub plugin_manager: PluginManager,
     pub profile: Option<InstallerProfile>,
     pub required_disk_bytes: u64,
+    expected_manifest: Option<PayloadManifest>,
 }
 
 impl InstallerEngine {
@@ -123,6 +124,7 @@ impl InstallerEngine {
             plugin_manager,
             profile,
             required_disk_bytes,
+            expected_manifest: manifest,
         })
     }
 
@@ -138,6 +140,7 @@ impl InstallerEngine {
             plugin_manager,
             profile: None,
             required_disk_bytes: MIN_REQUIRED_BYTES,
+            expected_manifest: None,
         }
     }
 
@@ -433,8 +436,15 @@ impl InstallerEngine {
             format!("Verifying payload under {}", self.payload_dir.display()),
             LogLevel::Info,
         );
-        if let Some(manifest) = PayloadManifest::load_optional(&self.payload_dir)? {
-            verify_manifest_entries(&self.payload_dir, &manifest, &["core"])?;
+        let live_manifest = PayloadManifest::load_optional(&self.payload_dir)?;
+        if live_manifest.is_none() && self.expected_manifest.is_some() {
+            return Err(InstallerError::PayloadVerification(format!(
+                "missing payload manifest (`payload-manifest.json`) under {}",
+                self.payload_dir.display()
+            )));
+        }
+        if let Some(manifest) = live_manifest.as_ref().or(self.expected_manifest.as_ref()) {
+            verify_manifest_entries(&self.payload_dir, manifest, &["core"])?;
             emit(
                 sink,
                 12,

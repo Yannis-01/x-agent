@@ -14,7 +14,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::message::{
     EventMessageCreatedProperties, EventMessagePartDeltaProperties,
-    EventMessagePartUpdatedProperties, LiveTokenProperties, LiveToolPhaseProperties, Part,
+    EventMessagePartUpdatedProperties, Part,
     ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType,
     ToolPart, ToolPartType, ToolState, ToolStateCompleted, ToolStateCompletedStatus,
     ToolStateCompletedTime, ToolStateError, ToolStateErrorStatus, ToolStateErrorTime,
@@ -52,8 +52,6 @@ pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[
         "agent-runtime/loop.tool_file_watcher_updated",
         tool_file_watcher_updated,
     ),
-    ("agent-runtime/loop.live_token", live_token),
-    ("agent-runtime/loop.live_tool_phase", live_tool_phase),
     ("agent-runtime/agent.status_changed", status_changed),
     ("session.state_changed", status_changed),
     ("agent-runtime/agent.idle", agent_idle),
@@ -135,37 +133,6 @@ fn tool_file_watcher_updated(
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
     let payload: ev::ToolCallFileEdit = payload(event)?;
     AdaptedEvent::new(file_watcher_updated_properties(&payload)).map(Some)
-}
-
-/// `agent-runtime/loop.live_token` → `message.part.delta` 的实时形态。
-fn live_token(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
-    let payload: ev::LiveToken = payload(event)?;
-    AdaptedEvent::new(LiveTokenProperties {
-        text: payload.text,
-        token_index: payload.token_index,
-        legacy_turn_state_version: payload.turn_state_version,
-        turn_id: payload.turn_id.to_string(),
-        turn_state_version: payload.turn_state_version,
-        attempt_id: payload.attempt_id,
-        stream_sequence: payload.stream_sequence,
-        occurred_at: event.timestamp.clone(),
-    })
-    .map(Some)
-}
-
-/// `agent-runtime/loop.live_tool_phase` → `message.part.updated` 的实时形态。
-fn live_tool_phase(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
-    let payload: ev::LiveToolPhase = payload(event)?;
-    AdaptedEvent::new(LiveToolPhaseProperties {
-        operation: payload.operation,
-        phase: payload.phase,
-        turn_id: payload.turn_id.to_string(),
-        turn_state_version: payload.turn_state_version,
-        attempt_id: payload.attempt_id,
-        stream_sequence: payload.stream_sequence,
-        occurred_at: event.timestamp.clone(),
-    })
-    .map(Some)
 }
 
 // ---------- 迁移自 agent-runtime 旧闭包投影的第二批事件 ----------

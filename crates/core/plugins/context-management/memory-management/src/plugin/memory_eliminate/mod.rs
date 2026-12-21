@@ -30,7 +30,13 @@ struct ContextEmitter {
 
 impl MemoryEliminateEventEmitter for ContextEmitter {
     fn emit_delete(&self, payload: MemoryDeletePayload) {
-        if self.context.emit::<MemoryDeleteEvent>(payload).is_err() {
+        if self
+            .context
+            .emit::<MemoryDeleteEvent>(crate::event_envelope::envelope_for::<MemoryDeleteEvent, _>(
+                payload,
+            ))
+            .is_err()
+        {
             warn!("memory_eliminate_delete_event_dispatch_failed");
         }
     }

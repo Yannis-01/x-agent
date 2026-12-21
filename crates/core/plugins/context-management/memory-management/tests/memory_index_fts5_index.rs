@@ -324,7 +324,7 @@ async fn sdv_plugin_syncs_events_and_unregisters_on_dispose() {
     let index_fiber = context.plugin(MemoryIndexPlugin, ()).await.unwrap();
     let fts_fiber = context.plugin(MemoryIndexFts5Plugin, ()).await.unwrap();
     let service = context.get::<MemoryIndexService>().unwrap();
-    // Writing a memory file and emitting memory.write makes it searchable immediately.
+    // Writing a memory file and emitting memory-management/memory.write makes it searchable immediately.
     write_memory(
         dir.path(),
         "event.md",
@@ -332,11 +332,15 @@ async fn sdv_plugin_syncs_events_and_unregisters_on_dispose() {
         "event rust content",
     );
     context
-        .emit::<MemoryWriteEvent>(MemoryWritePayload {
-            memory_dir: dir.path().to_string_lossy().into_owned(),
-            filename: "event.md".into(),
-            memory_type: "project".into(),
-        })
+        .emit::<MemoryWriteEvent>(
+            codeagent_plugin_memory_management::event_envelope::envelope_for::<MemoryWriteEvent, _>(
+                MemoryWritePayload {
+                    memory_dir: dir.path().to_string_lossy().into_owned(),
+                    filename: "event.md".into(),
+                    memory_type: "project".into(),
+                },
+            ),
+        )
         .unwrap();
     let opts = FindRelevantMemoriesOptions::default();
     let hits = service
@@ -347,11 +351,11 @@ async fn sdv_plugin_syncs_events_and_unregisters_on_dispose() {
     assert!(hits[0].path.ends_with("event.md"));
 
     context
-        .emit::<MemoryDeleteEvent>(MemoryDeletePayload {
+        .emit::<MemoryDeleteEvent>(codeagent_plugin_memory_management::event_envelope::envelope_for::<MemoryDeleteEvent, _>(MemoryDeletePayload {
             memory_dir: dir.path().to_string_lossy().into_owned(),
             filename: "event.md".into(),
             reason: "test".into(),
-        })
+        }))
         .unwrap();
     fs::remove_file(dir.path().join("event.md")).unwrap();
     let hits = service
