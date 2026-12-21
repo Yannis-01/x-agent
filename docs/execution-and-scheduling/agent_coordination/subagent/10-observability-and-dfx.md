@@ -6,7 +6,7 @@
 
 > **实现状态（2026-12-15）**：日志统一使用 target `codeagent_agent_coordination`
 > （由插件以常量 `LOG_TARGET` 导出），与 `codeagent_agent_runtime` 同写
-> `logs/agent-runtime.log`，并镜像到本机诊断输出。当前只覆盖失败诊断（WARN/ERROR，
+> `logs/core.log.<UTC 日期>`，非终端模式下也按白名单输出到 stderr。当前只覆盖失败诊断（WARN/ERROR，
 > 另有隔离工作副本收尾的两条 INFO）；下表中「派发记录 / 终态记录 / 恢复记录」的 INFO
 > 运行日志、审计 JSONL、span、指标与打点上报**均未落地**。
 
