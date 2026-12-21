@@ -9,8 +9,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLlmOptions, LoopLlmRequestPreArgs, LoopLlmRequestPreOutput, LoopLlmRequestPreWaterfall,
     LoopLlmRequestView,
 };
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
-use codeagent_plugin_skill_tool::{SkillTool, Sources};
+use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin, SkillTool, Sources};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, ServiceVisibility,
@@ -203,11 +202,7 @@ async fn tools_of_the_request(mounted: &Mounted, session: &str, run: &str) -> Ve
 #[tokio::test]
 async fn a_skill_loaded_by_the_model_withholds_its_tools_for_the_rest_of_the_run() {
     let mounted = mount().await;
-    let tool = SkillTool::new(Sources {
-        skills: Some(mounted.skills.clone()),
-        commands: None,
-        registry: None,
-    });
+    let tool = SkillTool::new(Sources::new(Some(mounted.skills.clone()), None, None));
     // The run makes a request and then loads the skill.
     assert_eq!(
         tools_of_the_request(&mounted, "model-path", "run-1").await,
@@ -235,11 +230,7 @@ async fn a_skill_loaded_by_the_model_withholds_its_tools_for_the_rest_of_the_run
 #[tokio::test]
 async fn loading_without_a_session_withholds_nothing() {
     let mounted = mount().await;
-    let tool = SkillTool::new(Sources {
-        skills: Some(mounted.skills.clone()),
-        commands: None,
-        registry: None,
-    });
+    let tool = SkillTool::new(Sources::new(Some(mounted.skills.clone()), None, None));
     tool.load(&serde_json::json!({ "name": "careful" }), None)
         .unwrap();
     assert_eq!(
@@ -254,12 +245,8 @@ async fn loading_by_the_model_registers_the_tool_rules_on_the_current_run() {
     let mounted = mount().await;
     let recorder = Recorder::default();
     publish(&mounted.runtime, recorder.clone()).await;
-    let tool = SkillTool::new(Sources {
-        skills: Some(mounted.skills.clone()),
-        commands: None,
-        registry: None,
-    })
-    .with_run_rules(Some(mounted.runtime.context()));
+    let tool = SkillTool::new(Sources::new(Some(mounted.skills.clone()), None, None))
+        .with_run_rules(Some(mounted.runtime.context()));
     let loaded = tool
         .load(
             &serde_json::json!({ "name": "permitted" }),
@@ -286,12 +273,8 @@ async fn nothing_is_registered_without_a_session_or_a_run() {
     let mounted = mount().await;
     let recorder = Recorder::default();
     publish(&mounted.runtime, recorder.clone()).await;
-    let tool = SkillTool::new(Sources {
-        skills: Some(mounted.skills.clone()),
-        commands: None,
-        registry: None,
-    })
-    .with_run_rules(Some(mounted.runtime.context()));
+    let tool = SkillTool::new(Sources::new(Some(mounted.skills.clone()), None, None))
+        .with_run_rules(Some(mounted.runtime.context()));
     let arguments = serde_json::json!({ "name": "permitted" });
     let loaded = tool.load(&arguments, None).unwrap();
     tool.register_run_rules(&loaded, None, Some("run-1")).await;

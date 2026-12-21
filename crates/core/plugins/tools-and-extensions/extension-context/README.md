@@ -11,7 +11,7 @@
 
 ```text
 skill-management    ──publish──▶ SkillCatalogService ───┐
-command-management  ──publish──▶ CommandCatalogService ─┼──▶ extension-context ──register_static_section──▶ ContextAttachmentsService
+                    ──publish──▶ CommandCatalogService ─┼──▶ extension-context ──register_static_section──▶ ContextAttachmentsService
 slash-command       ──publish──▶ SlashCommandRegistryService ─┘
 mcp                 ──publish──▶ McpService ─────────────┤
 subagent-management ──publish──▶ SubagentCatalogService ─┘                                            ▲

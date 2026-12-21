@@ -3,7 +3,7 @@
 //!
 //! 派发模块用替身代替，它只记录收到的任务。
 
-use codeagent_plugin_command_management::{CommandCatalog, CommandConfig, CommandSlashSync};
+use codeagent_plugin_skill_management::{CommandCatalog, CommandConfig, CommandSlashSync};
 use core_contracts::CancellationToken;
 use skill_command_contracts::subtask::{Handover, Subtask, SubtaskError, SubtaskRunner};
 use skill_command_contracts::{

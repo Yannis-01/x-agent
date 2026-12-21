@@ -1,9 +1,15 @@
 //! 命令目录在真实文件布局上的基础增删查改行为。
 //!
 //! 只测试 `CommandCatalogService`——其他插件消费的 Cordis 公开
-//! 接口。不涉及斜杠注册表，也不涉及 HTTP。
+//! 接口。不涉及斜杠注册表，也不涉及 HTTP。命令目录由技能插件提供，下面
+//! 挂载带有命令配置的技能插件。
 
-use codeagent_plugin_command_management::{CommandCatalog, CommandConfig, CommandPlugin};
+// 这套测试不列出注册表里的名称，共用模块里过滤名称的函数在这里用不到。
+#[allow(dead_code)]
+#[path = "support/mod.rs"]
+mod support;
+
+use codeagent_plugin_skill_management::{CommandCatalog, CommandConfig, SkillPlugin};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 
@@ -39,8 +45,8 @@ async fn mount() -> Fixture {
         .context()
         .spawn(
             PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(user.path(), project.path()),
+                SkillPlugin,
+                support::command_only(user.path(), project.path()),
             )
             .unwrap(),
         )

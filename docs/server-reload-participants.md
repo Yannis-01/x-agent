@@ -32,7 +32,7 @@ context.on(Listener::<ReloadRequested>::responder(move |_, request| {
 | 类型 | 插件 crate | 订阅所在的模块 | 实际重载的内容 |
 |---|---|---|---|
 | `skills` | `codeagent-plugin-skill-management` | `reload` | 技能的配置项、斜杠命令、重新扫描 |
-| `commands` | `codeagent-plugin-command-management` | `reload` | 斜杠命令、重新扫描 |
+| `commands` | `codeagent-plugin-skill-management` | `command/reload` | 斜杠命令、重新扫描、重新收集命令定义的钩子 |
 | `agents` | `codeagent-plugin-subagent-management` | `reload` | 重新扫描定义目录 |
 | `mcp` | `codeagent-plugin-mcp` | `reload` | 重新读取配置，让连接与之一致 |
 | `plugins` | `codeagent-plugin-plugin-management` | `reload` | 重新读取安装记录，重新登记插件携带的组件 |

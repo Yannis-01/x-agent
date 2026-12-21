@@ -4,10 +4,10 @@
 //! Skill 工具加载技能。登记由真实的钩子插件完成，测试用钩子模块的接口查看登记
 //! 结果，并触发一次钩子事件确认它确实生效。
 
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
-use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
-use codeagent_plugin_skill_tool::{SkillTool, Sources};
+use codeagent_plugin_skill_management::{
+    CommandConfig, SkillConfig, SkillPlugin, SkillTool, Sources,
+};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
@@ -124,8 +124,8 @@ struct Mounted {
     _project: TempDir,
 }
 
-/// 挂载钩子插件、斜杠命令注册表、技能插件和命令插件，并放入一个带钩子的
-/// 技能、一个不带钩子的技能和一个带钩子的命令。
+/// 挂载钩子插件、斜杠命令注册表和同时提供技能与命令两个目录的技能插件，并
+/// 放入一个带钩子的技能、一个不带钩子的技能和一个带钩子的命令。
 async fn mount() -> Mounted {
     isolate_usage_dir();
     let skills = TempDir::new().unwrap();
@@ -157,16 +157,10 @@ async fn mount() -> Mounted {
         .unwrap();
     context
         .spawn(
-            PreparedPlugin::prepare(SkillPlugin, SkillConfig::new(skills.path(), project.path()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    context
-        .spawn(
             PreparedPlugin::prepare(
-                CommandPlugin,
-                CommandConfig::new(commands.path(), project.path()),
+                SkillPlugin,
+                SkillConfig::new(skills.path(), project.path())
+                    .with_commands(CommandConfig::new(commands.path(), project.path())),
             )
             .unwrap(),
         )
@@ -363,11 +357,11 @@ async fn loading_without_a_session_registers_nothing() {
 #[tokio::test]
 async fn a_skill_loaded_by_the_model_registers_its_hooks_on_the_calling_session() {
     let mounted = mount().await;
-    let tool = SkillTool::new(Sources {
-        skills: Some(mounted.skills.as_ref().clone()),
-        commands: None,
-        registry: None,
-    });
+    let tool = SkillTool::new(Sources::new(
+        Some(mounted.skills.as_ref().clone()),
+        None,
+        None,
+    ));
     let body = tool
         .execute(&json!({ "name": "guarded" }), Some("model-session"))
         .unwrap();

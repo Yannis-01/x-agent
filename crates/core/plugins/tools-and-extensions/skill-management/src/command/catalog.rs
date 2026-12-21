@@ -608,6 +608,9 @@ impl CommandCatalog {
         Self::load_with_compat(config, Arc::new(CompatFlags::default()))
     }
 
+    /// 为每个来源挂载一个文件系统 Provider，并让兼容来源共用 `compat_flags`
+    /// 这份开关。插件用这个构造方法，命令目录与技能目录就随同一份设置一起
+    /// 刷新兼容来源。
     pub fn load_with_compat(
         config: &CommandConfig,
         compat_flags: Arc<CompatFlags>,

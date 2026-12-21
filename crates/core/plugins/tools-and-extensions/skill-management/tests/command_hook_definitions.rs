@@ -1,8 +1,12 @@
-//! 命令定义的钩子：命令目录怎样应用钩子的修改，以及命令插件何时收集它。
+//! 命令定义的钩子：命令目录怎样应用钩子的修改，以及插件何时收集它。
 //!
 //! 监听方只能在插件激活时注册，所以测试用一个插件来挂它，见 [`HookListeners`]。
+//! 命令目录由技能插件提供：下面挂载带有命令配置的技能插件。
 
-use codeagent_plugin_command_management::{CommandCatalog, CommandConfig, CommandPlugin};
+#[path = "support/mod.rs"]
+mod support;
+
+use codeagent_plugin_skill_management::{CommandCatalog, CommandConfig, SkillPlugin};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, Plugin, PluginRunContext,
@@ -316,7 +320,7 @@ fn usual_answer(args: CommandDefinitionsArgs) -> Result<Vec<HookCommand>, Callba
         .collect())
 }
 
-/// 先挂载斜杠命令注册表和钩子的监听方，再挂载命令插件。
+/// 先挂载斜杠命令注册表和钩子的监听方，再挂载提供命令目录的技能插件。
 async fn mount(
     user: &Path,
     project: &Path,
@@ -341,7 +345,7 @@ async fn mount(
         .await
         .unwrap();
     context
-        .spawn(PreparedPlugin::prepare(CommandPlugin, CommandConfig::new(user, project)).unwrap())
+        .spawn(PreparedPlugin::prepare(SkillPlugin, support::command_only(user, project)).unwrap())
         .await
         .unwrap();
     let catalog = context
@@ -392,19 +396,10 @@ async fn reload(runtime: &Runtime) {
         .unwrap();
 }
 
-/// 注册表里由命令贡献的斜杠命令，不含内置的 `/reload`。
+/// 注册表里由命令贡献的斜杠命令。注册表内置的命令和随技能插件挂载的内置
+/// 技能不在其中。
 fn slash_names(registry: &SlashCommandRegistryService) -> Vec<String> {
-    let mut names: Vec<String> = registry
-        .list()
-        .into_iter()
-        .filter(|command| {
-            command.name != "reload"
-                && command.name != codeagent_plugin_slash_command::STATUSLINE_COMMAND_NAME
-        })
-        .map(|command| command.name)
-        .collect();
-    names.sort();
-    names
+    support::file_names(registry)
 }
 
 fn slash_context() -> SlashCommandContext<'static> {
@@ -481,7 +476,7 @@ async fn without_a_listener_the_commands_are_left_alone() {
     let context = runtime.context();
     context
         .spawn(
-            PreparedPlugin::prepare(CommandPlugin, CommandConfig::new(user.path(), user.path()))
+            PreparedPlugin::prepare(SkillPlugin, support::command_only(user.path(), user.path()))
                 .unwrap(),
         )
         .await

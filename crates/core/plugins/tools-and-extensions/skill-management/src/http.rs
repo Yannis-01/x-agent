@@ -15,6 +15,9 @@
 //! 项目级的技能随工作目录变化。处理函数从请求的 `directory` 参数或请求头
 //! 取得工作目录（见 `RequestDirectory`），并把它交给技能目录；没有给出时
 //! 使用进程的当前工作目录。
+//!
+//! 命令的接口由 `command` 模块实现，它们在未挂载时的路由声明与技能的声明
+//! 合在下面同一份 [`HTTP_ROUTES`] 里。
 
 use agent_plugin_http::{
     ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Json, Method, Path, Query,
@@ -44,7 +47,10 @@ use std::{io, path::PathBuf, sync::Arc};
 const DETAIL_LINE_LIMIT: usize = 80;
 const DETAIL_CHAR_LIMIT: usize = 5000;
 
-/// 技能接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
+/// 技能接口和命令接口在未挂载时仍然对外声明，返回与迁移前一致的 503。
+///
+/// 命令接口的声明排在技能接口之后，与合并前宿主路由表里“技能插件、命令
+/// 插件”的先后顺序一致；提示文字也保持不变。
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     DeclaredRoute {
         method: Method::GET,
@@ -129,6 +135,55 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
         path: "/api/v2/skill/{name}",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "skill catalogue is not mounted",
+    },
+    // 以下是命令接口，处理函数在 `command::http`。
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v1/command",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/command",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v1/commands",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v1/command/{name}",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::DELETE,
+        path: "/api/v1/command/{name}",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/command/all",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::GET,
+        path: "/api/v2/command/{commandId}/detail",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
+    },
+    DeclaredRoute {
+        method: Method::DELETE,
+        path: "/api/v2/command/{commandId}",
+        plugin_id: crate::PLUGIN_ID,
+        unavailable_message: "command catalogue is not mounted",
     },
 ];
 

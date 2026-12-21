@@ -1,4 +1,9 @@
-//! Standalone assembly probe for the preselected `skill_tool` slot.
+//! Standalone assembly probe for the preselected skill plugin slot.
+//!
+//! The slot is the skill plugin's runtime ID, which is the name of the
+//! `SkillCatalogService` it publishes. Replacing it replaces the whole plugin:
+//! the catalogue, its HTTP routes, its slash commands and the `Skill` and
+//! `skill_search` tools it registers.
 
 use std::{
     convert::Infallible,
@@ -16,9 +21,13 @@ use cordis_rs::{FiberState, Plugin, PluginRunContext};
 use core_bootstrap::{AssemblyContext, HostAssembly, HostMount, LocalService, LocalServiceProfile};
 use core_contracts::PluginId;
 
-const SLOT: &str = "skill_tool";
-const DEFAULT_NAME: &str = "codeagent.skill.tool";
-const FIXTURE_NAME: &str = "codeagent.f07.fixture.skill-tool";
+/// The skill plugin's runtime ID: the name of the `SkillCatalogService` it
+/// publishes (`skill_command_contracts::SkillCatalogService::NAME`, spelled out
+/// because this fixture only depends on `core-bootstrap`, `cordis-rs` and
+/// `core-contracts`).
+const SLOT: &str = "codeagent.skill.catalog";
+const DEFAULT_NAME: &str = SLOT;
+const FIXTURE_NAME: &str = "codeagent.f07.fixture.skill-catalog";
 const DEADLINE: Duration = Duration::from_secs(120);
 
 struct Replacement(Arc<AtomicUsize>);

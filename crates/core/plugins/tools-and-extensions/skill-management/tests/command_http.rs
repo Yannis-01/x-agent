@@ -1,8 +1,16 @@
 //! 通过真实插件路由验证命令接口的身份边界、v1/v2 响应形状和删除结果。
+//!
+//! 命令目录由技能插件提供：这里挂载带有命令配置的技能插件，路由表里同时
+//! 有技能的接口，下面只调用命令的接口。
+
+// 这套测试不列出注册表里的名称，共用模块里过滤名称的函数在这里用不到。
+#[allow(dead_code)]
+#[path = "support/mod.rs"]
+mod support;
 
 use agent_plugin_http::RequestDirectory;
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
-use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
+use codeagent_plugin_skill_management::SkillPlugin;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{FiberState, Runtime, ServiceVisibility};
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
@@ -33,10 +41,13 @@ async fn start(user: &std::path::Path, project: &std::path::Path) -> (Runtime, R
     http.ready().await.expect("HTTP server ready");
 
     let plugin = context
-        .plugin(CommandPlugin, CommandConfig::new(user, project))
+        .plugin(SkillPlugin, support::command_only(user, project))
         .await
-        .expect("command plugin");
-    plugin.ready().await.expect("command plugin ready");
+        .expect("skill plugin with the command catalogue");
+    plugin
+        .ready()
+        .await
+        .expect("skill plugin with the command catalogue ready");
     assert_eq!(plugin.state().state, FiberState::Active);
 
     let router = context
