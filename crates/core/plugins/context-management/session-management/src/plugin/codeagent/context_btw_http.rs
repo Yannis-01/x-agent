@@ -77,9 +77,11 @@ async fn post(
     validate_session_id(&id).map_err(|_| invalid_session_id())?;
     // 契约的 `question` 要求至少一个字符；全空白同样没有提问内容，按参数非法拒绝，不消耗模型。
     if body.question.trim().is_empty() {
-        return Err(ApiError::invalid_request(
+        return Err(ApiError::validation_error(
             "session.invalid_request",
+            "question",
             "question must not be empty",
+            &[],
         ));
     }
     // 命令预处理在进入旁路执行前调用（设计 3.1.6.6 + AR-BTW-06/07）：清本会话的

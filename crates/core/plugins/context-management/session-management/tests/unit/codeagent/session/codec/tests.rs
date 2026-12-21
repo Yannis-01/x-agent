@@ -698,3 +698,114 @@ fn foreign_snake_case_mute_flag_is_honored() {
         back.head().meta
     );
 }
+
+fn assert_fast_projection_matches_serde(entry: &Value) {
+    assert!(
+        super::fast::fast_project(entry).is_some(),
+        "test entry should take the fast path"
+    );
+    let fast = project(entry);
+    let reference = super::project_serde(entry.clone());
+    assert_eq!(format!("{fast:?}"), format!("{reference:?}"));
+    let owned = project_owned(entry.clone());
+    assert_eq!(format!("{owned:?}"), format!("{reference:?}"));
+}
+
+#[test]
+fn fast_projection_matches_serde_projection_for_user_and_assistant() {
+    let user = serde_json::json!({
+        "type": "user",
+        "uuid": "u-1",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "_codeagentRevision": 3,
+        "isSidechain": false,
+        "cwd": "D:\\work",
+        "userType": "external",
+        "version": "1.0.0",
+        "isMeta": true,
+        "isAutoWakeUp": false,
+        "isCompactSummary": false,
+        "isVisibleInTranscriptOnly": true,
+        "entrypoint": "cli",
+        "teamName": "team",
+        "agentName": "agent",
+        "promptId": "prompt",
+        "gitBranch": "main",
+        "slug": "slug",
+        "agentId": "agent-id",
+        "toolUseResult": {"ok": true},
+        "isUserPrompt": true,
+        "isMute": false,
+        "extra": "x",
+        "message": {
+            "id": "m-1",
+            "role": "user",
+            "synthesized": false,
+            "metadata": {"k": 1},
+            "content": "hello"
+        }
+    });
+    assert_fast_projection_matches_serde(&user);
+
+    let assistant = serde_json::json!({
+        "type": "assistant",
+        "uuid": "u-2",
+        "timestamp": "2026-01-01T00:00:01.000Z",
+        "_codeagentRevision": 4,
+        "isSidechain": false,
+        "cwd": "D:\\work",
+        "userType": "external",
+        "version": "1.0.0",
+        "message": {
+            "id": "m-2",
+            "type": "message",
+            "role": "assistant",
+            "providerId": "p",
+            "modelId": "m",
+            "metadata": {"a": 1},
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 4
+            },
+            "isApiError": false,
+            "stopReason": "end_turn",
+            "modelResponseId": "r",
+            "synthesized": true,
+            "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "text", "text": "hi"},
+                {"type": "tool_use", "id": "call", "name": "tool", "input": {"x": 1}}
+            ]
+        }
+    });
+    assert_fast_projection_matches_serde(&assistant);
+
+    let tool_result = serde_json::json!({
+        "type": "user",
+        "uuid": "u-3",
+        "timestamp": "2026-01-01T00:00:02.000Z",
+        "_codeagentRevision": 5,
+        "message": {
+            "id": "m-3",
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call", "content": "ok", "is_error": false}
+            ]
+        }
+    });
+    assert_fast_projection_matches_serde(&tool_result);
+
+    // 形状不符合快速路径时回退到完整投影，结果仍与参考实现一致。
+    for malformed in [
+        serde_json::json!({"type": "user", "uuid": "u-4"}),
+        serde_json::json!({"type": "user", "uuid": "u-4", "message": {"content": 1}}),
+        serde_json::json!({"type": "assistant", "uuid": "u-5", "message": {}}),
+    ] {
+        assert!(super::fast::fast_project(&malformed).is_none());
+        let fast = project(&malformed);
+        let reference = super::project_serde(malformed.clone());
+        assert_eq!(format!("{fast:?}"), format!("{reference:?}"));
+    }
+}

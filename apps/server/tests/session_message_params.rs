@@ -295,23 +295,24 @@ async fn assert_role_and_cursors(server: &Server, base: &str, all_ids: &[String]
     assert!(empty["cursor"]["next"].is_null(), "{empty}");
 }
 
-async fn assert_bindings_and_errors(server: &Server, base: &str, work: &Path) {
+async fn assert_ignored_bindings_and_errors(server: &Server, base: &str, work: &Path) {
+    let (code, baseline) = server.get(base).await;
+    assert_eq!(code, 200, "{baseline}");
     let directory = percent_encode(&work.to_string_lossy());
-    let (code, matched) = server.get(&format!("{base}?directory={directory}")).await;
-    assert_eq!(code, 200, "{matched}");
-    let (code, matched) = server.get(&format!("{base}?workspace={WORKSPACE}")).await;
-    assert_eq!(code, 200, "{matched}");
     let other = percent_encode(&work.parent().unwrap().join("other").to_string_lossy());
-    let (code, body) = server
-        .get(&format!(
-            "{base}?directory={directory}&workspace={WORKSPACE}"
-        ))
-        .await;
-    assert_invalid(code, &body, "directory and workspace together");
-    let (code, body) = server.get(&format!("{base}?directory={other}")).await;
-    assert_invalid(code, &body, "mismatched directory");
-    let (code, body) = server.get(&format!("{base}?workspace=wrong")).await;
-    assert_invalid(code, &body, "mismatched workspace");
+    for query in [
+        format!("directory={directory}"),
+        format!("directory={other}"),
+        "directory=relative/path".to_owned(),
+        format!("directory={directory}&workspace={WORKSPACE}"),
+        format!("workspace={WORKSPACE}"),
+        "workspace=wrong".to_owned(),
+        "workspace=+".to_owned(),
+    ] {
+        let (code, body) = server.get(&format!("{base}?{query}")).await;
+        assert_eq!(code, 200, "{query}: {body}");
+        assert_eq!(body, baseline, "{query}: {body}");
+    }
 
     for query in [
         "limit=-1",
@@ -371,7 +372,7 @@ async fn session_message_query_params_work_over_real_http() {
         "m4".to_owned(),
     ];
     assert_role_and_cursors(&server, &base, &all_ids).await;
-    assert_bindings_and_errors(&server, &base, &work).await;
+    assert_ignored_bindings_and_errors(&server, &base, &work).await;
     assert_subagent_expansion(&server, &base, &all_ids).await;
     server.shutdown().await;
 }

@@ -339,7 +339,13 @@ impl Session {
             .iter()
             .filter(|record| cut.is_none_or(|cut| record.revision <= cut))
             .collect();
-        let (log, dropped_unreadable) = replay_records(kept.iter().copied(), target_session_id);
+        let (log, dropped_unreadable) = replay_records(
+            kept.iter().copied(),
+            target_session_id,
+            self.inner.config.swap_dir(target_session_id),
+            self.inner.config.swap_ram_budget(),
+        )
+        .map_err(|error| ForkError::Persistence(error.to_string()))?;
         if dropped_unreadable > 0 {
             tracing::debug!(
                 target: LOG_TARGET,
@@ -369,6 +375,7 @@ impl Session {
         let entry = SessionEntry {
             context,
             log,
+            summary: None,
             generation: next_generation(),
             created_at_ms,
             permission_mode: init.permission_mode.unwrap_or(PermissionMode::Default),

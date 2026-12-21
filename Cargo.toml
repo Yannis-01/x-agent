@@ -156,6 +156,8 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+memmap2 = "0.9"
+rmp-serde = "1.3"
 session-state-contracts = { path = "crates/core/contracts/session-state-contracts" }
 agent-core-spec = { git = "ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git" }
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }

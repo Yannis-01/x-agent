@@ -149,6 +149,7 @@ async fn routes_require_an_authenticated_identity() {
     let (status, body) = request(&fixture.router, Method::GET, "/api/v2/mcp", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 
     let (status, body) = request(
         &fixture.router,
@@ -160,6 +161,7 @@ async fn routes_require_an_authenticated_identity() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 
     let (status, body) = request(
         &fixture.router,
@@ -171,6 +173,7 @@ async fn routes_require_an_authenticated_identity() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 
     let (status, body) = request(
         &fixture.router,
@@ -182,6 +185,7 @@ async fn routes_require_an_authenticated_identity() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["error_code"], "auth.invalid_request");
 }
 
 #[tokio::test]
@@ -313,6 +317,54 @@ async fn device_tokens_read_and_write_with_the_old_semantics() {
 }
 
 #[tokio::test]
+async fn add_reports_discriminator_and_branch_specific_missing_fields() {
+    let fixture = start().await;
+    let mut errors = Vec::new();
+    for payload in [
+        json!({}),
+        json!({"source":"invalid"}),
+        json!({"source":"market"}),
+        json!({"source":"config"}),
+    ] {
+        let (status, body) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/v1/mcp",
+            Some(RequestPrincipal::Launcher),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request");
+        errors.push(body["error"].clone());
+    }
+    assert_eq!(errors[0], errors[1]);
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid discriminator value")
+    );
+    assert_eq!(
+        errors[0]["details"]["validation_errors"][0]["path"][0],
+        "source"
+    );
+    assert_ne!(errors[2]["message"], errors[3]["message"]);
+    assert_eq!(
+        errors[2]["details"]["validation_errors"][0]["path"][0],
+        "mcpId"
+    );
+    assert_eq!(
+        errors[3]["details"]["validation_errors"][0]["path"][0],
+        "name"
+    );
+    assert_eq!(
+        errors[3]["details"]["validation_errors"][1]["path"][0],
+        "config"
+    );
+}
+
+#[tokio::test]
 async fn error_responses_keep_their_status_and_code() {
     let fixture = start().await;
 
@@ -348,6 +400,31 @@ async fn error_responses_keep_their_status_and_code() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "mcp.not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
+
+    let (status, body) = request(
+        &fixture.router,
+        Method::DELETE,
+        "/api/v2/mcp/missing",
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["error_code"], "mcp.not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
 
     // 没有匹配的问询不是请求错误：成功标志为假，状态码仍是 200。
     let (status, body) = request(

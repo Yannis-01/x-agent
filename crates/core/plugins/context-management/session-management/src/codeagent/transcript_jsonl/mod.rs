@@ -3,12 +3,14 @@
 pub(crate) mod format;
 mod identity;
 mod layout;
-mod lite;
+pub(crate) mod lite;
 mod load;
+mod raw_scan;
 mod store;
 mod stream;
 mod time;
 mod write_engine;
+mod write_init;
 
 pub use layout::TRANSCRIPT_SUFFIX;
 pub use layout::validate_session_id;

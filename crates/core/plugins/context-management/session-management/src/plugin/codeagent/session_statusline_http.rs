@@ -54,6 +54,6 @@ async fn statusline_route(
 /// 简报组装失败按语义映射状态码。
 fn statusline_error(error: StatuslineError) -> ApiError {
     match error {
-        StatuslineError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        StatuslineError::NotFound => ApiError::not_found("session.not_found", "Session not found"),
     }
 }

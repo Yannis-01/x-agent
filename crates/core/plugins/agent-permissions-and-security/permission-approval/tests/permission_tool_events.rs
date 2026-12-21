@@ -50,7 +50,7 @@ fn policy_input_with_id(tool: &str, arguments: Value, call_id: &str) -> Arc<Tool
     build_policy_input(tool, arguments, call_id, None)
 }
 
-/// 构造一次携带代理继承树的调用资料；继承树由 Agent Runtime 在准备调用时写入。
+/// 构造一次携带代理身份的调用资料；身份由 Agent Runtime 在准备调用时写入。
 fn policy_input_with_identity(
     tool: &str,
     arguments: Value,

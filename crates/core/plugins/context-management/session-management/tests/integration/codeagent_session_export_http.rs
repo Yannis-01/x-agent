@@ -255,6 +255,12 @@ async fn export_route_maps_failures_to_the_designed_status_codes() {
         ("not_found", "session.export.not_found"),
         "{body}"
     );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Session not found")
+    );
     let (status, body) = post_export(&routes, empty, "", "{}").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(error(&body).1, "session.export.not_found", "{body}");

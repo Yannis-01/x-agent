@@ -399,15 +399,32 @@ async fn requests_that_break_the_rules_are_rejected() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
 
-    for (method, path, body, status, code) in [
-        ("GET", "/api/v2/plugin", None, 401, "permission_denied"),
+    for (method, path, body) in [
+        ("GET", "/api/v1/session", None),
+        ("GET", "/api/v2/permission", None),
+        ("GET", "/api/v1/mcp", None),
+        ("GET", "/api/v2/event", None),
+        ("GET", "/api/v2/plugin", None),
         (
             "POST",
             "/api/v2/plugin/add",
             Some(serde_json::json!({"pluginId": "toolkit"})),
-            401,
-            "permission_denied",
         ),
+    ] {
+        let (status, response) = request(address, method, path, None, body.as_ref()).await;
+        assert_eq!(status, 401, "{method} {path}: {response}");
+        assert_eq!(
+            response["error"],
+            serde_json::json!({
+                "code": "unauthorized",
+                "error_code": "auth.invalid_request",
+                "message": "Missing authentication token"
+            }),
+            "{method} {path}"
+        );
+    }
+
+    for (method, path, body, status, code) in [
         (
             "POST",
             "/api/v2/marketplaces",
@@ -444,9 +461,8 @@ async fn requests_that_break_the_rules_are_rejected() {
             "not_found",
         ),
     ] {
-        // 没有令牌的请求不携带身份；带令牌的请求用于其余的检查。
-        let token = (code != "permission_denied").then_some(LAUNCHER);
-        let (actual, response) = request(address, method, path, token, body.as_ref()).await;
+        let (actual, response) =
+            request(address, method, path, Some(LAUNCHER), body.as_ref()).await;
         assert_eq!(actual, status, "{method} {path}: {response}");
         assert_eq!(response["code"], code, "{method} {path}: {response}");
     }

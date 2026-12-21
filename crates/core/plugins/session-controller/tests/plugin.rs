@@ -1712,8 +1712,59 @@ async fn prompt_async_rejects_empty_input_without_reaching_the_runtime() {
         .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body("  "))
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(response).await["code"], "validation");
+    assert_eq!(
+        body_json(response).await["error"]["details"]["validation_errors"][0]["path"][0],
+        "parts"
+    );
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+}
+
+#[tokio::test]
+async fn invalid_sdk_inputs_report_fields_without_starting_a_turn() {
+    use axum::http::Method;
+    let host = start().await;
+    host.mount().await;
+    for (method, path, payload, field, option) in [
+        (
+            Method::POST,
+            "/api/v1/session",
+            r#"{"permission_mode":"bogus"}"#,
+            "permission_mode",
+            Some("plan"),
+        ),
+        (
+            Method::PATCH,
+            "/api/v2/session/unknown",
+            r#"{"permission_mode":"bogus"}"#,
+            "permission_mode",
+            Some("bypassPermissions"),
+        ),
+        (Method::POST, PROMPT_PATH, "{}", "parts", None),
+        (Method::POST, PROMPT_PATH, r#"{"parts":[]}"#, "parts", None),
+        (
+            Method::POST,
+            PROMPT_PATH,
+            r#"{"parts":[{"type":"text","text":"hello"}],"input_type":"invalid_type"}"#,
+            "input_type",
+            Some("command"),
+        ),
+    ] {
+        let response = host.send(method, path, payload).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {field}");
+        let body = body_json(response).await;
+        let error = &body["error"];
+        assert_eq!(error["error_code"], "session.invalid_request", "{body}");
+        let issue = &error["details"]["validation_errors"][0];
+        assert_eq!(issue["path"][0], field, "{body}");
+        if let Some(option) = option {
+            assert_eq!(issue["message"], "Invalid option", "{body}");
+            assert!(
+                error["message"].as_str().unwrap().contains(option),
+                "{body}"
+            );
+        }
+    }
+    assert!(host.runtime.runs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1741,8 +1792,8 @@ async fn malformed_input_is_rejected_without_echoing_its_content() {
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response).await;
-    assert_eq!(body["code"], "validation");
-    assert_eq!(body["detail"], "invalid JSON request body");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(!body.to_string().contains("client-sent-value"));
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
 }
 
@@ -2779,9 +2830,13 @@ async fn cd_rejects_an_inaccessible_directory() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body_json(response).await["error"]["error_code"],
-        "session.invalid_request"
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["error_code"], "session.invalid_request");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("was not found")
     );
 }
 
@@ -2799,9 +2854,13 @@ async fn cd_reports_an_unknown_session() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        body_json(response).await["error"]["error_code"],
-        "session.not_found"
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["error_code"], "session.not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Session not found")
     );
 }
 

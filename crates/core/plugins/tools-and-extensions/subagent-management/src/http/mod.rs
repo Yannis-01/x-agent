@@ -464,52 +464,45 @@ impl AgentRoutes {
     }
 }
 
-/// 由类别和说明文字组成一个错误响应。`ApiError::new` 只在类别与状态码
-/// 不匹配时返回错误，这里给出的组合都在允许的范围之内。
-fn api_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Response {
-    ApiError::new(status, code, message)
-        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
-        .into_response()
-}
-
 fn unavailable() -> Response {
-    api_error(
+    ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         ApiErrorCode::ServiceUnavailable,
         "subagent catalogue is not mounted",
     )
+    .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+    .with_error_code("agent.unavailable")
+    .into_response()
 }
 
 fn unauthorized() -> Response {
-    api_error(
-        StatusCode::UNAUTHORIZED,
-        ApiErrorCode::Unauthorized,
-        "Bearer token required",
-    )
+    ApiError::bearer_required().into_response()
 }
 
 fn validation(message: impl Into<String>) -> Response {
-    ApiError::invalid_request("validation", message).into_response()
+    ApiError::invalid_request("agent.invalid_request", message).into_response()
 }
 
 fn catalogue_error(error: AgentCatalogError) -> Response {
-    let status = match &error {
-        AgentCatalogError::NotFound(_) => StatusCode::NOT_FOUND,
-        AgentCatalogError::Invalid(_, _) | AgentCatalogError::Unsupported(_) => {
-            StatusCode::BAD_REQUEST
+    let (status, code) = match &error {
+        AgentCatalogError::NotFound(name) => {
+            return ApiError::not_found("agent.not_found", format!("Agent \"{name}\" not found"))
+                .into_response();
         }
-        AgentCatalogError::Conflict(_) => StatusCode::CONFLICT,
-        AgentCatalogError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        AgentCatalogError::Invalid(_, _) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
+        AgentCatalogError::Conflict(_) => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+        AgentCatalogError::Unsupported(_) => {
+            (StatusCode::BAD_REQUEST, ApiErrorCode::UnsupportedFeature)
+        }
+        AgentCatalogError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiErrorCode::ServiceUnavailable,
+        ),
     };
-    let error = error.to_string();
-    match status {
-        StatusCode::NOT_FOUND => ApiError::not_found("not_found", error).into_response(),
-        StatusCode::CONFLICT => api_error(status, ApiErrorCode::Conflict, error),
-        StatusCode::SERVICE_UNAVAILABLE => {
-            api_error(status, ApiErrorCode::ServiceUnavailable, error)
-        }
-        _ => ApiError::invalid_request("validation", error).into_response(),
-    }
+    ApiError::new(status, code, error.to_string())
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code(format!("agent.{}", code.as_str()))
+        .into_response()
 }
 
 /// 一次目录查询没有拿到结果的原因。
@@ -524,7 +517,9 @@ impl QueryFailure {
         match self {
             Self::Catalogue(error) => catalogue_error(error),
             // 查询任务没有正常结束：按内部错误处理，不把请求挂死。
-            Self::Task(error) => ApiError::internal(error.to_string()).into_response(),
+            Self::Task(error) => ApiError::internal(error.to_string())
+                .with_error_code("agent.server_error")
+                .into_response(),
         }
     }
 }

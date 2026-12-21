@@ -639,35 +639,60 @@ fn select_prefilter_decides_without_parsing_json() {
     );
     let modern_user = br#"{"type":"user","uuid":"u","_codeagentRevision":1}"#;
     let modern_summary = br#"{"type":"summary","uuid":"s","_codeagentRevision":2}"#;
-    assert!(selected.skips_before_parsing(modern_user));
-    assert!(!selected.skips_before_parsing(modern_summary));
+    assert!(selected.skips_before_parsing(modern_user, false));
+    assert!(!selected.skips_before_parsing(modern_summary, false));
+    // 现代文件确认后只看行首的 type/subtype，同样得到正确结论。
+    assert!(selected.skips_before_parsing(modern_user, true));
+    assert!(!selected.skips_before_parsing(modern_summary, true));
+    assert!(selected.skips_before_parsing(
+        br#"{"type":"system","subtype":"metadata_changed","_codeagentRevision":1,"name":"cwd"}"#,
+        true
+    ));
+    assert!(selected.skips_before_parsing(
+        br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#,
+        true
+    ));
+    assert!(selected.skips_before_parsing(
+        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#,
+        true
+    ));
 
     // 旧格式没有行内修订号：修订号按条数编号，不能跳过。
-    assert!(!selected.skips_before_parsing(br#"{"type":"user","uuid":"u"}"#));
+    assert!(!selected.skips_before_parsing(br#"{"type":"user","uuid":"u"}"#, false));
     // 分支指针没有行内修订号，交给完整解析（分支判定不能丢）。
     assert!(!selected.skips_before_parsing(
-        br#"{"type":"branch","parentSessionId":"p","parentRevision":1,"format":2}"#
+        br#"{"type":"branch","parentSessionId":"p","parentRevision":1,"format":2}"#,
+        false,
     ));
     // 键值含转义、重复键等无法可靠判别的情况交给完整解析。
-    assert!(!selected.skips_before_parsing(br#"{"\u0074ype":"user","_codeagentRevision":1}"#));
     assert!(
-        !selected
-            .skips_before_parsing(br#"{"type":"user","type":"summary","_codeagentRevision":1}"#)
+        !selected.skips_before_parsing(br#"{"\u0074ype":"user","_codeagentRevision":1}"#, false,)
     );
-    assert!(!selected.skips_before_parsing(b"not json"));
+    assert!(!selected.skips_before_parsing(
+        br#"{"type":"user","type":"summary","_codeagentRevision":1}"#,
+        false
+    ));
+    assert!(!selected.skips_before_parsing(b"not json", false));
+    assert!(!selected.skips_before_parsing(b"not json", true));
     // 只看顶层 type：嵌套 message.type 不影响。
     assert!(selected.skips_before_parsing(
-        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#
+        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#,
+        false,
+    ));
+    assert!(selected.skips_before_parsing(
+        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#,
+        true,
     ));
     // 按 subtype 判别的 system 条目同样预判准确。
-    assert!(
-        selected
-            .skips_before_parsing(br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#)
-    );
+    assert!(selected.skips_before_parsing(
+        br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#,
+        false,
+    ));
 
     // 没开 select / 跳过快照时从不预判。
     let plain = plan(ReadStreamParams::default(), ReadChunk::Single);
-    assert!(!plain.skips_before_parsing(modern_user));
+    assert!(!plain.skips_before_parsing(modern_user, false));
+    assert!(!plain.skips_before_parsing(modern_user, true));
 
     // 跳过快照也会提前剔除。
     let skip = plan(
@@ -677,10 +702,15 @@ fn select_prefilter_decides_without_parsing_json() {
         },
         ReadChunk::Single,
     );
-    assert!(
-        skip.skips_before_parsing(br#"{"type":"file-history-snapshot","_codeagentRevision":3}"#)
-    );
-    assert!(!skip.skips_before_parsing(modern_user));
+    assert!(skip.skips_before_parsing(
+        br#"{"type":"file-history-snapshot","_codeagentRevision":3}"#,
+        false,
+    ));
+    assert!(skip.skips_before_parsing(
+        br#"{"type":"file-history-snapshot","_codeagentRevision":3}"#,
+        true,
+    ));
+    assert!(!skip.skips_before_parsing(modern_user, false));
 }
 
 #[test]

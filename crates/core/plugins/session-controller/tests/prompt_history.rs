@@ -240,9 +240,11 @@ async fn prompt_history_rejects_invalid_query() {
     // 缺少必填的目录由查询提取器按同一错误码拒绝。
     let response = host.get(HISTORY).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["error_code"], "session.invalid_request");
     assert_eq!(
-        body_json(response).await["error"]["error_code"],
-        "session.invalid_request"
+        body["error"]["details"]["validation_errors"][0]["path"][0],
+        "directory"
     );
 }
 

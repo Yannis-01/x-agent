@@ -31,7 +31,7 @@ async fn an_absent_registry_is_reported_as_unavailable() {
             .await
             .expect("read the response body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("body is JSON");
-        assert_eq!(body["code"], "unavailable");
-        assert_eq!(body["detail"], "task registry is unavailable");
+        assert_eq!(body["error"]["code"], "service_unavailable");
+        assert_eq!(body["error"]["message"], "task registry is unavailable");
     }
 }

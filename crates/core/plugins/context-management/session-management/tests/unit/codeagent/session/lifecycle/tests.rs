@@ -1,7 +1,7 @@
 use super::*;
 use crate::support::{
     InMemoryBackend, RecordedEvent, RecordingEventSink, meta_service, stored_cwd, test_config,
-    transcript_service_with_pending,
+    transcript_service_with_pending, user_message,
 };
 use context_management_contracts::session::session::SessionApi;
 
@@ -354,7 +354,8 @@ async fn a_workspace_with_only_an_id_falls_back_to_the_process_cwd() {
             session_project_dir: PathBuf::new(),
             parent_session_id: None,
         },
-        log: MessageLog::new(),
+        log: ViewLog::new(std::env::temp_dir().join("codeagent-test-swap"), 0),
+        summary: None,
         generation: 1,
         created_at_ms: 0,
         permission_mode: PermissionMode::Default,
@@ -824,4 +825,35 @@ async fn create_reuses_an_id_that_is_being_disposed() {
         .unwrap();
 
     assert_eq!(handle.context.session_id, id);
+}
+
+/// 活跃 /message 快照持有已封存 mmap 段时关闭会话：不能误删段文件；快照释放后清理实例目录。
+#[tokio::test]
+async fn snapshot_stream_survives_close_and_cleans_swap_after_release() {
+    let h = harness();
+    let work = directory(&h, "work");
+    let handle = create_in(&h, "stream-close", &work).await;
+    let sid = handle.context.session_id.clone();
+    let big = user_message("big", &"x".repeat(9 * 1024 * 1024));
+    h.session.append_message(&sid, big, None).await.unwrap();
+    let snapshot = h.session.message_stream_snapshot(&sid, None).await.unwrap();
+    let big_slot = snapshot
+        .slots()
+        .iter()
+        .copied()
+        .find(|&slot| snapshot.load(slot).unwrap().head().id.0 == "big")
+        .expect("snapshot contains the big message");
+    let swap_base = h._dir.path().join("swap").join(sid.as_str());
+    assert!(swap_base.exists(), "打开后应有 swap 实例目录");
+    h.session.close_session(&sid, None).await.unwrap();
+    assert_eq!(
+        snapshot.load(big_slot).unwrap().head().id.0,
+        "big",
+        "活跃快照仍可读取已封存段"
+    );
+    drop(snapshot);
+    assert!(
+        !swap_base.exists(),
+        "最后一个快照释放后应清理 swap 实例目录与会话基目录"
+    );
 }
