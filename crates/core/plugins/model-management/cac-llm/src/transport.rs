@@ -2,6 +2,7 @@
 
 use crate::https::{GatewayRequestOptions, invalid_gateway_url};
 use agent_model_inference_support::{
+    observation::{HttpAttemptStage, ModelHttpAttempt, strip_model_trace_headers},
     protocol_failure,
     sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
 };
@@ -20,6 +21,7 @@ use model_access_contracts::inference::{
     RawUpstreamError, RetryAdvice, SendFailure, TimerSet, Transport, TransportFuture,
 };
 use std::{
+    future::Future,
     io,
     sync::{
         Arc,
@@ -72,9 +74,10 @@ pub(crate) enum GatewayClient {
 impl GatewayClient {
     pub(crate) async fn request(
         &self,
-        request: Request<Full<Bytes>>,
+        mut request: Request<Full<Bytes>>,
         before_send: impl FnOnce() -> Result<(), ErrorCategory>,
     ) -> Result<Response<hyper::body::Incoming>, ModelFailure> {
+        strip_model_trace_headers(request.headers_mut());
         let response = match self {
             Self::Https(slot) => {
                 let client = shared_client(slot, build_https_client).await?;
@@ -209,7 +212,6 @@ pub(crate) struct HttpTransport {
     pub(crate) bearer: HeaderValue,
     pub(crate) request_options: Arc<GatewayRequestOptions>,
     pub(crate) context: CallContext,
-    pub(crate) model: String,
     pub(crate) active: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) require_current_route: bool,
     pub(crate) has_model_content: fn(&Frame) -> bool,
@@ -237,14 +239,15 @@ impl HttpTransport {
     }
 }
 
-impl Transport for HttpTransport {
-    fn send<'a>(
+impl HttpTransport {
+    pub(crate) fn send_frames<'a>(
         &'a self,
         encoded: EncodedRequest,
         timers: &'a TimerSet,
         signal: &'a CancellationToken,
-    ) -> TransportFuture<'a> {
-        Box::pin(async move {
+    ) -> impl Future<Output = Result<(FrameStream, ModelHttpAttempt), SendFailure>> + Send + 'a
+    {
+        async move {
             self.check_route(&self.context, signal)
                 .map_err(local_failure)?;
             if self.sent.swap(true, Ordering::AcqRel) {
@@ -275,33 +278,38 @@ impl Transport for HttpTransport {
             if let Some(deadline) = Instant::now().checked_add(timers.end_to_end) {
                 context.deadline = context.deadline.min(deadline);
             }
+            let method = request.method().clone();
+            let mut observation = None;
             let response = within_call(&context, async {
                 self.debug.record(&request).await;
                 tokio::time::timeout_at(
                     sse_timers.first_content,
-                    self.client
-                        .request(request, || self.check_route(&context, signal)),
+                    self.client.request(request, || {
+                        self.check_route(&context, signal)?;
+                        observation = Some(ModelHttpAttempt::start(&method));
+                        Ok(())
+                    }),
                 )
                 .await
                 .map_err(|_| ErrorCategory::Timeout)?
             })
-            .await
-            .map_err(|failure| {
-                SendFailure::Normalized(AttemptFailure {
-                    terminal: failure.into(),
-                    advice: RetryAdvice::default(),
-                })
-            })?;
+            .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(failure) => {
+                    if let Some(observation) = observation {
+                        observation.fail(HttpAttemptStage::Send, failure.category);
+                    }
+                    return Err(SendFailure::Normalized(AttemptFailure {
+                        terminal: failure.into(),
+                        advice: RetryAdvice::default(),
+                    }));
+                }
+            };
+            let mut observation = observation.expect("response requires a send");
             let status = response.status().as_u16();
+            observation.headers(status);
             agent_model_inference_support::observation::record_response(status, streaming);
-            tracing::info!(
-                target: HTTPS_MODEL_REQUEST_TARGET,
-                turn_id = context.turn_id.as_ref().map(core_contracts::TurnId::as_str),
-                model = %self.model,
-                status,
-                streaming,
-                "HTTPS model request returned headers"
-            );
             if !response.status().is_success() {
                 // The body read may time out or be dropped by the outer stream.
                 cac_llm_contracts::request_log::observe_attempt(
@@ -332,8 +340,12 @@ impl Transport for HttpTransport {
                         .and_then(Result::ok),
                     )
                 })
-                .await
-                .map_err(local_failure)?;
+                .await;
+                match &body {
+                    Ok(_) => observation.finish(),
+                    Err(category) => observation.fail(HttpAttemptStage::Response, *category),
+                }
+                let body = body.map_err(local_failure)?;
                 cac_llm_contracts::request_log::observe_attempt(
                     cac_llm_contracts::request_log::AttemptEvent::HttpError(
                         status,
@@ -365,16 +377,24 @@ impl Transport for HttpTransport {
                     .and_then(|value| value.split(';').next())
                     .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(JSON));
             self.json_fallback.store(fallback, Ordering::Release);
+            let accept = if streaming && !fallback {
+                EVENT_STREAM
+            } else {
+                JSON
+            };
+            let body = match checked_body(response, accept) {
+                Ok(body) => body,
+                Err(category) => {
+                    observation.fail(HttpAttemptStage::Response, category);
+                    return Err(local_response_failure(category, status));
+                }
+            };
             let frames = if streaming && !fallback {
-                let body = checked_body(response, EVENT_STREAM)
-                    .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(
                     body_frames(body, context, sse_timers, self.has_model_content)
                         .map(move |frame| frame.map_err(|error| raw_stream_failure(error, status))),
                 ) as _
             } else {
-                let body = checked_body(response, JSON)
-                    .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(stream::once(async move {
                     within_call(
                         &context,
@@ -388,10 +408,46 @@ impl Transport for HttpTransport {
                     .map_err(|failure| raw_stream_failure(failure, status))
                 })) as _
             };
-            Ok(FrameStream {
-                status_code: Some(status),
-                frames,
-            })
+            Ok((
+                FrameStream {
+                    status_code: Some(status),
+                    frames,
+                },
+                observation,
+            ))
+        }
+    }
+}
+
+impl Transport for HttpTransport {
+    fn send<'a>(
+        &'a self,
+        encoded: EncodedRequest,
+        timers: &'a TimerSet,
+        signal: &'a CancellationToken,
+    ) -> TransportFuture<'a> {
+        Box::pin(async move {
+            let (mut response, observation) = self.send_frames(encoded, timers, signal).await?;
+            // Direct Transport callers have only the raw frame lifecycle; dispatch uses
+            // send_frames so the codec's terminal, not TCP EOF, settles the attempt.
+            let mut frames = response.frames;
+            response.frames = Box::pin(async_stream::stream! {
+                while let Some(frame) = frames.next().await {
+                    if let Err(raw) = &frame {
+                        let category = match raw.transport_error.as_deref() {
+                            Some("cancelled") => ErrorCategory::Cancelled,
+                            Some("timeout") => ErrorCategory::Timeout,
+                            _ => ErrorCategory::Unavailable,
+                        };
+                        observation.fail(HttpAttemptStage::Response, category);
+                        yield frame;
+                        return;
+                    }
+                    yield frame;
+                }
+                observation.finish();
+            });
+            Ok(response)
         })
     }
 }

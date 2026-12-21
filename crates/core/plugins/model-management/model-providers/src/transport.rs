@@ -2,7 +2,9 @@
 
 use agent_codec_openai_chat::streaming::{UsageMode, decode_frames, has_model_content};
 use agent_model_inference_support::RequestBodyDebug;
-use agent_model_inference_support::observation::{record_response, record_send_error};
+use agent_model_inference_support::observation::{
+    HttpAttemptStage, ModelHttpAttempt, record_response, record_send_error,
+};
 pub(super) use agent_model_inference_support::sse::within_call;
 use agent_model_inference_support::sse::{
     SseTimers, body_frames, check_active, checked_body, read_bytes,
@@ -24,9 +26,19 @@ pub(super) async fn complete(
     addr: SocketAddr,
     bearer: Option<&HeaderValue>,
     payload: Bytes,
+    context: &CallContext,
     debug: RequestBodyDebug,
 ) -> Result<Bytes, ErrorCategory> {
-    exchange(addr, bearer, payload, "application/json", debug, read_bytes).await
+    exchange(
+        addr,
+        bearer,
+        payload,
+        "application/json",
+        context,
+        debug,
+        |body| async { read_bytes(body).await.map(|bytes| (bytes, None)) },
+    )
+    .await
 }
 
 pub(super) fn stream<'a>(
@@ -41,19 +53,20 @@ pub(super) fn stream<'a>(
         // Keep the connection inside the stream. One buffered chunk provides backpressure
         // while allowing HTTP/1 and the SSE consumer to advance in the same task.
         let (send, mut output) = tokio::sync::mpsc::channel(1);
-        let exchange = within_call(context, exchange(
-            addr, bearer, payload, "text/event-stream", debug, |body| async move {
+        let exchange = exchange(
+            addr, bearer, payload, "text/event-stream", context, debug, |body| async move {
                 let frames = body_frames(body, context.clone(), SseTimers::start(), has_model_content);
                 let mut chunks = decode_frames(frames, enabled_tools, UsageMode::Strict, || check_active(context));
                 while let Some(chunk) = chunks.next().await {
-                    if matches!(chunk, ModelChunk::Finish(_)) {
-                        return Ok(chunk);
+                    if let ModelChunk::Finish(result) = &chunk {
+                        let failure = result.as_ref().err().map(|error| error.category);
+                        return Ok((chunk, failure));
                     }
                     send.send(chunk).await.map_err(|_| ErrorCategory::Cancelled)?;
                 }
                 Err(ErrorCategory::Unavailable)
             },
-        ));
+        );
         tokio::pin!(exchange);
         loop {
             tokio::select! {
@@ -86,7 +99,7 @@ pub(super) fn structured<'a>(
     Box::pin(async_stream::stream! {
         let (send,mut output) = tokio::sync::mpsc::channel(1);
         let accept = if streaming {"text/event-stream"} else {"application/json"};
-        let request = within_call(context, exchange(addr, bearer, payload, accept, debug, |body| async move {
+        let request = exchange(addr, bearer, payload, accept, context, debug, |body| async move {
             let frames: agent_model_inference_support::WireFrames<'static> = if streaming {
                 body_frames(body, context.clone(), SseTimers::start(), has_model_content)
             } else {
@@ -101,11 +114,14 @@ pub(super) fn structured<'a>(
                 frames, header, context.cancellation_token.clone(), streaming, UsageMode::Strict);
             while let Some(item) = decoded.next().await {
                 let chunk = item.unwrap_or_else(|error|Chunk::Finish(Err(error.terminal.into())));
-                if matches!(chunk, Chunk::Finish(_)) { return Ok(chunk); }
+                if let Chunk::Finish(result) = &chunk {
+                    let failure = result.as_ref().err().map(|error| error.category);
+                    return Ok((chunk, failure));
+                }
                 send.send(chunk).await.map_err(|_|ErrorCategory::Cancelled)?;
             }
             Err(ErrorCategory::Unavailable)
-        }));
+        });
         tokio::pin!(request);
         loop {
             tokio::select! {
@@ -131,17 +147,13 @@ async fn exchange<T, F>(
     bearer: Option<&HeaderValue>,
     payload: Bytes,
     accept: &'static str,
+    context: &CallContext,
     debug: RequestBodyDebug,
     read: impl FnOnce(Incoming) -> F,
 ) -> Result<T, ErrorCategory>
 where
-    F: Future<Output = Result<T, ErrorCategory>>,
+    F: Future<Output = Result<(T, Option<ErrorCategory>), ErrorCategory>>,
 {
-    // 直接连接构造时校验的 SocketAddr，忽略代理设置，也无需 DNS 解析。
-    let socket = TcpStream::connect(addr).await.map_err(send_failure)?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(send_failure)?;
     let mut request = Request::post(CHAT_PATH)
         .header(header::HOST, addr.to_string())
         .header(header::CONTENT_TYPE, "application/json")
@@ -154,21 +166,48 @@ where
         .body(Full::new(payload))
         .map_err(|_| ErrorCategory::Internal)?;
 
-    let exchange = async move {
-        debug.record(&request).await;
-        let response = sender.send_request(request).await.map_err(send_failure)?;
-        record_response(response.status().as_u16(), accept == "text/event-stream");
-        read(checked_body(response, accept)?).await
-    };
+    let mut observation = None;
+    let mut status = None;
+    let result = within_call(context, async {
+        let observation = observation.insert(ModelHttpAttempt::start(request.method()));
+        // 直接连接预先校验的 SocketAddr，忽略代理设置，也无需 DNS。
+        let socket = TcpStream::connect(addr).await.map_err(send_failure)?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(send_failure)?;
+        let exchange = async {
+            debug.record(&request).await;
+            let response = sender.send_request(request).await.map_err(send_failure)?;
+            status = Some(response.status());
+            observation.headers(response.status().as_u16());
+            record_response(response.status().as_u16(), accept == "text/event-stream");
+            read(checked_body(response, accept)?).await
+        };
 
-    // 请求和连接在同一 Future 中驱动。取消或超时自然关闭本次连接。
-    tokio::pin!(exchange, connection);
-    tokio::select! {
-        biased;
-        result = &mut exchange => result,
-        result = &mut connection => {
-            result.map_err(|_| ErrorCategory::Unavailable)?;
-            exchange.await
+        // 请求和连接在同一 Future 中驱动。取消或超时自然关闭本次连接。
+        tokio::pin!(exchange, connection);
+        tokio::select! {
+            biased;
+            result = &mut exchange => result,
+            result = &mut connection => {
+                result.map_err(|_| ErrorCategory::Unavailable)?;
+                exchange.await
+            }
         }
+    })
+    .await;
+    let Some(observation) = observation else {
+        return result.map(|(terminal, _)| terminal);
+    };
+    let failure = match &result {
+        Ok((_, failure)) => *failure,
+        Err(category) => Some(*category),
+    };
+    match (status, failure) {
+        (Some(status), _) if !status.is_success() => observation.finish(),
+        (Some(_), Some(category)) => observation.fail(HttpAttemptStage::Response, category),
+        (None, Some(category)) => observation.fail(HttpAttemptStage::Send, category),
+        (_, None) => observation.finish(),
     }
+    result.map(|(terminal, _)| terminal)
 }
