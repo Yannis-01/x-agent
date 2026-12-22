@@ -123,7 +123,7 @@ struct Binding {
 /// 替身的共享状态：事件日志、放行信号和各项按调用或全局的设置。
 struct State {
     /// 事件日志：每一项是一次调用经过，按发生顺序。
-    events: Mutex<Vec<(String, CallEvent)>>,
+    events: Mutex<Vec<(String, CallEvent, Option<String>)>>,
     /// 每个调用各自的放行信号，按调用标识索引。
     gates: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
     /// 测试为每个调用指定的失败说明，按调用标识索引；没有指定的调用成功并返回默认文字。
@@ -192,7 +192,24 @@ impl FakeToolRuntime {
 
     /// 按发生顺序返回调用经过；每一项是调用标识和它的经过。
     pub fn events(&self) -> Vec<(String, CallEvent)> {
-        self.state.events.lock().unwrap().clone()
+        self.state
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, event, _)| (id.clone(), *event))
+            .collect()
+    }
+
+    /// 准备、调用和异步放行后各自观察到的活动 span。
+    pub fn observed_spans(&self) -> Vec<Option<String>> {
+        self.state
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, span)| span.clone())
+            .collect()
     }
 
     /// 返回已准备的调用标识，按准备发生的顺序。
@@ -412,11 +429,11 @@ impl FakeToolRuntime {
 
     /// 记录一次调用经过。
     fn record(&self, id: &str, event: CallEvent) {
-        self.state
-            .events
-            .lock()
-            .unwrap()
-            .push((id.to_owned(), event));
+        self.state.events.lock().unwrap().push((
+            id.to_owned(),
+            event,
+            agent_observation::current_context().map(|ctx| ctx.span_id().to_owned()),
+        ));
     }
 }
 
