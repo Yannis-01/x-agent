@@ -200,7 +200,9 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             session_id = &self.session_id,
         );
         tracing::error!(
+            target: crate::LOG_TARGET,
             session_id = %self.session_id,
+            agent_id = %self.agent_id(),
             instance_generation = self.generation,
             "error.type" = error.code(),
             "runtime_session_requires_review"

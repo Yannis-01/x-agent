@@ -45,20 +45,20 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 
 Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_agent_runtime`（由 agent-runtime 以常量 `LOG_TARGET` 导出）。Loop 自身不向标准输出或标准错误写入任何内容。
 
+Run 作用域内的诊断事件统一携带 `session_id` 和 `agent_id`，便于在同一日志文件中区分主代理、子代理及其运行。无法取得实例配置的全局会话事件只保留 `session_id`，详见实现侧的日志说明。
+
 每个普通 Phase（Context Assembly、Model Request、Tool Execution）在开始和结束时各记录一条事件。阶段因停止或前置错误而未执行业务时，这两条事件照常记录。
 
 | 事件 | 级别 | 字段 | 触发时机 |
 |---|---|---|---|
 | `phase_started` | `debug` | `phase`、`turn_id` | 进入阶段时，在前置扩展之前 |
 | `phase_finished` | `debug` | `phase`、`turn_id`、`result`、`skipped` | 阶段结果确定之后，在后置扩展之前 |
-| `model_chunk` | `debug` | `sequence`、`chunk_type` 及该分片的规模、token 用量或结果字段 | 模型每返回一个流式分片 |
+| `model_stream_failed` | `warn` | `session_id`、`agent_id`、`stream_chunks`、`category`、已知 token 用量 | 模型流以失败终态结束时记录一次 |
 | `llm_runtime_service_lookup_failed` | `warn` | `error` | 模型请求阶段查找 `LlmRuntimeService` 失败 |
 | `part_event_emit_failed` | `debug` | `event`、`error` | 内容块事件发布失败时，`event` 为事件名称 |
 | `loop_finished` | `debug` | `report` | `run()` 返回前，值为本次 `LoopReport` |
 
-`model_chunk` 受环境变量 `CODEAGENT_DEBUG_MODEL_CHUNKS` 控制：取值为 `0` 时不记录分片，其余取值和未设置时记录。该变量在每次模型请求时读取一次。
-
-`model_chunk` 的字段直接记录事件类型、块索引、内容长度、token 用量或错误类别，仅保留定位模型流所需的信息。模型可见文本、推理文本、工具参数、工具结果和扩展载荷不写入诊断日志；需要查看完整模型内容时应使用会话记录或分片事件。
+模型流成功时不逐片记录，避免推理增量产生高频日志。失败时由 `model_stream_failed` 记录一次终态摘要，包含流分片数量、失败类别和已知 token 用量。模型可见文本、推理文本、工具参数、工具结果和扩展载荷不写入诊断日志，需要查看完整模型内容时应使用会话记录或分片事件。
 
 日志由 `bootstrap-runtime` 宿主统一写入 `logs/core.log.<UTC 日期>`。SDK 终端模式使用服务数据目录，不把 tracing 诊断镜像到终端；其他启动形态使用工作目录，并把白名单内的诊断写到 stderr。被 SDK 启动器拉起但未设置 `CODEAGENT3_DEFAULT_DEBUG` 时，stderr 仅保留 WARN 及以上。Loop 自身不安装 subscriber，按 `target` 可在统一文件中检索 Loop 与子代理、团队协调的诊断。日志写入失败不会中断 Loop。
 
