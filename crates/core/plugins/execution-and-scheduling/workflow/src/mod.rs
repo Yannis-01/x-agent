@@ -14,6 +14,7 @@
 
 pub mod adapters;
 pub mod api;
+pub mod builtin;
 pub mod contract;
 pub mod discovery;
 pub mod execution;
