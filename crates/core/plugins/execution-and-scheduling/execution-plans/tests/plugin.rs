@@ -104,7 +104,7 @@ fn the_plugin_declares_its_dependencies() {
             workflow: None,
         })
         .entries();
-    // 八个依赖都在声明里：四个必需的构成 goal 的工作面，四个可选的各自只影响一个入口或一项能力。
+    // 十个依赖都在声明里：四个必需的构成 goal 的工作面，六个可选的各自只影响一个入口或一项能力。
     for name in [
         tool_execution_contracts::ToolRuntimeService::NAME,
         AgentRuntimeService::NAME,
@@ -114,6 +114,8 @@ fn the_plugin_declares_its_dependencies() {
         ModelSelector::NAME,
         HttpServerService::NAME,
         SlashCommandRegistryService::NAME,
+        task_jobs_contracts::services::TaskJobsService::NAME,
+        subagent_contracts::services::SubagentService::NAME,
     ] {
         assert!(
             entries.iter().any(|entry| entry.name == name),

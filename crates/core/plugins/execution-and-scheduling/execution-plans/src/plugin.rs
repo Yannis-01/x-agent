@@ -163,6 +163,10 @@ impl Plugin for ExecutionPlansPlugin {
             .optional::<ContextAttachmentsService>()
             .optional::<SlashCommandRegistryService>()
             .optional::<core_runtime_services::http_server::HttpServerService>()
+            // Workflow 装配还需要任务登记表与子代理端口；未声明时 Cordis 不会把它们暴露给本插件，
+            // 工作流的工具与路由会被整体跳过。
+            .optional::<task_jobs_contracts::services::TaskJobsService>()
+            .optional::<subagent_contracts::services::SubagentService>()
             // 传输适配器在场时登记 `session.goal.updated` 的公开投影；缺席时目标事件仍照常发布。
             .optional::<PublicEventMappingService>()
     }
