@@ -203,8 +203,8 @@
     {
       "key": "domain-purity:tool-name-rules:crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs",
       "design_ref": "开发视图 §14.4 / A-CORE-12（按工具元数据匹配规则）",
-      "gap": "approval rules hardcode Bash/PowerShell tool names: crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs (2 hits)",
-      "hits": 2
+      "gap": "approval rules hardcode Bash/PowerShell tool names: crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs (3 hits)",
+      "hits": 3
     },
     {
       "key": "layer-edge:crates/core/plugins/tools-and-extensions/skill-management->crates/core/plugins/tools-and-extensions/tool-runtime",
