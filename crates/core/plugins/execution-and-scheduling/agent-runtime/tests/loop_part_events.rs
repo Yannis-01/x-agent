@@ -40,6 +40,8 @@ struct Seen {
     /// (内容块标识, 字段)
     chunks: Vec<(String, LlmChunkField)>,
     chunk_messages: Vec<String>,
+    /// 所有公开回复事件的统一发布顺序。
+    timeline: Vec<&'static str>,
 }
 
 impl Seen {
@@ -164,7 +166,9 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
     {
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmReplyStartedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().started.push((
+            let mut seen = sink.lock().unwrap();
+            seen.timeline.push("started");
+            seen.started.push((
                 payload.properties.message_id,
                 payload.properties.provider_id,
                 payload.properties.model_id,
@@ -178,7 +182,9 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmReplyCompletedEvent>::sync(
             move |_, payload| {
-                sink.lock().unwrap().completed.push((
+                let mut seen = sink.lock().unwrap();
+                seen.timeline.push("completed");
+                seen.completed.push((
                     payload.properties.message_id,
                     outcome_name(&payload.properties.outcome),
                     outcome_detail(&payload.properties.outcome),
@@ -192,7 +198,9 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmBlockReceivedEvent>::sync(
             move |_, payload| {
-                sink.lock().unwrap().blocks.push((
+                let mut seen = sink.lock().unwrap();
+                seen.timeline.push("block");
+                seen.blocks.push((
                     payload.properties.block.message_id,
                     payload.properties.block.part_id,
                     block_kind(&payload.properties.block.content),
@@ -207,6 +215,7 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
         ctx.on(Listener::<LlmChunkReceivedEvent>::sync(
             move |_, payload| {
                 let mut seen = sink.lock().unwrap();
+                seen.timeline.push("chunk");
                 seen.chunk_messages.push(payload.properties.message_id);
                 seen.chunks
                     .push((payload.properties.part_id, payload.properties.field));
@@ -601,7 +610,9 @@ fn failing_listeners(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<See
     {
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmReplyStartedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().started.push((
+            let mut seen = sink.lock().unwrap();
+            seen.timeline.push("started");
+            seen.started.push((
                 payload.properties.message_id,
                 String::new(),
                 String::new(),
@@ -617,7 +628,9 @@ fn failing_listeners(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<See
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmReplyCompletedEvent>::sync(
             move |_, payload| {
-                sink.lock().unwrap().completed.push((
+                let mut seen = sink.lock().unwrap();
+                seen.timeline.push("completed");
+                seen.completed.push((
                     payload.properties.message_id,
                     outcome_name(&payload.properties.outcome),
                     String::new(),
@@ -633,7 +646,9 @@ fn failing_listeners(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<See
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<LlmBlockReceivedEvent>::sync(
             move |_, payload| {
-                sink.lock().unwrap().blocks.push((
+                let mut seen = sink.lock().unwrap();
+                seen.timeline.push("block");
+                seen.blocks.push((
                     String::new(),
                     payload.properties.block.part_id,
                     block_kind(&payload.properties.block.content),
@@ -650,6 +665,7 @@ fn failing_listeners(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<See
         ctx.on(Listener::<LlmChunkReceivedEvent>::sync(
             move |_, payload| {
                 let mut seen = sink.lock().unwrap();
+                seen.timeline.push("chunk");
                 seen.chunk_messages.push(payload.properties.message_id);
                 seen.chunks
                     .push((payload.properties.part_id, payload.properties.field));
@@ -824,6 +840,7 @@ async fn blocks_without_a_start_marker_share_one_message_id() {
     let message_id = &seen.started[0].0;
     assert!(!message_id.is_empty(), "{:?}", seen.started);
     assert_eq!(seen.chunk_messages, [message_id.as_str(); 2]);
+    assert_eq!(seen.timeline, ["started", "chunk", "chunk", "block", "block", "completed"]);
     // 没有块开始分片：每个正文块只有一条完成状态。
     assert_eq!(seen.blocks.len(), 2, "{:?}", seen.blocks);
     assert!(
