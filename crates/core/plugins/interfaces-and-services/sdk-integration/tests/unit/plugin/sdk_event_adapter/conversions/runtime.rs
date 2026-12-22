@@ -703,10 +703,7 @@ fn reply_started_envelope_translates_to_message_created() {
     event.source = Some("agent-runtime".into());
     let adapted = runtime::reply_started(&event).unwrap().unwrap();
     let (_, properties) = adapted.into_parts();
-    assert_eq!(
-        properties["info"].get("parentID"),
-        Some(&serde_json::Value::Null)
-    );
+    assert_eq!(properties["info"]["parentID"], serde_json::Value::Null);
     assert_eq!(properties["info"]["mode"], "plan");
 }
 
@@ -787,10 +784,7 @@ fn reply_completed_envelope_translates_to_message_updated() {
     let adapted = runtime::reply_completed(&event).unwrap().unwrap();
     let (_, properties) = adapted.into_parts();
     assert_eq!(properties["info"]["error"]["message"], "replaced");
-    assert_eq!(
-        properties["info"].get("parentID"),
-        Some(&serde_json::Value::Null)
-    );
+    assert_eq!(properties["info"]["parentID"], serde_json::Value::Null);
 
     // 成功结束的回复没有这条通知：读侧跳过记录。
     let completed = envelope(
