@@ -93,6 +93,12 @@ fn supported(schema: &Value, depth: usize, limit: usize) -> bool {
             }
             "additionalProperties" => kind == Some("object") && supported(value, depth + 1, limit),
             "items" => kind == Some("array") && supported(value, depth + 1, limit),
+            "oneOf" => value.as_array().is_some_and(|branches| {
+                branches.len() >= 2
+                    && branches
+                        .iter()
+                        .all(|branch| supported(branch, depth + 1, limit))
+            }),
             "minItems" | "maxItems" => kind == Some("array") && bound(fields, key).is_some(),
             "minLength" | "maxLength" => kind == Some("string") && bound(fields, key).is_some(),
             _ => false,
@@ -125,7 +131,7 @@ fn matches(schema: &Value, value: &Value) -> bool {
     let within = |size, min, max| {
         size >= bound(fields, min).unwrap_or(0) && size <= bound(fields, max).unwrap_or(usize::MAX)
     };
-    match fields.get("type").and_then(Value::as_str) {
+    let type_ok = match fields.get("type").and_then(Value::as_str) {
         None => true,
         Some("null") => value.is_null(),
         Some("boolean") => value.is_boolean(),
@@ -165,7 +171,19 @@ fn matches(schema: &Value, value: &Value) -> bool {
             })
         }),
         Some(_) => unreachable!("compiled schema type"),
+    };
+    if !type_ok {
+        return false;
     }
+    fields.get("oneOf").is_none_or(|branches| {
+        branches
+            .as_array()
+            .expect("compiled oneOf")
+            .iter()
+            .filter(|branch| matches(branch, value))
+            .count()
+            == 1
+    })
 }
 
 /// JSON Schema numeric equality is mathematical, including nested enum values.
@@ -211,3 +229,7 @@ fn equal(left: &Value, right: &Value) -> bool {
         _ => left == right,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/runtime/schema.rs"]
+mod tests;

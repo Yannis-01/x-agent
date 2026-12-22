@@ -264,6 +264,26 @@ fn default_work_cancel_dispatch(
 }
 
 impl SessionStateApi for Store {
+    /// 为已登记会话预留状态分区，重复登记保持幂等。
+    fn register_session(&self, sid: &SessionId) -> StateResult<()> {
+        self.slot(sid, true)?
+            .map(|_| ())
+            .ok_or(StateError::Unavailable)
+    }
+
+    /// 返回没有进入关闭流程的会话，关闭后的分区会在恢复事件中重新开放。
+    fn list_sessions(&self) -> StateResult<Vec<SessionId>> {
+        let slots = self.slots.lock().map_err(|_| StateError::Unavailable)?;
+        let mut sessions = Vec::with_capacity(slots.len());
+        for (sid, slot) in slots.iter() {
+            let state = slot.lock().map_err(|_| StateError::Unavailable)?;
+            if !state.closing {
+                sessions.push(sid.clone());
+            }
+        }
+        Ok(sessions)
+    }
+
     /// 查询运行状态。
     fn get_status(&self, sid: &SessionId) -> StateResult<StatusView> {
         self.read(sid, |s| Ok(StatusView { status: s.status }))

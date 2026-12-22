@@ -26,7 +26,7 @@ Session State 按会话维护一条 FIFO，记录任务、领取代次、状态�
 
 ## 撤销与查询边界
 
-`session-state-contracts` 定义队列状态事实与唯一一组撤销事件 `WorkCancelWaterfall`，由 Session State 发起、Runtime 监听：`CancelUnconfirmed` 撤销 Runtime 本地尚未确认的资源，`SettleRemoved` 结算已被 State 删除的 Prompt 等待者。Controller 不解析或持有 Runtime 控制服务。状态查询使用已有契约：`session.status` 的忙闲状态从 `SessionStateApi::get_status` 读取，`x-codeagent-active-run` 仅在请求指定会话时调用 `AgentRuntimeApi::active_run`。
+`session-state-contracts` 定义队列状态事实与唯一一组撤销事件 `WorkCancelWaterfall`，由 Session State 发起、Runtime 监听：`CancelUnconfirmed` 撤销 Runtime 本地尚未确认的资源，`SettleRemoved` 结算已被 State 删除的 Prompt 等待者。Controller 不解析或持有 Runtime 控制服务。状态查询使用已有契约：`session.status` 合并 Session State 的开放会话目录与 Runtime 的已发布实例目录，再从 `SessionStateApi::get_status` 读取忙闲状态。新建或恢复事件会先登记 State 分区，因此尚未提交 Prompt 的会话也返回 `{type: "idle"}`。关闭流程中的会话从目录中排除，恢复事件会重新开放。`x-codeagent-active-run` 仅在请求指定会话时调用 `AgentRuntimeApi::active_run`。
 
 ## 中断当前执行
 

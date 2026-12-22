@@ -5,7 +5,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 };
 use context_management_contracts::{
     SessionEventEnvelope,
-    session::service::{SessionClosedEvent, SessionStateRestoredEvent},
+    session::service::{SessionClosedEvent, SessionCreatedEvent, SessionStateRestoredEvent},
 };
 use cordis_plugin_sdk::{
     CallbackError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
@@ -74,6 +74,17 @@ impl Plugin for SessionStatePlugin {
         if let Ok(registry) = ctx.service_snapshot::<PublicEventMappingService>() {
             registry.register(&ctx, public_event_mappings())?;
         }
+        let created = state.clone();
+        ctx.on(
+            Listener::<SessionCreatedEvent>::observer(move |_, envelope| {
+                if let Err(error) = created.register_session(&envelope.session_id()) {
+                    tracing::warn!(%error, "登记新会话状态失败");
+                }
+                async { Ok(()) }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
         let closing = state.clone();
         ctx.on(
             Listener::<SessionClosedEvent>::observer(move |_, envelope| {
@@ -89,6 +100,9 @@ impl Plugin for SessionStatePlugin {
         let restoring = state.clone();
         ctx.on(
             Listener::<SessionStateRestoredEvent>::observer(move |_, envelope| {
+                if let Err(error) = restoring.register_session(&envelope.session_id()) {
+                    tracing::warn!(%error, "登记恢复会话状态失败");
+                }
                 if let Err(error) = restoring.reopen(&envelope.session_id()) {
                     agent_telemetry::event!(Warn, "会话队列仍被隔离");
                     tracing::warn!(%error,"会话队列仍被隔离");
