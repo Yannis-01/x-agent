@@ -90,10 +90,16 @@ def resolve_base(explicit=None):
     if _git("rev-parse", "--verify", "--quiet", "origin/master^{commit}", check=False).returncode != 0:
         return None
     head = _git("rev-parse", "HEAD").stdout.strip()
+    master = _git("rev-parse", "origin/master").stdout.strip()
     merge_base = _git("merge-base", "origin/master", "HEAD", check=False)
-    # HEAD must be strictly ahead of origin/master: a master checkout (HEAD ==
-    # merge-base) stays strict, otherwise master's own debt would be excused.
-    if merge_base.returncode == 0 and merge_base.stdout.strip() != head:
+    if merge_base.returncode != 0:
+        return None
+    base = merge_base.stdout.strip()
+    # HEAD must *contain* all of origin/master (merge-base == origin/master) and
+    # differ from it. A master checkout (HEAD == origin/master) stays strict; a
+    # branch that forked before master moved (merge-base != origin/master) must
+    # not borrow growth master has not yet merged into it.
+    if base == master and base != head:
         return "origin/master"
     return None
 
@@ -186,18 +192,45 @@ def check(current, baseline, reviewed=None):
     return findings
 
 
+def _load_snapshot():
+    """Parse architecture_snapshot.json and validate the per-crate field types.
+
+    Raises ValueError with the offending crate/key so the caller can print a
+    useful hint instead of failing later inside trend()'s arithmetic.
+    """
+    doc = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+    crates = doc["crates"]
+    if not isinstance(crates, dict):
+        raise ValueError("snapshot 'crates' must be an object")
+    for crate, entry in crates.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"snapshot entry {crate} must be an object")
+        for key in ("lines", "islands"):
+            if key in entry and (isinstance(entry[key], bool) or not isinstance(entry[key], int)):
+                raise ValueError(f"snapshot entry {crate}.{key} must be an integer, got {entry[key]!r}")
+    return crates
+
+
 def trend(current, snapshot):
     """Per-crate deltas against the committed measurement snapshot.
 
     Informational only: shows growth that still fits under the baseline (which the
-    ratchet cannot see) and shrinkage worth tightening. Sorted by growth first.
+    ratchet cannot see) and shrinkage worth tightening. Iterates the *union* of
+    snapshot and current paths so a removed crate is reported as a negative delta
+    rather than silently dropped; a renamed directory shows as one removal plus
+    one addition. Sorted by growth first.
     """
     rows = []
-    for crate, now in current.items():
+    for crate in sorted(set(current) | set(snapshot)):
+        now = current.get(crate)
         was = snapshot.get(crate)
-        if was is None:
+        if now is not None and was is None:
             rows.append({"crate": crate, "lines": now["lines"], "was": None, "delta": now["lines"],
                          "islands": now["islands"], "islands_was": None})
+            continue
+        if now is None:
+            rows.append({"crate": crate, "lines": None, "was": was["lines"], "delta": -was["lines"],
+                         "islands": None, "islands_was": was.get("islands")})
             continue
         d = now["lines"] - was["lines"]
         di = now["islands"] - was.get("islands", now["islands"])
@@ -241,22 +274,32 @@ def main(argv=None):
         print(f"Architecture snapshot written: {len(current)} crates -> {SNAPSHOT_PATH.name}")
         return 0
     findings = check(current, baseline, reviewed)
-    moves = []
+    moves, trend_error = [], None
     if not args.no_trend and SNAPSHOT_PATH.is_file():
         try:
-            moves = trend(current, json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))["crates"])
-        except (OSError, ValueError, KeyError):
+            snapshot = _load_snapshot()
+            moves = trend(current, snapshot)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # The snapshot is informational: a malformed file must be reported
+            # but must never stop the ratchet result or the report from being
+            # written.
+            trend_error = f"{type(error).__name__}: {error}"
             moves = []
     debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
     for n in debt:
         print(f"[note:{n['rule']}] {n['message']}")
+    if trend_error:
+        print(f"[warning:trend-snapshot] ignored malformed {SNAPSHOT_PATH.name}: {trend_error}; "
+              f"refresh it with --snapshot")
     grown = sum(1 for m in moves if m["delta"] > 0)
     shrunk = sum(1 for m in moves if m["delta"] < 0)
     for m in moves:
         if m["was"] is None:
             print(f"[trend:new] {m['crate']}: {m['lines']} lines (not in snapshot)")
+        elif m["lines"] is None:
+            print(f"[trend:removed] {m['crate']}: {m['was']} lines -> removed ({m['delta']:+d})")
         else:
             print(f"[trend] {m['crate']}: {m['was']} -> {m['lines']} lines ({m['delta']:+d})"
                   + (f", islands {m['islands_was']} -> {m['islands']}" if m["islands"] != m["islands_was"] else ""))
@@ -268,7 +311,7 @@ def main(argv=None):
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(
             {"measured": len(current), "findings": findings, "base_debt": debt,
-             "trend": moves,
+             "trend": moves, "trend_error": trend_error,
              "crates": {c: {"lines": m["lines"], "islands": m["islands"]} for c, m in sorted(current.items())},
              "base": base_ref if reviewed is not None else None},
             ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

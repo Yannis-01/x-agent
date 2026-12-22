@@ -100,10 +100,22 @@ class Ratchet(unittest.TestCase):
         self.assertTrue(any('islands' in d['message'] for d in debt), debt)
 
     def _repo(self, directory):
-        """Tiny git repo with a master branch; returns its path."""
+        """Tiny git repo with a master branch; returns its path.
+
+        Git environment variables inherited from an outer checkout (GIT_DIR,
+        GIT_WORK_TREE, GIT_INDEX_FILE, ...) are stripped so every command acts on
+        the temporary repository only; RATCHET_BASE_REF is cleared so the caller's
+        configuration cannot short-circuit resolve_base().
+        """
         repo = Path(directory)
+        env = {k: v for k, v in os.environ.items()
+               if not (k.startswith("GIT_") or k == "RATCHET_BASE_REF")}
         def git(*a):
-            return subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            return subprocess.run(["git", *a], cwd=repo, env=env, capture_output=True,
+                                  text=True, check=True).stdout.strip()
+        saved = os.environ.pop("RATCHET_BASE_REF", None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, "RATCHET_BASE_REF", saved)
         git("init", "-q", "-b", "master")
         git("config", "user.email", "t@t"); git("config", "user.name", "t")
         (repo / "f").write_text("1"); git("add", "f"); git("commit", "-q", "-m", "base")
@@ -124,6 +136,20 @@ class Ratchet(unittest.TestCase):
             (repo / "f").write_text("2"); git("add", "f"); git("commit", "-q", "-m", "pr")
             with mock.patch.object(rt, "ROOT", repo):
                 self.assertEqual(rt.resolve_base(), "origin/master")
+
+    def test_resolve_base_is_none_when_branch_forked_before_master_moved(self):
+        # feature branched from master, then master received a commit the branch
+        # does not contain: merge-base != origin/master, so no base may be borrowed
+        with tempfile.TemporaryDirectory() as d:
+            repo, git = self._repo(d)
+            git("checkout", "-q", "-b", "feature")
+            (repo / "f").write_text("2"); git("add", "f"); git("commit", "-q", "-m", "pr")
+            git("checkout", "-q", "master")
+            (repo / "f").write_text("3"); git("add", "f"); git("commit", "-q", "-m", "master moved")
+            git("update-ref", "refs/remotes/origin/master", git("rev-parse", "HEAD"))
+            git("checkout", "-q", "feature")
+            with mock.patch.object(rt, "ROOT", repo):
+                self.assertIsNone(rt.resolve_base())
 
     def test_resolve_base_prefers_merge_head_when_merging(self):
         with tempfile.TemporaryDirectory() as d:
@@ -157,21 +183,73 @@ class Ratchet(unittest.TestCase):
         # growth first
         self.assertEqual([m['crate'] for m in moves][:2], ['a', 'new'])
 
+    def test_trend_reports_removed_crate_as_negative_delta(self):
+        snap = {"gone": {"lines": 500, "islands": 2}, "kept": {"lines": 10, "islands": 1}}
+        cur = {"kept": {"lines": 10, "islands": 1}}
+        moves = rt.trend(cur, snap)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["crate"], "gone")
+        self.assertIsNone(moves[0]["lines"])
+        self.assertEqual(moves[0]["delta"], -500)
+
     def test_trend_empty_when_identical(self):
         snap = {'a': {'lines': 100, 'islands': 1}}
         self.assertEqual(rt.trend({'a': {'lines': 100, 'islands': 1}}, snap), [])
 
-    def test_report_includes_per_crate_measurement(self):
-        # the --report payload carries every crate so archived CI reports can be diffed offline
+    def test_malformed_snapshot_is_reported_not_fatal(self):
+        # a string where an int belongs must not raise out of main(); the ratchet
+        # verdict and the report are still produced
+        import contextlib, io, json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            snap = Path(d) / "architecture_snapshot.json"
+            snap.write_text(json.dumps({"crates": {"x": {"lines": "100", "islands": 1}}}), encoding="utf-8")
+            report = Path(d) / "report.json"
+            baseline = Path(d) / "baseline.json"
+            baseline.write_text(json.dumps({"crates": [{"crate": "x", "lines": 10, "islands": 1}]}), encoding="utf-8")
+            with mock.patch.object(rt, "SNAPSHOT_PATH", snap), \
+                 mock.patch.object(rt, "BASELINE_PATH", baseline), \
+                 mock.patch.object(rt, "measure", return_value={"x": {"crate": "x", "lines": 5, "islands": 1}}), \
+                 mock.patch.object(rt, "resolve_base", return_value=None), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = rt.main(["--report", str(report)])
+            self.assertEqual(rc, 0)
+            self.assertIn("warning:trend-snapshot", out.getvalue())
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(data["findings"], [])
+            self.assertTrue(data["trend_error"])
+
+    def test_load_snapshot_rejects_wrong_types(self):
         import json, tempfile
-        cur = {'a': {'crate': 'a', 'lines': 3, 'islands': 1}}
-        # main() writes the report; exercise the payload shape via a direct call
-        # (keep this unit-level: no filesystem, just the documented keys)
-        payload_keys = {"measured", "findings", "base_debt", "trend", "crates", "base"}
-        src = open(rt.__file__, encoding="utf-8").read()
-        self.assertIn('"trend": moves', src)
-        self.assertIn('"crates": {c: {"lines": m["lines"], "islands": m["islands"]}', src)
-        self.assertTrue(payload_keys)
+        with tempfile.TemporaryDirectory() as d:
+            snap = Path(d) / "architecture_snapshot.json"
+            snap.write_text(json.dumps({"crates": {"x": {"lines": 1.5}}}), encoding="utf-8")
+            with mock.patch.object(rt, "SNAPSHOT_PATH", snap):
+                with self.assertRaises(ValueError) as ctx:
+                    rt._load_snapshot()
+            self.assertIn("x.lines", str(ctx.exception))
+
+    def test_report_includes_per_crate_measurement(self):
+        # drive main() with a temp report path and inspect the JSON it wrote
+        import contextlib, io, json, tempfile
+        cur = {"crates/x": {"crate": "crates/x", "lines": 130, "islands": 1}}
+        snap = {"crates/x": {"lines": 100, "islands": 1}}
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "report.json"
+            snapshot = Path(d) / "architecture_snapshot.json"
+            snapshot.write_text(json.dumps({"crates": snap}), encoding="utf-8")
+            with mock.patch.object(rt, "measure", return_value=cur), \
+                 mock.patch.object(rt, "resolve_base", return_value=None), \
+                 mock.patch.object(rt, "SNAPSHOT_PATH", snapshot), \
+                 mock.patch.object(rt, "BASELINE_PATH", Path(d) / "baseline.json"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                (Path(d) / "baseline.json").write_text(json.dumps(
+                    {"crates": [{"crate": "crates/x", "lines": 200, "islands": 1}]}), encoding="utf-8")
+                rc = rt.main(["--report", str(report)])
+            self.assertEqual(rc, 0)
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(data["crates"]["crates/x"], {"lines": 130, "islands": 1})
+            self.assertEqual(data["trend"][0]["delta"], 30)
+            self.assertIsNone(data["trend_error"])
 
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
