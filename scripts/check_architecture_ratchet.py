@@ -59,8 +59,8 @@ def _git(*args, check=True):
 def resolve_base(explicit=None):
     """Return the ref whose measurement is already reviewed, or None.
 
-    Priority: --base argument, RATCHET_BASE_REF, MERGE_HEAD (an in-progress
-    pre-merge checkout), then origin/master when it is an ancestor of HEAD.
+    Priority: --base argument, RATCHET_BASE_REF, the target of an in-progress
+    merge, then origin/master when it is an ancestor of HEAD.
     A missing or unrelated ref yields None so local runs keep the strict
     single-snapshot behaviour.
     """
@@ -76,6 +76,13 @@ def resolve_base(explicit=None):
     if merge_head.is_file():
         sha = merge_head.read_text(encoding="utf-8").strip()
         if sha:
+            # Jenkins checks out the target and merges CI_HEAD_SHA with
+            # --no-commit. In that direction MERGE_HEAD is the PR itself.
+            if os.environ.get("CI_EVENT") == "merge_request" and sha == os.environ.get("CI_HEAD_SHA"):
+                target = _git("rev-parse", "--verify", "HEAD", check=False)
+                if target.returncode:
+                    raise ValueError("cannot resolve the pre-merge target HEAD")
+                return target.stdout.strip()
             return sha
     if (_git("rev-parse", "--verify", "--quiet", "origin/master^{commit}", check=False).returncode == 0
             and _git("merge-base", "--is-ancestor", "origin/master", "HEAD", check=False).returncode == 0):

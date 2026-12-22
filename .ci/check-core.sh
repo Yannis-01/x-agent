@@ -44,6 +44,7 @@ python3 -B scripts/check_sbom_provenance.py --report tmp/ci/sbom-report.json
 # 门禁脚本自身的单测（GitCode 也跑，避免只跑脚本不跑夹具）。
 python3 -B -m unittest discover -s scripts/tests -p test_spec_test_traceability.py
 python3 -B -m unittest discover -s scripts/tests -p test_architecture_constraints.py
+python3 -B -m unittest discover -s scripts/tests -p test_architecture_ratchet.py
 python3 -B -m unittest discover -s scripts/tests -p test_check_architecture_principles.py
 python3 -B scripts/check_spec_test_traceability.py --report tmp/ci/spec-trace-report.json
 # 产品定义（蓝区/绿区）声明与自检。
