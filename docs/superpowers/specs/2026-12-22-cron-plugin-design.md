@@ -2,7 +2,7 @@
 
 ## 文档状态
 
-- 状态：设计分析完成，等待评审
+- 状态：设计已收敛，等待实现计划
 - 范围：只定义协议、边界、组件、数据流和验收标准，不进入代码实现
 - 目标插件：`cron`
 - 目标目录：`crates/core/plugins/execution-and-scheduling/cron`
@@ -70,23 +70,21 @@ CodeAgentCore 当前已经具备 Cron 接入所需的若干基础设施，但尚
 - 周期任务
 - 会话级任务
 - 持久化任务
-- `bindSession`
 - 最大 50 个任务
 
 ### 4.2 文件兼容
 
-Core 的规范写入路径保持为项目目录下的 `.cac/scheduled_tasks.json`，锁文件为 `.cac/scheduled_tasks.lock`。`D:\Projects\CodeAgent` 的运行时代码使用 `.codeagent`，两者不能在没有迁移策略时自动合并。实现可以提供一次性迁移读取，但必须保持单一权威文件。文件顶层保持对象结构，并区分未绑定任务和绑定任务。
+Core 的规范写入路径保持为项目目录下的 `.cac/scheduled_tasks.json`，锁文件为 `.cac/scheduled_tasks.lock`。`D:\Projects\CodeAgent` 的运行时代码使用 `.codeagent`，两者不能在没有迁移策略时自动合并。实现可以提供一次性迁移读取，但必须保持单一权威文件。文件继续使用现有的 `{ "tasks": [] }` 顶层结构，任务是否绑定会话由 `sessionId` 是否存在决定。
 
 建议的持久化文件结构如下：
 
 ```text
 CronFile {
-    tasks: CronTask[]          // 未绑定任务
-    boundTasks?: CronTask[]    // bindSession=true 的绑定任务
+    tasks: CronTask[]
 }
 ```
 
-旧文件中位于 `tasks`、同时带有 `bindSession=true` 和 `sessionId` 的任务，读取时迁移到 `boundTasks` 的内存视图。写回时采用统一的新结构。单条任务损坏只跳过该条，文件读失败时保留最近一次有效快照，避免瞬时 IO 故障被解释为空任务集。
+带有 `sessionId` 的任务在内存中视为绑定任务，未带 `sessionId` 的任务视为工作区级任务。单条任务损坏只跳过该条，文件读失败时保留最近一次有效快照，避免瞬时 IO 故障被解释为空任务集。
 
 建议的持久化字段如下：
 
@@ -99,8 +97,7 @@ CronFile {
 | `lastFiredAt` | number 可选 | 最近一次触发时间，周期任务重启后恢复计算锚点 |
 | `recurring` | boolean 可选 | 是否周期执行 |
 | `permanent` | boolean 可选 | 是否免于自动过期，仅供受控内置任务使用 |
-| `bindSession` | boolean 可选 | 持久化任务是否绑定创建会话 |
-| `sessionId` | string 可选 | 绑定任务的目标会话标识 |
+| `sessionId` | string 可选 | 持久化任务的固定目标会话，缺省时按工作区选择会话 |
 
 会话级任务保存在进程内，不写入该文件。运行时可以保留 `durable`、`agentId` 等字段，但写盘前必须剥离运行时字段。
 
@@ -177,7 +174,7 @@ Cron 插件不应直接依赖工具实现、HTTP handler 实现或 Agent Runtime
 - prompt
 - `recurring`
 - `durable`
-- `bindSession`
+- 可选 `sessionId`
 
 返回模型需要包含：
 
@@ -194,7 +191,7 @@ Cron 插件不应直接依赖工具实现、HTTP handler 实现或 Agent Runtime
 
 ### 7.2 scheduled prompt 提交端口
 
-Cron 插件需要一个可以被 Agent Runtime 实现的内部端口。建议名称为 `ScheduledPromptSubmissionService`，由 Agent Runtime 直接实现。该端口可以复用 `submit_prompt` / `run_agent` 的会话准备和 acceptance 逻辑，但不能让 Cron 直接调用公开的 `AgentRuntimeApi::run_agent` 来伪造系统来源。
+Cron 插件需要一个可以被 Agent Runtime 实现的内部端口。建议名称为 `ScheduledPromptSubmissionService`，由 Agent Runtime 直接实现。该端口复用现有的会话准备和 acceptance 逻辑，但不能让 Cron 直接调用公开的 `AgentRuntimeApi::run_agent` 来伪造系统来源。
 
 当前 `RunAgentRequest` 支持 `is_mute`，而 `AgentInstance::admit_client_input` 仍将普通请求固定为 `InputOrigin::User`。`InputOrigin::System` 目前主要由 continuation 路径产生。因此实现需要新增受信的 Runtime 内部接纳方法，例如 `admit_system_input`，在同一串行锁、容量校验、恢复登记和队列接纳逻辑下写入 `InputOrigin::System { plugin: "cron", kind: "scheduled_task" }`。
 
@@ -206,12 +203,8 @@ ScheduledPromptSubmission {
     idempotency_key
     prompt
     source = cron
-    is_meta = true
-    workload = cron
     task_id
     fired_at
-    priority = later
-    display_policy
 }
 ```
 
@@ -230,9 +223,9 @@ Core 当前没有与 CodeAgent `isMeta` 完全相同的字段。建议使用 `In
 
 ### 7.3 提交语义
 
-Cron 触发产生的输入使用内部来源 `WorkSource::Internal`，并且必须携带 `source = cron` 的可信元数据。`is_meta` 只用于来源标识、展示和统计，不得绕过工具权限、审批、沙箱或安全检查。
+Cron 触发产生的输入使用内部来源 `WorkSource::Internal`，并且必须携带 `source = cron`、任务标识和 `fire_key` 等可信元数据。这些元数据只用于来源标识、展示和统计，不得绕过工具权限、审批、沙箱或安全检查。
 
-当会话忙碌时，Cron 不中断当前轮次。输入以 `later` 或等价的 `NextRun` 语义入队。当前轮结束后，Runtime 继续从统一队列领取 Cron 输入。
+当会话忙碌时，Cron 不提交输入，也不进入特殊的 `later` 队列。任务保留在 `deferred` 状态，收到 `RunCompleted` 或 `SessionIdle` 事件后重试，1 秒 tick 作为兜底。这样沿用当前 Core 没有主动模型的运行语义。
 
 headless、daemon 和没有 UI 消费者的模式必须由 Runtime 的提交端口主动唤醒 worker。Cron 插件不能假设一定存在 REPL 队列订阅者。
 
@@ -249,7 +242,7 @@ CronScheduler tick
     ↓
 提交 ScheduledPromptSubmission
     ↓
-Runtime 通过 `submit_prompt` / `run_agent` 进入 acceptance
+    ScheduledPromptSubmissionService 进入 Runtime acceptance
     ↓
 acceptance 在会话串行锁内完成容量、恢复和队列接纳
     ↓
@@ -257,7 +250,7 @@ acceptance 在会话串行锁内完成容量、恢复和队列接纳
     ↓
 Runtime worker 被 worker_wakeup 唤醒
     ↓
-空闲会话领取 StartPrompt，忙碌会话保持排队
+    空闲会话领取 StartPrompt，忙碌会话不会接纳本次 Cron 提交
     ↓
 进入标准 Agent query loop
     ↓
@@ -283,7 +276,7 @@ Cron 收到提交回执并完成一次触发的状态结算
 
 ### 8.3 Runtime 接纳建议
 
-Runtime 侧建议提供一个面向内部调度者的受信提交函数，内部复用现有 `submit_prompt`、`run_agent` 和 acceptance 路径，完成以下步骤：
+Runtime 侧建议提供一个面向内部调度者的受信提交函数，内部复用现有的会话准备、恢复登记和 acceptance 路径，完成以下步骤：
 
 1. 校验目标会话和会话所属项目。
 2. 构造 `WorkSource::Internal` 的 Prompt payload。
@@ -310,7 +303,7 @@ Runtime 侧建议提供一个面向内部调度者的受信提交函数，内部
 - 会话级任务直接从内存快照读取。
 - 持久化任务从当前已加载快照处理，文件 watcher 只负责触发重载。
 - 任务处理优先级固定为绑定任务、非绑定持久化任务、会话级任务。优先级只决定同一 tick 的处理顺序，不改变任务的目标会话。
-- 绑定任务只检查目标会话的接纳状态。非绑定持久化任务需要同时满足项目锁和全局空闲门控。会话级任务需要满足当前会话空闲门控。
+- 绑定任务只检查目标会话的接纳状态。非绑定持久化任务需要同时满足项目锁和目标会话空闲门控。会话级任务需要满足当前会话空闲门控。
 - 对每个任务按 `filter -> inFlight -> target resolution -> nextFireAt -> expiry -> fire` 的顺序处理。
 - 绑定任务目标不可用时保持原触发锚点。跳过行为不能写入 `lastFiredAt`，也不能删除一次性任务。
 - 同一 tick 内的持久化周期任务集中更新 `lastFiredAt`。
@@ -331,9 +324,7 @@ Runtime 侧建议提供一个面向内部调度者的受信提交函数，内部
 
 ### 9.6 遗漏的一次性任务
 
-启动首次加载时，已过期的一次性任务不能自动执行原始 prompt。应转换为安全通知，要求用户选择“现在运行”或“永久丢弃”。通知中的原始 prompt 必须放进足够长的代码围栏，并当作不可信内容处理，避免把 prompt 内容解释为系统指令。
-
-已经进入遗漏通知流程的任务要先标记为 pending 或从调度索引中移除，防止文件 reload 造成重复询问。用户选择后再通过统一 Runtime 提交，或永久删除任务。
+启动首次加载时，已过期的一次性任务在目标会话可用时自动补交一次，并复用原来的 `fire_key`。目标会话不可用时保留任务并标记为 `deferred`，后续重新尝试。Core 当前没有对应的交互确认流，因此不生成要求用户选择执行或丢弃的中间通知。
 
 ### 9.7 任务状态与幂等
 
@@ -391,16 +382,16 @@ CronPlugin
 
 ### 10.1 绑定规则
 
-- `bindSession=true` 的持久化任务只投递创建时记录的 `sessionId`。目标会话没有活跃 Runtime、已经关闭或无法通过项目归属校验时，本次跳过，不推进 `lastFiredAt`，也不删除一次性任务。
-- `bindSession=false` 的持久化任务在工作目录匹配的活跃会话中选择目标。交互模式优先当前展示会话，其次选择最近活跃会话。没有合适会话时本次跳过。
+- `durable=true` 且带有 `sessionId` 的任务只投递记录的目标会话。目标会话没有活跃 Runtime、已经关闭或无法通过项目归属校验时，本次跳过，不推进 `lastFiredAt`，也不删除一次性任务。
+- `durable=true` 且没有 `sessionId` 的任务在工作目录匹配的活跃会话中选择目标。交互模式优先当前展示会话，其次选择最近活跃会话。没有合适会话时本次跳过。
 - 非绑定持久化任务由项目锁 owner 负责触发。绑定任务按目标会话路由，不参与非绑定任务的全局锁竞争。
-- 会话级任务随会话生命周期结束，不进入持久化文件，`bindSession` 对它没有效果。
+- 会话级任务随会话生命周期结束，不进入持久化文件。
 - 持久化任务重新加载时必须验证绑定会话仍属于当前项目。会话恢复后，原绑定任务继续使用原 `sessionId`。
-- `durable=true` 创建前需要确认绑定选择，缺省值为绑定当前会话。`CronUpdate` 不允许把持久化任务降级为会话级任务，使用稳定错误 `DOWNGRADE_NOT_ALLOWED` 映射为 `cron.invalid_request`。
+- `durable=false` 只保存在当前会话内。`CronUpdate` 不允许把持久化任务降级为会话级任务，使用稳定错误 `DOWNGRADE_NOT_ALLOWED` 映射为 `cron.invalid_request`。
 
 ### 10.2 目标会话不可用
 
-目标会话暂时忙碌时正常排队。目标会话已关闭时，一次性任务保留并产生可观察失败状态，周期任务按重试策略处理。只有协议定义为永久不可恢复的错误时才自动删除。
+目标会话暂时忙碌时标记为 `deferred`，不提交、不推进 `lastFiredAt`，也不删除一次性任务。目标会话已关闭或不属于当前工作区时标记为 `blocked` 并保留任务。只有协议定义为永久不可恢复的错误时才自动删除。
 
 ### 10.3 多进程锁
 
@@ -522,7 +513,7 @@ tool-cron
 
 - CRUD 请求和返回字段完整兼容
 - `humanSchedule` 和 `nextFireAt` 计算稳定
-- `durable`、会话级和 `bindSession` 语义兼容
+- `durable`、会话级和 `sessionId` 语义兼容
 - 50 个任务容量限制
 - 权限范围映射
 
@@ -544,7 +535,7 @@ tool-cron
 - Cron 通过受信 `ScheduledPromptSubmissionService` 进入 acceptance 和 `SessionStateApi::enqueue`
 - 输入带有 `InputOrigin::System { plugin: "cron", kind: "scheduled_task" }` 和 cron 元数据
 - 空闲会话被 worker 唤醒并启动标准 loop
-- 忙碌会话不被中断，输入在当前轮后执行
+- 忙碌会话不接纳 Cron 输入，空闲后重新尝试
 - headless 模式不依赖 UI 订阅者也能唤醒
 - 队列满、会话关闭和 Runtime 收束时返回正确回执
 - 同一幂等键不会重复进入队列
@@ -569,7 +560,6 @@ tool-cron
 
 实现时需要同步更新：
 
-- `CodeAgentContracts` 增加 `RunAgentRequest.input_origin` 可选字段并保持旧序列化兼容
 - `core-runtime-services` 增加 `ScheduledPromptSubmissionService` 契约
 - 新增 `cron-contracts` 包及工作区依赖
 - 新增 `crates/core/plugins/execution-and-scheduling/cron`
@@ -588,7 +578,7 @@ tool-cron
 设计进入实现前，以下判断必须成立：
 
 1. Cron 工具和 HTTP 入口不再直接访问任务文件。
-2. Cron 触发后的输入只经过统一 Runtime 接纳路径，优先复用 `submit_prompt` / `run_agent`。
+2. Cron 触发后的输入只经过统一 Runtime 接纳路径，复用现有会话准备、恢复登记和队列接纳逻辑。
 3. Runtime 能区分 Cron 内部输入和普通用户输入，但两者共用权限、审批和执行链路。
 4. 忙碌会话不被 Cron 中断，headless 模式仍能主动唤醒。
 5. 一次性任务只有在提交被接纳后才删除。
@@ -605,7 +595,7 @@ tool-cron
 - 采用 Runtime 统一 scheduled prompt 提交端口。
 - 使用现有 Session State 队列和 Agent Runtime worker 唤醒机制。
 - Cron 不直接执行 Agent，不创建第二套 query loop。
-- 当前只完成设计分析和设计文档，不进入实现阶段。
+- 设计已完成，下一步生成实现计划并进入实现阶段。
 
 ## 18. 第二轮设计审查结论
 
@@ -615,7 +605,7 @@ tool-cron
 
 1. **绑定任务文件结构**
 
-   设计从只有 `tasks` 数组修正为 `{ tasks, boundTasks? }`。`bindSession=true` 的任务需要持久化 `sessionId`，旧文件中混放在 `tasks` 的绑定任务读取时迁移到绑定视图。
+   文件保持现有的 `{ tasks }` 结构。任务带有 `sessionId` 时视为绑定任务，缺少 `sessionId` 时视为工作区级任务，避免引入外部协议没有定义的 `bindSession` 字段。
 
 2. **绑定和非绑定的触发门控**
 
@@ -643,7 +633,7 @@ tool-cron
 - `ScheduledPromptSubmissionService` 放在 Core 的 `core-runtime-services` contracts 中，作为跨插件的通用系统输入端口。Cron 依赖这个端口，不依赖 Agent Runtime 私有模块。
 - Agent Runtime 提供受信的 `admit_system_input` 内部路径。它复用现有会话串行锁、容量检查、恢复登记、State 队列和 worker 唤醒，并写入 `InputOrigin::System`。
 - `AgentRuntimeApi::run_agent` 保持面向普通输入的语义。Cron 不通过这个公开入口伪造系统输入。
-- 为了让系统来源和 `fire_key` 在恢复后保留，`CodeAgentContracts` 的 `RunAgentRequest` 需要增加可选的 `input_origin` 字段，旧调用缺省为 `User`。该字段只由受信的系统输入端口构造，HTTP `prompt_async` 不接受外部传入。
+- `ScheduledPromptSubmission` 在内部携带 `source=cron`、任务标识和 `fire_key`。Runtime 的受信提交端口把它映射为已有的 `InputOrigin::System { plugin: "cron", kind: "scheduled_task" }`，不让 HTTP `prompt_async` 或普通 `run_agent` 调用方传入来源字段。当前设计不预设 `RunAgentRequest` 的公共契约变更。
 - 目标会话没有在册 Runtime 实例时，绑定任务等待目标会话恢复。非绑定任务只选择当前工作目录匹配且可接纳的活跃会话。Cron 不在缺少会话上下文时凭空创建新会话。
 - `fire_key` 复用 Agent Recovery 的 `submission_id`。Recovery journal 已对 `(session, submission)` 做唯一约束，系统输入路径必须把同一个 `fire_key` 传入 recovery admission，以便进程重启后识别已接纳提交。
 - Cron 调度状态按规范化项目根目录分区，由 `WorkspaceCronRegistry` 管理多个工作区。每个工作区独立锁、文件快照、watcher 和容量计数，非绑定任务不能跨工作区选取会话。
