@@ -12,7 +12,7 @@ use codeagent_plugin_memory_management::memory_workspace::{
     MemorySettings, MemoryWorkspace, MemoryWorkspaceConfig,
 };
 use configuration_and_feature_flags_contracts::settings::{
-    ConfigSource, LayerStatus, WorkspaceConfigView,
+    ConfigLayer, ConfigSource, LayerStatus, SettingsValue, WorkspaceConfigView,
 };
 use context_management_contracts::{
     CancellationToken, SessionId,
@@ -104,6 +104,100 @@ fn view_for(
         layer(ConfigSource::Local, LayerStatus::Included),
     ];
     effective_view(settings_document(auto_enabled, Some(auto_dir), &[]), layers)
+}
+
+fn view_with_external(approve: Option<bool>) -> WorkspaceConfigView {
+    let mut document = settings_document(true, None, &[]);
+    if let Some(value) = approve {
+        document.insert("includeExternal".into(), SettingsValue::Bool(value));
+    }
+    let layers = vec![
+        layer(ConfigSource::User, LayerStatus::Included),
+        layer(ConfigSource::Additional, LayerStatus::Included),
+        ConfigLayer {
+            source: ConfigSource::Project,
+            status: LayerStatus::Included,
+            values: Some(document.clone()),
+            hash: None,
+        },
+        layer(ConfigSource::Local, LayerStatus::Included),
+    ];
+    effective_view(document, layers)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdv_external_approval_is_git_root_scoped_and_user_layer_always_allowed() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_a = root.path().join("repo-a");
+    let sub_a = repo_a.join("sub");
+    let repo_b = root.path().join("repo-b");
+    let sub_b = repo_b.join("sub");
+    for directory in [
+        repo_a.join(".git"),
+        sub_a.clone(),
+        repo_b.join(".git"),
+        sub_b.clone(),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let config = base_config(root.path());
+    fs::create_dir_all(config.home_dir().join(".cac")).unwrap();
+    fs::write(
+        config.home_dir().join(".cac/AGENTS.md"),
+        "user\n@include external user-ext.md\n",
+    )
+    .unwrap();
+    fs::write(config.home_dir().join(".cac/user-ext.md"), "user external").unwrap();
+    for (repo, name) in [(&repo_a, "ext-a"), (&repo_b, "ext-b")] {
+        fs::write(
+            repo.join("AGENTS.md"),
+            format!("project\n@include external {name}.md\n"),
+        )
+        .unwrap();
+        fs::write(repo.join(format!("{name}.md")), format!("{name} body")).unwrap();
+    }
+    let provider = FakeSettingsBackend::new()
+        .with_view(&repo_a, view_with_external(Some(true)))
+        .with_view(&repo_b, view_with_external(Some(false)))
+        .provider();
+    let workspace = MemoryWorkspace::new(config);
+
+    let snapshot_a = workspace
+        .resolve_directory_settings(Some(&provider), sub_a.to_str().unwrap())
+        .await;
+    assert!(snapshot_a.settings.include_external);
+    let files_a = workspace
+        .list_memory_files(sub_a.to_str().unwrap(), None, None)
+        .unwrap()
+        .files;
+    assert!(
+        files_a
+            .iter()
+            .any(|file| file.path.ends_with("user-ext.md"))
+    );
+    assert!(files_a.iter().any(|file| file.path.ends_with("ext-a.md")));
+    assert!(
+        files_a
+            .iter()
+            .find(|file| file.path.ends_with("ext-a.md"))
+            .is_some_and(|file| file.parent.is_some())
+    );
+
+    let snapshot_b = workspace
+        .resolve_directory_settings(Some(&provider), sub_b.to_str().unwrap())
+        .await;
+    assert!(!snapshot_b.settings.include_external);
+    let files_b = workspace
+        .list_memory_files(sub_b.to_str().unwrap(), None, None)
+        .unwrap()
+        .files;
+    assert!(
+        files_b
+            .iter()
+            .any(|file| file.path.ends_with("user-ext.md"))
+    );
+    assert!(!files_b.iter().any(|file| file.path.ends_with("ext-b.md")));
+    assert!(files_b.iter().any(|file| file.path.ends_with("AGENTS.md")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

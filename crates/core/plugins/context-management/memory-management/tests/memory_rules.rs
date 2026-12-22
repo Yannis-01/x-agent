@@ -121,6 +121,26 @@ fn effective_layer_falls_back_by_type_and_explicit_layer_wins() {
 }
 
 #[test]
+fn conditional_rule_matching_excludes_persistent_rules() {
+    let (project, home) = project_fixture();
+    write(
+        &project.path().join(".cac/rules/persistent-explicit.md"),
+        "---\ntype: project\nlayer: persistent\ndescription: Persistent explicit\npaths: [\"src/**\"]\n---\nPersistent explicit body\n",
+    );
+    write(
+        &project.path().join(".cac/rules/persistent-feedback.md"),
+        "---\ntype: feedback\ndescription: Persistent feedback fallback\npaths: [\"src/**\"]\n---\nPersistent feedback body\n",
+    );
+    let rules = MemoryRules::new(rules_config(home.path()));
+    let dir = project.path().to_string_lossy().into_owned();
+    let hits = rules
+        .match_conditional_rules(&dir, &["src/a/b.rs".to_string()])
+        .unwrap();
+    assert_eq!(hits.len(), 1_usize);
+    assert!(hits[0].path.ends_with("rust.md"));
+}
+
+#[test]
 fn glob_matching_supports_doublestar_braces_and_classes() {
     assert!(match_glob("src/**/*.rs", "src/a/b.rs"));
     assert!(match_glob("src/**/*.rs", "src/a.rs"));

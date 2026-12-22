@@ -15,9 +15,9 @@ use codeagent_plugin_memory_management::memory_workspace::{
 use context_management_contracts::{
     CancellationToken, SessionId,
     memory::{
-        FindRelevantMemoriesOptions, MemoryDeletePayload, MemoryFirstRecallPayload, MemoryIndex,
-        MemoryIndexApi, MemoryIndexService, MemoryRecallPayload, MemoryStatsService,
-        RelevantMemory,
+        AgentMemoryScope, FindRelevantMemoriesOptions, MemoryDeletePayload, MemoryError,
+        MemoryFirstRecallPayload, MemoryIndex, MemoryIndexApi, MemoryIndexService,
+        MemoryRecallPayload, MemoryStatsService, RelevantMemory,
     },
     session::{ConversationMessageExt, Message, MessageBlock},
 };
@@ -105,9 +105,9 @@ fn hit(path: &std::path::Path, description: &str) -> RelevantMemory {
     }
 }
 
-fn workspace_with(
+fn workspace_with<I: MemoryIndexApi + 'static>(
     config: MemoryWorkspaceConfig,
-    index: FakeIndex,
+    index: I,
     emitter: Arc<RecordingEmitter>,
 ) -> MemoryWorkspace {
     let index_service = Arc::new(MemoryIndexService::new(Box::new(index)));
@@ -453,4 +453,149 @@ async fn sdv_unsettled_prefetch_survives_turn_end_and_cancellation_works() {
             .take_ready_relevant_memories(&parent_cancel, &[])
             .is_empty()
     );
+}
+
+struct ScopedIndex {
+    agent_hit: RelevantMemory,
+    auto_hit: RelevantMemory,
+    empty_agent_dir: String,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl MemoryIndexApi for ScopedIndex {
+    fn register_index(&self, _: Arc<dyn MemoryIndex>) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn unregister_index(&self, _: &Arc<dyn MemoryIndex>) -> Result<(), MemoryError> {
+        Ok(())
+    }
+    fn find_relevant(
+        &self,
+        _query: &str,
+        memory_dir: &str,
+        _opts: &FindRelevantMemoriesOptions,
+    ) -> Result<Vec<RelevantMemory>, MemoryError> {
+        self.seen.lock().unwrap().push(memory_dir.to_owned());
+        if memory_dir.contains(&self.empty_agent_dir) {
+            return Ok(Vec::new());
+        }
+        if memory_dir.contains("agent-memory") {
+            return Ok(vec![self.agent_hit.clone()]);
+        }
+        Ok(vec![self.auto_hit.clone()])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_memory_recall_is_isolated_and_falls_back_to_auto_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let base = root.path().join("base");
+    let auto = root.path().join("auto-memory");
+    let project = root.path().join("project");
+    for directory in [&home, &base, &auto, &project] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let agent_dir = base.join("agent-memory").join("agent-a");
+    let miss_dir = base.join("agent-memory").join("agent-miss");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&miss_dir).unwrap();
+    let agent_file = agent_dir.join("agent.md");
+    let auto_file = auto.join("auto.md");
+    fs::write(&agent_file, "---\ndescription: agent fact\n---\nbody\n").unwrap();
+    fs::write(&auto_file, "---\ndescription: auto fact\n---\nbody\n").unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let index = ScopedIndex {
+        agent_hit: hit(&agent_file, "agent fact"),
+        auto_hit: hit(&auto_file, "auto fact"),
+        empty_agent_dir: "agent-miss".to_owned(),
+        seen: Arc::clone(&seen),
+    };
+    let config = MemoryWorkspaceConfig {
+        home_dir: Some(home),
+        memory_base: Some(base),
+        remote_memory_base: false,
+        auto_memory_dir: Some(auto),
+        managed_dir: None,
+        additional_directories: Vec::new(),
+        additional_assets_dir: None,
+        include_external: false,
+        settings: MemorySettings::default(),
+    };
+    let emitter = Arc::new(RecordingEmitter::default());
+    let workspace = workspace_with(config, index, emitter);
+    let directory = project.to_string_lossy().into_owned();
+    let session = SessionId::from("session-agent");
+    workspace.record_agent_memory(&session, "agent-a", AgentMemoryScope::User);
+    assert!(workspace.start_relevant_memory_prefetch(
+        &session,
+        &directory,
+        "QUOKKA_AGENT_ONLY",
+        &[],
+        CancellationToken::new(),
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let attachments = workspace.take_ready_relevant_memories(&session, &[]);
+    assert!(attachments.iter().any(|attachment| {
+        attachment
+            .content
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent.md")
+    }));
+    assert!(!attachments.iter().any(|attachment| {
+        attachment
+            .content
+            .as_str()
+            .unwrap_or_default()
+            .contains("auto.md")
+    }));
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1_usize);
+        assert!(seen[0].contains("agent-a"));
+    }
+
+    // A missing agent memory directory falls back directly to auto memory.
+    let absent_session = SessionId::from("session-agent-absent");
+    workspace.record_agent_memory(&absent_session, "agent-absent", AgentMemoryScope::User);
+    assert!(workspace.start_relevant_memory_prefetch(
+        &absent_session,
+        &directory,
+        "QUOKKA_AUTO_ONLY",
+        &[],
+        CancellationToken::new(),
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let attachments = workspace.take_ready_relevant_memories(&absent_session, &[]);
+    assert!(attachments.iter().any(|attachment| {
+        attachment
+            .content
+            .as_str()
+            .unwrap_or_default()
+            .contains("auto.md")
+    }));
+
+    // An existing agent directory with no hits falls back to auto memory.
+    let miss_session = SessionId::from("session-agent-miss");
+    workspace.record_agent_memory(&miss_session, "agent-miss", AgentMemoryScope::User);
+    assert!(workspace.start_relevant_memory_prefetch(
+        &miss_session,
+        &directory,
+        "QUOKKA_AUTO_ONLY",
+        &[],
+        CancellationToken::new(),
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let attachments = workspace.take_ready_relevant_memories(&miss_session, &[]);
+    assert!(attachments.iter().any(|attachment| {
+        attachment
+            .content
+            .as_str()
+            .unwrap_or_default()
+            .contains("auto.md")
+    }));
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|dir| dir.contains("agent-miss")));
+    assert!(seen.iter().any(|dir| dir.ends_with("auto-memory")));
 }

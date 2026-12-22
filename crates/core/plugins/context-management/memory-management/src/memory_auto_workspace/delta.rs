@@ -32,6 +32,13 @@ fn filter_covered(raw_delta: &[MemoryTranscriptMessage], covered: &CoveredRange)
             (None, None) => {}
         }
     }
+    if let Some(cursor) = covered.cursor_uuid.as_deref()
+        && let Some(&cursor_index) = positions.get(cursor)
+    {
+        for item in excluded.iter_mut().take(cursor_index + 1_usize) {
+            *item = true;
+        }
+    }
     excluded
 }
 

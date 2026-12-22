@@ -1,4 +1,4 @@
-//! SDV for memory-global plugin lifecycle and prompt section registration.
+//! SDV for memory-global plugin lifecycle and attachment-based instruction injection.
 use std::{
     convert::Infallible,
     io,
@@ -136,7 +136,7 @@ async fn factory_rejects_foreign_component() {
 }
 
 #[tokio::test]
-async fn plugin_registers_prompt_section_and_retires_service() {
+async fn plugin_does_not_register_prompt_section_and_retires_service() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
@@ -162,11 +162,12 @@ async fn plugin_registers_prompt_section_and_retires_service() {
     assert_eq!(fiber.state().state, FiberState::Active);
     assert!(context.get::<MemoryGlobalService>().is_ok());
     assert!(
-        prompt_sections
+        !prompt_sections
             .lock()
             .unwrap()
             .iter()
-            .any(|(_, name)| name == AGENTS_MD_SECTION_NAME)
+            .any(|(_, name)| name == AGENTS_MD_SECTION_NAME),
+        "global instructions must be injected as attachments, not a prompt section"
     );
     fiber.dispose().await.unwrap();
     assert!(context.get::<MemoryGlobalService>().is_err());

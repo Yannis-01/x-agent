@@ -116,6 +116,58 @@ fn includes_follow_approval_rules_and_user_gate() {
 }
 
 #[test]
+fn approval_override_gates_non_user_external_includes_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    write(
+        &home.join(".cac/managed/AGENTS.md"),
+        "managed\n@include external managed-extra.md\n",
+    );
+    write(
+        &home.join(".cac/managed/managed-extra.md"),
+        "managed extra\n",
+    );
+    write(
+        &home.join(".cac/AGENTS.md"),
+        "user\n@include external user-extra.md\n",
+    );
+    write(&home.join(".cac/user-extra.md"), "user extra\n");
+    let global = MemoryGlobal::new(config(home));
+    let denied = global
+        .list_global_memories_with_approval(None, Some(false))
+        .unwrap();
+    assert!(
+        denied
+            .iter()
+            .any(|file| file.path.ends_with("user-extra.md"))
+    );
+    assert!(
+        !denied
+            .iter()
+            .any(|file| file.path.ends_with("managed-extra.md"))
+    );
+    let allowed = global
+        .list_global_memories_with_approval(None, Some(true))
+        .unwrap();
+    assert!(
+        allowed
+            .iter()
+            .any(|file| file.path.ends_with("user-extra.md"))
+    );
+    assert!(
+        allowed
+            .iter()
+            .any(|file| file.path.ends_with("managed-extra.md"))
+    );
+    let section = global.build_agents_md_section_with_approval(None, Some(true));
+    assert!(section.contains("managed extra"));
+    assert!(section.contains("user extra"));
+    let denied_section = global.build_agents_md_section_with_approval(None, Some(false));
+    assert!(!denied_section.contains("managed extra"));
+    assert!(denied_section.contains("user extra"));
+}
+
+#[test]
 fn builds_agents_md_section_and_reads_single_file() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

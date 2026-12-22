@@ -7,7 +7,10 @@ use codeagent_plugin_memory_management::memory_experience::{
     MemoryExperience, MemoryExperienceConfig, POSITIVE_PATTERNS, STRONG_NEGATIVE_PATTERNS,
     WEAK_NEGATIVE_PATTERNS, detect_feedback,
 };
-use context_management_contracts::memory::{FeedbackType, RetrieveExitReason};
+use codeagent_plugin_memory_management::memory_stats::{read_memory_stats, write_memory_stats};
+use context_management_contracts::memory::{
+    FeedbackType, MemoryError, MemoryStatEntry, MemoryStats, RetrieveExitReason,
+};
 use support::{FakeEvents, FakeStats};
 
 fn write(path: &Path, content: &str) {
@@ -83,6 +86,10 @@ fn apply_feedback_degrades_and_marks_index_with_hit_paths() {
         .apply_feedback(&memory_dir, vec!["experience_a.md".into()], positive)
         .unwrap();
     assert_eq!(stats_state.lock().unwrap().degraded.len(), 1_usize);
+    let stats = read_memory_stats(&memory_dir).unwrap();
+    let stat = stats.get("experience_a.md").unwrap();
+    assert_eq!(stat.recall_count, 1_i32);
+    assert!(stat.last_positive_feedback_at_ms > 0_u64);
     let index = experience.read_experience_index(&memory_dir).unwrap();
     assert_eq!(index.entries[0].low_quality_recall_count, 1_u32);
     assert!(index.entries[0].positive_feedback);
@@ -98,6 +105,86 @@ fn apply_feedback_degrades_and_marks_index_with_hit_paths() {
     assert!(no_hits.target_files.is_empty());
     assert_eq!(events.state.lock().unwrap().feedback.len(), 2_usize);
     assert_eq!(stats_state.lock().unwrap().degraded.len(), 1_usize);
+}
+
+#[test]
+fn positive_feedback_increments_recall_stats_and_records_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("experience_a.md"), experience_text());
+    let memory_dir = root.to_string_lossy().into_owned();
+    let initial: MemoryStats = [(
+        "experience_a.md".to_owned(),
+        MemoryStatEntry {
+            recall_count: 2_i32,
+            ..MemoryStatEntry::default()
+        },
+    )]
+    .into_iter()
+    .collect();
+    write_memory_stats(&memory_dir, &initial).unwrap();
+    let experience = MemoryExperience::new(MemoryExperienceConfig {
+        force_v2: Some(false),
+        ..MemoryExperienceConfig::default()
+    })
+    .with_event_emitter(Arc::new(FakeEvents::default()));
+    experience.rebuild_index(&memory_dir).unwrap();
+
+    let positive = detect_feedback("经验很有用").unwrap();
+    experience
+        .apply_feedback(&memory_dir, vec!["experience_a.md".into()], positive)
+        .unwrap();
+
+    let stats = read_memory_stats(&memory_dir).unwrap();
+    let stat = stats.get("experience_a.md").unwrap();
+    assert_eq!(stat.recall_count, 3_i32);
+    assert!(stat.last_positive_feedback_at_ms > 0_u64);
+}
+
+#[test]
+fn index_lock_failure_leaves_stats_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("experience_a.md"), experience_text());
+    let memory_dir = root.to_string_lossy().into_owned();
+    let (stats, stats_state) = FakeStats::service(Default::default());
+    let experience = MemoryExperience::new(MemoryExperienceConfig {
+        force_v2: Some(false),
+        ..MemoryExperienceConfig::default()
+    })
+    .with_stats_service(stats);
+    experience.rebuild_index(&memory_dir).unwrap();
+    let lock_path = root.join("_experienceIndex.json.lock");
+    fs::write(&lock_path, "held").unwrap();
+
+    let negative = detect_feedback("这个经验不对").unwrap();
+    let error = experience
+        .apply_feedback(&memory_dir, vec!["experience_a.md".into()], negative)
+        .unwrap_err();
+    assert!(matches!(error, MemoryError::LockFailed(_)));
+    assert!(stats_state.lock().unwrap().degraded.is_empty());
+
+    let initial: MemoryStats = [(
+        "experience_a.md".to_owned(),
+        MemoryStatEntry {
+            recall_count: 4_i32,
+            last_positive_feedback_at_ms: 7_u64,
+            ..MemoryStatEntry::default()
+        },
+    )]
+    .into_iter()
+    .collect();
+    write_memory_stats(&memory_dir, &initial).unwrap();
+    let positive = detect_feedback("经验很有用").unwrap();
+    let error = experience
+        .apply_feedback(&memory_dir, vec!["experience_a.md".into()], positive)
+        .unwrap_err();
+    assert!(matches!(error, MemoryError::LockFailed(_)));
+    let stats = read_memory_stats(&memory_dir).unwrap();
+    let stat = stats.get("experience_a.md").unwrap();
+    assert_eq!(stat.recall_count, 4_i32);
+    assert_eq!(stat.last_positive_feedback_at_ms, 7_u64);
+    let _ = fs::remove_file(&lock_path);
 }
 
 #[test]

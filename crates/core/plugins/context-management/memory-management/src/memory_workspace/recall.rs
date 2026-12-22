@@ -13,7 +13,7 @@ use std::{
 use context_management_contracts::{
     CancellationToken, SessionId,
     memory::{
-        FindRelevantMemoriesOptions, MemoryAttachment, MemoryDeletePayload,
+        AgentMemoryScope, FindRelevantMemoriesOptions, MemoryAttachment, MemoryDeletePayload,
         MemoryFirstRecallPayload, MemoryHeader, MemoryRecallPayload, RelevantMemory,
         SurfacedMemories,
     },
@@ -21,7 +21,13 @@ use context_management_contracts::{
 };
 use tokio::sync::oneshot;
 
-use crate::memory_workspace::{MemoryWorkspace, detect::path_key};
+use crate::memory_workspace::{
+    MemoryWorkspace,
+    detect::path_key,
+    instructions::{
+        ATTACHMENT_INSTRUCTIONS, discover_instruction_files_scoped, instruction_attachment,
+    },
+};
 
 /// Maximum relevant memories considered per round.
 pub const MAX_RELEVANT_MEMORIES: usize = 5;
@@ -61,11 +67,20 @@ pub(crate) struct PendingPrefetch {
     cancel: CancellationToken,
 }
 
+/// Agent memory scope bound to a running session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AgentMemoryBinding {
+    pub(crate) agent_type: String,
+    pub(crate) scope: AgentMemoryScope,
+}
+
 #[derive(Default)]
 pub(crate) struct RecallState {
     surfaced: Mutex<HashMap<SessionId, SurfacedMemories>>,
     prefetch: Mutex<HashMap<SessionId, PendingPrefetch>>,
     conditional_surfaced: Mutex<HashMap<SessionId, HashSet<String>>>,
+    instructions_surfaced: Mutex<HashSet<SessionId>>,
+    pub(crate) agent_memory: Mutex<HashMap<SessionId, AgentMemoryBinding>>,
     iteration: AtomicU64,
     first_recall_emitted: AtomicBool,
 }
@@ -349,7 +364,72 @@ fn first_recall_target(
     None
 }
 
+fn agent_memory_dir_for_config(
+    config: &crate::memory_workspace::MemoryWorkspaceConfig,
+    binding: &AgentMemoryBinding,
+    directory: &str,
+) -> Option<PathBuf> {
+    let agents_config = crate::memory_agents::MemoryAgentsConfig {
+        home_dir: Some(config.home_dir()),
+        memory_base: Some(config.memory_base()),
+        remote_memory_base: config.remote_memory_base,
+        auto_memory_enabled: config.auto_memory_enabled(),
+        include_external: false,
+    };
+    crate::memory_agents::path::resolve_memory_dir(
+        &agents_config,
+        &binding.agent_type,
+        binding.scope,
+        directory,
+    )
+    .ok()
+}
+
 impl MemoryWorkspace {
+    /// Bind a session to its agent memory scope.
+    pub fn record_agent_memory(
+        &self,
+        session_id: &SessionId,
+        agent_type: &str,
+        scope: AgentMemoryScope,
+    ) {
+        let trimmed = agent_type.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        lock(&self.recall.agent_memory).insert(
+            session_id.clone(),
+            AgentMemoryBinding {
+                agent_type: trimmed.to_owned(),
+                scope,
+            },
+        );
+    }
+
+    /// Drop the agent memory binding of a session.
+    pub fn forget_agent_memory(&self, session_id: &SessionId) {
+        lock(&self.recall.agent_memory).remove(session_id);
+    }
+
+    /// Directories searched for relevant memory: agent scope first, auto memory fallback.
+    fn recall_directories(
+        &self,
+        session_id: &SessionId,
+        config: &crate::memory_workspace::MemoryWorkspaceConfig,
+        directory: &str,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        let binding = lock(&self.recall.agent_memory).get(session_id).cloned();
+        let auto = config.auto_memory_dir(directory);
+        if let Some(binding) = binding
+            && let Some(agent_dir) = agent_memory_dir_for_config(config, &binding, directory)
+            && agent_dir.is_dir()
+        {
+            let fallback = auto.is_dir().then_some(auto);
+            return Some((agent_dir, fallback));
+        }
+        auto.is_dir().then_some((auto, None))
+    }
+
     /// Start a non-blocking relevant-memory prefetch for a user turn.
     pub fn start_relevant_memory_prefetch(
         &self,
@@ -378,10 +458,11 @@ impl MemoryWorkspace {
         let Some(index) = self.index.clone() else {
             return false;
         };
-        let memory_dir = config.auto_memory_dir(directory);
-        if !memory_dir.is_dir() {
+        let Some((memory_dir, fallback_dir)) =
+            self.recall_directories(session_id, &config, directory)
+        else {
             return false;
-        }
+        };
         let read_paths = read_file_paths(messages);
         let already_for_build = already_surfaced.clone();
         let child = CancellationToken::new();
@@ -400,6 +481,7 @@ impl MemoryWorkspace {
         }
         let query = query.to_owned();
         let memory_dir = memory_dir.to_string_lossy().into_owned();
+        let fallback_dir = fallback_dir.map(|path| path.to_string_lossy().into_owned());
         let chain_id = format!(
             "memory-{}",
             self.recall.iteration.fetch_add(1, Ordering::SeqCst) + 1_u64
@@ -419,8 +501,16 @@ impl MemoryWorkspace {
                 query_chain_id: Some(chain_id),
                 exclude_types: HashSet::from(["persistent".to_owned()]),
             };
+            let fallback_opts = opts.clone();
             let join = tokio::task::spawn_blocking(move || {
-                index.find_relevant(&query, &memory_dir, &opts)
+                let primary = index.find_relevant(&query, &memory_dir, &opts);
+                if primary.as_ref().is_ok_and(|hits| !hits.is_empty()) {
+                    return primary;
+                }
+                match fallback_dir {
+                    Some(fallback) => index.find_relevant(&query, &fallback, &fallback_opts),
+                    None => primary,
+                }
             });
             let result = tokio::select! {
                 _ = child_for_select.cancelled() => None,
@@ -544,12 +634,23 @@ impl MemoryWorkspace {
         if context_paths.is_empty() {
             return Vec::new();
         }
-        let Some(rules) = self.rules.as_ref() else {
-            return Vec::new();
+        let mut matched = match self.rules.as_ref() {
+            Some(rules) => rules
+                .match_conditional_rules(directory, context_paths)
+                .unwrap_or_default(),
+            None => Vec::new(),
         };
-        let Ok(matched) = rules.match_conditional_rules(directory, context_paths) else {
-            return Vec::new();
-        };
+        let config = self.effective_config_for_directory(directory);
+        let user_home = config
+            .settings
+            .user_settings_enabled
+            .then(|| config.home_dir());
+        matched.extend(crate::memory_rules::match_compat_conditional_rules(
+            &config.project_root(directory),
+            user_home.as_deref(),
+            directory,
+            context_paths,
+        ));
         let mut surfaced = lock(&self.recall.conditional_surfaced);
         let seen = surfaced.entry(session_id.clone()).or_default();
         let mut attachments = Vec::new();
@@ -581,6 +682,36 @@ impl MemoryWorkspace {
         self.conditional_rule_attachments(session_id, directory, &paths)
     }
 
+    /// Collect base instruction attachments for a directory (deduplicated per session).
+    pub fn collect_instruction_attachments(
+        &self,
+        session_id: &SessionId,
+        directory: &str,
+    ) -> Vec<AttachmentMessage> {
+        self.collect_instruction_attachments_scoped(session_id, directory, true)
+    }
+
+    /// Collect base instruction attachments, optionally excluding managed/user layers.
+    pub(crate) fn collect_instruction_attachments_scoped(
+        &self,
+        session_id: &SessionId,
+        directory: &str,
+        include_global: bool,
+    ) -> Vec<AttachmentMessage> {
+        {
+            let mut surfaced = lock(&self.recall.instructions_surfaced);
+            if !surfaced.insert(session_id.clone()) {
+                return Vec::new();
+            }
+        }
+        let config = self.effective_config_for_directory(directory);
+        let files = discover_instruction_files_scoped(&config, directory, include_global);
+        files
+            .iter()
+            .filter_map(|file| instruction_attachment(ATTACHMENT_INSTRUCTIONS, file))
+            .collect()
+    }
+
     /// Mark the turn finished. An unsettled prefetch stays pending for the next
     /// collection point (AR-WS-RP02); ready results are consumed by collection.
     pub fn finish_turn(&self, _session_id: &SessionId) {
@@ -593,5 +724,7 @@ impl MemoryWorkspace {
         self.cancel_pending_prefetch(session_id);
         lock(&self.recall.surfaced).remove(session_id);
         lock(&self.recall.conditional_surfaced).remove(session_id);
+        lock(&self.recall.instructions_surfaced).remove(session_id);
+        lock(&self.recall.agent_memory).remove(session_id);
     }
 }

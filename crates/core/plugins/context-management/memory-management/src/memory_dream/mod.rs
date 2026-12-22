@@ -40,8 +40,9 @@ pub use index::{
     snapshot_memory_files, tokenize_field, validate_memory_index,
 };
 pub use lock::{
-    DefaultProcessProbe, ProcessProbe, default_process_probe, file_mtime_ms,
-    read_last_consolidated_at, rollback_consolidation_lock, try_acquire_consolidation_lock,
+    ConsolidationLockInspection, DefaultProcessProbe, ProcessProbe, default_process_probe,
+    file_mtime_ms, inspect_consolidation_lock, read_last_consolidated_at,
+    rollback_consolidation_lock, schedule_last_consolidated_at, try_acquire_consolidation_lock,
     try_acquire_consolidation_lock_as,
 };
 pub use paths::derive_memory_dir;
