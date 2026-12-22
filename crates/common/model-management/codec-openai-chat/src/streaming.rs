@@ -19,13 +19,55 @@ const MAX_TOOL_ARGUMENT_BYTES: usize = 512 * 1024;
 const MAX_MODEL_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
-struct Chunk {
+struct Chunk<C = Choice> {
     id: Option<String>,
     model: Option<String>,
-    #[serde(default)]
-    choices: Vec<Choice>,
+    #[serde(default = "Vec::new")]
+    choices: Vec<C>,
     usage: Option<Usage>,
     error: Option<UpstreamError>,
+}
+
+// Some gateways send a placeholder choice with the final usage receipt. Decode
+// it separately: a missing delta is still invalid during content generation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsagePlaceholder {
+    index: u32,
+    finish_reason: Option<IgnoredAny>,
+    logprobs: Option<IgnoredAny>,
+    delta: Option<EmptyDelta>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyDelta {
+    role: Option<String>,
+    content: Option<String>,
+    reasoning: Option<String>,
+    reasoning_content: Option<String>,
+    reasoning_details: Option<Vec<IgnoredAny>>,
+    tool_calls: Option<Vec<IgnoredAny>>,
+    function_call: Option<IgnoredAny>,
+    refusal: Option<IgnoredAny>,
+}
+
+impl UsagePlaceholder {
+    fn is_empty(&self) -> bool {
+        self.index == 0
+            && self.finish_reason.is_none()
+            && self.logprobs.is_none()
+            && self.delta.as_ref().is_none_or(|d| {
+                matches!(d.role.as_deref(), None | Some("assistant"))
+                    && d.content.as_ref().is_none_or(String::is_empty)
+                    && d.reasoning.as_ref().is_none_or(String::is_empty)
+                    && d.reasoning_content.as_ref().is_none_or(String::is_empty)
+                    && d.reasoning_details.as_ref().is_none_or(Vec::is_empty)
+                    && d.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                    && d.function_call.is_none()
+                    && d.refusal.is_none()
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -162,7 +204,8 @@ pub(super) fn read_sse<'a>(
                     Err(ModelFailure::from(ErrorCategory::ResourceExhausted))?;
                 }
             }
-            let Some(frame) = parse_frame(frame)? else {
+            let gateway_tail = reply.finish_reason.is_some() && matches!(usage_mode, UsageMode::GatewayFinal);
+            let Some(frame) = parse_frame(frame, gateway_tail)? else {
                 observation::record_terminal();
                 yield SseEvent::Done(reply);
                 return;
@@ -188,6 +231,7 @@ pub(super) fn read_sse<'a>(
 /// Decode the shared Chat SSE envelope. Only the protocol terminator maps to None.
 fn parse_frame(
     frame: model_access_contracts::inference::Frame,
+    gateway_tail: bool,
 ) -> Result<Option<Chunk>, ModelFailure> {
     if frame.event.as_deref() == Some("error") {
         let error = UpstreamError::from_body(&frame.data).unwrap_or_default();
@@ -196,12 +240,32 @@ fn parse_frame(
     if frame.data.as_slice() == b"[DONE]" {
         return Ok(None);
     }
-    let chunk: Chunk = serde_json::from_slice(&frame.data)
-        .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
+    if gateway_tail {
+        let tail: Chunk<UsagePlaceholder> = parse_chunk(&frame.data)?;
+        match tail.choices.as_slice() {
+            [] => {}
+            [choice] if tail.usage.is_some() && choice.is_empty() => {}
+            _ => return Err(protocol_failure(ErrorCategory::Validation)),
+        }
+        // Reuse the normal receipt validation, including duplicate accounting.
+        return Ok(Some(Chunk {
+            choices: Vec::new(),
+            id: tail.id,
+            model: tail.model,
+            usage: tail.usage,
+            error: tail.error,
+        }));
+    }
+    parse_chunk(&frame.data).map(Some)
+}
+
+fn parse_chunk<C: serde::de::DeserializeOwned>(data: &[u8]) -> Result<Chunk<C>, ModelFailure> {
+    let chunk: Chunk<C> =
+        serde_json::from_slice(data).map_err(|_| protocol_failure(ErrorCategory::Validation))?;
     if let Some(error) = &chunk.error {
         return Err(error.embedded_failure());
     }
-    Ok(Some(chunk))
+    Ok(chunk)
 }
 
 // Gateways may send provisional snapshots and repeat the final receipt.

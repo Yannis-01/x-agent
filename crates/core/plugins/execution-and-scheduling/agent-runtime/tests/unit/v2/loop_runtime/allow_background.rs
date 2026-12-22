@@ -76,3 +76,19 @@ fn a_disabled_background_capability_forbids_background_work() {
             .allow_background
     );
 }
+
+#[test]
+fn model_deadline_does_not_limit_attempts_or_change_tool_cancellation() {
+    use std::time::{Duration, Instant};
+    let run = input(None);
+    let before = Instant::now();
+    let model = model_request::call_context(&run, None);
+    let ctx = LoopContext::for_test(run.clone());
+    let tool = LoopEngine::new().tool_request_context(&ctx, None);
+    assert!(model.deadline > before + Duration::from_secs(1800));
+    assert!(tool.deadline >= before + Duration::from_secs(600));
+    assert!(tool.deadline <= Instant::now() + Duration::from_secs(600));
+    assert!(!model.is_cancelled());
+    run.cancellation.cancel();
+    assert!(model.is_cancelled());
+}

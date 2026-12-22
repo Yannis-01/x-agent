@@ -3,10 +3,15 @@
 //! 插件装配监听 tool.execute.ask，把事件里的调用资料转换成这里使用的请求，再交给本处理器。
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
+use codeagent_plugin_permission::permission_rules::parse_permission_rules::COMMAND_TOOLS;
 use core_contracts::AgentIdentity;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    hash::{Hash, Hasher},
+    pin::Pin,
+    sync::Arc,
+};
 
 /// 工具运行时发起询问时提供的、本处理器需要的资料。
 #[derive(Clone, Debug)]
@@ -127,13 +132,21 @@ impl HandleToolExecuteAsk {
 
 // 根据调用标识、工具名和参数计算绑定摘要，用于识别同一个操作的重复请求。
 fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(request.call_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(request.tool_name.as_bytes());
-    hasher.update([0]);
-    hasher.update(request.arguments.to_string().as_bytes());
-    hasher.finalize().into()
+    let mut digest = [0u8; 32];
+    let mut text = String::new();
+    text.push_str(&request.call_id);
+    text.push('\u{0}');
+    text.push_str(&request.tool_name);
+    text.push('\u{0}');
+    // 参数序列化失败时按空参数处理，不影响审批流程。
+    text.push_str(&request.arguments.to_string());
+    for (index, slot) in digest.iter_mut().enumerate() {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (index as u64).hash(&mut hasher);
+        text.hash(&mut hasher);
+        *slot = u8::try_from(hasher.finish() % 256).unwrap_or(0);
+    }
+    digest
 }
 
 /// 工具询问默认的“始终允许”计划：把这次调用的允许规则写入项目本地配置（localSettings）。
@@ -141,9 +154,7 @@ fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
 // TODO(始终允许的规则内容)：命令类工具按命令文本生成规则，其他工具按工具名生成；
 // 更精确的规则（例如按命令前缀）待确认后补充。
 fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan {
-    let is_command_tool =
-        codeagent_plugin_permission::permission_rules::parse_permission_rules::COMMAND_TOOLS
-            .contains(&request.tool_name.as_str());
+    let is_command_tool = COMMAND_TOOLS.contains(&request.tool_name.as_str());
     let matcher = if is_command_tool {
         (
             "command_content",
@@ -199,16 +210,13 @@ fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
         .and_then(Value::as_str)
         .unwrap_or_default();
     // 危险标记只在创建时算一次，之后随记录持久化，列表和事件都读同一个结果。
-    let is_danger =
-        codeagent_plugin_permission::permission_rules::parse_permission_rules::COMMAND_TOOLS
-            .contains(&request.tool_name.as_str())
-            .then(|| {
-                super::danger_marking::is_dangerous_shell_ask(
-                    &request.tool_name,
-                    rule_content.as_deref(),
-                    command,
-                )
-            });
+    let is_danger = COMMAND_TOOLS.contains(&request.tool_name.as_str()).then(|| {
+        super::danger_marking::is_dangerous_shell_ask(
+            &request.tool_name,
+            rule_content.as_deref(),
+            command,
+        )
+    });
     AskPresentation {
         title: format!("确认执行工具 {}", request.tool_name),
         message: if reasons.is_empty() {

@@ -10,7 +10,6 @@ pub(super) fn dispatch_for(request: &ReadonlyAgentRequest) -> (DispatchInput, Ca
         task_prompt: request.prompt.clone(),
         agent_type: Some("Explore".into()),
         run_mode: Some(RunMode::Sync),
-        register_name: None,
         isolation: None,
         model: request.model.clone(),
         permission_mode: None,

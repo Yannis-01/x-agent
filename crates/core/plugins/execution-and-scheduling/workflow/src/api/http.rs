@@ -301,13 +301,13 @@ pub fn register(
     service: Arc<WorkflowService>,
 ) -> std::io::Result<()> {
     let templates = Arc::clone(&service);
-    http.register(ctx, Method::GET, "/workflow/templates", move || {
+    http.register(ctx, Method::GET, "/api/v2/workflow/templates", move || {
         let service = Arc::clone(&templates);
         async move { ApiJson(templates_response(&service)) }
     })?;
 
     let list = Arc::clone(&service);
-    http.register(ctx, Method::GET, "/workflow/list", move || {
+    http.register(ctx, Method::GET, "/api/v2/workflow/list", move || {
         let service = Arc::clone(&list);
         async move { list_response(&service).map(ApiJson).map_err(api_error) }
     })?;
@@ -316,7 +316,7 @@ pub fn register(
     http.register(
         ctx,
         Method::POST,
-        "/workflow/{workflowName}/run",
+        "/api/v2/workflow/{workflowName}/run",
         move |ApiPath(WorkflowRunPath { workflow_name }): ApiPath<WorkflowRunPath>,
               ApiJson(body): ApiJson<WorkflowRunBody>| {
             let service = Arc::clone(&run);
@@ -350,7 +350,7 @@ pub fn register(
     http.register(
         ctx,
         Method::GET,
-        "/workflow/{runId}",
+        "/api/v2/workflow/{runId}",
         move |ApiPath(WorkflowGetInstancePath { run_id }): ApiPath<WorkflowGetInstancePath>| {
             let service = Arc::clone(&detail);
             async move {
@@ -365,7 +365,7 @@ pub fn register(
     http.register(
         ctx,
         Method::POST,
-        "/workflow/{runId}/abort",
+        "/api/v2/workflow/{runId}/abort",
         move |ApiPath(WorkflowAbortPath { run_id }): ApiPath<WorkflowAbortPath>| {
             let service = Arc::clone(&abort);
             async move { abort_result(&service, run_id) }
@@ -376,7 +376,7 @@ pub fn register(
     http.register(
         ctx,
         Method::POST,
-        "/workflow/{runId}/agents/{agentId}/skip",
+        "/api/v2/workflow/{runId}/agents/{agentId}/skip",
         move |ApiPath(path): ApiPath<WorkflowSkipAgentPath>| {
             let service = Arc::clone(&skip);
             async move { skip_result(&service, path.run_id, path.agent_id) }
@@ -386,7 +386,7 @@ pub fn register(
     http.register(
         ctx,
         Method::POST,
-        "/workflow/{runId}/agents/{agentId}/retry",
+        "/api/v2/workflow/{runId}/agents/{agentId}/retry",
         move |ApiPath(path): ApiPath<WorkflowRetryAgentPath>| {
             let service = Arc::clone(&service);
             async move { retry_result(&service, path.run_id, path.agent_id) }

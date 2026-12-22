@@ -14,28 +14,75 @@ use std::{
 };
 use tokio::time::Instant as TokioInstant;
 
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(480);
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
 pub struct SseTimers {
-    pub first_content: TokioInstant,
+    header_timeout: Duration,
     read_idle: Duration,
 }
 
 impl SseTimers {
     pub fn start() -> Self {
-        Self {
-            first_content: TokioInstant::now() + STREAM_IDLE_TIMEOUT,
-            read_idle: STREAM_IDLE_TIMEOUT,
-        }
+        Self::from_durations(STREAM_IDLE_TIMEOUT, STREAM_IDLE_TIMEOUT)
     }
 
-    pub fn from_durations(first_content: Duration, read_idle: Duration) -> Self {
+    pub fn from_durations(header_timeout: Duration, read_idle: Duration) -> Self {
         Self {
-            first_content: TokioInstant::now() + first_content,
+            header_timeout,
             read_idle,
         }
     }
+
+    /// The first wait ends at the response headers, independently of model text.
+    pub async fn wait_for_headers<T>(
+        &self,
+        context: &CallContext,
+        request: impl Future<Output = Result<T, ModelFailure>>,
+    ) -> Result<T, ModelFailure> {
+        wait_for_data(
+            context,
+            TokioInstant::now(),
+            self.header_timeout,
+            true,
+            request,
+        )
+        .await
+    }
+}
+
+/// A warning observes the same pending read. It never restarts the request or emits a chunk.
+async fn wait_for_data<T>(
+    context: &CallContext,
+    start: TokioInstant,
+    timeout: Duration,
+    headers: bool,
+    operation: impl Future<Output = Result<T, ModelFailure>>,
+) -> Result<T, ModelFailure> {
+    let deadline = start + timeout;
+    // 空闲阈值可能已被总预算裁短。相同截止点只按总超时结算，不触发空闲重试。
+    if deadline >= TokioInstant::from_std(context.deadline) {
+        return within_call(context, operation).await;
+    }
+    let operation = tokio::time::timeout_at(deadline, operation);
+    tokio::pin!(operation);
+    let result = tokio::select! {
+        biased;
+        result = &mut operation => result,
+        () = tokio::time::sleep_until(start + timeout / 2) => {
+            tracing::warn!(
+                target: crate::observation::MODEL_API_CALL_LOG_TARGET,
+                turn_id = context.turn_id.as_ref().map(|id| id.as_str()),
+                session_id = context.session_id.as_ref().map(|id| id.as_str()),
+                stage = if headers { "response_headers" } else { "response_body" },
+                idle_ms = start.elapsed().as_millis() as u64,
+                timeout_ms = timeout.as_millis() as u64,
+                "Model response has been idle for half the timeout interval"
+            );
+            operation.await
+        }
+    };
+    result.unwrap_or_else(|_| Err(stream_timeout(headers)))
 }
 
 /// The codec decides which decoded events contain actual model content.
@@ -49,7 +96,7 @@ struct SseBody<B> {
     body: B,
     unread: Bytes,
     decoder: decoder::Decoder,
-    first_content: Option<TokioInstant>,
+    saw_content: bool,
     last_frame: TokioInstant,
     read_idle: Duration,
 }
@@ -64,7 +111,7 @@ where
             body,
             unread: Bytes::new(),
             decoder: decoder::Decoder::default(),
-            first_content: Some(timers.first_content),
+            saw_content: false,
             last_frame: TokioInstant::now(),
             read_idle: timers.read_idle,
         }
@@ -89,19 +136,13 @@ where
     ) -> Result<Option<T>, ModelFailure> {
         loop {
             check_active(context)?;
-            if self
-                .first_content
-                .is_some_and(|deadline| TokioInstant::now() >= deadline)
-            {
-                return Err(stream_timeout(true));
-            }
             let decoded = self
                 .decoder
                 .next_named(&mut self.unread, |bytes, event| Ok(receive(bytes, event)))
                 .map_err(protocol_failure)?;
             if let Some(event) = decoded.transpose()? {
                 if event.has_content {
-                    self.first_content = None;
+                    self.saw_content = true;
                 }
                 if let Some(value) = event.value {
                     return Ok(Some(value));
@@ -110,26 +151,29 @@ where
             if !self.unread.is_empty() {
                 continue;
             }
-            let idle = self.last_frame + self.read_idle;
-            let deadline = self.first_content.map_or(idle, |first| first.min(idle));
-            let frame = crate::sse::within_call(context, async {
-                tokio::select! {
-                    biased;
-                    frame = self.body.frame() =>
-                        frame.transpose().map_err(|error| response_read_failure(error.into())),
-                    () = tokio::time::sleep_until(deadline) => Err(stream_timeout(self.first_content==Some(deadline))),
+            // Reset only on nonempty body bytes, including reasoning and SSE heartbeats.
+            // An empty transport frame must not restart either timer.
+            let read = async {
+                while let Some(frame) = self.body.frame().await {
+                    let frame = frame.map_err(|error| response_read_failure(error.into()))?;
+                    if let Ok(bytes) = frame.into_data()
+                        && !bytes.is_empty()
+                    {
+                        return Ok(Some(bytes));
+                    }
                 }
-            })
-            .await?;
-            let Some(frame) = frame else {
+                Ok(None)
+            };
+            let Some(bytes) = within_call(
+                context,
+                wait_for_data(context, self.last_frame, self.read_idle, false, read),
+            )
+            .await?
+            else {
                 return Ok(None);
             };
-            if let Ok(bytes) = frame.into_data()
-                && !bytes.is_empty()
-            {
-                self.last_frame = TokioInstant::now();
-                self.unread = bytes;
-            }
+            self.last_frame = TokioInstant::now();
+            self.unread = bytes;
         }
     }
 }
@@ -201,7 +245,11 @@ fn stream_timeout(first: bool) -> ModelFailure {
     use core_contracts::{ModelFailureCause, ModelFailureStage};
     ModelFailure::from(ErrorCategory::Timeout).with_diagnostics(
         core_contracts::ModelFailureDiagnostics {
-            stage: Some(ModelFailureStage::ResponseBody),
+            stage: Some(if first {
+                ModelFailureStage::ResponseHeaders
+            } else {
+                ModelFailureStage::ResponseBody
+            }),
             cause: Some(if first {
                 ModelFailureCause::FirstTokenTimeout
             } else {
@@ -244,7 +292,7 @@ pub fn body_error(error: Box<dyn Error + Send + Sync>) -> ErrorCategory {
     }
 }
 
-/// Pulls one frame at a time. The caller classifies content for the first-token timer.
+/// Pulls one frame at a time. Content classification is only used for TTFT telemetry.
 pub fn body_frames<'a, B>(
     body: B,
     context: CallContext,
@@ -259,7 +307,7 @@ where
         Some((SseBody::new(body, timers), context)),
         move |state| async move {
             let (mut body, context) = state?;
-            let waiting_for_content = body.first_content.is_some();
+            let waiting_for_content = !body.saw_content;
             match body
                 .next_named(&context, |data, event| {
                     let frame = model_access_contracts::inference::Frame {
@@ -274,9 +322,7 @@ where
                 .await
             {
                 Ok(Some(frame)) => {
-                    crate::observation::record_sse_frame(
-                        waiting_for_content && body.first_content.is_none(),
-                    );
+                    crate::observation::record_sse_frame(waiting_for_content && body.saw_content);
                     Some((Ok(frame), Some((body, context))))
                 }
                 Ok(None) => None,
