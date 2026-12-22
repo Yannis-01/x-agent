@@ -83,6 +83,7 @@
       ],
       "optional": [
         "ConfigSchemaRegistry",
+        "FeatureFlagSdk",
         "LaunchContextService",
         "ModelCallDefaults",
         "ModelSelector",
@@ -534,6 +535,7 @@
         "SubprocessExecutorService",
         "ToolCatalogService",
         "ToolRuntimeService",
+        "TranscriptListFactsService",
         "TranscriptService",
         "WorkspaceService"
       ]
