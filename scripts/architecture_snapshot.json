@@ -47,7 +47,7 @@
       "pub_fanout": 1
     },
     "crates/common/model-management/model-inference-support": {
-      "lines": 1854,
+      "lines": 1925,
       "islands": 10,
       "pub_fanout": 6
     },
@@ -342,7 +342,7 @@
       "pub_fanout": 4
     },
     "crates/core/plugins/execution-and-scheduling/agent-runtime": {
-      "lines": 12717,
+      "lines": 12825,
       "islands": 3,
       "pub_fanout": 3
     },
@@ -527,7 +527,7 @@
       "pub_fanout": 2
     },
     "crates/core/plugins/model-management/cac-llm": {
-      "lines": 12692,
+      "lines": 12757,
       "islands": 2,
       "pub_fanout": 9
     },
@@ -542,7 +542,7 @@
       "pub_fanout": 13
     },
     "crates/core/plugins/model-management/model-providers": {
-      "lines": 931,
+      "lines": 972,
       "islands": 3,
       "pub_fanout": 3
     },
@@ -567,7 +567,7 @@
       "pub_fanout": 3
     },
     "crates/core/plugins/session-controller": {
-      "lines": 6218,
+      "lines": 6274,
       "islands": 3,
       "pub_fanout": 5
     },
@@ -667,7 +667,7 @@
       "pub_fanout": 3
     },
     "crates/core/plugins/tools-and-extensions/tool-runtime": {
-      "lines": 11502,
+      "lines": 11607,
       "islands": 2,
       "pub_fanout": 4
     },
