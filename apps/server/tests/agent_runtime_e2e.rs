@@ -258,7 +258,11 @@ async fn abort_active(host: &TestHost, session: &str) {
     let aborted = timeout(DEADLINE, host.abort(session))
         .await
         .expect("abort request timeout");
-    assert_eq!(aborted, json!(true), "abort must be accepted: {aborted}");
+    assert_eq!(
+        aborted["aborted"],
+        json!(true),
+        "abort must be accepted: {aborted}"
+    );
 }
 
 /// Runtime HTTP abort stops the active Run and the queued input becomes the next Run.

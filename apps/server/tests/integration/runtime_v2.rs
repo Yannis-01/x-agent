@@ -105,7 +105,11 @@ async fn session_controller_routes_are_served_by_the_running_host() {
     let aborted = request(address, "POST", &abort_path, Some(TOKEN), "").await;
     let (status, aborted) = status_and_body(&aborted);
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-    assert_eq!(aborted, serde_json::Value::Bool(false), "{aborted}");
+    assert_eq!(
+        aborted,
+        serde_json::json!({"id": SESSION, "status": "idle", "aborted": false}),
+        "{aborted}"
+    );
 
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
