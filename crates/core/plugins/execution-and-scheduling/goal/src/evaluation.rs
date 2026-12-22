@@ -784,11 +784,12 @@ impl GoalEvaluator for ModelGoalEvaluator {
         let user = evaluation_user_content(objective, evidence);
         Box::pin(async move {
             let started = Instant::now();
+            let session_id = session.as_str();
             let text = self
                 .model
                 .complete_text(
                     self.role,
-                    Some(session.as_str()),
+                    Some(session_id),
                     EVALUATION_SYSTEM,
                     &user,
                     cancel,
@@ -800,12 +801,12 @@ impl GoalEvaluator for ModelGoalEvaluator {
                     agent_telemetry::event!(
                         Warn,
                         "goal evaluation model call failed",
-                        session_id = session.as_str(),
+                        session_id = session_id
                     );
                     tracing::warn!(
                         target: LOG_TARGET,
-                        session_id = session.as_str(),
-                        error = %error,
+                        session_id,
+                        "error.type" = error.diagnostic_type(),
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "goal evaluation model call failed"
                     );
@@ -814,14 +815,10 @@ impl GoalEvaluator for ModelGoalEvaluator {
             };
             let evaluation = parse_verdict(&text);
             // 结论的类别不是模型的原文：它只有四个固定取值之一。
-            agent_telemetry::event!(
-                Info,
-                "goal evaluation finished",
-                session_id = session.as_str(),
-            );
+            agent_telemetry::event!(Info, "goal evaluation finished", session_id = session_id);
             tracing::info!(
                 target: LOG_TARGET,
-                session_id = session.as_str(),
+                session_id,
                 outcome = evaluation.as_ref().map_or("unparseable", |evaluation| match evaluation.verdict {
                     Verdict::Satisfied => "satisfied",
                     Verdict::NotSatisfied => "not_satisfied",
@@ -847,9 +844,10 @@ impl GoalEvaluator for ModelGoalEvaluator {
         let system = pause_system_prompt(stage_boundary_pause);
         Box::pin(async move {
             let started = Instant::now();
+            let session_id = session.as_str();
             let text = self
                 .model
-                .complete_text(self.role, Some(session.as_str()), &system, &user, cancel)
+                .complete_text(self.role, Some(session_id), &system, &user, cancel)
                 .await;
             let decision = match text {
                 Ok(text) => parse_pause_verdict(&text),
@@ -857,12 +855,12 @@ impl GoalEvaluator for ModelGoalEvaluator {
                     agent_telemetry::event!(
                         Warn,
                         "goal pause validation model call failed",
-                        session_id = session.as_str(),
+                        session_id = session_id
                     );
                     tracing::warn!(
                         target: LOG_TARGET,
-                        session_id = session.as_str(),
-                        error = %error,
+                        session_id,
+                        "error.type" = error.diagnostic_type(),
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "goal pause validation model call failed"
                     );
@@ -877,11 +875,11 @@ impl GoalEvaluator for ModelGoalEvaluator {
             agent_telemetry::event!(
                 Info,
                 "goal pause validation finished",
-                session_id = session.as_str(),
+                session_id = session_id
             );
             tracing::info!(
                 target: LOG_TARGET,
-                session_id = session.as_str(),
+                session_id,
                 outcome = match decision.verdict {
                     PauseVerdict::AllowPause => "allow_pause",
                     PauseVerdict::Continue => "continue",

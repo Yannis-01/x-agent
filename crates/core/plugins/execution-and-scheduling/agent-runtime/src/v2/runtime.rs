@@ -12,6 +12,7 @@ mod acceptance;
 mod confirmation;
 mod handle;
 mod instance;
+pub(super) use instance::dispatch_error_type;
 mod lineage;
 mod permission_wait;
 mod queue_api;
@@ -67,28 +68,14 @@ static NEXT_RUNTIME: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(initi
 ///
 /// 属性只放标识与稳定原因，不放提示词、模型响应、工具参数、文件内容或本机路径。
 pub(super) fn session_unavailable(session_id: &SessionId, reason: &'static str) -> AgentError {
-    agent_telemetry::event!(
-        Warn,
-        "session_unavailable",
-        session_id = session_id.as_str()
-    );
-    tracing::warn!(
-        target: crate::LOG_TARGET,
-        session_id = session_id.as_str(),
-        reason,
-        "session_unavailable"
-    );
-    AgentError::SessionUnavailable
+    session_unavailable_caused(session_id, reason, None)
 }
 
-/// 同 [`session_unavailable`]，额外记录一个上游失败对象。
-///
-/// `error` 只用于框架查找／服务调用／恢复端口这几类错误：它们的 `Debug` 只含服务名
-/// 与稳定枚举名，不含请求正文。
-pub(super) fn session_unavailable_caused(
+/// 上游错误只能传入稳定分类，不能把框架错误或恢复载荷交给日志格式化。
+fn session_unavailable_caused(
     session_id: &SessionId,
     reason: &'static str,
-    error: &dyn std::fmt::Debug,
+    error_type: Option<&'static str>,
 ) -> AgentError {
     agent_telemetry::event!(
         Warn,
@@ -99,7 +86,7 @@ pub(super) fn session_unavailable_caused(
         target: crate::LOG_TARGET,
         session_id = session_id.as_str(),
         reason,
-        error = ?error,
+        "error.type" = error_type,
         "session_unavailable"
     );
     AgentError::SessionUnavailable
@@ -180,7 +167,7 @@ where
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             session_id = session_id.as_str(),
-                            error = ?error,
+                            "error.type" = error.code(),
                             "session_closed_runtime_instance_dispose_failed"
                         );
                     }

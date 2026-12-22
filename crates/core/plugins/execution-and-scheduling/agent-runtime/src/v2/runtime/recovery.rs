@@ -36,11 +36,17 @@ fn with_api<T>(
         return Ok(None);
     };
     port.call(|s, _| f(s.api.as_ref()))
-        .map_err(|error| {
-            session_unavailable_caused(session_id, "recovery_service_call_failed", &error)
-        })?
+        .map_err(|_| session_unavailable(session_id, "recovery_service_call_failed"))?
         .map(Some)
-        .map_err(|error| session_unavailable_caused(session_id, "recovery_api_failed", &error))
+        .map_err(|error| {
+            let kind = match error {
+                RecoveryError::StaleAttempt => "stale_attempt",
+                RecoveryError::UnsafeResume => "unsafe_resume",
+                RecoveryError::InvalidOperation => "invalid_operation",
+                RecoveryError::Unavailable => "unavailable",
+            };
+            session_unavailable_caused(session_id, "recovery_api_failed", Some(kind))
+        })
 }
 
 pub(super) fn admit(
