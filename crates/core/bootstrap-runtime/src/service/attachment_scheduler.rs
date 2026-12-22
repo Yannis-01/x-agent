@@ -63,8 +63,14 @@ impl AttachmentScheduler {
                     recover_claims = !matches!(result, Ok(Ok(())));
                     match result {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(%error, "attachment GC batch failed"),
-                        Err(error) => tracing::warn!(%error, "attachment GC task failed"),
+                        Ok(Err(error)) => tracing::warn!(
+                            {"error.type" = crate::persistence::storage_error_type(&error)},
+                            "attachment GC batch failed"
+                        ),
+                        Err(error) => tracing::warn!(
+                            {"error.type" = super::task_error_type(&error)},
+                            "attachment GC task failed"
+                        ),
                     }
                 }
             }

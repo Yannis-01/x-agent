@@ -26,6 +26,30 @@ pub(crate) use lifecycle::{
 
 pub(crate) use restore::{app_from_restored_queue, restore_app};
 
+/// 驱动错误和恢复详情可能带有 SQL、文件路径或业务数据，只记录类别。
+pub(crate) fn storage_error_type(error: &StorageError) -> &'static str {
+    match error {
+        StorageError::RuntimeFault(_) => "runtime_fault",
+        StorageError::Sqlite(_) => "sqlite",
+        StorageError::Migration(_) => "migration",
+        StorageError::QueueFull => "queue_full",
+        StorageError::InvalidQueueLimit | StorageError::InvalidReadConnectionLimit => {
+            "invalid_limit"
+        }
+        StorageError::ReadDatabaseIdentity => "read_database_identity",
+        StorageError::ReadTimeout => "read_timeout",
+        StorageError::DuplicateIdempotency => "duplicate_idempotency",
+        StorageError::Conflict(_) | StorageError::TurnConflict => "conflict",
+        StorageError::WriteContention => "write_contention",
+        StorageError::UnsettledTransaction => "unsettled_transaction",
+        StorageError::SessionRecoveryRequired => "session_recovery_required",
+        StorageError::SseSourceOutOfOrder => "sse_source_out_of_order",
+        StorageError::NotFound(_) => "not_found",
+        StorageError::Poisoned => "poisoned",
+        StorageError::Recovery(_) => "recovery",
+    }
+}
+
 #[derive(Debug)]
 pub enum TurnPersistenceError {
     Application(AppError),

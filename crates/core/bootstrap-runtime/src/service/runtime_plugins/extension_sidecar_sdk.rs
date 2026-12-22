@@ -157,7 +157,11 @@ impl CoreSidecarServiceRouter {
         {
             Ok(body) => Ok(body),
             Err(error) => {
-                tracing::warn!(target = "extension_sidecar_sdk", error = ?error, "session_info_get_waterfall_failed");
+                tracing::warn!(
+                    target: "extension_sidecar_sdk",
+                    { "error.type" = super::event_dispatch_error_type(&error) },
+                    "session_info_get_waterfall_failed"
+                );
                 Ok(terminal)
             }
         }

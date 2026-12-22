@@ -161,7 +161,8 @@ fn router_with_transport(
                     {
                         tracing::warn!(
                             target: crate::service::process_events::LOG_TARGET,
-                            error = ?error,
+                            event_type,
+                            "error.type" = crate::service::process_events::error_type(error),
                             "server lifecycle event publication failed"
                         );
                     }
@@ -175,9 +176,7 @@ fn router_with_transport(
     let mut routes = core_bootstrap_transport::RouterBuilder::new(state.clone(), transport)
         .route(
             "/health",
-            agent_plugin_http::HostMethod::get(
-                core_bootstrap_transport::health::<ServerState>,
-            ),
+            agent_plugin_http::HostMethod::get(core_bootstrap_transport::health::<ServerState>),
         )
         .merge(
             codeagent_plugin_sdk_integration::capabilities::host_routes().route_layer(

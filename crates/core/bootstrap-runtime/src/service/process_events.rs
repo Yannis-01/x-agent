@@ -24,6 +24,20 @@ use std::{
 /// 发布失败告警的统一目标与正文前缀，正文固定、类别放属性。
 pub(crate) const LOG_TARGET: &str = "codeagent_public_events";
 
+pub(crate) fn error_type(error: EventAppendError) -> &'static str {
+    match error {
+        EventAppendError::Retired => "retired",
+        EventAppendError::SequenceExhausted => "sequence_exhausted",
+        EventAppendError::Busy => "busy",
+        EventAppendError::Unavailable => "unavailable",
+        EventAppendError::RecoveryRequired => "recovery_required",
+        EventAppendError::InvalidContext => "invalid_context",
+        EventAppendError::PublicationConflict => "publication_conflict",
+        EventAppendError::PublicationExpired => "publication_expired",
+        EventAppendError::Filtered => "filtered",
+    }
+}
+
 /// 经 process binding 发布一条进程级公开事件。
 ///
 /// 信封随输入原样落账；发布键是 `{编号}:process`，同一条事实重发只落一次。

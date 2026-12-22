@@ -170,3 +170,29 @@ async fn ut_mount_without_tool_runtime_fails() {
     assert!(!published_service(&runtime));
     unsafe { std::env::remove_var("CODEAGENT_SIDECAR_RUNTIME") };
 }
+
+#[test]
+fn sidecar_diagnostics_exclude_invalid_config_and_metadata_paths() {
+    let directory = TempDir::new().unwrap();
+    let blocked = directory.path().join("private-directory");
+    fs::write(&blocked, "not a directory").unwrap();
+    let logs = crate::tests::diagnostic_logs::capture(|| {
+        let invalid = std::ffi::OsStr::new("https://private.invalid/?token=private-token");
+        let fallback = idle_exit_from(Some(invalid));
+        assert_eq!(fallback, Duration::from_secs(DEFAULT_IDLE_EXIT_SECS));
+        let entries = [("private-id".to_owned(), blocked.join("private.ts"))];
+        assert_eq!(touch_extension_meta(&entries, &blocked), ["first"]);
+    });
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0]["fields"]["default_secs"], DEFAULT_IDLE_EXIT_SECS);
+    assert_eq!(logs[0]["fields"]["error.type"], "invalid_idle_exit");
+    assert_eq!(
+        logs[1]["fields"]["message"],
+        "extension metadata write failed"
+    );
+    for event in logs {
+        assert_eq!(event["target"], LOG_TARGET);
+        assert!(event["fields"]["error.type"].is_string());
+        assert!(!event.to_string().contains("private"));
+    }
+}

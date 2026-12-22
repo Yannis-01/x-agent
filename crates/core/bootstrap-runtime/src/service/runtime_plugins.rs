@@ -357,7 +357,10 @@ pub(super) async fn mount(
         let command_config = match std::env::current_dir() {
             Ok(cwd) => CommandConfig::for_data_dir(asset_data_dir, &cwd),
             Err(error) => {
-                tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
+                tracing::warn!(
+                    { "error.type" = crate::service::io_error_type(&error) },
+                    "current directory unavailable; project-level commands are disabled"
+                );
                 CommandConfig::without_project_root_for_data_dir(asset_data_dir)
             }
         };
@@ -374,7 +377,7 @@ pub(super) async fn mount(
         Ok(cwd) => SubagentConfig::for_data_dir(asset_data_dir, &cwd),
         Err(error) => {
             tracing::warn!(
-                error = %error,
+                { "error.type" = crate::service::io_error_type(&error) },
                 "current directory unavailable; project-level subagent definitions are disabled"
             );
             SubagentConfig::without_project_root_for_data_dir(asset_data_dir)
@@ -392,8 +395,11 @@ pub(super) async fn mount(
                 .mount_service::<_, PluginManagementService>(PluginManagementPlugin, plugin_config)
                 .await?;
         }
-        Err(error) => {
-            tracing::warn!(error = %error, "plugin management is not mounted");
+        Err(_) => {
+            tracing::warn!(
+                { "error.type" = "plugin_config_unavailable" },
+                "plugin management is not mounted"
+            );
         }
     }
     // 斜杠注册表和两个目录此时都已发布，可以挂载依赖它们的上下文注入。
@@ -1914,19 +1920,19 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
     if let Err(error) = result {
         let error_type = match &error {
             TaskEventEmitError::InvalidPayload => "invalid_payload",
-            TaskEventEmitError::Dispatch(error) => task_event_dispatch_error_type(error),
+            TaskEventEmitError::Dispatch(error) => event_dispatch_error_type(error),
         };
         tracing::warn!(
             target: crate::observability::LOCAL_BACKGROUND_JOBS_TARGET,
             event_type = ?event.event_type,
-            error.type = error_type,
+            "error.type" = error_type,
             "task_event_emit_failed"
         );
     }
 }
 
 /// Cordis 派发错误的稳定分类；取值与 Agent Runtime 的事件派发日志保持一致。
-fn task_event_dispatch_error_type(error: &DispatchError) -> &'static str {
+fn event_dispatch_error_type(error: &DispatchError) -> &'static str {
     /// Cordis 把回调的 panic 转成错误时使用的固定文字。
     const CALLBACK_PANICKED: &str = "event callback panicked";
     let callback = |failures: &[cordis_plugin_sdk::CallbackFailure]| {

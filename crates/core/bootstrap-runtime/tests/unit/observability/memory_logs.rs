@@ -1,4 +1,4 @@
-//! Memory plugin diagnostics route to the context-management log file.
+//! Memory diagnostics share the Core file and must not leak to CLI stderr.
 
 use std::{
     io,
@@ -31,15 +31,11 @@ impl Captured {
 }
 
 #[test]
-fn memory_plugin_events_route_only_to_the_context_management_log() {
+fn memory_plugin_events_route_once_to_the_core_log_but_not_to_stderr() {
     let local = Captured::default();
-    let runtime_log = Captured::default();
-    let context_management = Captured::default();
-    let subagent_log = Captured::default();
+    let stderr = Captured::default();
     let local_writer = local.clone();
-    let runtime_writer = runtime_log.clone();
-    let context_writer = context_management.clone();
-    let subagent_writer = subagent_log.clone();
+    let stderr_writer = stderr.clone();
     let targets = [
         "codeagent_memory_auto_workspace",
         "codeagent_memory_dream",
@@ -50,11 +46,8 @@ fn memory_plugin_events_route_only_to_the_context_management_log() {
         super::subscriber(
             None,
             move || local_writer.clone(),
-            move || runtime_writer.clone(),
-            move || context_writer.clone(),
-            std::io::sink,
-            std::io::sink,
-            move || subagent_writer.clone(),
+            Some(move || stderr_writer.clone()),
+            tracing_subscriber::filter::LevelFilter::TRACE,
         ),
         || {
             tracing::info!(
@@ -80,7 +73,7 @@ fn memory_plugin_events_route_only_to_the_context_management_log() {
         },
     );
 
-    let lines = context_management.lines();
+    let lines = local.lines();
     let routed: Vec<&str> = lines
         .iter()
         .map(|line| line["target"].as_str().unwrap())
@@ -91,7 +84,5 @@ fn memory_plugin_events_route_only_to_the_context_management_log() {
             .iter()
             .all(|line| line["fields"]["message"] == "fixture memory event")
     );
-    assert!(local.lines().is_empty());
-    assert!(runtime_log.lines().is_empty());
-    assert!(subagent_log.lines().is_empty());
+    assert!(stderr.lines().is_empty());
 }
