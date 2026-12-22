@@ -2177,6 +2177,9 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 
 `show` 和 `clear` 在没有目标时返回空（`null`）。需要确认替换时返回 409，错误码是 `session.goal.pending_replacement`，错误信息里带有当前目标、新目标和确认的方式；客户端要显示当前目标时用 `show` 取回。
 
+请求处理前会检查路径中的会话是否存在。合法但不存在的会话对所有 `action` 都返回 404，错误码为
+`session.not_found`。已存在但当前进程尚未登记的持久化会话会先恢复，再执行目标操作。
+
 目标写入成功、但运行没有启动时，请求以错误结束，错误信息说明运行为什么没有启动。这时目标已经保存。有一种例外：目标在提交运行之前被清除（例如从另一个入口清除了它）。这时错误信息说明目标已保存但已被清除、没有启动运行，客户端用 `show` 重新读取目标。
 
 #### 9.3.2 操作与状态要求
@@ -2206,6 +2209,7 @@ HTTP 辅助库里已经为 goal 定义了错误类别，并规定了每个类别
 | 恢复一个不是 `paused` 的目标 | `session.goal.only_paused_can_resume` | 409 |
 | 对预算触顶的目标恢复，或给出的新预算不高于已用 token | `session.goal.only_paused_can_resume` | 409 |
 | 请求没有登录身份 | 不属于 goal 的错误类别，由 HTTP 服务层按通用规则处理 | 401 |
+| 合法但不存在的会话 | `session.not_found` | 404 |
 | 请求的内容不合规：目标文本为空或超过 4000 个字符；`set` 没有带 `objective`；`budget` 没有带 `tokenBudget`；预算不是正整数 | `session.goal.invalid_request` | 400 |
 | 写入时发现目标已被别的写入方改过，或者写入之后被覆盖 | `session.goal.conflict` | 409 |
 | 目标已保存，但运行没有启动：会话已有的代理实例与目标启动运行所要求的身份不一致（Runtime 返回“配置冲突”） | `session.goal.conflict` | 409 |

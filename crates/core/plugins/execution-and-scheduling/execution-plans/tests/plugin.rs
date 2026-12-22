@@ -391,6 +391,78 @@ async fn the_plugin_registers_the_command_and_the_route_when_they_are_present() 
     );
 }
 
+/// 目标接口拒绝不存在的合法会话，并返回统一的会话资源错误。
+#[tokio::test]
+async fn the_goal_route_returns_session_not_found_for_an_unknown_session() {
+    let mut harness = PluginHarness::new();
+    harness.mount_or_panic().await;
+
+    let response = harness
+        .http_server
+        .send(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v2/session/00000000-0000-4000-8000-000000000001/goal")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"action": "show"}).to_string(),
+                ))
+                .expect("the request is built"),
+        )
+        .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the response body is readable");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("the error is JSON");
+
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(body["error"]["error_code"], "session.not_found", "{body}");
+    assert_eq!(body["error"]["message"], "session not found", "{body}");
+
+    harness.dispose().await;
+}
+
+/// 会话存在性后端故障仍按服务端错误返回，而不是伪装成资源不存在。
+#[tokio::test]
+async fn the_goal_route_returns_server_error_when_session_lookup_fails() {
+    let mut harness = PluginHarness::new();
+    harness.session.fail_session_exists();
+    harness.mount_or_panic().await;
+
+    let response = harness
+        .http_server
+        .send(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v2/session/s/goal")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"action": "show"}).to_string(),
+                ))
+                .expect("the request is built"),
+        )
+        .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the response body is readable");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("the error is JSON");
+
+    assert_eq!(
+        status,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["error_code"], "session.server_error",
+        "{body}"
+    );
+
+    harness.dispose().await;
+}
+
 // ---------------------------------------------------------------------------
 // 工具的注册、撤回与清理
 // ---------------------------------------------------------------------------
