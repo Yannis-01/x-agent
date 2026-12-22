@@ -40,9 +40,12 @@ pub const PARENT_UUID: &str = "parentUuid";
 pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
 /// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
 pub const INTERNAL_REVISION: &str = "revision";
-/// Legacy v2 revision key emitted by the existing Runtime.  It must remain the
-/// write key when appending to an existing legacy transcript so recovery/continuation
-/// does not silently change the session JSONL contract.
+/// Legacy v2 revision key that existing Runtime histories carry on disk.
+///
+/// Read-only compatibility: the parser and write-side scan recognize this key so
+/// already persisted files keep their revision numbering.  Writers must never emit
+/// it (`!828`): [`INTERNAL_REVISION`] is the only write key, and append strips this
+/// key from caller-supplied entries before encoding.
 pub const LEGACY_INTERNAL_REVISION: &str = "_codeagentRevision";
 /// 内部消息计数（`msg_count`）：写入端为每条记录写入截至本条（含）的累积消息数，列表摘要从
 /// 尾行直接读取；读取时剥离，不暴露给调用方。
