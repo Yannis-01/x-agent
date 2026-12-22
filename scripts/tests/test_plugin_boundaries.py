@@ -30,7 +30,7 @@ class PluginBoundaries(unittest.TestCase):
 
     def test_bootstrap_rejects_added_business_routes(self):
         root = self.fixture('', owner="crates/core/bootstrap")
-        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source = root / CHECKER.BOOTSTRAP_RUNTIME_SOURCE / "lib.rs"
         source.write_text(
             'fn router() { router.route("/api/fixture", handler); }\n'
             * (CHECKER.BOOTSTRAP_API_LITERAL_BASELINE + 1), encoding="utf-8",
@@ -39,8 +39,21 @@ class PluginBoundaries(unittest.TestCase):
         self.assertTrue(any("/api/" in problem and "HTTP routes" in problem for problem in problems))
         self.assertTrue(any("lib.rs" in problem and ".route(" in problem for problem in problems))
 
+    def test_composition_crate_rejects_any_route_or_api_literal(self):
+        root = self.fixture('', owner="crates/core/bootstrap")
+        source = root / CHECKER.BOOTSTRAP_SOURCE / "lib.rs"
+        source.write_text(
+            'fn router() { router.route("/api/fixture", handler); }\n', encoding="utf-8",
+        )
+        problems = CHECKER.bootstrap_scope_problems(root)
+        self.assertTrue(any("must not contain" in problem and "/api/" in problem for problem in problems))
+        self.assertTrue(any("must not register routes" in problem for problem in problems))
+
     def test_bootstrap_rejects_production_client_dependency(self):
-        root = self.fixture('client = { path = "../../../clients/fixture" }', owner="crates/core/bootstrap")
+        root = self.fixture('', owner="crates/core/bootstrap")
+        manifest = root / CHECKER.BOOTSTRAP_RUNTIME / "Cargo.toml"
+        with manifest.open("a", encoding="utf-8") as output:
+            output.write('\n[dependencies]\nclient = { path = "../../../clients/fixture" }\n')
         problems = CHECKER.bootstrap_scope_problems(root)
         self.assertTrue(any("client must not use clients/" in problem for problem in problems))
 
@@ -506,9 +519,31 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         bootstrap = root / "crates/core/bootstrap/src"
         bootstrap.mkdir(parents=True, exist_ok=True)
         (bootstrap.parent / "Cargo.toml").touch()
-        (bootstrap / "lib.rs").touch()
-        (bootstrap / "models.rs").write_text("pub struct ServerState {}", encoding="utf-8")
-        (bootstrap / "service.rs").write_text("pub struct LocalService {}", encoding="utf-8")
+        # The composition gate compares the root surface against the reviewed
+        # allowlist, so the fixture re-exports every allowlisted name the way the
+        # real composition crate does.
+        (bootstrap / "lib.rs").write_text(
+            "pub use core_bootstrap_runtime::{"
+            + ", ".join(sorted(CHECKER.BOOTSTRAP_PUBLIC_NAMES)) + "};\n",
+            encoding="utf-8",
+        )
+        # bootstrap_scope_problems reads the runtime crate whenever the composition
+        # manifest exists, and the state baselines point at the runtime crate, so
+        # the fixture mirrors both crates of the real split.
+        bootstrap_runtime = root / "crates/core/bootstrap-runtime/src"
+        bootstrap_runtime.mkdir(parents=True, exist_ok=True)
+        (bootstrap_runtime.parent / "Cargo.toml").write_text(
+            '[package]\nname="core-bootstrap-runtime"\nversion="0.1.0"\n', encoding="utf-8",
+        )
+        workspace_text = (root / "Cargo.toml").read_text(encoding="utf-8")
+        (root / "Cargo.toml").write_text(
+            workspace_text.replace(
+                'members = [', 'members = ["crates/core/bootstrap-runtime", ', 1,
+            ), encoding="utf-8",
+        )
+        (bootstrap_runtime / "lib.rs").touch()
+        (bootstrap_runtime / "models.rs").write_text("pub struct ServerState {}", encoding="utf-8")
+        (bootstrap_runtime / "service.rs").write_text("pub struct LocalService {}", encoding="utf-8")
 
         def canonical_dependency(match):
             path=match[1]
@@ -550,7 +585,8 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
                       "crates/core/contracts/messages", "crates/compatibility/consumer"):
             with self.subTest(owner=owner):
                 root = self.fixture("", owner=owner)
-                (root / owner / "src/lib.rs").write_text('fn read() { std::env::vars(); }', encoding="utf-8")
+                with (root / owner / "src/lib.rs").open("a", encoding="utf-8") as output:
+                    output.write('fn read() { std::env::vars(); }')
                 self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_environment_gate_excludes_standalone_tools_in_plugin_packages(self):
@@ -730,7 +766,7 @@ fn run() {
         for owner, dependency, code in (
             ("crates/core/plugins/infrastructure/environment-management", contracts,
              'use environment_management_contracts::Field; fn read(key: &str) { std::env::var_os(key); }'),
-            ("crates/core/bootstrap", 'codeagent-plugin-environment-management = "1"',
+            ("crates/core/bootstrap-runtime", 'codeagent-plugin-environment-management = "1"',
              "use codeagent_plugin_environment_management::EnvironmentManagementPlugin;"),
             ("crates/core/plugins/context-management/consumer", contracts,
              "use environment_management_contracts::Field;"),
@@ -1427,25 +1463,28 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
     def test_bootstrap_cannot_own_model_runtime_implementation(self):
         owner = "crates/core/bootstrap"
         root = self.fixture('', owner=owner)
-        sources = root / owner / "src"
+        sources = root / CHECKER.BOOTSTRAP_RUNTIME / "src"
         (sources / "model.rs").write_text(
             'use model_access_contracts::inference::{LlmRuntimeApi, PreparedCall}; '
             'impl LlmRuntimeApi for Runtime {} fn prepare() { let _ = PreparedCall::new; }',
             encoding="utf-8",
         )
+        runtime = CHECKER.BOOTSTRAP_RUNTIME.as_posix()
         self.assertEqual(CHECKER.check_boundaries(root), [
-            f"{owner}/src/model.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
-            f"{owner}/src/model.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
+            f"{runtime}/src/model.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
+            f"{runtime}/src/model.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
         ])
 
     def test_bootstrap_model_runtime_gate_resolves_renamed_imports(self):
         owner = "crates/core/bootstrap"
-        root = self.fixture(
-            'models = { package="model-access-contracts", '
-            'git="ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git", tag="v1" }',
-            owner=owner,
-        )
-        sources = root / owner / "src"
+        root = self.fixture('', owner=owner)
+        runtime_manifest = root / CHECKER.BOOTSTRAP_RUNTIME / "Cargo.toml"
+        with runtime_manifest.open("a", encoding="utf-8") as output:
+            output.write(
+                '\n[dependencies]\nmodels = { package="model-access-contracts", '
+                'git="ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git", tag="v1" }\n'
+            )
+        sources = root / CHECKER.BOOTSTRAP_RUNTIME / "src"
         (sources / "prelude.rs").write_text(
             'pub(crate) use models::inference as inference_api;', encoding="utf-8"
         )
@@ -1454,15 +1493,22 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
             "type Bound = Call; impl<'a> Api for Runtime<'a> {} fn prepare() { let _ = <Bound>::new; }",
             encoding="utf-8",
         )
+        runtime = CHECKER.BOOTSTRAP_RUNTIME.as_posix()
         self.assertEqual(CHECKER.check_boundaries(root), [
-            f"{owner}/src/other.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
-            f"{owner}/src/other.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
+            f"{runtime}/src/other.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
+            f"{runtime}/src/other.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
         ])
 
     def test_bootstrap_can_consume_model_runtime_and_use_test_mocks(self):
         owner = "crates/core/bootstrap"
         root = self.fixture('', owner=owner)
-        bootstrap = root / owner
+        bootstrap = root / CHECKER.BOOTSTRAP_RUNTIME
+        runtime_manifest = bootstrap / "Cargo.toml"
+        with runtime_manifest.open("a", encoding="utf-8") as output:
+            output.write(
+                '\n[dependencies]\nmodel-access-contracts = '
+                '{ git="ssh://git@gitcode.com/rit-cac/CodeAgentContracts.git", tag="v1" }\n'
+            )
         (bootstrap / "src/lib.rs").write_text(
             'mod consumer { use model_access_contracts::inference::{LlmRuntimeApi, PreparedCall}; '
             'fn run(runtime: &dyn LlmRuntimeApi) { let _ = runtime.prepare_call(None, None); } '
@@ -1498,3 +1544,79 @@ const EXAMPLE: &str = "codeagent_plugin_environment_management::EnvironmentManag
         (root / "src").mkdir()
         (root / "src/lib.rs").write_text('impl cordis_rs::Plugin for Business {}', encoding="utf-8")
         self.assertTrue(any("src/lib.rs" in item for item in CHECKER.check_boundaries(root)))
+
+
+class CompatibilityBoundaryTests(unittest.TestCase):
+    """开发视图 §7: kernel extension subsystem dependency rules."""
+
+    EXTENSION = "crates/compatibility/plugin-host-manager"
+    PLUGIN = "crates/core/plugins/tools-and-extensions/consumer"
+    WIRE = "crates/compatibility/external-wire"
+
+    def workspace(self, members):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "CodeAgent"
+        root.mkdir()
+        (root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ' + repr(members).replace("'", '"'), encoding="utf-8")
+        for name in members:
+            crate = root / name
+            (crate / "src").mkdir(parents=True)
+            (crate / "src/lib.rs").write_text("", encoding="utf-8")
+            package = "codeagent-plugin-" + crate.name if name.startswith("crates/core/plugins/") else crate.name
+            (crate / "Cargo.toml").write_text(
+                f'[package]\nname="{package}"\nversion="0.1.0"\n', encoding="utf-8")
+            if name.startswith("crates/core/plugins/"):
+                domain = Path(name).parts[3]
+                plugin_id = crate.name.replace("-", "_")
+                with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
+                    output.write(
+                        f'\n[package.metadata.codeagent]\ndomain="{domain}"\nplugin_id="{plugin_id}"\n'
+                        f'logical_plugins=["{plugin_id}"]\n')
+        return root
+
+    def add_dependency(self, root, member, name, target):
+        relative = os.path.relpath(root / target, root / member).replace("\\", "/")
+        with (root / member / "Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write(f'\n[dependencies]\n{name} = {{ path="{relative}" }}\n')
+
+    def problems(self, root, member, fragment):
+        return [item for item in CHECKER.check_boundaries(root)
+                if member in item and fragment in item]
+
+    def test_plugin_cannot_depend_on_extension_subsystem_implementation(self):
+        root = self.workspace([self.PLUGIN, self.EXTENSION])
+        self.add_dependency(root, self.PLUGIN, "host", self.EXTENSION)
+        problems = self.problems(root, self.PLUGIN, "kernel extension subsystem")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("extension_management contract sub-crate", problems[0])
+
+    def test_plugin_may_depend_on_external_wire_contract(self):
+        root = self.workspace([self.PLUGIN, self.WIRE])
+        self.add_dependency(root, self.PLUGIN, "wire", self.WIRE)
+        self.assertEqual(self.problems(root, self.PLUGIN, "kernel extension subsystem"), [])
+
+    def test_registered_ecosystem_compatibility_edge_is_accepted(self):
+        member = "crates/core/plugins/tools-and-extensions/ecosystem-compatibility"
+        root = self.workspace([member, self.EXTENSION])
+        self.add_dependency(root, member, "host", self.EXTENSION)
+        self.assertEqual(self.problems(root, member, "kernel extension subsystem"), [])
+
+    def test_extension_management_may_depend_on_its_implementation_components(self):
+        # 开发视图 §7：extension_management 可直接使用其实现组件（设计许可）。
+        member = "crates/core/plugins/tools-and-extensions/extension-management"
+        root = self.workspace([member, self.EXTENSION])
+        self.add_dependency(root, member, "host", self.EXTENSION)
+        self.assertEqual(self.problems(root, member, "kernel extension subsystem"), [])
+
+    def test_extension_subsystem_cannot_depend_on_plugin_implementation(self):
+        root = self.workspace([self.EXTENSION, self.PLUGIN])
+        self.add_dependency(root, self.EXTENSION, "plugin", self.PLUGIN)
+        problems = self.problems(root, self.EXTENSION, "may depend only on contracts")
+        self.assertEqual(len(problems), 1, problems)
+
+    def test_extension_subsystem_may_depend_on_external_wire(self):
+        root = self.workspace([self.EXTENSION, self.WIRE])
+        self.add_dependency(root, self.EXTENSION, "wire", self.WIRE)
+        self.assertEqual(self.problems(root, self.EXTENSION, "may depend only on contracts"), [])

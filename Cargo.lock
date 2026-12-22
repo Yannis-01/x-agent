@@ -1093,7 +1093,6 @@ name = "codeagent-compatibility-plugin-host-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "codeagent-extension-assets",
  "external-wire",
  "libc",
  "serde",
@@ -1235,6 +1234,7 @@ dependencies = [
  "agent-runtime-contracts",
  "chrono",
  "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-session-state",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",

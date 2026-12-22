@@ -38,6 +38,7 @@ fn coordinator(
     PublishCoordinator::new(store, sink, state, Arc::new(FactProjector::new()), 16)
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn suppress_crosses_processed_prefix_without_journal_write() {
     let db = temp_db();
@@ -94,6 +95,7 @@ async fn suppress_crosses_processed_prefix_without_journal_write() {
     assert_eq!(journal.position(), 1);
 }
 
+// covers: AK-F-014, UC-AK-05
 #[tokio::test]
 async fn window_gap_stops_prefixes_until_reset_then_public_never_crosses() {
     let db = temp_db();
@@ -194,6 +196,7 @@ async fn window_gap_stops_prefixes_until_reset_then_public_never_crosses() {
     assert_eq!(journal.position(), 2);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn failed_save_never_advances_the_public_prefix() {
     let db = temp_db();
@@ -239,6 +242,7 @@ async fn failed_save_never_advances_the_public_prefix() {
     assert_eq!(journal.position(), 0);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn lost_checkpoint_rescan_dedups_within_window() {
     let db = temp_db();
@@ -284,6 +288,7 @@ async fn lost_checkpoint_rescan_dedups_within_window() {
     assert_eq!(journal.position(), position);
 }
 
+// covers: AK-F-005, UC-AK-05
 #[tokio::test]
 async fn dropped_ephemeral_deltas_rebuild_the_view_from_durable_facts() {
     let db = temp_db();
@@ -349,6 +354,7 @@ async fn dropped_ephemeral_deltas_rebuild_the_view_from_durable_facts() {
     assert_eq!(journal.position(), journal_position);
 }
 
+// covers: AK-F-014, UC-AK-02
 #[tokio::test]
 async fn resolved_approval_rebuild_has_no_ghost_pending() {
     let db = temp_db();
@@ -394,6 +400,7 @@ async fn resolved_approval_rebuild_has_no_ghost_pending() {
     );
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn checkpoint_gap_and_reset_persist_across_reopen() {
     let db = temp_db();

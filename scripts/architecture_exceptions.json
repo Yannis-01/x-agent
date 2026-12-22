@@ -1,0 +1,235 @@
+{
+  "_comment": "迁移期差距逐条登记；每条须引用设计条款。差距消除后必须删除对应条目（stale-exception 会阻断）。禁止用当前统计值修改设计阈值。",
+  "exceptions": [
+    {
+      "key": "layer-edge:apps/server->apps/server/acp-sdk",
+      "design_ref": "开发视图 §3.1/§14.1（ACP 适配移出 app 层，入口保持薄）",
+      "gap": "apps\\server (app) -> apps\\server\\acp-sdk (app) via codeagent-acp-sdk"
+    },
+    {
+      "key": "layer-edge:apps/server->crates/core/contracts/core-openapi",
+      "design_ref": "开发视图 §3.1/§14.1（ACP 适配移出 app 层，入口保持薄）",
+      "gap": "apps\\server (app) -> crates\\core\\contracts\\core-openapi (contract) via core-openapi"
+    },
+    {
+      "key": "layer-edge:apps/server/acp-sdk->clients/agent-client-sdk/rust",
+      "design_ref": "开发视图 §3.1/§14.1（ACP 适配移出 app 层，入口保持薄）",
+      "gap": "apps\\server\\acp-sdk (app) -> clients\\agent-client-sdk\\rust (client) via codeagent-sdk"
+    },
+    {
+      "key": "layer-edge:apps/server/acp-sdk->crates/core/contracts/core-openapi",
+      "design_ref": "开发视图 §3.1/§14.1（ACP 适配移出 app 层，入口保持薄）",
+      "gap": "apps\\server\\acp-sdk (app) -> crates\\core\\contracts\\core-openapi (contract) via core-openapi"
+    },
+    {
+      "key": "layer-edge:apps/server/acp-sdk->crates/core/contracts/core-runtime-services",
+      "design_ref": "开发视图 §3.1/§14.1（ACP 适配移出 app 层，入口保持薄）",
+      "gap": "apps\\server\\acp-sdk (app) -> crates\\core\\contracts\\core-runtime-services (contract) via core-runtime-services"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/agent-permissions-and-security/permission-approval->crates/core/plugins/agent-permissions-and-security/permission",
+      "design_ref": "开发视图 §7（权限协议暂存插件 crate，待契约下沉）",
+      "gap": "crates\\core\\plugins\\agent-permissions-and-security\\permission-approval (plugin) -> crates\\core\\plugins\\agent-permissions-and-security\\permission (plugin) via codeagent-plugin-permission"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/context-management/session-management->crates/core/plugins/infrastructure/workspace-management",
+      "design_ref": "开发视图 §7（workspace 协议暂存插件 crate，待契约下沉）",
+      "gap": "crates\\core\\plugins\\context-management\\session-management (plugin) -> crates\\core\\plugins\\infrastructure\\workspace-management (plugin) via codeagent-plugin-workspace-management"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/execution-and-scheduling/agent-runtime->crates/core/plugins/task-jobs",
+      "design_ref": "开发视图 §7（task.notification 事件类型待入契约仓）",
+      "gap": "crates\\core\\plugins\\execution-and-scheduling\\agent-runtime (plugin) -> crates\\core\\plugins\\task-jobs (plugin) via codeagent-plugin-task-jobs"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/ecosystem-compatibility->crates/compatibility/plugin-host-manager",
+      "design_ref": "开发视图 §7（SSE 服务槽与宿主管理端口待契约化）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\ecosystem-compatibility (plugin) -> crates\\compatibility\\plugin-host-manager (adapter) via codeagent-compatibility-plugin-host-manager"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/ecosystem-compatibility->crates/core/plugins/interfaces-and-services/sdk-integration",
+      "design_ref": "开发视图 §7（SSE 服务槽与宿主管理端口待契约化）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\ecosystem-compatibility (plugin) -> crates\\core\\plugins\\interfaces-and-services\\sdk-integration (plugin) via codeagent-plugin-sdk-integration"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/ecosystem-compatibility->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\ecosystem-compatibility (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/hook-management->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\hook-management (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/mcp->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\mcp (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-deferred-discovery->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-deferred-discovery (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-fs->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-fs (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-fs-search->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-fs-search (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-lsp->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-lsp (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-notebook->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-notebook (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-shell->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-shell (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "bootstrap-size",
+      "design_ref": "开发视图 §13/§14.1（组合根瘦身 <=10000 行）",
+      "gap": "bootstrap production sources 64160 lines across 8 crates (design target <= 10000)"
+    },
+    {
+      "key": "state-fields:ServerState",
+      "design_ref": "开发视图 §13/§14.1（进程级状态 <=10 字段）",
+      "gap": "crates\\core\\bootstrap-runtime\\src\\models.rs: ServerState has 18 fields (design target <= 10)"
+    },
+    {
+      "key": "state-fields:LocalService",
+      "design_ref": "开发视图 §13/§14.1（进程级状态 <=10 字段）",
+      "gap": "crates\\core\\bootstrap-runtime\\src\\service.rs: LocalService has 37 fields (design target <= 10)"
+    },
+    {
+      "key": "domain-purity:session:axum",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\context-management\\session-management: production dependency axum must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:session:rusqlite",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\context-management\\session-management: production dependency rusqlite must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:session:sqlx-core",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\context-management\\session-management: production dependency sqlx-core must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:session:sqlx-sqlite",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\context-management\\session-management: production dependency sqlx-sqlite must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:permission:tree-sitter",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\agent-permissions-and-security\\permission: production dependency tree-sitter must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:permission:tree-sitter-bash",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\agent-permissions-and-security\\permission: production dependency tree-sitter-bash must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:permission:tree-sitter-powershell",
+      "design_ref": "开发视图 §13/§14.4（存储引擎归 storage，命令解析抽规则提供方）",
+      "gap": "crates\\core\\plugins\\agent-permissions-and-security\\permission: production dependency tree-sitter-powershell must move to its owning plugin (§13)"
+    },
+    {
+      "key": "domain-purity:brand-prompt:crates/core/plugins/context-management/session-management/src/codeagent/context_prompt/context_prompt.rs",
+      "design_ref": "开发视图 §14.4 / A-CORE-10（品牌提示词由产品层注入）",
+      "gap": "brand system prompt hardcoded in session management: crates/core/plugins/context-management/session-management/src/codeagent/context_prompt/context_prompt.rs (1 hits)",
+      "hits": 1
+    },
+    {
+      "key": "domain-purity:client-placeholder:crates/core/plugins/context-management/session-management/src/codeagent/session/codec.rs",
+      "design_ref": "开发视图 §14.4（客户端前缀由 TUI/客户端传入）",
+      "gap": "client title placeholder hardcoded in session management: crates/core/plugins/context-management/session-management/src/codeagent/session/codec.rs (2 hits)",
+      "hits": 2
+    },
+    {
+      "key": "domain-purity:client-placeholder:crates/core/plugins/context-management/session-management/src/codeagent/session_meta_title/session_meta_title.rs",
+      "design_ref": "开发视图 §14.4（客户端前缀由 TUI/客户端传入）",
+      "gap": "client title placeholder hardcoded in session management: crates/core/plugins/context-management/session-management/src/codeagent/session_meta_title/session_meta_title.rs (2 hits)",
+      "hits": 2
+    },
+    {
+      "key": "domain-purity:cwd-layout:crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/layout.rs",
+      "design_ref": "开发视图 §14.4（transcript 布局归 workspace_management）",
+      "gap": "transcript layout assumes a local working directory: crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/layout.rs (12 hits)",
+      "hits": 12
+    },
+    {
+      "key": "domain-purity:cwd-layout:crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/path.rs",
+      "design_ref": "开发视图 §14.4（transcript 布局归 workspace_management）",
+      "gap": "transcript layout assumes a local working directory: crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/path.rs (4 hits)",
+      "hits": 4
+    },
+    {
+      "key": "domain-purity:cwd-layout:crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/relocate.rs",
+      "design_ref": "开发视图 §14.4（transcript 布局归 workspace_management）",
+      "gap": "transcript layout assumes a local working directory: crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/relocate.rs (5 hits)",
+      "hits": 5
+    },
+    {
+      "key": "domain-purity:cwd-layout:crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/shared.rs",
+      "design_ref": "开发视图 §14.4（transcript 布局归 workspace_management）",
+      "gap": "transcript layout assumes a local working directory: crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store/shared.rs (6 hits)",
+      "hits": 6
+    },
+    {
+      "key": "domain-purity:cwd-layout:crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store.rs",
+      "design_ref": "开发视图 §14.4（transcript 布局归 workspace_management）",
+      "gap": "transcript layout assumes a local working directory: crates/core/plugins/context-management/session-management/src/codeagent/transcript_jsonl/store.rs (12 hits)",
+      "hits": 12
+    },
+    {
+      "key": "domain-purity:weak-digest:crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs",
+      "design_ref": "开发视图 §14.4 / A-CORE-12（参数绑定摘要改用 sha2）",
+      "gap": "approval binding digest uses non-cryptographic DefaultHasher: crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs (1 hits)",
+      "hits": 1
+    },
+    {
+      "key": "domain-purity:tool-name-rules:crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs",
+      "design_ref": "开发视图 §14.4 / A-CORE-12（按工具元数据匹配规则）",
+      "gap": "approval rules hardcode Bash/PowerShell tool names: crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs (2 hits)",
+      "hits": 2
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/skill-management->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\skill-management (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-ask-user->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-ask-user (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-mcp-resources->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-mcp-resources (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-task-list->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-task-list (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    },
+    {
+      "key": "layer-edge:crates/core/plugins/tools-and-extensions/tool-web->crates/core/plugins/tools-and-extensions/tool-runtime",
+      "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
+      "gap": "crates\\core\\plugins\\tools-and-extensions\\tool-web (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"
+    }
+  ]
+}

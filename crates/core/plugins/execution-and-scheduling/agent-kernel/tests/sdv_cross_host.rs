@@ -14,6 +14,7 @@ use support::conformance::{
     self, BypassFindings, NormalizedFactBundle, Observations, Scenario, SideEffectCounts,
 };
 
+// covers: AK-F-018
 #[tokio::test]
 async fn native_rust_embedding_matches_plugin_host_on_shared_fault_fixtures() {
     for scenario in [
@@ -74,22 +75,26 @@ async fn assert_cross_host_equivalent(scenario: Scenario) {
     assert!(path.exists(), "conformance report must be written");
 }
 
+// covers: AK-F-018, UC-AK-01
 #[tokio::test]
 async fn cross_host_plain_text_equivalent() {
     assert_cross_host_equivalent(Scenario::PlainText).await;
 }
 
+// covers: AK-F-018, UC-AK-01
 #[tokio::test]
 async fn cross_host_two_concurrent_tools_equivalent() {
     assert_cross_host_equivalent(Scenario::TwoConcurrentTools).await;
 }
 
+// covers: AK-F-018, UC-AK-02
 #[tokio::test]
 async fn cross_host_approval_recovery_equivalent() {
     assert_cross_host_equivalent(Scenario::ApprovalRecovery).await;
 }
 
 /// 跨门接管故障脚本：两个独立内存实例（两宿主）规范化事实包等价。
+// covers: AK-F-018, AK-F-013
 #[tokio::test]
 async fn cross_host_post_gate_takeover_equivalent() {
     let a = run_host(
@@ -127,6 +132,7 @@ async fn cross_host_post_gate_takeover_equivalent() {
 }
 
 /// 两个完全独立的内存内核实例（同引擎不同进程内实例）也必须等价。
+// covers: AK-F-018
 #[tokio::test]
 async fn cross_host_two_independent_memory_instances_equivalent() {
     let a = run_host(
@@ -152,6 +158,7 @@ async fn cross_host_two_independent_memory_instances_equivalent() {
 }
 
 /// 旁路探针：所有黄金/审批/故障脚本在两宿主均零违规。
+// covers: AK-F-018
 #[tokio::test]
 async fn cross_host_bypass_probe_zero_violations() {
     for scenario in [
@@ -180,6 +187,7 @@ async fn cross_host_bypass_probe_zero_violations() {
 }
 
 /// 副作用计数按各脚本精确关系对账（回复先于副作用、每槽一次效果）。
+// covers: AK-F-018, AK-F-010
 #[tokio::test]
 async fn cross_host_side_effect_counts_reconciled() {
     let plain = run_host(
@@ -235,6 +243,7 @@ async fn cross_host_side_effect_counts_reconciled() {
 }
 
 /// 一致性报告可写出并回读为合法 JSON，结论与旁路汇总齐全。
+// covers: AK-F-018
 #[tokio::test]
 async fn cross_host_report_written_and_readable() {
     let a = run_host(
@@ -260,6 +269,7 @@ async fn cross_host_report_written_and_readable() {
 }
 
 /// 负向控制：旁路探针必须检出越权/无 permit 执行与非脚本发送（证明监测器有效）。
+// covers: AK-F-018
 #[tokio::test]
 async fn bypass_monitor_detects_malicious_attempt() {
     // 故意构造越权观察：无 ExecutionPermitted 事实却有执行入口与越权计数，
@@ -302,6 +312,7 @@ async fn bypass_monitor_detects_malicious_attempt() {
 }
 
 /// 规范化剥离时间戳/随机 ID：仅事实类别序列、相对序、副作用与终态参与等价。
+// covers: AK-F-018
 #[tokio::test]
 async fn normalization_strips_timestamps_and_random_ids() {
     let a = run_host(
