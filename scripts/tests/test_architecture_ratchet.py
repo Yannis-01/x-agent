@@ -352,6 +352,27 @@ class Ratchet(unittest.TestCase):
         self.assertEqual([n['rule'] for n in notes], ['base-debt'])
         self.assertIn('master push gate', notes[0]['message'])
 
+    def test_main_is_measurement_only_by_default_and_blocks_with_enforce(self):
+        import contextlib, io, json, tempfile
+        cur = {"crates/x": {"crate": "crates/x", "lines": 150, "islands": 1, "pub_fanout": 0}}
+        with tempfile.TemporaryDirectory() as d:
+            baseline = Path(d) / "b.json"
+            baseline.write_text(json.dumps({"crates": [{"crate": "crates/x", "lines": 100, "islands": 1, "pub_fanout": 0}]}), encoding="utf-8")
+            report = Path(d) / "r.json"
+            with mock.patch.object(rt, "measure", return_value=cur), \
+                 mock.patch.object(rt, "resolve_base", return_value=None), \
+                 mock.patch.object(rt, "BASELINE_PATH", baseline), \
+                 mock.patch.object(rt, "SNAPSHOT_PATH", Path(d) / "none.json"), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                rc_default = rt.main(["--report", str(report)])
+                self.assertIn("[note:size-growth]", out.getvalue())
+                rc_enforce = rt.main(["--enforce"])
+                self.assertIn("[finding:size-growth]", out.getvalue())
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["findings"]), 1)      # still recorded for offline analysis
+            self.assertEqual(rc_default, 0)                  # measurement only
+            self.assertEqual(rc_enforce, 1)                  # explicit strict mode
+
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
         cur = {'c': {'crate': 'c', 'lines': 9000, 'islands': 1}}

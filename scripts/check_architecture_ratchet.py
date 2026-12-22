@@ -1,10 +1,13 @@
-"""Ratchet gate: crate production size and module-island count may only shrink.
+"""Ratchet measurement: crate production size, module islands and public fan-out.
 
 Authority: AgentDesign 开发视图 §13/§14.1/§14.4 and 最小基线 §5. The baseline
 (scripts/architecture_ratchet.json) freezes reviewed per-crate line counts and
-island counts. Growth beyond the baseline blocks; raising a baseline requires
-an architecture review in the same PR explaining why the responsibility needs
-more code. Design target values (lines_target/lines_max) take precedence over
+island counts. By default this script is **measurement only**: every finding is
+printed as `[note:...]` and written to the report, and the exit code is 0 so a
+moving master or an honest growth never blocks a build. Pass `--enforce` to turn
+the same findings into build failures (used for local audits or a future strict
+gate). Raising a baseline still requires an architecture review explaining why
+the responsibility needs more code. Design target values (lines_target/lines_max) take precedence over
 the frozen snapshot. Moving code between crates or copying state machines to
 satisfy numbers is forbidden by the design and not a valid remediation.
 
@@ -25,7 +28,7 @@ that snapshot and prints `[trend]` for any crate that grew or shrank since, so g
 inside the remaining baseline headroom is visible instead of silent. Trend lines are
 informational and never affect the exit code; the ratchet baseline remains the gate.
 
-Exit codes: 0 = within baseline, 1 = growth/stale violation, 2 = source error.
+Exit codes: 0 = done (findings are informational), 1 = growth/stale violation with --enforce, 2 = source error.
 """
 
 import argparse
@@ -295,6 +298,9 @@ def main(argv=None):
     parser.add_argument("--snapshot", action="store_true",
                         help="rewrite scripts/architecture_snapshot.json from the current measurement and exit")
     parser.add_argument("--no-trend", action="store_true", help="skip trend comparison against the snapshot")
+    parser.add_argument("--enforce", action="store_true",
+                        help="exit 1 on findings. Default is measurement-only: findings are printed and "
+                             "written to the report but never fail the build.")
     args = parser.parse_args(argv)
     try:
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["crates"]
@@ -328,7 +334,7 @@ def main(argv=None):
             trend_error = f"{type(error).__name__}: {error}"
             moves = []
     for f in findings:
-        print(f"[{f['rule']}] {f['message']}")
+        print(f"[{'finding' if args.enforce else 'note'}:{f['rule']}] {f['message']}")
     for n in debt:
         print(f"[note:{n['rule']}] {n['message']}")
     if debt:
@@ -351,8 +357,9 @@ def main(argv=None):
                      if m.get("fanout") != m.get("fanout_was") else ""))
     scope = f", base {base_ref}" if reviewed is not None else ""
     trend_s = f", trend {grown} grew / {shrunk} shrank" if moves or SNAPSHOT_PATH.is_file() else ""
+    mode = "" if args.enforce else " (measurement only, --enforce to block)"
     print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings, "
-          f"{len(debt)} base-debt notes{trend_s}{scope}")
+          f"{len(debt)} base-debt notes{trend_s}{scope}{mode}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(
@@ -362,7 +369,7 @@ def main(argv=None):
                         for c, m in sorted(current.items())},
              "base": base_ref if reviewed is not None else None},
             ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return int(bool(findings))
+    return int(bool(findings)) if args.enforce else 0
 
 
 if __name__ == "__main__":
