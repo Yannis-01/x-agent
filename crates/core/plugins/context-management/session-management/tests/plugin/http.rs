@@ -154,6 +154,13 @@ async fn session_queries_keep_explicit_false_and_support_both_versions() {
         .await;
         assert_eq!(status, 200, "{version}: {items}");
         assert_eq!(items[0]["id"], id.as_str(), "{items}");
+        for key in ["fileSize", "messageCount"] {
+            if let Some(number) = items[0].get(key) {
+                assert!(number.is_u64(), "{key}: {number}");
+            }
+        }
+        serde_json::from_value::<core_wire::responses::session::SessionListResponse200>(items)
+            .unwrap();
 
         let route = format!("{list}/{{sessionID}}/message");
         let path = format!("{list}/{id}/message");

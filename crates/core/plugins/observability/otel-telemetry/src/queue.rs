@@ -1,6 +1,10 @@
 //! A slow collector must not let a burst of child operations crowd out every run.
 //! Keep summary capacity separate and prefer it at each new dispatch opportunity.
-use crate::wire::Span;
+use crate::{
+    signals::Observation,
+    wire::{self, Span},
+};
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use tokio::sync::mpsc;
 
 pub(crate) struct Output {
@@ -8,11 +12,22 @@ pub(crate) struct Output {
     pub checkpoint_starts: bool,
     pub journal: Option<std::cell::RefCell<crate::spool::Batch>>,
     pub roots: mpsc::Sender<Span>,
-    pub signals: Option<mpsc::Sender<Span>>,
+    pub signals: Option<mpsc::Sender<Observation>>,
     pub children: mpsc::Sender<Span>,
 }
 
 impl Output {
+    pub fn business(&self, log: LogRecord, counts: &crate::diagnostics::Diagnostics) {
+        if let Some(batch) = &self.journal {
+            batch.borrow_mut().logs.push(log);
+        } else if let Some(tx) = &self.signals
+            && (tx.capacity() <= tx.max_capacity() / 2
+                || tx.try_send(Observation::Business(log)).is_err())
+        {
+            counts.business_overflow.inc();
+        }
+    }
+
     pub fn started(&self, span: &crate::wire::OpenSpan) {
         if self.checkpoint_starts
             && let Some(batch) = &self.journal
@@ -48,19 +63,13 @@ impl Output {
         // One producer and FIFO receivers. Reserve at most 32 body-bearing
         // entries per queue (2 x 128 KiB each), retaining links during outages.
         if queue.max_capacity() - queue.capacity() >= 32 {
-            let before = span.attributes.len();
-            span.attributes
-                .retain(|a| !a.key.starts_with("langfuse.observation."));
-            if before != span.attributes.len() {
-                span.attributes
-                    .push(crate::wire::text("codeagent.body.omitted", "backpressure"));
-            }
+            wire::omit_bodies(&mut span, "backpressure");
         }
         if let Some(tx) = &self.signals {
             if let Ok(slot) = tx.try_reserve() {
                 // Observation bodies are trace-only. Do not even copy them into
                 // the metrics/logs queue, including during prolonged backpressure.
-                slot.send(Span {
+                slot.send(Observation::Span(Span {
                     name: span.name.clone(),
                     trace_id: span.trace_id.clone(),
                     span_id: span.span_id.clone(),
@@ -71,11 +80,11 @@ impl Output {
                     attributes: span
                         .attributes
                         .iter()
-                        .filter(|a| !a.key.starts_with("langfuse."))
+                        .filter(|a| !wire::is_body(a))
                         .cloned()
                         .collect(),
                     ..Default::default()
-                });
+                }));
             } else {
                 counts.signal_overflow.inc();
             }

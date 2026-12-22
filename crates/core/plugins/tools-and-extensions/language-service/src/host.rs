@@ -556,6 +556,10 @@ impl LanguageService for Host {
             if server.open_or_change(path, &text, true).await.is_err()
                 || server.saved(path).await.is_err()
             {
+                agent_telemetry::event!(
+                    Debug,
+                    "a document change could not be forwarded to the language server",
+                );
                 tracing::debug!("a document change could not be forwarded to the language server");
             }
         })

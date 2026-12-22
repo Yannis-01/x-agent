@@ -394,6 +394,7 @@ impl MemoryWorkspace {
         if let Some(stats) = &self.stats
             && let Err(error) = stats.remove_memory_stat(&memory_dir, &file_name)
         {
+            agent_telemetry::event!(Warn, "memory_delete_stats_cleanup_failed");
             warn!(error = %error.kind(), "memory_delete_stats_cleanup_failed");
         }
         self.events.emit_delete(MemoryDeletePayload {
@@ -401,6 +402,7 @@ impl MemoryWorkspace {
             filename: file_name,
             reason: "user_delete".into(),
         });
+        agent_telemetry::event!(Debug, "memory_file_deleted");
         debug!("memory_file_deleted");
         Ok(())
     }

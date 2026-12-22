@@ -91,6 +91,7 @@ impl OptionalDependencyDiagnostic {
     pub fn record(self) {
         // 服务键和版本范围是签名清单中的字符串。日志仅记录类型、计数和宿主选择的角色。
         // 清单 v1 无依赖到功能的映射，诊断限定为可选功能范围。
+        agent_telemetry::event!(Warn, "worker_optional_dependencies_degraded");
         tracing::warn!(
             target: LOCAL_WORKER_DEPENDENCY_TARGET,
             parent: None,

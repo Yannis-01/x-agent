@@ -273,6 +273,7 @@ impl ContextPrompt {
     ) -> Vec<String> {
         if new_segments.len() < names.len() {
             // 改写结果比动态段还短，无法尾部对齐，丢弃改写并保留原提示词。
+            agent_telemetry::event!(Warn, "system_prompt_transform_hook_truncated_segments");
             tracing::warn!(
                 target: LOG_TARGET,
                 "system_prompt_transform_hook_truncated_segments"
@@ -353,6 +354,7 @@ impl ContextPrompt {
                 (system_prompt != original).then_some(system_prompt)
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "system_prompt_transform_hook_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = ?error,

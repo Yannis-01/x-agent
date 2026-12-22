@@ -47,6 +47,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-006, AK-F-012
 sdv_dual!(commit_replay_same_digest_returns_original_receipt, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let request = commit_request(
@@ -64,6 +65,7 @@ sdv_dual!(commit_replay_same_digest_returns_original_receipt, store, {
     assert_eq!(facts(&store, "turn-1").await.len(), 2);
 });
 
+// covers: AK-F-006, AK-F-012
 sdv_dual!(commit_replay_different_digest_conflicts, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let request = commit_request(
@@ -89,6 +91,7 @@ sdv_dual!(commit_replay_different_digest_conflicts, store, {
     assert_eq!(facts(&store, "turn-1").await.len(), 2);
 });
 
+// covers: AK-F-006, AK-F-012
 sdv_dual!(commit_expected_revision_conflict_writes_nothing, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
@@ -144,6 +147,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-006
 sdv_dual!(empty_batch_is_rejected, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
@@ -160,6 +164,7 @@ sdv_dual!(empty_batch_is_rejected, store, {
     assert_eq!(error.code, KernelErrorCode::InvalidInput);
 });
 
+// covers: AK-F-012
 sdv_dual!(duplicate_fact_id_inside_a_batch_is_rejected, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
@@ -180,6 +185,7 @@ sdv_dual!(duplicate_fact_id_inside_a_batch_is_rejected, store, {
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
 });
 
+// covers: AK-F-010, AK-F-012
 sdv_dual!(second_base_outcome_for_one_call_is_rejected, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
@@ -226,6 +232,7 @@ sdv_dual!(second_base_outcome_for_one_call_is_rejected, store, {
     assert_eq!(error.code, KernelErrorCode::InvalidInput);
 });
 
+// covers: AK-F-003
 sdv_dual!(conflicting_terminals_in_one_batch_are_rejected, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
@@ -256,6 +263,7 @@ sdv_dual!(conflicting_terminals_in_one_batch_are_rejected, store, {
     assert_eq!(facts(&store, "turn-1").await.len(), 1);
 });
 
+// covers: AK-F-012, AK-F-013
 sdv_dual!(new_fence_after_resume_can_replay_the_old_commit, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     let request = commit_request(

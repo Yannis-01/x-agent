@@ -1,0 +1,768 @@
+{
+  "_comment": "跨插件 Service 依赖受审基线（逻辑视图 插件依赖关系）：require/optional 冻结，新增必需/可选依赖均须评审。服务名按末段标识符匹配。与 architecture-constraints 的 Cargo path 边互补：经契约 trait 消费他插件服务而无 path 依赖的逻辑耦合由本表看护。",
+  "plugins": [
+    {
+      "plugin": "acp_integration",
+      "require": [
+        "AcpKernelService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "agent_kernel",
+      "require": [
+        "AgentKernelEventSinkService",
+        "AgentKernelModelPortService",
+        "AgentKernelPolicyService",
+        "AgentKernelRunStoreService",
+        "AgentKernelToolPortService"
+      ],
+      "optional": [
+        "AgentKernelContextAssemblerService"
+      ]
+    },
+    {
+      "plugin": "agent_runtime",
+      "require": [
+        "ContextService",
+        "SessionService",
+        "SessionStateService"
+      ],
+      "optional": [
+        "AgentRecoveryService",
+        "ContextAttachmentsService",
+        "EventScopesService",
+        "LaunchContextService",
+        "LlmRuntimeService",
+        "PublicEventMappingService",
+        "SessionModelRoutes",
+        "SessionProfiles",
+        "ToolRuntimeService"
+      ]
+    },
+    {
+      "plugin": "agent_team",
+      "require": [
+        "AgentRuntimeService",
+        "FileSystemService",
+        "HttpServerService",
+        "SessionMetaService",
+        "SessionService",
+        "StorageService",
+        "TaskJobsService",
+        "ToolRuntimeService"
+      ],
+      "optional": [
+        "ContextAttachmentsService",
+        "EditPermissionRulesService",
+        "FeatureFlagSdk",
+        "LaunchContextService",
+        "PendingPermissionAsksService",
+        "PublicEventMappingService",
+        "SessionPermissionModeQueryService",
+        "SessionPermissionModeSwitchService",
+        "SessionWorktreeService",
+        "SettingsProvider"
+      ]
+    },
+    {
+      "plugin": "authorization_and_approval",
+      "require": [
+        "PolicyRules"
+      ],
+      "optional": [
+        "HttpServerService",
+        "PolicyService"
+      ]
+    },
+    {
+      "plugin": "cac_llm",
+      "require": [
+        "LlmRuntime",
+        "SessionService"
+      ],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "FeatureFlagSdk",
+        "LaunchContextService",
+        "ModelCallDefaults",
+        "ModelSelector",
+        "PublicEventMappingService",
+        "RequestLog",
+        "SessionProfiles",
+        "SettingsProvider",
+        "TranscriptModelSelector"
+      ]
+    },
+    {
+      "plugin": "cli_agent_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_command_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_flag_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_headless_commands",
+      "require": [
+        "AgentRuntimeService",
+        "CommandRegistry",
+        "HttpServerService",
+        "SessionService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_mcp_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_model_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_plugin_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_serve_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_session_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_skill_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_system_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_tui_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "cli_update_commands",
+      "require": [
+        "CommandRegistry"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "configuration_and_feature_flags",
+      "require": [],
+      "optional": [
+        "HttpServerService",
+        "PublicEventMappingService"
+      ]
+    },
+    {
+      "plugin": "debug_sessions",
+      "require": [
+        "PluginFrameworkService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "ecosystem_compatibility",
+      "require": [
+        "SseEventBusService",
+        "ToolRuntimeService"
+      ],
+      "optional": [
+        "ActiveSessionService",
+        "PluginManagementService",
+        "SubprocessExecutorService"
+      ]
+    },
+    {
+      "plugin": "execution_plans",
+      "require": [
+        "AgentRuntimeService",
+        "SessionMetaService",
+        "SessionService",
+        "ToolRuntimeService"
+      ],
+      "optional": [
+        "ContextAttachmentsService",
+        "HttpServerService",
+        "LlmRuntimeService",
+        "ModelSelector",
+        "PublicEventMappingService",
+        "SlashCommandRegistryService"
+      ]
+    },
+    {
+      "plugin": "extension_context",
+      "require": [],
+      "optional": [
+        "CommandCatalogService",
+        "ContextAttachmentsService",
+        "McpService",
+        "SkillCatalogService",
+        "SlashCommandRegistryService",
+        "SubagentCatalogService"
+      ]
+    },
+    {
+      "plugin": "extension_management",
+      "require": [],
+      "optional": [
+        "HttpServerService"
+      ]
+    },
+    {
+      "plugin": "hook_management",
+      "require": [
+        "ToolRuntimeService"
+      ],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "ContextAttachmentsService",
+        "HttpServerService",
+        "PublicEventMappingService",
+        "SessionMetaService",
+        "SessionService",
+        "SettingsProvider",
+        "SubprocessExecutorService",
+        "TranscriptService"
+      ]
+    },
+    {
+      "plugin": "http_server",
+      "require": [
+        "HttpServerService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "identity_and_credentials",
+      "require": [
+        "CommandRegistry",
+        "DeviceCredentialStoreService",
+        "PlatformLoginService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "language_service",
+      "require": [],
+      "optional": [
+        "PluginManagementService",
+        "PublicEventMappingService"
+      ]
+    },
+    {
+      "plugin": "lightweight_memory_monitor",
+      "require": [
+        "CurrentValueRegistrationService"
+      ],
+      "optional": [
+        "LaunchContextService",
+        "OperationQueryService"
+      ]
+    },
+    {
+      "plugin": "mcp",
+      "require": [
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "EventScopesService",
+        "HttpServerService",
+        "PublicEventMappingService",
+        "SettingsProvider",
+        "SettingsWriter"
+      ]
+    },
+    {
+      "plugin": "memory_management",
+      "require": [
+        "FileSystemService",
+        "MemoryIndexService",
+        "MemoryStatsService"
+      ],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "ContextAttachmentsService",
+        "ContextPromptService",
+        "FeatureFlagSdk",
+        "FeatureRegistry",
+        "HttpServerService",
+        "LaunchContextService",
+        "MemoryEliminateService",
+        "MemoryExperienceService",
+        "MemoryRulesService",
+        "MemoryStatsService",
+        "MemoryWorkspaceService",
+        "PublicEventMappingService",
+        "SessionService",
+        "SettingsProvider",
+        "SubagentService",
+        "TranscriptService"
+      ]
+    },
+    {
+      "plugin": "model_custom",
+      "require": [
+        "LlmRuntime"
+      ],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "HttpServerService",
+        "SettingsProvider",
+        "SettingsWriter"
+      ]
+    },
+    {
+      "plugin": "model_selection",
+      "require": [],
+      "optional": [
+        "HttpServerService"
+      ]
+    },
+    {
+      "plugin": "otel_telemetry",
+      "require": [],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "SettingsProvider"
+      ]
+    },
+    {
+      "plugin": "permission",
+      "require": [],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "ContextPromptService",
+        "LaunchContextService",
+        "LlmRuntimeService",
+        "ModelSelector",
+        "PublicEventMappingService",
+        "SessionMetaService",
+        "SessionService",
+        "SettingsProvider",
+        "SettingsWriter",
+        "ToolRuntimeService"
+      ]
+    },
+    {
+      "plugin": "permission_approval",
+      "require": [
+        "PermissionApprovalService",
+        "SessionService",
+        "SettingsProvider"
+      ],
+      "optional": [
+        "AdditionalDirectoriesService",
+        "ConfigSchemaRegistry",
+        "EditPermissionRulesService",
+        "HttpServerService",
+        "LlmRuntimeService",
+        "ModelSelector",
+        "PublicEventMappingService",
+        "SessionPermissionModeService",
+        "SettingsProvider",
+        "SettingsWriter"
+      ]
+    },
+    {
+      "plugin": "plugin_management",
+      "require": [],
+      "optional": [
+        "CodeAgentHooksService",
+        "CommandCatalogService",
+        "ConfigSchemaRegistry",
+        "HttpServerService",
+        "McpService",
+        "SettingsProvider",
+        "SettingsWriter",
+        "SkillCatalogService",
+        "SubagentCatalogService"
+      ]
+    },
+    {
+      "plugin": "runtime_diagnostics",
+      "require": [
+        "PrimaryStorageService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "sandbox_isolation",
+      "require": [
+        "WorkerHostService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "sandbox_orchestration",
+      "require": [],
+      "optional": [
+        "SandboxRuntimeService",
+        "SessionDirectoryScopeService",
+        "SettingsProvider"
+      ]
+    },
+    {
+      "plugin": "sdk_integration",
+      "require": [
+        "EventReadService",
+        "EventScopesService",
+        "HttpServerService",
+        "SseOutputService"
+      ],
+      "optional": [
+        "DeviceCredentials",
+        "HttpServerService",
+        "SessionService",
+        "UpdateFacadeService"
+      ]
+    },
+    {
+      "plugin": "session_controller",
+      "require": [
+        "AgentRuntimeService",
+        "HttpServerService",
+        "SessionMetaCwdService",
+        "SessionService",
+        "SessionStateService"
+      ],
+      "optional": [
+        "EventScopesService",
+        "InspectorConfigService",
+        "ModelSelector",
+        "PublicEventMappingService",
+        "SessionArchiveService",
+        "SessionMetaService",
+        "SessionMetaTagService",
+        "SessionMetaTitleService",
+        "SessionPermissionModeQueryService",
+        "SessionPermissionModeSwitchService",
+        "SessionProfiles",
+        "SubagentCatalogService",
+        "SubagentMetadataService",
+        "TranscriptModelSelector",
+        "TranscriptModelWriter",
+        "WorkspaceReviewService"
+      ]
+    },
+    {
+      "plugin": "session_management",
+      "require": [
+        "CompactService",
+        "ContextPromptService",
+        "ContextTokenMeterService",
+        "PendingInits",
+        "SessionHistoryService",
+        "SessionMetaService",
+        "SessionMetaTagService",
+        "SessionService",
+        "TranscriptService"
+      ],
+      "optional": [
+        "AgentRecoveryService",
+        "AgentRuntimeService",
+        "CompactService",
+        "ConfigSchemaRegistry",
+        "ContextAttachmentsService",
+        "ContextPromptService",
+        "ContextService",
+        "ContextTokenBreakdownService",
+        "ContextTokenMeterService",
+        "EventScopesService",
+        "GitService",
+        "HttpServerService",
+        "LlmRuntime",
+        "LlmRuntimeService",
+        "MessageAdapterService",
+        "ModelSelector",
+        "PublicEventMappingService",
+        "SessionDirectoryLookup",
+        "SessionMediaService",
+        "SessionMetaService",
+        "SessionMetaTitleService",
+        "SessionModelRoutes",
+        "SessionPermissionModeQueryService",
+        "SessionService",
+        "SessionViewLogService",
+        "SettingsProvider",
+        "SettingsWriter",
+        "SqliteStore",
+        "SubagentService",
+        "SubprocessExecutorService",
+        "ToolCatalogService",
+        "ToolRuntimeService",
+        "TranscriptListFactsService",
+        "TranscriptService",
+        "WorkspaceService"
+      ]
+    },
+    {
+      "plugin": "session_state",
+      "require": [],
+      "optional": [
+        "PublicEventMappingService",
+        "QueueRecoveryService"
+      ]
+    },
+    {
+      "plugin": "skill_management",
+      "require": [],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "ContextTokenMeterService",
+        "HttpServerService",
+        "SettingsProvider",
+        "SettingsWriter",
+        "SlashCommandRegistryService",
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ]
+    },
+    {
+      "plugin": "slash_command",
+      "require": [],
+      "optional": [
+        "HttpServerService"
+      ]
+    },
+    {
+      "plugin": "subagent",
+      "require": [
+        "AgentRuntimeService",
+        "FileSystemService",
+        "HttpServerService",
+        "SessionService",
+        "SubagentCatalogService",
+        "TaskJobsService",
+        "ToolRuntimeService"
+      ],
+      "optional": [
+        "ModelSelector",
+        "PermissionExemptToolsService",
+        "SessionPermissionModeQueryService",
+        "SessionWorktreeService"
+      ]
+    },
+    {
+      "plugin": "subagent_management",
+      "require": [],
+      "optional": [
+        "ConfigSchemaRegistry",
+        "ContextTokenMeterService",
+        "HttpServerService",
+        "SettingsProvider"
+      ]
+    },
+    {
+      "plugin": "task_jobs",
+      "require": [],
+      "optional": [
+        "HttpServerService",
+        "PublicEventMappingService"
+      ]
+    },
+    {
+      "plugin": "tool_ask_user",
+      "require": [],
+      "optional": [
+        "HttpServerService",
+        "PermissionExemptToolsService",
+        "PublicEventMappingService",
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ]
+    },
+    {
+      "plugin": "tool_deferred_discovery",
+      "require": [
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ],
+      "optional": [
+        "ContextPromptService",
+        "ToolCatalogService"
+      ]
+    },
+    {
+      "plugin": "tool_fs",
+      "require": [
+        "FileSystemService",
+        "ToolRuntimeService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "tool_fs_search",
+      "require": [
+        "FileSystemService",
+        "SubprocessExecutorService",
+        "ToolRuntimeService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "tool_lsp",
+      "require": [
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "tool_mcp_resources",
+      "require": [
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ],
+      "optional": [
+        "McpService"
+      ]
+    },
+    {
+      "plugin": "tool_notebook",
+      "require": [
+        "FileSystemService",
+        "ToolRuntimeService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "tool_runtime",
+      "require": [
+        "ToolRuntimeService"
+      ],
+      "optional": [
+        "ToolSessionDiscoveryService"
+      ]
+    },
+    {
+      "plugin": "tool_shell",
+      "require": [
+        "ShellExecutorService",
+        "SubprocessExecutorService",
+        "ToolRuntimeService"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "tool_task",
+      "require": [],
+      "optional": [
+        "PermissionExemptToolsService",
+        "ToolRuntimeService"
+      ]
+    },
+    {
+      "plugin": "tool_task_list",
+      "require": [
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService"
+      ],
+      "optional": [
+        "CodeAgentHooksService",
+        "PublicEventMappingService",
+        "TaskHooksService",
+        "TaskTrackSelectorService"
+      ]
+    },
+    {
+      "plugin": "tool_web",
+      "require": [
+        "ToolRuntimeService",
+        "ToolSessionDiscoveryService",
+        "WebRuntime"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "tool_worktree",
+      "require": [
+        "SessionWorktreeService"
+      ],
+      "optional": [
+        "ToolRuntimeService"
+      ]
+    },
+    {
+      "plugin": "updates_and_operations",
+      "require": [
+        "RecoveryStoreService",
+        "SnapshotCaptureService",
+        "SqliteStore"
+      ],
+      "optional": [
+        "AuthenticatedUserProfileService",
+        "HttpServerService"
+      ]
+    },
+    {
+      "plugin": "web_fetch_http",
+      "require": [
+        "WebRuntime"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "web_search_tencent_cloud",
+      "require": [
+        "WebRuntime"
+      ],
+      "optional": []
+    },
+    {
+      "plugin": "workspace_management",
+      "require": [
+        "HttpServerService",
+        "SessionService",
+        "SettingsProvider",
+        "SettingsWriter",
+        "StorageService"
+      ],
+      "optional": []
+    }
+  ]
+}

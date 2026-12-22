@@ -5,10 +5,17 @@ use crate::v2::loop_runtime::{
         ContentSlot, LlmOptions, LlmOutcome, LlmRequest, LlmRequestState, LlmRequestSummary,
     },
     policy::allow_background,
-    session::settlement::{SESSION_SERVICE_REQUIRED, append_completed_block, session_service},
+    session::settlement::{
+        SESSION_SERVICE_REQUIRED, append_completed_block, block_message, session_service,
+    },
     support::log,
 };
 use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, LoopInput, UsageSummary};
+use model_access_contracts::inference::StopReason;
+
+/// 非成功终态写入会话的停止原因，与成功终态的 `end_turn` 等并列，读侧据此区分 finish。
+const ABANDONED_STOP: &str = "abandoned";
+const TRUNCATED_STOP: &str = "truncated";
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Event as _, ServiceLookupError, ServiceRef};
@@ -47,6 +54,7 @@ impl LoopEngine {
         let service = match plugin_ctx.get::<LlmRuntimeService>() {
             Ok(service) => service,
             Err(error) => {
+                agent_telemetry::event!(Warn, "llm_runtime_service_lookup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = ?error,
@@ -229,8 +237,11 @@ async fn request_model(
     let mut pending: Option<(String, ContentBlock)> = None;
     let mut attempt = None;
     let print_chunks = log::model_chunk_logging_enabled();
+    // Count the full request stream independently of the local per-chunk log switch.
+    let mut telemetry_chunks = 0u64;
     let mut chunk_sequence = 0i32;
     while let Some(chunk) = chunks.next().await {
+        telemetry_chunks = telemetry_chunks.saturating_add(1);
         if print_chunks {
             chunk_sequence += 1i32;
             log_model_chunk(chunk_sequence, &chunk);
@@ -246,11 +257,23 @@ async fn request_model(
                 }
             }
         }
-        parts.on_chunk(&chunk).await;
+        // 旧尝试的块要带它自己的模型身份：新流头一旦到达，发布器就改记新模型了。
+        let (provider_before_chunk, model_before_chunk) = parts.model_identity();
+        let provider_before_chunk = provider_before_chunk.to_owned();
+        let model_before_chunk = model_before_chunk.to_owned();
         // 等待展示钩子后重新检查取消状态，避免提交已取消的回复。
+        parts.on_chunk(&chunk).await;
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             // 公开回复事件用明确的 abort 收尾；内部诊断仍保留精确的取消位置。
+            agent_telemetry::event!(
+                Debug,
+                "model stream cancelled before publication completed",
+                stream_chunks = telemetry_chunks,
+                session_id = &ctx.input.session_id,
+                run_id = ctx.run_id(),
+                model = true,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %ctx.input.session_id,
@@ -266,34 +289,63 @@ async fn request_model(
         match chunk {
             Chunk::Start(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
-                content.clear();
                 calls = ToolCalls::default();
-                usage = None;
-                // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
-                write_block(
+                // 上一次尝试没有等到结果，它的块在这里收尾：不带用量，带"被放弃"终态。
+                // 先留下它已观察到的用量和内容，被拒写时仍要归集到本轮。
+                let abandoned_usage = std::mem::take(&mut usage);
+                let abandoned_content = std::mem::take(&mut content);
+                let append_result = write_block(
                     sessions,
                     &session_id,
                     &mut pending,
                     None,
-                    parts.model_identity(),
+                    Some(&StopReason::Other(ABANDONED_STOP.into())),
+                    (&provider_before_chunk, &model_before_chunk),
                 )
-                .await?;
+                .await;
+                // 被放弃尝试的块被拒写时，已观察到的用量仍归集到本轮，再报告写入失败。
+                if let Err(error) = append_result {
+                    record_failed_llm_call(
+                        ctx,
+                        LlmOutcome::failed(
+                            content_blocks(abandoned_content),
+                            abandoned_usage,
+                            ErrorCategory::Internal,
+                        ),
+                    );
+                    return Err(error);
+                }
             }
             Chunk::BlockCompleted { block_index, block } => {
                 // 先落盘上一个块：只有本次回复的最后一个块才带 usage。
-                write_block(
+                // 被拒写时已观察到的用量仍归集到本轮，再报告写入失败。
+                if let Err(error) = write_block(
                     sessions,
                     &session_id,
                     &mut pending,
                     None,
+                    None,
                     parts.model_identity(),
                 )
-                .await?;
+                .await
+                {
+                    record_failed_llm_call(
+                        ctx,
+                        LlmOutcome::failed(
+                            content_blocks(std::mem::take(&mut content)),
+                            usage,
+                            ErrorCategory::Internal,
+                        ),
+                    );
+                    return Err(error);
+                }
                 content.push(ContentSlot {
                     index: block_index,
                     block: block.clone(),
                 });
-                pending = Some((parts.message_id().to_owned(), block));
+                if block_message(&block, "").is_some() {
+                    pending = Some((parts.message_id().to_owned(), block));
+                }
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
@@ -321,42 +373,95 @@ async fn request_model(
                         })?,
                     };
                     last = Some(index);
-                    write_block(
-                        sessions,
-                        &session_id,
-                        &mut pending,
-                        None,
-                        parts.model_identity(),
-                    )
-                    .await?;
+                    // 只有可写入会话的块才接力 pending：不可写块（如 RedactedThinking）只发布事件，
+                    // 否则它会占住末位，把本次回复的用量和停止原因一起吞掉。
+                    if block_message(block, "").is_some() {
+                        // 中间块被拒写时，终帧的用量仍归集到本轮，再报告写入失败。
+                        if let Err(error) = write_block(
+                            sessions,
+                            &session_id,
+                            &mut pending,
+                            None,
+                            None,
+                            parts.model_identity(),
+                        )
+                        .await
+                        {
+                            record_failed_llm_call(
+                                ctx,
+                                LlmOutcome::failed(
+                                    Vec::new(),
+                                    Some(reply.usage),
+                                    ErrorCategory::Internal,
+                                ),
+                            );
+                            return Err(error);
+                        }
+                        pending = Some((parts.message_id().to_owned(), block.clone()));
+                    }
                     parts.block_completed(index, block);
                     merged.push(block.clone());
-                    pending = Some((parts.message_id().to_owned(), block.clone()));
                 }
                 let locations = parts.take_tool_blocks();
-                write_block(
+                let append_result = write_block(
                     sessions,
                     &session_id,
                     &mut pending,
                     Some(reply.usage),
+                    Some(&reply.finish),
                     parts.model_identity(),
                 )
-                .await?;
+                .await;
+                // 末块被会话拒写时，模型调用已经完成：已知用量仍要归集到本轮，再报告写入失败。
+                agent_telemetry::event!(
+                    Debug,
+                    "model_reply_usage",
+                    stream_chunks = telemetry_chunks,
+                    optional_message_id = reply.message_id.as_deref(),
+                    input_tokens = Some(reply.usage.input_tokens),
+                    output_tokens = Some(reply.usage.output_tokens),
+                    cache_read = Some(reply.usage.cached_input_tokens),
+                );
+                let outcome = LlmOutcome::completed(merged.clone(), reply.usage);
+                if let Err(error) = append_result {
+                    record_failed_llm_call(ctx, outcome);
+                    return Err(error);
+                }
                 complete_llm_call(ctx, reply, merged, &locations);
                 parts.complete();
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => {
-                write_block(
+                let failure = error.into_kernel_failure();
+                let append_result = write_block(
                     sessions,
                     &session_id,
                     &mut pending,
-                    None,
+                    failure.usage.or(usage),
+                    Some(&StopReason::Other(format!("error:{:?}", failure.category))),
                     parts.model_identity(),
                 )
-                .await?;
-                let failure = error.into_kernel_failure();
+                .await;
                 let known_usage = failure.usage.or(usage);
+                agent_telemetry::event!(
+                    Warn,
+                    "model_stream_failed",
+                    stream_chunks = telemetry_chunks,
+                    input_tokens = known_usage.map(|u| u.input_tokens),
+                    output_tokens = known_usage.map(|u| u.output_tokens),
+                );
+                // 末块被会话拒写时，失败终态和已知用量仍要归集到本轮，再报告写入失败。
+                if let Err(error) = append_result {
+                    record_failed_llm_call(
+                        ctx,
+                        LlmOutcome::failed(
+                            content_blocks(std::mem::take(&mut content)),
+                            known_usage,
+                            failure.category,
+                        ),
+                    );
+                    return Err(error);
+                }
                 let outcome = LlmOutcome::failed(
                     content_blocks(std::mem::take(&mut content)),
                     known_usage,
@@ -370,14 +475,34 @@ async fn request_model(
             _ => {}
         }
     }
-    write_block(
+    let append_result = write_block(
         sessions,
         &session_id,
         &mut pending,
-        None,
+        usage,
+        Some(&StopReason::Other(TRUNCATED_STOP.into())),
         parts.model_identity(),
     )
-    .await?;
+    .await;
+    agent_telemetry::event!(
+        Warn,
+        "model_stream_truncated",
+        stream_chunks = telemetry_chunks,
+        input_tokens = usage.map(|u| u.input_tokens),
+        output_tokens = usage.map(|u| u.output_tokens),
+    );
+    // 末块被会话拒写时，断流终态和已知用量仍要归集到本轮，再报告写入失败。
+    if let Err(error) = append_result {
+        record_failed_llm_call(
+            ctx,
+            LlmOutcome::failed(
+                content_blocks(std::mem::take(&mut content)),
+                usage,
+                ErrorCategory::Internal,
+            ),
+        );
+        return Err(error);
+    }
     record_failed_llm_call(
         ctx,
         LlmOutcome::failed(
@@ -401,6 +526,7 @@ async fn write_block(
     session_id: &context_management_contracts::SessionId,
     pending: &mut Option<(String, ContentBlock)>,
     usage: Option<ModelUsage>,
+    stop: Option<&StopReason>,
     (provider_id, model_id): (&str, &str),
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some((message_id, block)) = pending.take() else {
@@ -412,6 +538,7 @@ async fn write_block(
         &message_id,
         &block,
         usage,
+        stop,
         (provider_id, model_id),
     )
     .await
@@ -654,6 +781,14 @@ async fn apply_llm_request_pre_waterfall(
         },
     };
     let started = Instant::now();
+    agent_telemetry::event!(
+        Debug,
+        "loop_waterfall_started",
+        run_id = ctx.run_id(),
+        turn_id = &ctx.current_turn().turn_id,
+        session_id = &ctx.input.session_id,
+        model = true,
+    );
     tracing::debug!(
         target: LOG_TARGET,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
@@ -671,6 +806,14 @@ async fn apply_llm_request_pre_waterfall(
         })
         .await
         .map_err(|error| {
+            agent_telemetry::event!(
+                Debug,
+                "loop_waterfall_failed",
+                run_id = ctx.run_id(),
+                turn_id = &ctx.current_turn().turn_id,
+                session_id = &ctx.input.session_id,
+                model = true,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
@@ -681,6 +824,14 @@ async fn apply_llm_request_pre_waterfall(
             );
             (LoopErrorReason::BeforeHook, error.to_string())
         })?;
+    agent_telemetry::event!(
+        Debug,
+        "loop_waterfall_completed",
+        run_id = ctx.run_id(),
+        turn_id = &ctx.current_turn().turn_id,
+        session_id = &ctx.input.session_id,
+        model = true,
+    );
     tracing::debug!(
         target: LOG_TARGET,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,

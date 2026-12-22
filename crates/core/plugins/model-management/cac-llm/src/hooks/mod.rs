@@ -13,7 +13,8 @@ pub(crate) use stream::{chunk_hook_flags, filter_chunk};
 pub(crate) use terminal::TerminalOutcome;
 
 use cac_llm_contracts::{MODEL_HOOK_ABORTED, MODEL_HOOK_FAILED, ModelHookError};
-use cordis_plugin_sdk::{Context, Event};
+use configuration_and_feature_flags_contracts::FeatureFlagSdk;
+use cordis_plugin_sdk::{Context, Event, ServiceRef};
 use core_contracts::ErrorCategory;
 use model_access_contracts::inference::CallFailure;
 use std::{
@@ -26,11 +27,32 @@ static INSTALLED: RwLock<Option<Arc<ModelHookBus>>> = RwLock::new(None);
 /// 一次插件代次内的模型 hook 入口。
 pub(crate) struct ModelHookBus {
     context: Context,
+    flags: Option<ServiceRef<FeatureFlagSdk>>,
 }
 
 impl ModelHookBus {
+    #[cfg(test)]
     pub(crate) fn new(context: Context) -> Self {
-        Self { context }
+        Self {
+            context,
+            flags: None,
+        }
+    }
+
+    pub(crate) fn reasoning_models(&self) -> serde_json::Value {
+        self.flags
+            .as_ref()
+            .and_then(|flags| {
+                flags
+                    .call(|sdk, _| {
+                        sdk.get_feature_value(
+                            agent_model_inference_support::reasoning_history::FEATURE,
+                            serde_json::Value::Null,
+                        )
+                    })
+                    .ok()
+            })
+            .unwrap_or_default()
     }
 
     /// 当前事件命名空间里是否有订阅方；没有时保持原载荷，不派发也不重复编码。
@@ -43,8 +65,11 @@ impl ModelHookBus {
 }
 
 /// 安装当前插件代次的 hook 入口，返回的句柄由调用方持有到退役。
-pub(crate) fn install(context: Context) -> Arc<ModelHookBus> {
-    let bus = Arc::new(ModelHookBus::new(context));
+pub(crate) fn install(
+    context: Context,
+    flags: Option<ServiceRef<FeatureFlagSdk>>,
+) -> Arc<ModelHookBus> {
+    let bus = Arc::new(ModelHookBus { context, flags });
     let mut installed = lock();
     *installed = Some(bus.clone());
     bus

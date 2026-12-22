@@ -47,6 +47,7 @@ impl Publisher {
             // 会话级事实：只信宿主签发的会话目录；未绑定的会话静默丢弃。
             (Some(session_id), _) => {
                 let Some(binding) = self.scopes.session(session_id) else {
+                    agent_telemetry::event!(Warn, "public_envelope_session_unbound");
                     tracing::warn!(target: LOG_TARGET, "public_envelope_session_unbound");
                     return Ok(());
                 };

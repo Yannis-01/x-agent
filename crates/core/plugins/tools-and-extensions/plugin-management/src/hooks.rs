@@ -211,6 +211,7 @@ impl PluginCatalog {
                 None => continue,
                 Some(Ok(registrations)) => registrations,
                 Some(Err(code)) => {
+                    agent_telemetry::event!(Warn, "plugin hooks component skipped");
                     tracing::warn!(
                         plugin = %instance.id,
                         code,
@@ -228,6 +229,7 @@ impl PluginCatalog {
                         .insert(source_id, (receipt.token, receipt.content_hash));
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "plugin hooks registration failed");
                     tracing::warn!(
                         plugin = %instance.id,
                         error = %error,

@@ -164,6 +164,11 @@ impl Inner {
             })
             .await;
         let collected = collected.unwrap_or_else(|error| {
+            agent_telemetry::event!(
+                Warn,
+                "assembled_attachment_collect_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -179,6 +184,11 @@ impl Inner {
                 .append_message(session_id, Message::Attachment(attachment), None)
                 .await
             {
+                agent_telemetry::event!(
+                    Warn,
+                    "assembled_attachment_write_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -227,6 +237,11 @@ impl Inner {
         }
         let backfilled = backfill_missing_tool_results(&mut messages);
         if backfilled > 0_usize {
+            agent_telemetry::event!(
+                Debug,
+                "tool_results_backfilled",
+                session_id = &inputs.session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %inputs.session_id,
@@ -322,6 +337,11 @@ impl Inner {
         }
         let Ok(service) = self.run.service_snapshot::<ContextAttachmentsService>() else {
             if !STATIC_ATTACHMENTS_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                agent_telemetry::event!(
+                    Warn,
+                    "static_attachment_sections_dropped",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -347,6 +367,11 @@ impl Inner {
             .api
             .static_attachments(&context)
             .unwrap_or_else(|error| {
+                agent_telemetry::event!(
+                    Warn,
+                    "static_attachment_sections_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -485,6 +510,7 @@ fn adapter_message(
             return match attachments.serialize_attachment(body) {
                 Ok(message) => Some(message),
                 Err(error) => {
+                    agent_telemetry::event!(Debug, "attachment_not_sent_to_model");
                     tracing::debug!(
                         target: LOG_TARGET,
                         error = ?error,

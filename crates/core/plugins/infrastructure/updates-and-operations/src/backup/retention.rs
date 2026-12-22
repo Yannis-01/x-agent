@@ -63,6 +63,7 @@ where
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
             Err(error) => {
+                agent_telemetry::event!(Warn, "historical retention candidate was rejected");
                 tracing::warn!(kind = ?error.kind(), "historical retention candidate was rejected")
             }
         }

@@ -147,6 +147,7 @@ pub async fn execute(
                 // One server's failure must not sink the whole result. The
                 // error text is left out: it can carry a resource URI.
                 let _ = error;
+                agent_telemetry::event!(Debug, "MCP resource listing failed");
                 tracing::debug!(server = %server.name, "MCP resource listing failed");
             }
         }

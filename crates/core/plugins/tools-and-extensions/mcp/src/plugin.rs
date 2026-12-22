@@ -63,12 +63,19 @@ impl Plugin for McpPlugin {
             match settings.migrate_local_servers().await {
                 Ok(0) => (),
                 Ok(count) => {
+                    agent_telemetry::event!(
+                        Info,
+                        "local MCP servers were moved into the global store",
+                    );
                     tracing::info!(count, "local MCP servers were moved into the global store");
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "earlier local MCP servers could not be moved"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(Warn, "earlier local MCP servers could not be moved");
+                    tracing::warn!(
+                        %error,
+                        "earlier local MCP servers could not be moved"
+                    )
+                }
             }
         }
         // 传输适配器在场时登记 MCP 对外事件；适配器缺席不影响 MCP 服务本身。
@@ -147,10 +154,12 @@ impl Plugin for McpPlugin {
         let agent_service = service.clone();
         if let Err(error) = context.spawn_task(run) {
             // 框架不会显示插件返回的错误，这里先记录下来再返回。
+            agent_telemetry::event!(Error, "the MCP registry task cannot be started");
             tracing::error!(?error, "the MCP registry task cannot be started");
             return Err(io::Error::other("the MCP registry task cannot be started"));
         }
         context.provide(Arc::new(service)).map_err(|error| {
+            agent_telemetry::event!(Error, "the MCP service cannot be published");
             tracing::error!(%error, "the MCP service cannot be published");
             io::Error::other("the MCP service cannot be published")
         })?;
@@ -174,6 +183,7 @@ impl Plugin for McpPlugin {
             )))
             .map(|_| ())
             .map_err(|error| {
+                agent_telemetry::event!(Error, "the MCP hook executor cannot be published");
                 tracing::error!(
                     %error,
                     "the MCP hook executor cannot be published"
@@ -197,6 +207,7 @@ fn settings(
     match (registry, provider, writer) {
         (Ok(registry), Ok(provider), Ok(writer)) => {
             ProviderSettings::register(&registry).map_err(|error| {
+                agent_telemetry::event!(Error, "the MCP settings fields cannot be registered");
                 tracing::error!(%error, "the MCP settings fields cannot be registered");
                 io::Error::other("the MCP settings fields cannot be registered")
             })?;

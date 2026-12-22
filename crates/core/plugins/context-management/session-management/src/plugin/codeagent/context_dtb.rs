@@ -91,6 +91,7 @@ impl Plugin for ContextDtbPlugin {
         let injector = Arc::new(GuidanceInjector::new(session));
         if let Ok(attachments) = context.service_snapshot::<ContextAttachmentsService>() {
             if let Err(error) = register_guidance_serializer(&attachments) {
+                agent_telemetry::event!(Warn, "dtb_guidance_serializer_registration_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = ?error,
@@ -99,6 +100,7 @@ impl Plugin for ContextDtbPlugin {
             }
         } else {
             // 附件序列化服务缺席时 guidance 写进会话也不会发给模型：功能降级，不阻断挂载。
+            agent_telemetry::event!(Warn, "dtb_attachment_service_absent");
             tracing::warn!(
                 target: LOG_TARGET,
                 "dtb_attachment_service_absent"
@@ -264,11 +266,14 @@ async fn resolve_runtime_config(
         Ok(provider) => match read_settings_patch(&provider).await {
             Ok(Some(patch)) if !patch.is_empty() => layers.push(patch),
             Ok(_) => {}
-            Err(error) => tracing::warn!(
-                target: LOG_TARGET,
-                error,
-                "dtb_settings_read_failed"
-            ),
+            Err(error) => {
+                agent_telemetry::event!(Warn, "dtb_settings_read_failed");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error,
+                    "dtb_settings_read_failed"
+                )
+            }
         },
         Err(_) => {}
     }
@@ -290,6 +295,7 @@ fn register_config_fields(registry: &ConfigSchemaRegistry) {
         ])],
     );
     if let Err(error) = registry.register_fields(registration) {
+        agent_telemetry::event!(Warn, "dtb_config_registration_failed");
         tracing::warn!(target: LOG_TARGET, error = %error, "dtb_config_registration_failed");
     }
 }

@@ -10,6 +10,7 @@ logical_plugins = ["otel_telemetry"]
 source_components = ["otel-telemetry"]
 
 [dependencies]
+agent-telemetry.workspace = true
 agent-runtime-contracts.workspace = true
 base64 = "0.22"
 configuration-and-feature-flags-contracts.workspace = true

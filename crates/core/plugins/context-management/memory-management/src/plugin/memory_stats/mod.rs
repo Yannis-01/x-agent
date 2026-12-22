@@ -72,6 +72,7 @@ impl Plugin for MemoryStatsPlugin {
                     if let Err(error) =
                         delete_store.remove_memory_stat(&payload.memory_dir, &payload.filename)
                     {
+                        agent_telemetry::event!(Warn, "memory_stats_delete_cleanup_failed");
                         warn!(error = %error.kind(), "memory_stats_delete_cleanup_failed");
                     }
                     Ok(())

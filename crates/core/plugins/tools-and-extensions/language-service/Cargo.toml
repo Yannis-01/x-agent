@@ -10,6 +10,7 @@ plugin_id = "language_service"
 logical_plugins = ["language_service"]
 
 [dependencies]
+agent-telemetry.workspace = true
 configuration-and-feature-flags-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }

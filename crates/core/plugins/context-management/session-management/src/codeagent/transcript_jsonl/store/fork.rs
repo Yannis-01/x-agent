@@ -121,6 +121,7 @@ impl JsonlStore {
         }
         self.register_forked_session(&target_session_id, path.clone(), dir);
         self.cache.invalidate(&path);
+        agent_telemetry::event!(Info, "transcript_forked");
         tracing::info!(
             target: LOG_TARGET,
             source_session_id = source_session_id.as_str(),

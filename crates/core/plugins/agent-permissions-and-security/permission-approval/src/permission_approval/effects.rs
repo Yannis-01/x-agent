@@ -20,6 +20,11 @@ pub(crate) async fn process(
     let signal = make_signal(claim.deadline_mono);
     let outcome = AssertUnwindSafe(async {
         if signal.is_cancelled() {
+            agent_telemetry::event!(
+                Error,
+                "approval_always_allow_effect_failed",
+                approval_id = &claim.request_id,
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
                 request_id = %claim.request_id,
@@ -35,6 +40,11 @@ pub(crate) async fn process(
         {
             Ok(handler) if check_permission_approval_plan(handler.as_ref(), &claim.plan) => handler,
             _ => {
+                agent_telemetry::event!(
+                    Error,
+                    "approval_always_allow_effect_failed",
+                    approval_id = &claim.request_id,
+                );
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     request_id = %claim.request_id,
@@ -53,6 +63,11 @@ pub(crate) async fn process(
         {
             Ok(result) => result,
             Err(error) => {
+                agent_telemetry::event!(
+                    Error,
+                    "approval_always_allow_effect_failed",
+                    approval_id = &claim.request_id,
+                );
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     request_id = %claim.request_id,
@@ -66,6 +81,11 @@ pub(crate) async fn process(
     .catch_unwind()
     .await
     .unwrap_or_else(|_| {
+        agent_telemetry::event!(
+            Error,
+            "approval_always_allow_effect_failed",
+            approval_id = &claim.request_id,
+        );
         tracing::error!(
             target: crate::LOG_TARGET,
             request_id = %claim.request_id,

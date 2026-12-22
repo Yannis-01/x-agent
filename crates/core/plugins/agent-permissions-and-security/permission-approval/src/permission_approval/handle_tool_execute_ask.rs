@@ -246,6 +246,7 @@ impl PendingToolAsk {
                     command_id: "tool-withdrawn".into(),
                 }).await;
                 if !matches!(result, Ok(_) | Err(ApprovalError::AlreadyFinalized(_))) {
+                    agent_telemetry::event!(Warn, "withdrawn tool approval could not be closed");
                     tracing::warn!(target: crate::LOG_TARGET, "withdrawn tool approval could not be closed");
                 }
             });
@@ -277,6 +278,13 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution {
         // 事件入口：记录这次询问由哪个会话的哪次工具调用触发。工具参数和展示内容不记录。
+        agent_telemetry::event!(
+            Info,
+            "approval_ask_triggered",
+            optional_session_id = request.session.as_deref(),
+            optional_turn_id = request.turn_id.as_deref(),
+            call_id = &request.call_id,
+        );
         tracing::info!(
             target: crate::LOG_TARGET,
             event = "tool.execute.ask",
@@ -308,6 +316,12 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             extras: Default::default(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
+            agent_telemetry::event!(
+                Error,
+                "approval_ask_unavailable",
+                optional_session_id = request.session.as_deref(),
+                call_id = &request.call_id,
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
                 session_id = request.session.as_deref(),
@@ -324,6 +338,13 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             PendingToolAsk(None)
         };
         let Ok(view) = self.wait_permission_approval(request_id.clone()).await else {
+            agent_telemetry::event!(
+                Error,
+                "approval_ask_unavailable",
+                optional_session_id = request.session.as_deref(),
+                call_id = &request.call_id,
+                approval_id = &request_id,
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
                 session_id = request.session.as_deref(),

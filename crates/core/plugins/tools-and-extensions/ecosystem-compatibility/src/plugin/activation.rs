@@ -102,6 +102,7 @@ impl UnitActivation {
         .await;
         *tools = Some((declarations, installed));
         let plugins = self.bridge.snapshot().await.plugins;
+        agent_telemetry::event!(Info, "CodeAgent extension tools registered");
         tracing::info!(target: LOG_TARGET, plugins = ?plugins, "CodeAgent extension tools registered");
     }
 
@@ -117,6 +118,7 @@ pub(super) fn warn_sidecar_failure(
     message: &'static str,
     plugin_id: Option<&str>,
 ) {
+    agent_telemetry::event!(Warn, "plugin_activation_failed");
     tracing::warn!(
         target: LOG_TARGET,
         {

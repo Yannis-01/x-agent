@@ -60,6 +60,10 @@ impl Plugin for ExamplePager {
 
 ## 选择字段、存储族与作用域
 
+全局配置接口（v1 和 v2）允许读写未登记的顶层字段，默认存入用户的 `settings.json`。每次更新整体替换该字段的 JSON 值，保留空对象、数组顺序、重复项和嵌套的 `null`，顶层字段传 `null` 表示删除。文件中已有的未登记字段也会出现在查询结果、写入回执和全局变更通知中。敏感字段应在插件初始化时显式登记并标为 `.private()`。
+
+登记过的逻辑路径和存储路径占用各自的顶层键，子字段继续按声明校验、投影和脱敏。文件元数据 `$schema`、模型选择、请求作用域和会话标识等保留字段不作为扩展保存。项目配置和插件按作用域读写的规则保持不变。
+
 - **命名和可见性。** 示例的逻辑路径是 `examplePager.pageSize`。对象默认只公开 `properties` 中声明的子项，文件里未登记的键在修改已知字段时保留，通用配置接口无法通过这些路径读写它们。`.open()` 让该对象接纳额外子键，仅在插件确实支持动态键时使用。用 `.private()` 标记应从公开视图隐藏的字段；私有字段与自定义脱敏逻辑（如 `env` / `headers`）只有通过 `for_owner(PLUGIN_ID)` 才能读取未脱敏原值。`.shared()` 可声明共享键，允许其他模块读取并共同维护。
 - **存储族自动分流。** 字段默认归属于 `StorageFamily::Settings`（`settings.json` / `settings.local.json`）；调用 `.in_cac_json()` 可将其路由到 `StorageFamily::CacJson`（用户目录固定为 `~/.cac.json`，项目目录为 `{project}/.cac.json` 与 `{project}/.cac.local.json`；`UserLocal` 无 `.cac.json` 文件）。`.cac.json` 族字段不会导出到 `settings.schema.json`。
 - **默认值和来源限制。** 默认值进入优先级最低的插件层，文件层可以仅提供一部分字段。文件中显式保存的 `null` 会屏蔽低层值。删除本层键后可以重新继承。`.writable_in(...)` 限定写入目标；`.readable_in(...)` 限定允许读取的来源；`.only_in(...)` 可同时收紧读写作用域（例如仅限 `[User]`，防止项目层覆盖安全相关状态）。

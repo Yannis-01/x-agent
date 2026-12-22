@@ -184,9 +184,13 @@ fn templates_and_list_shapes() {
     runtime.block_on(async {
         let (status, value) = get(&router, "/workflow/templates").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(value["workflows"][0]["name"], "demo");
-        assert_eq!(value["workflows"][0]["source"], "project");
-        assert_eq!(value["workflows"][0]["isHidden"], false);
+        let workflows = value["workflows"].as_array().expect("templates");
+        let demo = workflows
+            .iter()
+            .find(|template| template["name"] == "demo")
+            .expect("demo template");
+        assert_eq!(demo["source"], "project");
+        assert_eq!(demo["isHidden"], false);
 
         let (status, value) = get(&router, "/workflow/list").await;
         assert_eq!(status, StatusCode::OK);

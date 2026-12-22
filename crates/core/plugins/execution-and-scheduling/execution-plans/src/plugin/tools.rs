@@ -84,6 +84,7 @@ pub(crate) async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
             // 属性只有工具名和是否发生在代次退出时。上游错误的原文不写进日志：它可能含本机路径。
+            agent_telemetry::event!(Warn, "a goal tool registration could not be withdrawn");
             tracing::warn!(
                 target: LOG_TARGET,
                 tool_name = %registration.name(),
@@ -94,6 +95,7 @@ pub(crate) async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[
     }
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
+            agent_telemetry::event!(Warn, "a goal tool registration could not be drained");
             tracing::warn!(
                 target: LOG_TARGET,
                 tool_name = %registration.name(),
@@ -120,6 +122,10 @@ pub(crate) fn defer_cleanup(
         // (a) 注销两个工具：先撤注册面，新的调用不再被受理。
         for registration in &registrations {
             if runtime.unregister(registration).is_err() {
+                agent_telemetry::event!(
+                    Warn,
+                    "a goal tool registration could not be withdrawn on dispose",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     tool_name = %registration.name(),
@@ -131,6 +137,10 @@ pub(crate) fn defer_cleanup(
         // (b) 排空各自的在途调用：注销只撤注册面，不等待已经受理的调用。
         for registration in &registrations {
             if runtime.drain_registration(registration).await.is_err() {
+                agent_telemetry::event!(
+                    Warn,
+                    "a goal tool registration could not be drained on dispose",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     tool_name = %registration.name(),

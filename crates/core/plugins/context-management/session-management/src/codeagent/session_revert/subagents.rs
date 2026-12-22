@@ -56,6 +56,11 @@ impl SubagentScope {
         anchor_timestamp: Option<&str>,
     ) -> Vec<ChildSession> {
         let Some(coordination) = self.coordination.as_ref() else {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_subagent_scope_skipped",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -73,6 +78,11 @@ impl SubagentScope {
             let tasks = match coordination.subagent.list_subagents(&parent).await {
                 Ok(tasks) => tasks,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_revert_subagent_list_failed",
+                        session_id = parent.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = parent.as_str(),
@@ -93,6 +103,11 @@ impl SubagentScope {
                 if depth + 1_usize < MAX_SCOPE_DEPTH {
                     pending.push((child, depth + 1_usize));
                 } else {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_revert_subagent_scope_depth_exceeded",
+                        session_id = child.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = child.as_str(),
@@ -119,6 +134,7 @@ pub struct ChildSession {
 /// 把锚点时间戳解析成 UTC 时刻；空串与格式不符都返回 `None`，并各记一条 debug 日志。
 fn anchor_instant(timestamp: Option<&str>) -> Option<DateTime<Utc>> {
     let Some(timestamp) = timestamp else {
+        agent_telemetry::event!(Debug, "session_revert_subagent_scope_anchor_missing");
         tracing::debug!(
             target: LOG_TARGET,
             "session_revert_subagent_scope_anchor_missing"
@@ -126,6 +142,7 @@ fn anchor_instant(timestamp: Option<&str>) -> Option<DateTime<Utc>> {
         return None;
     };
     if timestamp.is_empty() {
+        agent_telemetry::event!(Debug, "session_revert_subagent_scope_anchor_missing");
         tracing::debug!(
             target: LOG_TARGET,
             "session_revert_subagent_scope_anchor_missing"
@@ -135,6 +152,7 @@ fn anchor_instant(timestamp: Option<&str>) -> Option<DateTime<Utc>> {
     match DateTime::parse_from_rfc3339(timestamp) {
         Ok(anchor_at) => Some(anchor_at.with_timezone(&Utc)),
         Err(_) => {
+            agent_telemetry::event!(Debug, "session_revert_subagent_scope_anchor_unparsable");
             tracing::debug!(
                 target: LOG_TARGET,
                 "session_revert_subagent_scope_anchor_unparsable"

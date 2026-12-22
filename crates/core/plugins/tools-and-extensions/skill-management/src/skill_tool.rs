@@ -501,6 +501,10 @@ impl SkillTool {
             .ok()
             .flatten()
         else {
+            agent_telemetry::event!(
+                Warn,
+                "the permission plugin is not mounted; the tool rules of the asset were not registered",
+            );
             tracing::warn!(
                 rules = count,
                 "the permission plugin is not mounted; the tool rules of the asset were not registered"
@@ -509,17 +513,29 @@ impl SkillTool {
         };
         match service.apply_run_permission_rules(rules).await {
             Ok(receipt) if receipt.skipped == 0 => {}
-            Ok(receipt) => tracing::warn!(
-                rules = count,
-                applied = receipt.applied,
-                skipped = receipt.skipped,
-                "some tool rules of the asset are written incorrectly and were skipped"
-            ),
-            Err(error) => tracing::warn!(
-                rules = count,
-                error = ?error,
-                "the tool rules of the asset could not be registered"
-            ),
+            Ok(receipt) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "some tool rules of the asset are written incorrectly and were skipped",
+                );
+                tracing::warn!(
+                    rules = count,
+                    applied = receipt.applied,
+                    skipped = receipt.skipped,
+                    "some tool rules of the asset are written incorrectly and were skipped"
+                )
+            }
+            Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the tool rules of the asset could not be registered",
+                );
+                tracing::warn!(
+                    rules = count,
+                    error = ?error,
+                    "the tool rules of the asset could not be registered"
+                )
+            }
         }
     }
 

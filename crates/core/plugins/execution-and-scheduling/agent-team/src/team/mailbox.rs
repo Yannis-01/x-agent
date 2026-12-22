@@ -212,6 +212,10 @@ impl MailboxLayer {
             }
         }
         if malformed > 0 {
+            agent_telemetry::event!(
+                Warn,
+                "a mailbox shard holds records that are not mailbox entries",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 sender,
@@ -253,6 +257,10 @@ impl MailboxLayer {
             }
         }
         if malformed > 0 {
+            agent_telemetry::event!(
+                Warn,
+                "a mailbox shard holds records that are not mailbox entries; the sequence skips them",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 sender,
@@ -281,6 +289,11 @@ impl MailboxLayer {
                 })
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the mailbox cursor could not be read",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %session_id,
@@ -379,6 +392,10 @@ impl Mailbox for MailboxLayer {
                 // 分片名是磁盘上的既有数据：不是单段名字就跳过，避免把怪名字当成发送者名回传给
                 // 调用方（下一次 `append` 会在 `shard_path` 的断言上炸）。
                 if !is_single_segment(sender) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a mailbox shard whose sender name is not one path segment was skipped",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         team_name,
@@ -394,6 +411,10 @@ impl Mailbox for MailboxLayer {
                     }
                     None => {
                         unreadable += 1;
+                        agent_telemetry::event!(
+                            Warn,
+                            "a mailbox shard could not be read and was skipped",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             team_name,
@@ -459,6 +480,11 @@ impl Mailbox for MailboxLayer {
                 Ok(_) => Ok(()),
                 Err(error) => {
                     // 只记错误类别：上游原文可能带路径，既不进 `detail` 也不进日志（裁决 58）。
+                    agent_telemetry::event!(
+                        Warn,
+                        "the mailbox cursor could not be written",
+                        session_id = &recipient_session,
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         session_id = %recipient_session,

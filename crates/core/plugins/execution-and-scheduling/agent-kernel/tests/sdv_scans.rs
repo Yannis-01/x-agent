@@ -29,6 +29,7 @@ async fn seeded<S: RunStore + ExecutionGrantMirrorWriter>(store: &S) {
         .unwrap();
 }
 
+// covers: AK-F-016
 sdv_dual!(history_pages_are_bounded_and_contiguous, store, {
     seeded(&store).await;
     let first = store
@@ -72,6 +73,7 @@ sdv_dual!(history_pages_are_bounded_and_contiguous, store, {
     assert_eq!(zero.code, KernelErrorCode::InvalidInput);
 });
 
+// covers: AK-F-016
 sdv_dual!(history_run_filter_isolates_runs, store, {
     seeded(&store).await;
     let filtered = store
@@ -96,6 +98,7 @@ sdv_dual!(history_run_filter_isolates_runs, store, {
     assert!(other.facts.is_empty());
 });
 
+// covers: AK-F-014
 sdv_dual!(publish_scan_locates_by_turn_and_after_commit_seq, store, {
     seeded(&store).await;
     let page = store

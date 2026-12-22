@@ -19,21 +19,29 @@ use tower::ServiceExt;
 
 /// 转录存储只接受 UUID 形状的会话 ID。
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
-const ROUTE: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/context");
+const V1: &str = "/api/v1/session/{sessionID}/context";
+const V2: &str = "/api/v2/session/{sessionID}/context";
 
 /// 向已注册的 router 发请求，返回状态码与 JSON 响应体。
 async fn call(routes: &support::http::RecordedRoutes, path: &str) -> (u16, Value) {
     let router = routes
-        .router(ROUTE.0.clone(), ROUTE.1)
+        .router(
+            Method::GET,
+            if path.starts_with("/api/v2/") { V2 } else { V1 },
+        )
         .expect("the context endpoint should be registered");
     let request = Request::builder()
-        .method(ROUTE.0)
+        .method(Method::GET)
         .uri(path)
         .body(Body::empty())
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    if status == 200 {
+        serde_json::from_slice::<core_wire::responses::session::SessionContextResponse200>(&bytes)
+            .expect("context response must decode with the SDK contract");
+    }
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
 }
@@ -105,7 +113,14 @@ async fn context_query_without_subscribers_returns_the_plain_body() {
     let (status, body) = call(&routes, &path).await;
     assert_eq!(status, 200, "unexpected response: {body}");
     // 没有订阅方时字段保持契约里的空值，不报错。
-    assert!(body["autoCompactThreshold"].is_null(), "{body}");
+    assert_eq!(body.get("autoCompactThreshold"), Some(&Value::Null));
+    assert_eq!(body["attachments"], json!([]));
+    assert!(body.get("compact").is_none());
+    assert!(body.get("summary").is_none());
+    let v2 = format!("/api/v2/session/{SESSION_ID}/context?directory=%2Ftmp&workspace=demo");
+    let (status, second) = call(&routes, &v2).await;
+    assert_eq!(status, 200);
+    assert_eq!(second, body);
 }
 
 #[tokio::test]

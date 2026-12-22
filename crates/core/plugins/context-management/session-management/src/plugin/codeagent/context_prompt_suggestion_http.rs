@@ -107,6 +107,7 @@ async fn suggest(
         })),
         // 门控未过、过滤命中、LLM 失败：设计稿的「200 全 null」。
         Err(SuggestionError(reason)) if is_suppressed_reason(&reason) => {
+            agent_telemetry::event!(Debug, "suggestion_suppressed", session_id = id.as_str());
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = id.as_str(),
@@ -118,6 +119,7 @@ async fn suggest(
         // 会话读取失败与未分类原因码：同样是「本轮没有建议」，按设计稿 200 全 null。
         // 系统错误用 warn 记录，便于与门控抑制（debug）区分。
         Err(SuggestionError(reason)) => {
+            agent_telemetry::event!(Warn, "suggestion_request_failed", session_id = id.as_str());
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = id.as_str(),

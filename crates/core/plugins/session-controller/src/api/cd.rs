@@ -13,6 +13,7 @@ use context_management_contracts::session::service::SessionMetaCwdService;
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_wire::requests::session::{SessionCdBody, SessionCdPath};
+use core_wire::responses::session::SessionCdResponse;
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -63,15 +64,21 @@ async fn cd(
         .set_cwd(&session_id, directory, trust)
         .await
         .map_err(cwd_error)?;
-    let session = super::session::dispatch_info_get_waterfall(
-        root,
-        super::session::session_json(&change.session),
-    )
-    .await;
-    Ok(Json(json!({
-        "session": session,
-        "previousDirectory": path_text(&change.previous_directory),
-        "directory": path_text(&change.directory),
-        "trusted": change.trusted,
-    })))
+    let projection = super::session::session_projection(change.session);
+    let mut response = json!(SessionCdResponse {
+        session: projection.session,
+        previous_directory: path_text(&change.previous_directory),
+        directory: path_text(&change.directory),
+        trusted: change.trusted,
+    });
+    // 先恢复原有整数计数，再由订阅方补充或改写会话字段。
+    let mut session = response["session"].take();
+    if let Some(size) = projection.file_size {
+        session["fileSize"] = json!(size);
+    }
+    if let Some(count) = projection.message_count {
+        session["messageCount"] = json!(count);
+    }
+    response["session"] = super::session::dispatch_info_get_waterfall(root, session).await;
+    Ok(Json(response))
 }

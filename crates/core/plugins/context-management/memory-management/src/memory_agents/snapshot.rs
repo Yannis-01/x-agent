@@ -156,11 +156,13 @@ pub(crate) fn initialize_from_snapshot(
                 }
                 let target = local_dir.join(&name);
                 if let Err(error) = fs::copy(entry.path(), target) {
+                    agent_telemetry::event!(Warn, "agent_memory_snapshot_copy_failed");
                     warn!(error = %error, "agent_memory_snapshot_copy_failed");
                 }
             }
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "agent_memory_snapshot_dir_read_failed");
             warn!(error = %error, "agent_memory_snapshot_dir_read_failed");
         }
     }
@@ -170,12 +172,17 @@ pub(crate) fn initialize_from_snapshot(
     match serde_json::to_vec_pretty(&synced) {
         Ok(bytes) => {
             if let Err(error) = fs::write(local_dir.join(".snapshot-synced.json"), bytes) {
+                agent_telemetry::event!(Warn, "agent_memory_snapshot_sync_meta_failed");
                 warn!(error = %error, "agent_memory_snapshot_sync_meta_failed");
             }
         }
-        Err(error) => warn!(error = %error, "agent_memory_snapshot_sync_meta_failed"),
+        Err(error) => {
+            agent_telemetry::event!(Warn, "agent_memory_snapshot_sync_meta_failed");
+            warn!(error = %error, "agent_memory_snapshot_sync_meta_failed")
+        }
     }
     if let Err(error) = validate_memory_index(&local_dir) {
+        agent_telemetry::event!(Warn, "agent_memory_snapshot_index_validate_failed");
         warn!(
             error = error.kind(),
             "agent_memory_snapshot_index_validate_failed"

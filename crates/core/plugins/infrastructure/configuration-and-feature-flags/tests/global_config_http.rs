@@ -450,20 +450,24 @@ async fn global_config_round_trips_the_model_preference_through_the_route() {
 }
 
 #[tokio::test]
-async fn global_config_rejects_non_resident_devices_for_writes() {
+async fn global_config_writes_require_a_launcher_or_native_resident() {
     let (_runtime, router, _directory, _preference) = start().await;
 
-    let (status, body) = patch(
-        &router,
-        Some(RequestPrincipal::Device {
-            owner_id: "local-user".to_owned(),
-        }),
-        false,
-        json!({"model": ""}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"]["error_code"], "auth.scope_insufficient");
+    for path in [V1_PATH, PATH] {
+        for body in [json!({"model": ""}), json!({"verbose": true})] {
+            let anonymous = request(&router, path, None, false, Some(body.clone())).await;
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+            let device = RequestPrincipal::Device {
+                owner_id: "local-user".into(),
+            };
+            let denied = request(&router, path, Some(device), false, Some(body)).await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                body_json(denied).await["error"]["error_code"],
+                "auth.scope_insufficient"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -533,20 +537,14 @@ async fn both_versions_write_registered_settings_and_preserve_model_preference()
 }
 
 #[tokio::test]
-async fn resident_device_can_only_change_its_own_model_preference() {
+async fn resident_settings_writes_preserve_owner_scoped_model_preferences() {
     let (_runtime, router, _directory, preference) = start().await;
     let device = || {
         Some(RequestPrincipal::Device {
             owner_id: "alice".into(),
         })
     };
-    for path in [V1_PATH, PATH] {
-        let denied = request(&router, path, device(), true, Some(json!({"theme":"dark"}))).await;
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            body_json(denied).await["error"]["error_code"],
-            "auth.scope_insufficient"
-        );
+    for (path, theme) in [(V1_PATH, "dark"), (PATH, "light")] {
         let model = request(
             &router,
             path,
@@ -557,11 +555,14 @@ async fn resident_device_can_only_change_its_own_model_preference() {
         .await;
         assert_eq!(model.status(), StatusCode::OK);
         assert_eq!(body_json(model).await["model"], "bare-id");
+        let saved = request(&router, path, device(), true, Some(json!({"theme": theme}))).await;
+        assert_eq!(saved.status(), StatusCode::OK);
         let read = request(&router, path, device(), true, None).await;
         let current = body_json(read).await;
+        assert_eq!(body_json(saved).await, current);
         assert_eq!(current["provider"], "resolved-provider");
         assert_eq!(current["model"], "bare-id");
-        assert!(current.get("theme").is_none());
+        assert_eq!(current["theme"], theme);
     }
     assert_eq!(
         *preference.writers.lock().unwrap(),
@@ -579,7 +580,9 @@ async fn invalid_global_patches_are_rejected_without_partial_changes() {
         json!([]),
         json!({}),
         json!({"theme": false}),
-        json!({"theme": "dark", "unknownSetting": true}),
+        json!({"theme": "dark", "unknownSetting": true, "obs":{"port":0}}),
+        json!({"theme": "dark", "unknown.invalid": true}),
+        json!({"theme": "dark", "bad\u{0001}key": true}),
         json!({"model": "deepseek/"}),
         json!({"model": "   "}),
         json!({"model": null}),
@@ -701,7 +704,8 @@ async fn global_config_projects_settings_without_rewriting_them() {
         }
         assert!(config.get("theme").is_none());
         assert_eq!(config["projects"], stored["projects"]);
-        assert!(!config.to_string().contains("fixture-secret"));
+        // This key has no declaration. The desktop view also reads values from older clients.
+        assert_eq!(config["apiKey"], settings["apiKey"]);
         if writing {
             assert_eq!(config["model"], preference);
         } else {
@@ -722,15 +726,22 @@ struct EventFixture {
     router: Router,
     notifications: global_config_events::Notifications,
     runtime: Runtime,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl EventFixture {
     async fn start() -> Self {
+        Self::with_settings(None).await
+    }
+
+    async fn with_settings(settings: Option<Value>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join("config");
         let project = home.path().join("project");
         std::fs::create_dir(&config).unwrap();
+        if let Some(settings) = settings {
+            std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+        }
         std::fs::create_dir(&project).unwrap();
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let notifications = global_config_events::Notifications::mount(&runtime).await;
@@ -755,7 +766,14 @@ impl EventFixture {
             .call(|registry, _| {
                 registry.register_fields(Registration::new(
                     "test.prompt",
-                    [FieldSpec::boolean("promptSuggestionEnabled")],
+                    [
+                        FieldSpec::boolean("promptSuggestionEnabled"),
+                        FieldSpec::string("privateSetting").private(),
+                        FieldSpec::string("privateAlias")
+                            .stored_at("storage.hidden")
+                            .private(),
+                        FieldSpec::object("closed").properties([FieldSpec::boolean("enabled")]),
+                    ],
                 ))
             })
             .unwrap()
@@ -764,7 +782,7 @@ impl EventFixture {
             router,
             notifications,
             runtime,
-            _home: home,
+            home,
         }
     }
 
@@ -865,7 +883,7 @@ async fn mcp_extension_edits_round_trip_across_versions_storage_and_events() {
     )
     .await;
     assert_eq!(body_json(read).await, receipt);
-    let bytes = std::fs::read(fixture._home.path().join(".cac.json")).unwrap();
+    let bytes = std::fs::read(fixture.home.path().join(".cac.json")).unwrap();
     let saved: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(saved["mcpServers"], servers);
 }
@@ -900,6 +918,191 @@ async fn remote_settings_do_not_override_or_broadcast_global_config() {
         .unwrap()
         .unwrap();
     assert_eq!(value, Some(false));
+}
+
+#[tokio::test]
+async fn resident_writes_validate_the_whole_patch_before_saving_or_publishing() {
+    let mut fixture = EventFixture::start().await;
+    let device = || {
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        })
+    };
+    let stored = || {
+        [".cac.json", "config/settings.json"]
+            .map(|file| std::fs::read(fixture.home.path().join(file)).unwrap())
+    };
+    for (path, enabled) in [(V1_PATH, true), (PATH, false)] {
+        let patch = json!({"verbose": enabled, "promptSuggestionEnabled": enabled});
+        let response = request(&fixture.router, path, device(), true, Some(patch.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt = body_json(response).await;
+        let event = fixture.notifications.next().await;
+        assert_eq!(event["patch"], patch);
+        assert_eq!(event["info"], receipt);
+        assert_eq!(receipt["promptSuggestionEnabled"], enabled);
+        assert_eq!(receipt["verbose"], enabled);
+        assert!(receipt.get("privateSetting").is_none());
+
+        let before = stored();
+        for invalid in [
+            json!({"verbose": !enabled, "newSetting": true, "privateSetting": "denied"}),
+            json!({"verbose": !enabled, "newSetting": true, "privateAlias": "denied"}),
+            json!({"verbose": !enabled, "newSetting": true, "storage": {"hidden":"denied"}}),
+            json!({"newSetting": true, "$schema":"other.json"}),
+            json!({"verbose": !enabled, "newSetting": true, "closed": {"extra":1}}),
+            json!({"verbose": !enabled, "newSetting": true, "obs": {"port": 0}}),
+            json!({"verbose": !enabled, "newSetting": true, "promptSuggestionEnabled": "bad"}),
+            json!({"verbose": !enabled, "model": "provider/model"}),
+            json!({"verbose": !enabled, "sessionID": "session"}),
+            json!({"showThinkingSummaries": true, "sessionID":"session", "newSetting":true}),
+            json!({"showThinkingSummaries": true, "sessionID":""}),
+        ] {
+            let response = request(&fixture.router, path, device(), true, Some(invalid)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body_json(response).await["error"]["error_code"],
+                "config.invalid_request"
+            );
+            assert_eq!(stored(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn existing_user_fields_are_public_until_claimed_by_a_private_registration() {
+    let original = json!({
+        "apiKey":"fixture-value", "olderOption":{"x":null},
+        "privateSetting":"hidden", "storage":{"hidden":"hidden alias"}
+    });
+    let mut fixture = EventFixture::with_settings(Some(original.clone())).await;
+    let first = fixture.write(PATH, json!({"verbose":true})).await;
+    assert_eq!(
+        first,
+        json!({"apiKey":"fixture-value","olderOption":{"x":null},"verbose":true})
+    );
+    assert_eq!(fixture.notifications.next().await["info"], first);
+
+    fixture
+        .runtime
+        .context()
+        .get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "test.credentials",
+                [FieldSpec::string("apiKey").private()],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    let next = fixture.write(PATH, json!({"verbose":false})).await;
+    assert_eq!(next, json!({"olderOption":{"x":null},"verbose":false}));
+    let event = fixture.notifications.next().await;
+    assert_eq!(event["info"], next);
+    assert_eq!(event["patch"], json!({"verbose":false}));
+    let read = get(&fixture.router, Some(RequestPrincipal::Launcher), false).await;
+    assert_eq!(body_json(read).await, next);
+    let bytes = std::fs::read(fixture.home.path().join("config/settings.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
+}
+
+#[tokio::test]
+async fn unregistered_user_values_round_trip_in_receipts_files_reads_and_events() {
+    let mut fixture = EventFixture::start().await;
+    let user = fixture.home.path().join("config/settings.json");
+    let device = || {
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        })
+    };
+    let extension = json!({"list":[1,1,null,{"nested":null}], "empty":{}, "a.b":"text"});
+    let first = json!({
+        "unknownSetting":extension, "fastMode":true, "disableSubagentThinking":true,
+        "allowManagedHooksOnly":false, "spinnerTipsEnabled":false, "compaction":{"auto":false}
+    });
+    let saved = request(
+        &fixture.router,
+        V1_PATH,
+        device(),
+        true,
+        Some(first.clone()),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let receipt = body_json(saved).await;
+    assert_eq!(receipt, first);
+    let change = fixture.notifications.next().await;
+    assert_eq!(change["patch"], first);
+    assert_eq!(change["info"], receipt);
+    let mut disk = first.clone();
+    disk["$schema"] = json!("./settings.schema.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&user).unwrap()).unwrap(),
+        disk
+    );
+    assert!(!fixture.home.path().join(".cac.json").exists());
+    let read = request(
+        &fixture.router,
+        PATH,
+        Some(RequestPrincipal::Launcher),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(body_json(read).await, receipt);
+
+    let patch = json!({"unknownSetting":[2,2,3],"verbose":true,"promptSuggestionEnabled":false});
+    let current = fixture.write(PATH, patch.clone()).await;
+    let change = fixture.notifications.next().await;
+    assert_eq!(change["patch"], patch);
+    assert_eq!(change["info"], current);
+    assert_eq!(current["unknownSetting"], json!([2, 2, 3]));
+    let stored: Value = serde_json::from_slice(&std::fs::read(&user).unwrap()).unwrap();
+    assert_eq!(stored["unknownSetting"], json!([2, 2, 3]));
+    assert_eq!(stored["promptSuggestionEnabled"], false);
+    assert!(stored.get("verbose").is_none());
+    let read = request(&fixture.router, V1_PATH, device(), true, None).await;
+    assert_eq!(body_json(read).await, current);
+
+    let cleared = fixture.write(PATH, json!({"unknownSetting":null})).await;
+    assert!(cleared.get("unknownSetting").is_none());
+    assert_eq!(
+        fixture.notifications.next().await["patch"],
+        json!({"unknownSetting":null})
+    );
+    assert!(
+        serde_json::from_slice::<Value>(&std::fs::read(&user).unwrap())
+            .unwrap()
+            .get("unknownSetting")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn thinking_summary_toggle_does_not_persist_or_publish_session_context() {
+    let mut fixture = EventFixture::start().await;
+    for (path, value) in [(V1_PATH, true), (PATH, false)] {
+        let saved = fixture
+            .write(
+                path,
+                json!({"showThinkingSummaries":value,"sessionID":"example"}),
+            )
+            .await;
+        let expected = json!({"showThinkingSummaries":value});
+        assert_eq!(saved, expected);
+        let change = fixture.notifications.next().await;
+        assert_eq!(change["patch"], expected);
+        assert_eq!(change["info"], saved);
+        let stored: Value = serde_json::from_slice(
+            &std::fs::read(fixture.home.path().join("config/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored,
+            json!({"$schema":"./settings.schema.json","showThinkingSummaries":value})
+        );
+    }
 }
 
 #[tokio::test]

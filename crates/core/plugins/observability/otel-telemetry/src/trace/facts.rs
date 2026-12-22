@@ -137,6 +137,7 @@ pub(crate) struct PhaseStats {
 }
 
 pub(crate) enum Fact {
+    Business(Box<agent_telemetry::Diagnostic>),
     Content(Box<crate::content::Notice>),
     Created(String),
     Start {

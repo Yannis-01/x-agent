@@ -636,8 +636,10 @@ impl RunningWorker {
     pub async fn wait_for_startup_result(&self) {
         let readiness = self.candidate.wait_for_startup().await;
         if readiness == core_runtime_services::worker_host::rpc::WorkerReadiness::Ready {
+            agent_telemetry::event!(Info, "sandbox_worker_startup_ready");
             tracing::info!(target: crate::LOG_TARGET, "sandbox_worker_startup_ready");
         } else {
+            agent_telemetry::event!(Warn, "sandbox_worker_startup_not_ready");
             tracing::warn!(target: crate::LOG_TARGET, "sandbox_worker_startup_not_ready");
         }
     }

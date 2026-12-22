@@ -174,6 +174,10 @@ impl Plugin for SubagentPlugin {
         if crate::subagent::execution::task::progress::register(&context, Arc::clone(&progress))
             .is_err()
         {
+            agent_telemetry::event!(
+                Warn,
+                "the subagent progress listeners could not be registered",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,"the subagent progress listeners could not be registered");
         }
@@ -360,6 +364,10 @@ impl Plugin for SubagentPlugin {
             // (a) 注销两个工具：先撤注册面，新的调用不再被受理。
             for registration in &cleanup_registrations {
                 if cleanup_runtime.unregister(registration).is_err() {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a subagent tool registration could not be withdrawn on dispose",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         "a subagent tool registration could not be withdrawn on dispose"
@@ -373,6 +381,10 @@ impl Plugin for SubagentPlugin {
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a subagent tool registration could not be drained on dispose",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         "a subagent tool registration could not be drained on dispose"
@@ -447,6 +459,10 @@ fn register_tool(
 async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistration]) {
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "a subagent tool registration could not be withdrawn after a failed assembly",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 "a subagent tool registration could not be withdrawn after a failed assembly"
@@ -455,6 +471,10 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     }
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "a subagent tool registration could not be drained after a failed assembly",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 "a subagent tool registration could not be drained after a failed assembly"

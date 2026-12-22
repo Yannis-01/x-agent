@@ -43,11 +43,13 @@ impl HookContextQueue {
         }
         let mut sessions = self.0.lock().unwrap();
         if !sessions.contains_key(session) && sessions.len() >= MAX_SESSIONS {
+            agent_telemetry::event!(Warn, "hook.context_queue_overload");
             tracing::warn!("hook.context_queue_overload");
             return;
         }
         let items = sessions.entry(session.to_owned()).or_default();
         if items.len() >= MAX_ITEMS_PER_SESSION {
+            agent_telemetry::event!(Warn, "hook.context_queue_overload");
             tracing::warn!("hook.context_queue_overload");
             return;
         }
@@ -128,9 +130,13 @@ pub(crate) fn register(ctx: &PluginRunContext, queue: Arc<HookContextQueue>) -> 
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(SessionError::InvalidInput(_))) => {
+                agent_telemetry::event!(Debug, "hook.attachment_serializer_already_registered");
                 tracing::debug!("hook.attachment_serializer_already_registered");
             }
-            _ => tracing::warn!("hook.attachment_serializer_registration_failed"),
+            _ => {
+                agent_telemetry::event!(Warn, "hook.attachment_serializer_registration_failed");
+                tracing::warn!("hook.attachment_serializer_registration_failed")
+            }
         }
     }
     Ok(())
@@ -153,6 +159,7 @@ async fn persist_attachments(
             })
             .await;
         if !matches!(outcome, Ok(Ok(_))) {
+            agent_telemetry::event!(Warn, "hook.context_attachment_persist_failed");
             tracing::warn!("hook.context_attachment_persist_failed");
         }
     }

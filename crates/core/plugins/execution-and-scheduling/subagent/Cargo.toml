@@ -11,6 +11,7 @@ plugin_id = "subagent"
 logical_plugins = ["subagent"]
 
 [dependencies]
+agent-telemetry.workspace = true
 environment-management-contracts = { workspace = true }
 subagent-contracts = { workspace = true }
 agent-task-jobs-adapter = { path = "../../../../common/task-jobs-adapter" }

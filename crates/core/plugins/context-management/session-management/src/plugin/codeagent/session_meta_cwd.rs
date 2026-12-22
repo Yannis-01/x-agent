@@ -236,6 +236,11 @@ impl CwdScopeSwitch for CordisScopeSwitch {
             if let Err(restore_error) =
                 scopes.bind_session(session, previous, generation, visibility)
             {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_cwd_scope_restore_failed",
+                    session_id = session,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session,
@@ -260,6 +265,7 @@ impl CwdEventSink for CordisCwdEventSink {
                 session_id, payload,
             ))
         {
+            agent_telemetry::event!(Warn, "session_cwd_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,
@@ -281,6 +287,7 @@ impl CwdEventSink for CordisCwdEventSink {
                 .parallel::<SessionCwdChangeSyncEvent>(envelope)
                 .await
             {
+                agent_telemetry::event!(Warn, "session_cwd_sync_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCwdChangeSyncEvent::NAME,

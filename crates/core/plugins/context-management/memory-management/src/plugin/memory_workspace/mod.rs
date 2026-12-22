@@ -51,6 +51,7 @@ impl MemoryEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_delete_event_dispatch_failed");
             debug!("memory_delete_event_dispatch_failed");
         }
     }
@@ -63,6 +64,7 @@ impl MemoryEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_recall_event_dispatch_failed");
             debug!("memory_recall_event_dispatch_failed");
         }
     }
@@ -76,6 +78,7 @@ impl MemoryEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_first_recall_event_dispatch_failed");
             debug!("memory_first_recall_event_dispatch_failed");
         }
     }
@@ -252,6 +255,7 @@ fn register_attachment_serializers(context: &PluginRunContext) {
             .register_attachment_serialize_service(subtype, Box::new(MemoryAttachmentSerializer))
             .is_err()
         {
+            agent_telemetry::event!(Warn, "memory_attachment_serializer_register_failed");
             warn!(
                 attachment_subtype = subtype,
                 "memory_attachment_serializer_register_failed"

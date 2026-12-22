@@ -92,6 +92,7 @@ fn fact_kinds(facts: &[core_contracts::agent_kernel::FactEnvelope]) -> Vec<FactK
     facts.iter().map(|f| f.fact.kind()).collect()
 }
 
+// covers: AK-F-008, AK-F-010
 #[tokio::test]
 async fn unavailable_pre_gate_preparation_waits_then_resumes_without_unknown_effect() {
     use std::sync::atomic::Ordering;
@@ -179,6 +180,7 @@ async fn unavailable_pre_gate_preparation_waits_then_resumes_without_unknown_eff
     assert_eq!(tools.effect_count(), 1);
 }
 
+// covers: AK-F-003, UC-AK-01
 #[tokio::test]
 async fn plain_text_single_round_completes() {
     let store = Arc::new(MemoryRunStore::new());
@@ -241,6 +243,7 @@ fn call_of(fact: &FactEnvelope) -> Option<CallId> {
     }
 }
 
+// covers: AK-F-003, UC-AK-01
 #[tokio::test]
 async fn two_rounds_concurrent_tools_barrier_then_completed() {
     let store = Arc::new(MemoryRunStore::new());
@@ -324,6 +327,7 @@ async fn two_rounds_concurrent_tools_barrier_then_completed() {
     );
 }
 
+// covers: UC-AK-02, AK-F-008
 #[tokio::test]
 async fn approval_waiting_external_resume_allow_then_completed() {
     let store = Arc::new(MemoryRunStore::new());

@@ -11,6 +11,7 @@
 //! 连接独占一把互斥锁并按进程内单连接使用；`SqliteMetaStore` 的克隆共享同一条连接，
 //! 因此内存库与磁盘库在多处引用时看到同一份数据。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -100,6 +101,20 @@ pub trait MetaStore: Send + Sync {
         plugin_name: &str,
         name: &str,
     ) -> Result<(), String>;
+
+    /// 批量读取列表所需的缓存行与水位；默认逐会话回退。
+    fn load_cached_batch(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, Vec<MetaRow>, Option<u64>)>, String> {
+        let mut out = Vec::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            let rows = self.load(session_id)?;
+            let watermark = self.checkpoint(session_id)?;
+            out.push((session_id.clone(), rows, watermark));
+        }
+        Ok(out)
+    }
 
     /// 删除一个会话的全部行与水位记录（其余会话不受影响）。
     fn delete_session(&self, session_id: &SessionId) -> Result<(), String>;
@@ -228,6 +243,84 @@ impl MetaStore for SqliteMetaStore {
         let connection = self.locked()?;
         let rows = query_rows(&connection, session_id)?;
         rows.into_iter().map(stored_row).collect()
+    }
+
+    fn load_cached_batch(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<Vec<(SessionId, Vec<MetaRow>, Option<u64>)>, String> {
+        let connection = self.locked()?;
+        let mut rows_by_session: HashMap<SessionId, Vec<MetaRow>> = HashMap::new();
+        let mut watermarks: HashMap<SessionId, u64> = HashMap::new();
+        for chunk in session_ids.chunks(400) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT session_id, plugin_name, name, value,
+                        transcript_revision, metadata_projection_revision,
+                        projection_version, updated_at
+                 FROM session_meta WHERE session_id IN ({placeholders})
+                 ORDER BY session_id, transcript_revision ASC, rowid ASC"
+            );
+            let mut statement = connection
+                .prepare(&sql)
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_str())),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                        ))
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            for row in rows {
+                let row = stored_row(row.map_err(|error| error.to_string())?)?;
+                rows_by_session
+                    .entry(row.session_id.clone())
+                    .or_default()
+                    .push(row);
+            }
+            let watermark_sql = format!(
+                "SELECT session_id, transcript_revision FROM session_meta_checkpoint
+                 WHERE session_id IN ({placeholders})"
+            );
+            let mut statement = connection
+                .prepare(&watermark_sql)
+                .map_err(|error| error.to_string())?;
+            let marks = statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_str())),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(|error| error.to_string())?;
+            for mark in marks {
+                let (session_id, revision) = mark.map_err(|error| error.to_string())?;
+                let revision = u64::try_from(revision)
+                    .map_err(|_| "negative checkpoint transcript_revision".to_string())?;
+                watermarks.insert(SessionId::from(session_id), revision);
+            }
+        }
+        let mut out = Vec::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            let rows = rows_by_session.remove(session_id).unwrap_or_default();
+            let watermark = watermarks
+                .get(session_id)
+                .copied()
+                .or_else(|| rows.iter().map(|row| row.transcript_revision).max());
+            out.push((session_id.clone(), rows, watermark));
+        }
+        Ok(out)
     }
 
     fn replace_session(

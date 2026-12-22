@@ -377,6 +377,7 @@ impl MemoryAutoExperience {
             Ok(outcome) => outcome,
             Err(error) => {
                 emit_extract_error(&request.session_id, "fork", error.kind());
+                agent_telemetry::event!(Warn, "memory_auto_experience_extraction_failed");
                 warn!(
                     target: "codeagent_memory_auto_experience",
                     error_kind = error.kind(),
@@ -401,6 +402,7 @@ impl MemoryAutoExperience {
             return Ok(ExperienceRunOutcome::default());
         }
         if let Err(error) = validate_memory_index(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_auto_experience_validate_index_failed");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 error_kind = error.kind(),
@@ -415,6 +417,7 @@ impl MemoryAutoExperience {
             });
         }
         if let Err(error) = self.maintainer.rebuild(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_auto_experience_index_rebuild_failed");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 error_kind = error.kind(),

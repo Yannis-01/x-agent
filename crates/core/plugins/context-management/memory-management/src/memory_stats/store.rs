@@ -327,6 +327,7 @@ pub fn compute_recall_shape(stats: &MemoryStats) -> RecallShape {
 pub fn log_memory_recall_shape(memory_dir: &str) -> RecallShape {
     let stats = read_stats_file(Path::new(memory_dir)).unwrap_or_default();
     let shape = compute_recall_shape(&stats);
+    agent_telemetry::event!(Debug, "memory_recall_shape");
     debug!(
         total_files = shape.total_files,
         total_recalls = shape.total_recalls,
@@ -425,6 +426,7 @@ impl MemoryStatsStore {
             buffers.pending.insert(dir);
         }
         drop(buffers);
+        agent_telemetry::event!(Debug, "memory_recall_buffered");
         debug!(source = %source, "memory_recall_buffered");
     }
 
@@ -489,6 +491,7 @@ impl MemoryStatsStore {
             }
         }
         if let Some(error) = first_error {
+            agent_telemetry::event!(Warn, "memory_stats_flush_failed");
             warn!(error = %error.kind(), "memory_stats_flush_failed");
             return Err(error);
         }
@@ -537,10 +540,12 @@ impl MemoryStatsStore {
     /// Handle a `memory-management/memory.write` event: merge archives, then clean orphan entries.
     pub fn sync_after_write(&self, memory_dir: &str) {
         if let Err(error) = self.merge_archived_stats(memory_dir) {
+            agent_telemetry::event!(Warn, "memory_stats_archive_merge_failed");
             warn!(error = %error.kind(), "memory_stats_archive_merge_failed");
         }
         let existing = active_markdown_filenames(Path::new(memory_dir));
         if let Err(error) = self.cleanup_orphaned_stats(memory_dir, &existing) {
+            agent_telemetry::event!(Warn, "memory_stats_orphan_cleanup_failed");
             warn!(error = %error.kind(), "memory_stats_orphan_cleanup_failed");
         }
     }

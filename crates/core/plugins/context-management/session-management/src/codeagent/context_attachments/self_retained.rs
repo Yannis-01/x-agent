@@ -59,6 +59,11 @@ impl ContextAttachments {
         match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => Some(meter),
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "attachment_self_retained_meter_absent",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -132,6 +137,11 @@ impl ContextAttachments {
                 format!("Current context usage: {tokens} tokens."),
             )),
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "attachment_token_usage_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -155,6 +165,11 @@ impl ContextAttachments {
         let catalog = match self.run.service_snapshot::<ToolCatalogService>() {
             Ok(catalog) => catalog,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "attachment_self_retained_tool_catalog_absent",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -168,6 +183,11 @@ impl ContextAttachments {
         match catalog.api.list_tools(session_id, None, model).await {
             Ok(tools) => Some(tools),
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "attachment_self_retained_tool_catalog_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,

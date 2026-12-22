@@ -7,11 +7,16 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tool_execution_contracts::{
     ToolBodyOutput, ToolDefinition, ToolEffect, ToolExecution, ToolName, ToolRawOutput, ToolResult,
     ToolRuntimeError,
 };
+
+use context_management_contracts::context::service::context::events::ContextPreContextEvent;
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError};
+use model_access_contracts::inference::ToolSchema;
 
 use crate::workflow::api::service::{ServiceError, WorkflowService};
 use crate::workflow::execution::sandbox::CallerIdentity;
@@ -110,8 +115,50 @@ pub fn run_with_caller(
     }))
 }
 
+/// 调用方会话是否为子代理的判定端口；装配方接会话服务，测试用假实现。
+pub trait SubagentGuard: Send + Sync {
+    /// 该会话是否是子代理会话。
+    fn is_subagent<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+}
+
+/// 执行前检查调用方不是子代理；通过后走 [`run_with_caller`]。
+pub async fn run_checked(
+    service: &WorkflowService,
+    arguments: &Value,
+    caller: Option<&CallerIdentity>,
+    guard: Option<&dyn SubagentGuard>,
+) -> Result<Value, ToolFailure> {
+    if let (Some(guard), Some(caller)) = (guard, caller) {
+        match guard.is_subagent(&caller.session_id).await {
+            Ok(true) => {
+                return Err(ToolFailure {
+                    code: "workflow_nested_not_allowed",
+                    reason: "the Workflow tool cannot be started from a subagent session"
+                        .to_owned(),
+                });
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return Err(ToolFailure {
+                    code: "workflow_caller_unresolved",
+                    reason: "the caller session could not be resolved".to_owned(),
+                });
+            }
+        }
+    }
+    run_with_caller(service, arguments, caller)
+}
+
 /// 构造 `Workflow` 的工具定义。
 pub fn definition(service: Arc<WorkflowService>) -> Result<ToolDefinition, ToolRuntimeError> {
+    definition_with_guard(service, None)
+}
+
+/// 构造带子代理判定端口的 `Workflow` 工具定义。
+pub fn definition_with_guard(
+    service: Arc<WorkflowService>,
+    guard: Option<Arc<dyn SubagentGuard>>,
+) -> Result<ToolDefinition, ToolRuntimeError> {
     let service = Arc::clone(&service);
     Ok(ToolDefinition::new(
         tool_name()?,
@@ -121,11 +168,19 @@ pub fn definition(service: Arc<WorkflowService>) -> Result<ToolDefinition, ToolR
         None,
         Arc::new(move |execution| {
             let service = Arc::clone(&service);
+            let guard = guard.clone();
             Box::pin(async move {
                 let caller = caller_of(&execution)?;
                 let arguments = execution.prepared().effective_arguments().clone();
                 Ok(
-                    match run_with_caller(service.as_ref(), &arguments, Some(&caller)) {
+                    match run_checked(
+                        service.as_ref(),
+                        &arguments,
+                        Some(&caller),
+                        guard.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(value) => ToolBodyOutput::Produced(ToolRawOutput::new(value)),
                         Err(failure) => ToolBodyOutput::Denied {
                             reason: failure.reason,
@@ -200,6 +255,42 @@ fn caller_of(execution: &ToolExecution) -> Result<CallerIdentity, ToolRuntimeErr
         return Err(invalid_input("the trusted caller identity has no session"));
     }
     Ok(CallerIdentity::new(session.as_str(), agent.as_str()))
+}
+
+/// 子代理会话的 `query_source` 取值。
+const SUBAGENT_QUERY_SOURCE: &str = "subagent";
+
+/// 在给定 `query_source` 的会话里，`Workflow` 工具是否对模型可见。
+///
+/// 子代理会话里不可见：工作流不能在子代理内再次发起（设计 8.2/10.4 节）。
+pub fn workflow_tool_visible(query_source: &str) -> bool {
+    query_source != SUBAGENT_QUERY_SOURCE
+}
+
+/// 返回去掉 `Workflow` 工具之后的新名单；其余工具保持原顺序。
+pub fn without_workflow_tool(tools: &[ToolSchema]) -> Vec<ToolSchema> {
+    tools
+        .iter()
+        .filter(|tool| tool.name.as_str() != WORKFLOW_TOOL)
+        .cloned()
+        .collect()
+}
+
+/// 挂在 `pre/context` 上的监听器：子代理会话里隐藏 `Workflow` 工具。
+pub fn visibility_listener() -> Listener<ContextPreContextEvent> {
+    Listener::<ContextPreContextEvent>::mapper(|_, mut payload| async move {
+        if !workflow_tool_visible(&payload.query_source.0) {
+            payload.tools = without_workflow_tool(&payload.tools);
+        }
+        Ok(payload)
+    })
+}
+
+/// 把可见性监听器登记到插件代次上；代次退出时自动撤销。
+pub fn mount_visibility(context: &PluginRunContext) -> Result<(), ResourceError> {
+    context
+        .on(visibility_listener().options(ListenerOptions::global()))
+        .map(|_| ())
 }
 
 /// 入参形状错误：只引用字段名。

@@ -57,7 +57,7 @@ fn routes(url: &str, secret: &str) -> Keys {
     })
     .unwrap()
     .unwrap();
-    let Source::Explicit(target) = config.0 else {
+    let Source::Explicit(target) = config.source else {
         panic!()
     };
     Keys::from(&Routes::build(vec![*target]))
@@ -74,7 +74,12 @@ fn durable_copies_exclude_bodies_and_cannot_cross_receivers_or_credentials() {
     let key = original.traces.unwrap();
     let mut db = open(&dir, original);
     let mut batch = completed(root());
-    for field in ["langfuse.observation.input", "langfuse.observation.output"] {
+    for field in [
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "gen_ai.tool.call.arguments",
+        "gen_ai.tool.call.result",
+    ] {
         batch.finished[0][0].attributes.push(text(field, prompt));
     }
     db.commit(batch).unwrap();

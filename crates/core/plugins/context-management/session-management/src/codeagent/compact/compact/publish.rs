@@ -39,6 +39,7 @@ impl Compact {
                 },
             ))
         {
+            agent_telemetry::event!(Warn, "compact_boundary_publish_failed");
             tracing::warn!(target: LOG_TARGET, error = ?error, "compact_boundary_publish_failed");
         }
         if let Err(error) = context
@@ -52,6 +53,7 @@ impl Compact {
             ))
             .await
         {
+            agent_telemetry::event!(Warn, "session_compacted_publish_failed");
             tracing::warn!(target: LOG_TARGET, error = ?error, "session_compacted_publish_failed");
         }
     }

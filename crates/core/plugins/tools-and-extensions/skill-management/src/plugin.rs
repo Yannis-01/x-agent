@@ -300,17 +300,22 @@ impl SkillPlugin {
         match crate::settings::read_skill_settings(&provider, None).await {
             Ok(settings) => {
                 if let Err(error) = catalog.apply_settings(&settings) {
+                    agent_telemetry::event!(Warn, "skill settings could not be applied");
                     tracing::warn!(error = %error, "skill settings could not be applied");
                 }
                 skill_command_contracts::set_enabled(settings.inline_shell);
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "skill settings could not be read");
                 tracing::warn!(error = %error, "skill settings could not be read");
             }
         }
         match crate::settings::read_compat_settings(&provider, None).await {
             Ok(effective) => compat_flags.apply(&effective),
-            Err(_) => tracing::warn!("compatibility asset settings could not be read"),
+            Err(_) => {
+                agent_telemetry::event!(Warn, "compatibility asset settings could not be read");
+                tracing::warn!("compatibility asset settings could not be read")
+            }
         }
         Some(provider)
     }
@@ -332,6 +337,7 @@ impl SkillPlugin {
         );
         codeagent_extension_assets::usage::install_store(store.clone());
         if let Err(error) = context.spawn_task(store.clone().run()) {
+            agent_telemetry::event!(Warn, "the skill usage store cannot be started");
             tracing::warn!(%error, "the skill usage store cannot be started");
             codeagent_extension_assets::usage::remove_store(store.clone());
             return None;
@@ -346,7 +352,10 @@ impl SkillPlugin {
                     Ok::<(), std::convert::Infallible>(())
                 }
             })
-            .map_err(|error| tracing::warn!(%error, "the skill usage store cannot be retired"))
+            .map_err(|error| {
+                agent_telemetry::event!(Warn, "the skill usage store cannot be retired");
+                tracing::warn!(%error, "the skill usage store cannot be retired")
+            })
             .ok();
         Some(store)
     }
@@ -361,17 +370,22 @@ async fn refresh_settings(
     match crate::settings::read_skill_settings(provider, None).await {
         Ok(settings) => {
             if let Err(error) = catalog.apply_settings(&settings) {
+                agent_telemetry::event!(Warn, "skill settings could not be applied");
                 tracing::warn!(error = %error, "skill settings could not be applied");
             }
             skill_command_contracts::set_enabled(settings.inline_shell);
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "skill settings could not be read");
             tracing::warn!(error = %error, "skill settings could not be read");
         }
     }
     match crate::settings::read_compat_settings(provider, None).await {
         Ok(effective) => compat_flags.apply(&effective),
-        Err(_) => tracing::warn!("compatibility asset settings could not be read"),
+        Err(_) => {
+            agent_telemetry::event!(Warn, "compatibility asset settings could not be read");
+            tracing::warn!("compatibility asset settings could not be read")
+        }
     }
 }
 
@@ -400,6 +414,10 @@ fn mount_skill_tool(
         context.service_snapshot::<ToolRuntimeService>(),
         context.service_snapshot::<codeagent_plugin_tool_runtime::ToolSessionDiscoveryService>(),
     ) else {
+        agent_telemetry::event!(
+            Warn,
+            "the tool runtime is not mounted; the Skill tool is not registered",
+        );
         tracing::warn!("the tool runtime is not mounted; the Skill tool is not registered");
         return Ok(());
     };

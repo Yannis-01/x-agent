@@ -1,7 +1,7 @@
 use crate::WorkspaceConfigResolver;
 use crate::settings::{
-    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths, StartupSettings,
-    storage::SchemaExport,
+    ChangeFuture, ChangeHook, GlobalView, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    StartupSettings, storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use agent_runtime_contracts::TurnAdmissionScope;
@@ -66,10 +66,22 @@ async fn export_schema(
     let status = engine.export_user_schema().await.ok();
     if status != previous {
         match status {
-            Some(SchemaExport::Occupied) => tracing::warn!(
-                "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved"
-            ),
-            None => tracing::warn!("User settings schema export failed and will be retried"),
+            Some(SchemaExport::Occupied) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved",
+                );
+                tracing::warn!(
+                    "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved"
+                )
+            }
+            None => {
+                agent_telemetry::event!(
+                    Warn,
+                    "User settings schema export failed and will be retried",
+                );
+                tracing::warn!("User settings schema export failed and will be retried")
+            }
             Some(SchemaExport::Current) => {}
         }
     }
@@ -138,7 +150,7 @@ impl UserGlobalSettings {
         self.0.model_lookup.as_ref()?()
     }
 
-    pub(crate) async fn patch_global(&self, patch: Document) -> Result<Document, SettingsError> {
+    pub(crate) async fn patch_global(&self, patch: Document) -> Result<GlobalView, SettingsError> {
         self.0
             .run(move |engine| async move { engine.commit_global(patch).await })
             .await
@@ -181,6 +193,10 @@ impl UserGlobalSettings {
                 Ok(model) => model,
                 Err(_) => {
                     // The write already succeeded, so it must not be retried as a failed write.
+                    agent_telemetry::event!(
+                        Warn,
+                        "Could not read the launcher preference after a model change",
+                    );
                     tracing::warn!("Could not read the launcher preference after a model change");
                     return Ok(committed);
                 }
@@ -194,6 +210,10 @@ impl UserGlobalSettings {
 
     /// Returns the public view of user and deployment settings without a workspace binding.
     pub fn read(&self) -> SettingsFuture<'_, Document> {
+        Box::pin(async move { self.read_desktop().await.map(GlobalView::into_document) })
+    }
+
+    pub(crate) fn read_desktop(&self) -> SettingsFuture<'_, GlobalView> {
         self.0
             .run(|engine| async move { engine.read_user_global().await })
     }
@@ -465,6 +485,7 @@ impl Plugin for SettingsPlugin {
         let lease = engine.watch_lease();
         let stop = ctx.cancellation();
         if engine.initialize_user_settings().await.is_err() {
+            agent_telemetry::event!(Warn, "User settings file initialization failed");
             tracing::warn!("User settings file initialization failed");
         }
         // Establish the baseline before the first external file change.

@@ -13,6 +13,7 @@ use codeagent_plugin_agent_kernel::digest::domain_digest;
 use core_contracts::agent_kernel::KernelErrorCode;
 use support::publication::*;
 
+// covers: AK-F-014
 #[tokio::test]
 async fn published_requires_a_journal_save_receipt() {
     let journal = temp_journal();
@@ -36,6 +37,7 @@ async fn published_requires_a_journal_save_receipt() {
     assert_eq!(position, before + 1);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn unregistered_type_is_suppressed_without_journal_write() {
     let journal = temp_journal();
@@ -50,6 +52,7 @@ async fn unregistered_type_is_suppressed_without_journal_write() {
     assert_eq!(journal.position(), before);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn wrong_projection_version_is_suppressed() {
     let journal = temp_journal();
@@ -62,6 +65,7 @@ async fn wrong_projection_version_is_suppressed() {
     assert_eq!(journal.position(), before);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn same_key_same_digest_dedups_within_window() {
     let journal = temp_journal();
@@ -76,6 +80,7 @@ async fn same_key_same_digest_dedups_within_window() {
     assert_eq!(journal.position(), after_first);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn same_key_different_payload_conflicts() {
     let journal = temp_journal();
@@ -94,6 +99,7 @@ async fn same_key_different_payload_conflicts() {
     assert_eq!(error.code, KernelErrorCode::PublishKeyConflict);
 }
 
+// covers: AK-F-014
 #[tokio::test]
 async fn publication_outside_the_dedup_window_expires() {
     let journal = temp_journal();

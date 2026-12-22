@@ -214,6 +214,10 @@ async fn resolve_target(
     };
     let model = match resolve(session.clone()).await {
         Err(ModelSelectionError::SessionNotFound) => {
+            agent_telemetry::event!(
+                Debug,
+                "goal model role session not found; retrying without session",
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 role = model_role_name(role),
@@ -226,6 +230,7 @@ async fn resolve_target(
     let model = match model {
         Ok(model) => model,
         Err(error) => {
+            agent_telemetry::event!(Warn, "goal model role resolution failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 role = model_role_name(role),
@@ -252,6 +257,7 @@ async fn complete_with_runtime(
     target: ModelTargetOptions,
 ) -> Result<String, ModelTextError> {
     let api = runtime.bind(call, None).map_err(|error| {
+        agent_telemetry::event!(Warn, "goal model runtime bind failed");
         tracing::warn!(
             target: LOG_TARGET,
             error = ?error,
@@ -271,6 +277,7 @@ async fn complete_with_runtime(
         )
         .await
         .map_err(|error| {
+            agent_telemetry::event!(Warn, "goal model call preparation failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 error = ?error,
@@ -308,6 +315,7 @@ async fn complete_with_runtime(
                 ..
             } => completed.get_or_insert_with(String::new).push_str(&text),
             Chunk::Finish(Err(failure)) => {
+                agent_telemetry::event!(Warn, "goal model stream failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error_category = ?failure.category,
@@ -338,6 +346,7 @@ async fn complete_with_runtime(
 /// `call_async` 在调用开始之前返回的错误：模型服务虽然登记在总线上，这次调用却没有被接受。
 /// 原因细节留在进程内，这里只按查找阶段不可用归类。
 fn lookup_unavailable<E: std::fmt::Debug>(error: E) -> Result<String, ModelTextError> {
+    agent_telemetry::event!(Warn, "goal model runtime call was rejected");
     tracing::warn!(
         target: LOG_TARGET,
         error = ?error,

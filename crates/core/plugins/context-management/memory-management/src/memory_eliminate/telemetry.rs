@@ -14,6 +14,7 @@ pub fn dir_hash(memory_dir: &str) -> u64 {
 
 /// Emit `memory.dir_counts`.
 pub(crate) fn emit_dir_counts(memory_dir: &str, file_count: u32, memory_type: &str) {
+    agent_telemetry::event!(Info, "memory.dir_counts");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         dir_hash = dir_hash(memory_dir),
@@ -31,6 +32,7 @@ pub(crate) fn emit_eviction_triggered(
     trigger_source: &str,
     config: &context_management_contracts::memory::EvictionConfig,
 ) {
+    agent_telemetry::event!(Info, "memory.eviction.triggered");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         operation_id,
@@ -51,6 +53,7 @@ pub(crate) fn emit_eviction_started(
     config: &context_management_contracts::memory::EvictionConfig,
     current_file_count: Option<u32>,
 ) {
+    agent_telemetry::event!(Info, "memory.eviction.started");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         operation_id,
@@ -70,6 +73,7 @@ pub(crate) fn emit_eviction_completed(
     stats: &context_management_contracts::memory::EvictionStats,
     duration_ms: u64,
 ) {
+    agent_telemetry::event!(Info, "memory.eviction.completed");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         operation_id,
@@ -93,6 +97,7 @@ pub(crate) fn emit_eviction_skipped(
     protected_count: u32,
     duration_ms: u64,
 ) {
+    agent_telemetry::event!(Info, "memory.eviction.skipped");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         operation_id,
@@ -106,6 +111,7 @@ pub(crate) fn emit_eviction_skipped(
 
 /// Emit `memory.eviction.failed`.
 pub(crate) fn emit_eviction_failed(operation_id: &str, error_kind: &str) {
+    agent_telemetry::event!(Warn, "memory.eviction.failed");
     tracing::warn!(
         target: "codeagent_memory_eliminate",
         operation_id,
@@ -117,6 +123,7 @@ pub(crate) fn emit_eviction_failed(operation_id: &str, error_kind: &str) {
 
 /// Emit `memory.enforce_limit.started`.
 pub(crate) fn emit_enforce_started(operation_id: &str, current_file_count: u32, max_files: i32) {
+    agent_telemetry::event!(Info, "memory.enforce_limit.started");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         operation_id,
@@ -135,6 +142,7 @@ pub(crate) fn emit_enforce_completed(
     remaining_count: i64,
     max_files: i32,
 ) {
+    agent_telemetry::event!(Info, "memory.enforce_limit.completed");
     tracing::info!(
         target: "codeagent_memory_eliminate",
         operation_id,

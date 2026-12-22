@@ -85,11 +85,23 @@ $env:CODEAGENT_OTEL_HEADERS_FILE = 'D:\secrets\otel-headers.json'
 
 ### 指标与日志
 
-插件对同一组 Cordis 事件只订阅一次，从运行、上下文、模型阶段、回复、工具及审批的终态生成指标与诊断日志，不读取宿主日志或已有会话。三个出口分别保存待发批次和确认进度。详见[遥测持久化与恢复](RECOVERY.md)。
+插件从 Cordis 的运行、上下文、模型阶段、回复、工具及审批通知生成操作指标和诊断摘要。业务插件通过独立的 `agent_telemetry::event!` 接口发送结构化日志。两个入口都不读取宿主日志或已有会话。三个出口分别保存待发批次和确认进度。详见[遥测持久化与恢复](RECOVERY.md)。
 
 - `codeagent.operation.duration` 使用秒为单位的 Delta Histogram，按固定操作类型和终态分组。count 为本批实际观测到的操作次数，每组最长耗时样本的 exemplar 带 Trace ID 和 Span ID。不要叠加嵌套阶段。模型回复耗时不代表服务商网络延时。
 - 运行汇总按批次提供轮次、模型请求、工具调用、已确认的输入输出 Token、错误、未匹配、未闭合及丢弃的子操作等 Delta Counter。只对已有字段求和，不填补缺失用量。Token 仅在运行总量状态为 reported 时计入，维度不包含会话和操作标识。
-- 日志包括运行诊断摘要和失败、超时、放弃、拒绝、取消及未确认终态。每条记录按原操作引用 Trace ID、Span ID，并使用受限的诊断属性。诊断日志不是每条事件的副本。出口自身的告警只写本机，防止递归。三个出口独立成功或失败，关联标识不保证三个后端同时存在记录。
+- 运行诊断摘要以及失败、超时、放弃、拒绝、取消和未确认终态使用原操作的 Trace ID 和 Span ID。出口自身的告警只写本机。三个出口独立成功或失败，关联标识不保证三个后端同时存在记录。
+
+### 业务诊断日志
+
+Core 内置挂载使用原有的 Logs 目标。只有配置了有效的 Logs 出口才接收业务事件。嵌入式调用者通过显式配置创建插件时默认关闭进程级接收，独占进程的宿主可调用 `Config::with_business_logs()`。同进程有多个接收者时暂停分发，卸载时先移除接收者再排空。业务插件直接调用[独立接口](../../../../common/agent-telemetry/README.md)，无需安装 `tracing` 订阅器。原日志级别、目标和输出方式各自生效。
+
+在日志数据集中用 `attributes.codeagent.log.source = business` 识别新事件。事件名以 `codeagent.business.` 开头，保留 DEBUG、INFO、WARN、ERROR 级别、固定描述和产生事件的 Rust 模块及行号。上下文消息数、模型调用耗时和用量、重试延迟等按实际来源填入。模型流按请求累计分片数（含重试），在回复、失败、断流或取消时写入 `codeagent.model.stream_chunks`。该计数不读取本地分片日志开关。相同用量可能同时出现在调用和回复诊断中，汇总使用原来的运行指标，不能把诊断日志相加。
+
+- 插件按会话和运行标识查找活动运行，再按轮次、消息、工具调用或审批请求匹配节点。任务作用域在运行、轮次、模型、上下文和工具准备路径传递这些标识。并行调用各自持有作用域。
+- 已匹配的日志在 OTLP 记录的标准 `trace_id` 和 `span_id` 字段复用节点 ID，`gen_ai.conversation.id` 沿用匹配 Span 的根会话标识。OpenSearch 中使用 `traceId` 和 `spanId` 联查。只确定了运行时，日志引用运行根节点。只有会话标识、存在多个候选、操作已结束且没有可确认的运行、或服务级日志没有活动上下文时，两个字段留空。已知且通过校验的会话、运行与轮次标识仍然保留。
+- 调用、审批及消息的私有匹配键不出进程。业务日志不接收任意格式化文本、提示词、模型正文、HTTP 请求、工具参数、文件路径或原始错误对象。进程边界外的 TUI 与第三方进程不自动接入。
+- 同一发送批次内连续出现、没有会话或链路归属、没有测量值的同一处 DEBUG 日志合并为一条，保留首次时间。合并数量见 `codeagent.log.occurrences`，缺省按 1 计。关联到 Span 的日志及告警逐条保留。
+- 业务日志和 Cordis 事件共用有界 FIFO，保证同一调用链上的先后顺序。入口只在剩余容量至少为四分之三时接纳业务日志，优先保留生命周期通知。日志单独进入 Logs 发送队列，既不创建 Span 也不更新次数或用量。
 
 ### 认证和自定义请求头
 
@@ -124,7 +136,7 @@ try {
 }
 ```
 
-启动 Core 后，在同一会话连续发起两次独立输入。两个顶层 Run 应产生两条 Trace，共用 `session.id`。正常回复时检查 `agent.run → model.phase → model.reply`，触发工具审批时检查 `agent.run → tool.call → permission.request`。所有 Span 均带 `codeagent.run.id` 和 `codeagent.outcome`，轮内操作另带 `codeagent.turn.id`。
+启动 Core 后，在同一会话连续发起两次独立输入。两个顶层 Run 应产生两条 Trace，共用 `gen_ai.conversation.id`。该字段与 `session.id` 都指向根会话，诊断日志沿用相同标识。正常回复时检查 `agent.run → model.phase → model.reply`，触发工具审批时检查 `agent.run → tool.call → permission.request`。所有 Span 均带 `codeagent.run.id` 和 `codeagent.outcome`，轮内操作另带 `codeagent.turn.id`。
 
 | Span 名 | `gen_ai.operation.name` | 可核对的内容 |
 |---|---|---|
@@ -171,13 +183,30 @@ try {
 
 比较用量时同时报告 `reported` 的覆盖率。运行合计无法拆到每次模型请求，也没有缓存计价和实际账单，无法核算真实费用。上下文消息数不代表 Token 数。运行成功不代表答案正确，准确度需要用独立评测结果验证。
 
+### GenAI 输入输出
+
+插件采用 [OpenTelemetry GenAI v1.41 的 Span 属性约定](https://github.com/open-telemetry/semantic-conventions/blob/v1.41.0/docs/gen-ai/gen-ai-spans.md)。为兼容将属性映射为字符串的索引，消息数组以 JSON 字符串写入 OTLP Span。新数据不再写入 `langfuse.observation.input` 和 `langfuse.observation.output`。依赖旧键的看板需更新查询，历史记录保留原字段。
+
+| Span | 属性 | 取值 |
+|---|---|---|
+| `agent.run` | `gen_ai.input.messages` | 本次提交的用户文本，角色为 `user` |
+| `agent.run`、`model.reply` | `gen_ai.output.messages` | 可见回复文本，角色为 `assistant`。运行节点只记录末轮可确认的完整回答 |
+| `tool.call` | `gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` | 分别记录参数 JSON 和可用的返回文本或结构化结果 JSON |
+| `agent.run` | `gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens` | 仅在 `codeagent.run.usage_status=reported` 时记录，与现有运行汇总相同。统计时选一套字段 |
+
+例如，解码后的输出消息如下。回复通知没有提供模型停止原因，因此 `finish_reason` 取 `unknown`。运行时没有提供逐次请求的完整消息列表和用量，插件不会把根节点的用户输入和 Token 总量复制到每次模型回复上。
+
+```json
+[{"role":"assistant","parts":[{"type":"text","content":"你好"}],"finish_reason":"unknown"}]
+```
+
 ## 采集边界与投递诊断
 
-- **启用 Trace 后，新 Trace 会携带用户输入、模型可见文本、工具入参和返回正文**，可能包括业务数据、路径和文件内容。仅连接有权接收这些数据的端点。插件对常见凭证做尽力遮盖，无法识别任意文本中的所有秘密。Metrics、Logs 和本机诊断不复制正文。插件仅观察 Cordis 通知，不读历史、SSE 或业务服务，不导出整条事件、隐藏推理、审批规则和私有匹配键。
-- `langfuse.observation.input` 和 `langfuse.observation.output` 映射到对应节点。运行输入优先匹配提交标识和用户消息标识。仅有提前确认的用户消息时，在同会话无并发、10 秒内仅有一个候选的情况下匹配，并标记 `confirmed_prompt_inferred`。合成消息和静默消息不参与。
+- **启用 Trace 后，新 Trace 会携带用户输入、模型可见文本、工具入参和返回正文**，可能包括业务数据、路径和文件内容。仅连接有权接收这些数据的端点。插件对常见凭证做尽力遮盖，无法识别任意文本中的所有秘密。Metrics、Logs 和本机诊断不复制正文。插件从 Cordis 通知采集 Trace 正文，不读历史、SSE 或业务服务，不导出整条事件、隐藏推理、审批规则和私有匹配键。
+- 运行输入优先匹配提交标识和用户消息标识。仅有提前确认的用户消息时，在同会话无并发、10 秒内仅有一个候选的情况下匹配，并标记 `confirmed_prompt_inferred`。合成消息和静默消息不参与。
 - 模型节点按运行、轮次、消息和已结束的 `prt_N` 文本块重组可见回复。只将成功运行末轮唯一成功且未发现截断的回复作为运行输出，标记 `last_turn_reconstructed`。通知丢失可能导致缺字。没有回复事件时不从工具结果推测答案。部分 AgentKernel 版本仅发布阶段事件，因而只有 `model.phase`。
 - 工具优先按运行、轮次和调用标识配对。缺少上层通知时，执行层开始事件只能关联到同会话唯一有轮次的运行，并标记 `execution_session_inferred`。返回事件还须匹配同一调用引用。结果采用已发布的文本，文本为空时使用结构化结果。缺少执行起点时不伪造工具耗时。
-- 单字段上限 128 KiB，超长文本按 UTF-8 边界截取，超大结构体省略，分别标记 `codeagent.input.truncated` 或 `codeagent.output.truncated`。待关联正文共享 16 MiB 预算。持久化仅保存结构化副本，在线上报仍可携带正文。
+- 单字段上限 128 KiB，包含消息结构和 JSON 转义。超长文本按 UTF-8 边界截取并保留完整 JSON 结构，超大结构体省略，分别标记 `codeagent.input.truncated` 或 `codeagent.output.truncated`。待关联正文共享 16 MiB 预算。正文仅供在线上报。内存队列限流或从磁盘副本恢复时，可通过 `codeagent.body.omitted` 的 `backpressure` 或 `persistence` 判断省略原因。
 - 当前运行时未在 `LoopStart` 提供父子代理身份，子代理独立建链。跨代理关联目前仅用模拟通知验证。运行时、模型、工具和权限维护方可查阅[事件适配指南](ADAPTATION.md)，了解可选标签、已有事件及验证方法。
 - 通知回调不等待磁盘或网络。入口容量 4096 条，其中为运行开始和结算预留 256 条。后台按 200 毫秒或批量阈值提交，未提交的事件仍可能丢失。正常卸载最多等待 3 秒。
 - 插件每分钟扫描一次，普通 Run 闲置 30 分钟、含待决审批的 Run 闲置 25 小时后回收。回收或卸载时将未结束的运行和操作尽力按 `unknown` 收尾，不补造用量。
@@ -187,6 +216,7 @@ try {
 
 | 本机计数 | 检查方向 |
 |---|---|
+| `business_overflow` | 业务诊断因入口拥塞或内存信号队列容量保护被丢弃 |
 | `filtered_fields`、`input_overflow` | 非法字段被过滤或事件队列拒收。过滤可选名称时仍可能收到 Span |
 | `unmatched_run_ends`、`failed_run_ends_without_start` | 无起点的运行结算及其中的循环失败或实例故障。每次异常结算只计一次，不补造 Trace |
 | `unpaired_tools`、`unmatched_events` | 仅有终态的工具与其他未匹配事件分别统计 |

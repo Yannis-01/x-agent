@@ -231,6 +231,11 @@ impl ContextPromptOptimize {
             match session.api.get_cwd(session_id) {
                 Ok(cwd) => return Some(cwd.to_string_lossy().into_owned()),
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "prompt_optimize_session_cwd_unavailable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -274,6 +279,11 @@ impl ContextPromptOptimize {
             match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Small) {
                 Ok(model) => return Some(model),
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "prompt_optimize_session_model_unavailable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -296,6 +306,7 @@ impl ContextPromptOptimize {
         // ① 空输入：调用方参数错误，不带错误说明。
         if prompt.trim().is_empty() {
             // 只记长度，不记内容。
+            agent_telemetry::event!(Debug, "prompt_optimize_input_rejected");
             tracing::debug!(
                 target: LOG_TARGET,
                 input_chars = prompt.chars().count(),
@@ -307,6 +318,7 @@ impl ContextPromptOptimize {
         // ② 斜杠前缀分离（AR-PO-03）：纯斜杠命令原样返回，不调模型。
         let (command, separator, body) = match extract_leading_slash_command(prompt) {
             LeadingPrefix::CommandOnly => {
+                agent_telemetry::event!(Debug, "prompt_optimize_command_passthrough");
                 tracing::debug!(
                     target: LOG_TARGET,
                     input_chars = prompt.chars().count(),
@@ -348,6 +360,7 @@ impl ContextPromptOptimize {
         // 遥测出口：tracing 结构化事件，事件名与设计稿 `prompt_optimize_*` 一致（AR-PO-07）。
         // observability.emit 服务接线后同一份属性改走 emit，事件名与属性不变。
         // `enabled` 只读入、不参与判定（AR-PO-06）。
+        agent_telemetry::event!(Info, "prompt_optimize_started");
         tracing::info!(
             target: LOG_TARGET,
             input_chars,
@@ -381,6 +394,7 @@ impl ContextPromptOptimize {
             let final_text = format!("{command}{separator}{optimized_with_refs}");
             let output_chars = final_text.chars().count();
             if output_chars <= config.max_output_chars {
+                agent_telemetry::event!(Info, "prompt_optimize_succeeded");
                 tracing::info!(
                     target: LOG_TARGET,
                     input_chars,
@@ -395,6 +409,7 @@ impl ContextPromptOptimize {
                 return Ok(final_text);
             }
             if retrying {
+                agent_telemetry::event!(Warn, "prompt_optimize_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     input_chars,
@@ -408,6 +423,7 @@ impl ContextPromptOptimize {
                     original: prompt.to_owned(),
                 });
             }
+            agent_telemetry::event!(Warn, "prompt_optimize_retrying");
             tracing::warn!(
                 target: LOG_TARGET,
                 input_chars,
@@ -435,6 +451,7 @@ impl ContextPromptOptimize {
         session_id: Option<&SessionId>,
     ) -> Result<String, ModelQueryFailure> {
         let Some(catalog) = self.catalog.as_ref() else {
+            agent_telemetry::event!(Debug, "prompt_optimize_catalog_absent");
             tracing::debug!(target: LOG_TARGET, "prompt_optimize_catalog_absent");
             return Err(ModelQueryFailure::CatalogAbsent);
         };
@@ -443,6 +460,7 @@ impl ContextPromptOptimize {
             .resolve_model(session_id, catalog)
             .and_then(|model| catalog.resolve(&model).map(|provider| (model, provider)))
         else {
+            agent_telemetry::event!(Debug, "prompt_optimize_model_unavailable");
             tracing::debug!(target: LOG_TARGET, "prompt_optimize_model_unavailable");
             return Err(ModelQueryFailure::ModelUnavailable);
         };
@@ -479,6 +497,7 @@ impl ContextPromptOptimize {
                     category: failure.category,
                 });
             }
+            agent_telemetry::event!(Debug, "prompt_optimize_thinking_control_rejected");
             tracing::debug!(
                 target: LOG_TARGET,
                 control = ThinkingControl::ALL[attempt].name(),
@@ -620,6 +639,7 @@ fn log_failure(
         _ => None,
     };
     if failure.is_transient() {
+        agent_telemetry::event!(Warn, "prompt_optimize_failed");
         tracing::warn!(
             target: LOG_TARGET,
             input_chars,
@@ -631,6 +651,7 @@ fn log_failure(
             "prompt_optimize_failed"
         );
     } else {
+        agent_telemetry::event!(Error, "prompt_optimize_failed");
         tracing::error!(
             target: LOG_TARGET,
             input_chars,

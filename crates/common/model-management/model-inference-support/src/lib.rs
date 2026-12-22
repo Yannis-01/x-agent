@@ -5,6 +5,7 @@ pub mod gateway_address;
 mod managed_provider;
 pub mod observation;
 pub mod openai;
+pub mod reasoning_history;
 mod retry_budget;
 pub use retry_budget::RetryBudget;
 mod scope;

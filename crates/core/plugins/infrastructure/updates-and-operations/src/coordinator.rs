@@ -323,6 +323,7 @@ fn capture_snapshots(
             Ok::<_, io::Error>(())
         })();
         if let Err(error) = result {
+            agent_telemetry::event!(Warn, "final session snapshot failed");
             tracing::warn!(%error, "final session snapshot failed");
             first_error.get_or_insert(error);
         }

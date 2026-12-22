@@ -203,11 +203,18 @@ pub(crate) async fn apply_trim(
             .await;
         match written {
             Ok(_) => report.absorb(selection),
-            Err(_) => tracing::warn!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_reactive_trim_write_failed"
-            ),
+            Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_reactive_trim_write_failed",
+                    session_id = &session_id,
+                );
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    "compact_reactive_trim_write_failed"
+                )
+            }
         }
     }
     report

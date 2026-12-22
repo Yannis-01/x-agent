@@ -49,6 +49,7 @@ impl Plugin for MemoryMigrationPlugin {
                     match listener_migration.migrate_contextfs_to_legacy(&payload.memory_dir, false)
                     {
                         Ok(report) => {
+                            agent_telemetry::event!(Debug, "memory_migration_completed");
                             debug!(
                                 migrated = report.migrated_count,
                                 skipped = report.skipped_count,
@@ -57,6 +58,7 @@ impl Plugin for MemoryMigrationPlugin {
                             );
                         }
                         Err(error) => {
+                            agent_telemetry::event!(Warn, "memory_migration_failed");
                             warn!(error = %error.kind(), "memory_migration_failed");
                         }
                     }

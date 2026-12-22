@@ -3,6 +3,7 @@
 use super::instance::{InstanceLifecycle, InstanceState, RunStage};
 use super::state::{Action, AgentAction, LoopAction};
 use super::*;
+use crate::v2::observation::{Observation, outcome_name};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use session_state_contracts::SessionStatus;
@@ -23,14 +24,21 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
             let Some(agent_instance) = instance.upgrade() else {
                 return;
             };
-            // 插件代次已退役时不再消费输入；代次清理会另行唤醒并等待 worker。
-            if agent_instance.ctx.is_cancelled() {
-                return;
-            }
-            let (input, principal) = {
+            let retired = agent_instance.ctx.is_cancelled();
+            let (input, principal, observation) = {
                 let mut state = agent_instance.state.lock().unwrap();
                 let lifecycle = state.lifecycle;
-                if state.fault.is_some() {
+                // 代次已退役或隔离时不消费首项，但仍须结束已登记的 Run。
+                let faulted = state.fault.is_some();
+                if retired || faulted {
+                    let pending = state
+                        .active_run
+                        .as_mut()
+                        .and_then(|run| run.pending_observation.take());
+                    drop(state);
+                    if let Some(observation) = pending {
+                        observation.finish(if faulted { "failed" } else { "interrupted" });
+                    }
                     return;
                 }
                 if state.active_run.is_none() {
@@ -44,6 +52,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     .active_run
                     .as_mut()
                     .expect("checked active run before borrowing it");
+                let observation = active_run.pending_observation.take();
                 let agent_context = Arc::new(agent_instance.agent_context(&active_run.options));
                 let identity = &agent_instance.identity;
                 // Run 结束后的续推询问把这个上下文原样交给监听器。
@@ -65,7 +74,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     origin: active_run.origin.clone(),
                     limits: active_run.limits.clone(),
                 };
-                (input, active_run.principal.clone())
+                (input, active_run.principal.clone(), observation)
             };
             if let Err(error) = recovery::checkpoint(
                 &agent_instance.ctx,
@@ -75,6 +84,11 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 RecoveryPhase::Running,
             ) {
                 // 结算成“会话不可用”之前留下恢复端口的上游失败：运行报告只带稳定错误码。
+                agent_telemetry::event!(
+                    Warn,
+                    "session_unavailable",
+                    session_id = input.session_id.as_str(),
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = input.session_id.as_str(),
@@ -83,7 +97,12 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     error = ?error,
                     "session_unavailable"
                 );
-                settle_run(&agent_instance, Err(AgentError::SessionUnavailable)).await;
+                settle_run(
+                    &agent_instance,
+                    Err(AgentError::SessionUnavailable),
+                    observation,
+                )
+                .await;
                 continue;
             }
             use core_runtime_services::llm::profiles::{PROFILE_IDENTITY, with_profile};
@@ -95,13 +114,14 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 .map(|profile| (input.session_id.as_str().to_owned(), profile.to_owned()));
             let run_id = input.run_id.clone();
             let cancel = input.cancellation.clone();
-            let mut task = tokio::spawn(core_runtime_services::llm::with_model_route_principal(
+            // 只绑定本次子任务；常驻 worker 和后续队首不继承旧 Run 或最后一轮。
+            let execution = execute_run(agent_instance.clone(), loop_factory.clone(), input);
+            let routed = core_runtime_services::llm::with_model_route_principal(
                 principal,
-                with_profile(
-                    pin,
-                    execute_run(agent_instance.clone(), loop_factory.clone(), input),
-                ),
-            ));
+                with_profile(pin, execution),
+            );
+            let root = observation.as_ref().map(Observation::context);
+            let mut task = tokio::spawn(agent_observation::in_turn(root, routed));
             // State 只发本次 Run 的取消信号。Loop 即使不监听令牌也要收到中断并交回报告。
             let completed = tokio::select! {
                 biased;
@@ -117,7 +137,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 None => task.await,
             };
             let result = joined.unwrap_or(Err(AgentError::WorkerFaulted));
-            settle_run(&agent_instance, result).await;
+            settle_run(&agent_instance, result, observation).await;
         }
     }
 }
@@ -177,14 +197,7 @@ where
         let change = agent_instance.publish_state(&mut state);
         (outcomes, change)
     };
-    agent_instance.publish_transitions(&outcomes);
-    if let Some(change) = change {
-        events::emit(
-            &agent_instance.ctx,
-            &agent_instance.identity,
-            &events::project_status_change(&change),
-        );
-    }
+    agent_instance.publish_transitions(&outcomes, change);
     // 通知型事件：Loop 即将开始，业务订阅方按会话与提交标识归因，读取实例上下文
     // （含受理时冻结的呈现快照）自行处理。并行分发等待订阅方完成，但订阅方错误不阻断 Loop。
     let loop_start = ev::AgentLoopStart {
@@ -208,6 +221,7 @@ where
 async fn settle_run<H: LoopHandle + 'static>(
     instance: &AgentInstance<H>,
     result: Result<Option<LoopReport>, AgentError>,
+    observation: Option<Observation>,
 ) {
     let (id, turn, safe) = {
         let _serial = instance.serial.lock().unwrap();
@@ -245,7 +259,7 @@ async fn settle_run<H: LoopHandle + 'static>(
         }
     }
     checkpoint_terminal(instance, &id, safe, matches!(result, Ok(Some(_))));
-    let (settled, lease) = {
+    let (settled, lease, faulted) = {
         let _serial = instance.serial.lock().unwrap();
         let empty = queue_api::call(&instance.ctx, |api| api.list(&instance.session_id))
             .is_ok_and(|q| q.items.is_empty());
@@ -256,8 +270,16 @@ async fn settle_run<H: LoopHandle + 'static>(
         } else {
             None
         };
-        (settled, lease)
+        (settled, lease, state.fault.is_some())
     };
+    // 报告已校验并交付。续推询问和 FIFO 重领均发生在本次 Run 结束之后。
+    if let Some(observation) = observation {
+        observation.finish(if faulted {
+            "failed"
+        } else {
+            outcome_name(&settled.facts.loop_outcome)
+        });
+    }
     let answer = match lease {
         Some((lease, finish)) => Some(instance.ask_continuation(lease, finish).await),
         None => None,

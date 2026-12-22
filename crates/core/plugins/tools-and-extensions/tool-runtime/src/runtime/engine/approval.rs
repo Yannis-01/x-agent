@@ -27,6 +27,10 @@ impl Drop for Transfer {
                 bridge.disarm();
             }
             ApprovalStatus::Initial if bridge.resume().is_some() => {
+                agent_telemetry::event!(
+                    Warn,
+                    "restored tool left preparation before a fresh approval",
+                );
                 tracing::warn!(target: crate::LOG_TARGET, bound = bridge.ask_proof().is_some(), "restored tool left preparation before a fresh approval");
                 bridge.invalidate();
             }
@@ -104,9 +108,14 @@ pub(super) fn bind(
                 (old["tool"].get(key) != Some(value)).then_some(key.as_str())
             })
             .collect();
+        agent_telemetry::event!(Warn, "restored tool requires a different authorization");
         tracing::warn!(target: crate::LOG_TARGET, ?fields, "restored tool requires a different authorization");
     }
     if !bridge.bind_ask(proof, input.deadline()) && bridge.resume().is_some() {
+        agent_telemetry::event!(
+            Warn,
+            "restored authorization could not bind to current tool"
+        );
         tracing::warn!(target: crate::LOG_TARGET, "restored authorization could not bind to current tool");
         return Err(ToolRuntimeError::InvalidPreparation);
     }
@@ -120,6 +129,7 @@ pub(super) fn require_fresh_permission() -> Result<(), ToolRuntimeError> {
         }
         if !bridge.admitted() {
             if bridge.status() == ApprovalStatus::Initial {
+                agent_telemetry::event!(Warn, "restored tool received no explicit approval");
                 tracing::warn!(target: crate::LOG_TARGET, "restored tool received no explicit approval");
                 bridge.invalidate();
             }

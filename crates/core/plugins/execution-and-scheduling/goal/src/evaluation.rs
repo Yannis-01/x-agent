@@ -797,6 +797,11 @@ impl GoalEvaluator for ModelGoalEvaluator {
             let text = match text {
                 Ok(text) => text,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "goal evaluation model call failed",
+                        session_id = session.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session.as_str(),
@@ -809,6 +814,11 @@ impl GoalEvaluator for ModelGoalEvaluator {
             };
             let evaluation = parse_verdict(&text);
             // 结论的类别不是模型的原文：它只有四个固定取值之一。
+            agent_telemetry::event!(
+                Info,
+                "goal evaluation finished",
+                session_id = session.as_str(),
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = session.as_str(),
@@ -844,6 +854,11 @@ impl GoalEvaluator for ModelGoalEvaluator {
             let decision = match text {
                 Ok(text) => parse_pause_verdict(&text),
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "goal pause validation model call failed",
+                        session_id = session.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session.as_str(),
@@ -859,6 +874,11 @@ impl GoalEvaluator for ModelGoalEvaluator {
                 verdict: PauseVerdict::Continue,
                 reason: String::new(),
             });
+            agent_telemetry::event!(
+                Info,
+                "goal pause validation finished",
+                session_id = session.as_str(),
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = session.as_str(),
