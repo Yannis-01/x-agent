@@ -67,7 +67,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue,
-    OperationId, ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision,
+    OperationId, ReadChunk, ReadDirection, ReadParams, ReadRange, ReadStreamParams, Revision,
     SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
     TranscriptStoreBackend, TranscriptStoreEnvironment, TranscriptSummary, TranscriptTarget,
 };
@@ -1005,7 +1005,15 @@ impl TranscriptStoreBackend for JsonlStore {
         &self,
         limit: Option<u32>,
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
-        Box::pin(lite::scan_summaries(&self.layout, limit))
+        Box::pin(async move {
+            let scanned = lite::scan_summaries_with_paths(&self.layout, limit).await?;
+            if let Ok(mut cache) = self.path_cache.lock() {
+                for (path, summary) in &scanned {
+                    cache.insert(summary.session_id.clone(), path.clone());
+                }
+            }
+            Ok(scanned.into_iter().map(|(_, summary)| summary).collect())
+        })
     }
 
     fn list_sub_transcripts(
@@ -1061,10 +1069,29 @@ impl JsonlStore {
             && !stream_params.skip_file_history_snapshots;
         let write_stamp = cache_write_init.then(|| WriteStamp::of(&path)).flatten();
         let write_path = write_stamp.map(|_| path.clone());
-        // branch 形态要拼父会话基线，收齐后还要统一过滤 / 截取，不能把 limit 提前到流上。
+        // branch 形态要拼父会话基线，收齐后还要统一过滤 / 截取，不能把 limit/区间提前到流上。
         let stream_params = if head.branch.is_some() {
             ReadStreamParams {
                 limit: None,
+                range: Default::default(),
+                ..stream_params
+            }
+        } else {
+            stream_params
+        };
+        // 非零起点的尾部读取走反向流：元数据投影从水位之后补 replay 时通常没有新记录，
+        // 只读文件尾一个块即可判定，不必正向扫完整份大转录。
+        let backward_tail = !head.legacy
+            && head.branch.is_none()
+            && stream_params.range.from > 0
+            && stream_params.range.to.is_none()
+            && stream_params.range.limit.is_none()
+            && stream_params.limit.is_none()
+            && stream_params.key_values.is_none()
+            && matches!(stream_params.direction, ReadDirection::Forward);
+        let stream_params = if backward_tail {
+            ReadStreamParams {
+                direction: ReadDirection::Backward,
                 ..stream_params
             }
         } else {
@@ -1080,6 +1107,9 @@ impl JsonlStore {
         let mut records = Vec::new();
         while let Some(batch) = stream.next().await {
             records.extend(batch?);
+        }
+        if backward_tail {
+            records.reverse();
         }
         if head.branch.is_some() {
             let loaded = LoadedTranscript {
@@ -1289,13 +1319,20 @@ fn io_error_type(error: &std::io::Error) -> &'static str {
 /// `key_values` / 区间 / `limit` / 方向不在此处施加：流固定正向读回全部选中记录，
 /// 收齐后再由 `passes_filters` 与 `apply_limit_owned` 处理（行为与不推下时完全一致）。
 fn stream_params_for(params: &ReadParams) -> ReadStreamParams {
-    // 正向且其余过滤全在流上生效时，`limit` 可以提前到流上：凑够若干条就停止扫描。
-    // `key_values` / 非零起点区间仍收齐后处理，不能提前截断。
-    let limit = if matches!(params.direction, ReadDirection::Forward)
-        && params.key_values.is_none()
-        && params.range.from == 0
-        && params.range.to.is_none()
-    {
+    // 正向且 `key_values` 为空时区间可安全下推：流按修订过滤，收齐后再按同一条件重放，
+    // 非零起点读取因此能利用反向尾部优化；反向与带 key 过滤的读仍收齐后处理。
+    let forward_keyless =
+        matches!(params.direction, ReadDirection::Forward) && params.key_values.is_none();
+    let range = if forward_keyless {
+        ReadRange {
+            from: params.range.from,
+            to: params.range.to,
+            limit: None,
+        }
+    } else {
+        Default::default()
+    };
+    let limit = if forward_keyless && params.range.from == 0 && params.range.to.is_none() {
         params.limit.or(params.range.limit)
     } else {
         None
@@ -1303,7 +1340,7 @@ fn stream_params_for(params: &ReadParams) -> ReadStreamParams {
     ReadStreamParams {
         select: params.select.clone(),
         key_values: None,
-        range: Default::default(),
+        range,
         limit,
         direction: ReadDirection::Forward,
         skip_file_history_snapshots: params.opts.skip_file_history_snapshots,

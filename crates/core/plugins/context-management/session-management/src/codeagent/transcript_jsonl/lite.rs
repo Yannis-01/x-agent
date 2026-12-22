@@ -64,6 +64,19 @@ pub async fn scan_summaries(
     layout: &Layout,
     limit: Option<u32>,
 ) -> Result<Vec<TranscriptSummary>, TranscriptError> {
+    Ok(scan_summaries_with_paths(layout, limit)
+        .await?
+        .into_iter()
+        .map(|(_, summary)| summary)
+        .collect())
+}
+
+/// 与 [`scan_summaries`] 相同，但同时返回每个摘要对应的转录文件路径，供读路径缓存落点，
+/// 避免列表逐会话读取时再对每个会话做一次全局目录扫描。
+pub async fn scan_summaries_with_paths(
+    layout: &Layout,
+    limit: Option<u32>,
+) -> Result<Vec<(PathBuf, TranscriptSummary)>, TranscriptError> {
     let projects_root = layout.projects_root().to_path_buf();
     spawn_blocking(move || scan_root(&projects_root, limit))
         .await
@@ -79,7 +92,7 @@ pub async fn scan_summaries(
 fn scan_root(
     projects_root: &Path,
     limit: Option<u32>,
-) -> Result<Vec<TranscriptSummary>, TranscriptError> {
+) -> Result<Vec<(PathBuf, TranscriptSummary)>, TranscriptError> {
     // 先 stat 再 read_dir：不依赖各平台对「路径是文件」报什么错误类别。
     match fs::metadata(projects_root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -104,12 +117,10 @@ fn scan_root(
             .then_with(|| a.session_id.cmp(&b.session_id))
             .then_with(|| a_path.cmp(b_path))
     });
-    let mut summaries: Vec<TranscriptSummary> =
-        scanned.into_iter().map(|(_, summary)| summary).collect();
     if let Some(limit) = limit {
-        summaries.truncate(limit as usize);
+        scanned.truncate(limit as usize);
     }
-    Ok(summaries)
+    Ok(scanned)
 }
 
 /// 扫描一个项目目录下的会话文件，把成功的摘要连同路径追加到 `scanned`；目录不可读 → `Err`

@@ -4,6 +4,8 @@
 //! 契约是 `core-wire` 的 `SessionMessagesQuery` 与 `MessageWithPartsArrayWithCursor`；
 //! 缺省参数下的响应与分页前保持逐字段一致。
 
+#[path = "messages_page.rs"]
+mod page;
 #[path = "messages_stream.rs"]
 mod stream;
 
@@ -30,26 +32,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// `limit` 契约上限（OpenAPI 的 `9007199254740991`）。
 const LIMIT_MAX: i64 = 9_007_199_254_740_991_i64;
 
-/// 仅当所有字段都缺省时走快照流式渲染。显式 false 仍走带参查询。
-fn is_streaming_default(query: &SessionMessagesQuery) -> bool {
-    matches!(
-        query,
-        SessionMessagesQuery {
-            directory: None,
-            workspace: None,
-            limit: None,
-            before: None,
-            after: None,
-            around: None,
-            role: None,
-            skip_global_scan: None,
-            expand_subagent: None,
-            parent_session_id: None,
-        }
-    )
-}
-
-/// 读取会话消息并投影为线上结构：缺省查询走流式快路径，带参数查询沿用完整查询实现。
+/// 读取会话消息并投影为线上结构：常规查询走槽位快照流式快路径（含分页与角色过滤），
+/// 仅子代理展开或 `skipGlobalScan` 等需要跨会话/特殊恢复语义的查询回退完整查询实现。
 pub(super) async fn handle_messages(
     sessions: &SessionService,
     local_sessions: &Session,
@@ -58,14 +42,40 @@ pub(super) async fn handle_messages(
     session_id: String,
     query: SessionMessagesQuery,
 ) -> Result<Response, ApiError> {
-    if is_streaming_default(&query) {
+    let expand = query
+        .expand_subagent
+        .as_ref()
+        .is_some_and(|value| value.clone().into_bool());
+    let skip_global_scan = query
+        .skip_global_scan
+        .as_ref()
+        .is_some_and(|value| value.clone().into_bool());
+    if !expand && !skip_global_scan {
+        let parent_session_id = parse_parent(query.parent_session_id.clone())?;
+        let limit = limit_param(query.limit)?;
+        let role_user = query.role.as_ref() == Some(&SessionMessagesQueryRole::User);
+        let cursor = parse_cursor(
+            query.before.clone(),
+            query.after.clone(),
+            query.around.clone(),
+        )?;
+        let page = if role_user || limit.is_some() || cursor.is_some() {
+            Some(stream::PageQuery {
+                role_user,
+                limit,
+                cursor,
+            })
+        } else {
+            None
+        };
         return stream::messages(
             sessions,
             local_sessions,
             transcripts,
             settings,
             session_id,
-            None,
+            parent_session_id.map(|parent| parent.as_str().to_owned()),
+            page,
         )
         .await;
     }
@@ -74,6 +84,7 @@ pub(super) async fn handle_messages(
 }
 
 /// 消息游标：在最终列表上定位窗口。
+#[derive(Clone)]
 enum Cursor {
     Before(String),
     After(String),
@@ -128,7 +139,7 @@ pub(super) async fn messages(
 }
 
 /// 父会话断言就是会话 ID：形状非法按 400，不拿它去拼路径。
-fn parse_parent(parent: Option<String>) -> Result<Option<SessionId>, ApiError> {
+pub(super) fn parse_parent(parent: Option<String>) -> Result<Option<SessionId>, ApiError> {
     match parent {
         Some(parent) => {
             check_session_id(&parent)?;
@@ -139,7 +150,7 @@ fn parse_parent(parent: Option<String>) -> Result<Option<SessionId>, ApiError> {
 }
 
 /// 条数参数：契约是 `i64`，最小 0、最大 `9007199254740991`。
-fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
+pub(super) fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -154,7 +165,7 @@ fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
 }
 
 /// `before` / `after` / `around` 至多给出一个。
-fn parse_cursor(
+pub(super) fn parse_cursor(
     before: Option<String>,
     after: Option<String>,
     around: Option<String>,
@@ -394,7 +405,7 @@ fn window_bounds(
     })
 }
 
-fn centered_bounds(index: usize, limit: usize, len: usize) -> (usize, usize) {
+pub(super) fn centered_bounds(index: usize, limit: usize, len: usize) -> (usize, usize) {
     if limit == 0_usize {
         return (index, index);
     }

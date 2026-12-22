@@ -39,6 +39,7 @@ pub(super) async fn messages(
     settings: Option<&SettingsProvider>,
     session_id: String,
     parent_session_id: Option<String>,
+    page: Option<PageQuery>,
 ) -> Result<Response, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
@@ -72,6 +73,24 @@ pub(super) async fn messages(
                 std::mem::take(&mut view.messages),
             )
             .await;
+            if let Some(page) = page {
+                let mut data = super::render_session(session_id.as_str(), &messages);
+                if page.role_user {
+                    data.retain(|entry| entry["info"]["role"] == "user");
+                }
+                let (data, previous, next) =
+                    super::paginate(data, page.limit, page.cursor.clone())?;
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "data": data,
+                    "cursor": { "previous": previous, "next": next }
+                }))
+                .map_err(|_| ApiError::internal("session messages response failed"))?;
+                return Ok((
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    bytes,
+                )
+                    .into_response());
+            }
             let bytes = render_response(session_id.as_str(), &messages)?;
             return Ok((
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -80,7 +99,17 @@ pub(super) async fn messages(
                 .into_response());
         }
     }
+    if let Some(page) = page {
+        return super::page::streaming_page_response(session_id.to_string(), snapshot, page).await;
+    }
     Ok(streaming_response(session_id.to_string(), snapshot))
+}
+
+/// 分页/角色过滤查询参数（流式快路径使用；默认全量查询为 `None`）。
+pub(super) struct PageQuery {
+    pub role_user: bool,
+    pub limit: Option<usize>,
+    pub cursor: Option<super::Cursor>,
 }
 
 /// `/message` 要展示的消息列表。
@@ -122,7 +151,7 @@ async fn display_messages(
 }
 
 /// 写 JSON 字节的目标：完整响应缓冲或固定 chunk 的流式 Writer。
-trait JsonSink: Write {
+pub(super) trait JsonSink: Write {
     fn push_byte(&mut self, byte: u8);
     fn push_bytes(&mut self, bytes: &[u8]);
 }
@@ -223,7 +252,7 @@ impl JsonSink for ChunkWriter<'_> {
     }
 }
 
-fn store_api_error(error: MessageStoreError) -> ApiError {
+pub(super) fn store_api_error(error: MessageStoreError) -> ApiError {
     ApiError::internal(error.to_string())
 }
 
@@ -593,7 +622,7 @@ pub(super) fn render_stream(
 
 /// 写一条消息的全部可见 part（同一消息 id 的多个转录条目共用）。
 #[allow(clippy::too_many_arguments)]
-fn write_message_parts<W: JsonSink>(
+pub(super) fn write_message_parts<W: JsonSink>(
     out: &mut W,
     session_id: &str,
     id: &str,
@@ -795,7 +824,7 @@ fn write_merged_entry<W: JsonSink>(
 }
 
 /// 写出 `{"info": {...},` 前缀（`parts` 由调用方继续写）。
-fn write_info<W: JsonSink>(
+pub(super) fn write_info<W: JsonSink>(
     out: &mut W,
     session_id: &str,
     id: &str,
@@ -909,7 +938,7 @@ fn finish_of(body: &ConversationMessage) -> Option<&'static str> {
 }
 
 /// 摘要消息：压缩把整段历史替换成一条带 `isCompactSummary` 标记的用户消息。
-fn is_compact_summary(message: &Message) -> bool {
+pub(super) fn is_compact_summary(message: &Message) -> bool {
     message
         .head()
         .meta
@@ -1008,7 +1037,7 @@ fn part_json(
 }
 
 /// 时间戳转毫秒（`core-wire` 用 `f64` 秒级 Unix 毫秒）。解析失败时用 0。
-fn created_millis(timestamp: &str) -> f64 {
+pub(super) fn created_millis(timestamp: &str) -> f64 {
     if let Some(millis) = fast_utc_millis(timestamp.as_bytes()) {
         return millis as f64;
     }
@@ -1117,7 +1146,7 @@ fn write_part_id<W: JsonSink>(out: &mut W, id: &str, index: u64) {
 }
 
 /// 写 JSON 字符串（含引号）；转义规则与 serde_json 一致，非 ASCII UTF-8 原样保留。
-fn write_json_str<W: JsonSink>(out: &mut W, value: &str) {
+pub(super) fn write_json_str<W: JsonSink>(out: &mut W, value: &str) {
     out.push_byte(b'"');
     write_json_str_contents(out, value);
     out.push_byte(b'"');
