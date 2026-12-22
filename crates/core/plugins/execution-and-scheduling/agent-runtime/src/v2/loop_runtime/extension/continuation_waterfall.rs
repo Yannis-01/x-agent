@@ -37,6 +37,8 @@ impl LoopEngine {
         );
         tracing::debug!(
             target: LOG_TARGET,
+            session_id = %ctx.input.session_id,
+            agent_id = %ctx.input.agent_context.agent_id,
             waterfall = LoopContinuationWaterfall::NAME,
             run_id = %ctx.run_id(),
             "loop_waterfall_started"
@@ -60,6 +62,8 @@ impl LoopEngine {
                 );
                 tracing::debug!(
                     target: LOG_TARGET,
+                    session_id = %ctx.input.session_id,
+                    agent_id = %ctx.input.agent_context.agent_id,
                     waterfall = LoopContinuationWaterfall::NAME,
                     run_id = %ctx.run_id(),
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -81,6 +85,8 @@ impl LoopEngine {
                 );
                 tracing::debug!(
                     target: LOG_TARGET,
+                    session_id = %ctx.input.session_id,
+                    agent_id = %ctx.input.agent_context.agent_id,
                     waterfall = LoopContinuationWaterfall::NAME,
                     run_id = %ctx.run_id(),
                     elapsed_ms = started.elapsed().as_millis() as u64,

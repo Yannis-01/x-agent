@@ -224,8 +224,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             "runtime_prompt_enqueued",
             session_id = &self.session_id
         );
-        tracing::debug!(session_id=%self.session_id, submission_id=%data.submission_id,
-            sequence=data.sequence, source=?data.source, "runtime_prompt_enqueued");
+        tracing::debug!(
+            target: crate::LOG_TARGET,
+            session_id = %self.session_id,
+            agent_id = %data.options.agent_id,
+            submission_id = %data.submission_id,
+            sequence = data.sequence,
+            source = ?data.source,
+            "runtime_prompt_enqueued"
+        );
         let key = core_runtime_services::recovery::TurnPoint::digest(&(
             &data.options,
             &data.limits,

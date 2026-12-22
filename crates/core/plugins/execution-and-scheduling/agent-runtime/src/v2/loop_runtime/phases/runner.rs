@@ -9,7 +9,14 @@ use futures_util::future::BoxFuture;
 fn log_phase_started(ctx: &LoopContext, phase: Phase) {
     let turn_id = &ctx.current_turn().turn_id;
     agent_telemetry::event!(Debug, "phase_started", turn_id = turn_id);
-    tracing::debug!(target: LOG_TARGET, ?phase, %turn_id, "phase_started");
+    tracing::debug!(
+        target: LOG_TARGET,
+        session_id = %ctx.input.session_id,
+        agent_id = %ctx.input.agent_context.agent_id,
+        ?phase,
+        %turn_id,
+        "phase_started"
+    );
 }
 
 fn log_phase_finished(
@@ -22,6 +29,8 @@ fn log_phase_finished(
     agent_telemetry::event!(Debug, "phase_finished", turn_id = turn_id);
     tracing::debug!(
         target: LOG_TARGET,
+        session_id = %ctx.input.session_id,
+        agent_id = %ctx.input.agent_context.agent_id,
         ?phase,
         %turn_id,
         result = ?Some(result),
@@ -168,6 +177,8 @@ impl LoopEngine {
                 );
                 tracing::debug!(
                     target: LOG_TARGET,
+                    session_id = %ctx.input.session_id,
+                    agent_id = %ctx.input.agent_context.agent_id,
                     turn_id = %ctx.turn().summary.turn_id,
                     request_id = %request_id,
                     "model_request_submitted"

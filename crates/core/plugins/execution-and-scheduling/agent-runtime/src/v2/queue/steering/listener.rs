@@ -59,6 +59,11 @@ where
         return;
     }
     let taken = inputs.len();
+    let agent_id = inputs
+        .first()
+        .map(|input| input.options.agent_id.as_str())
+        .unwrap_or_default()
+        .to_owned();
     let submission_ids: Vec<String> = inputs
         .iter()
         .map(|input| input.submission_id.to_string())
@@ -81,6 +86,7 @@ where
     tracing::debug!(
         target: crate::LOG_TARGET,
         session_id = %payload.session_id,
+        agent_id,
         taken,
         submission_ids = ?submission_ids,
         "steer_input_injected"

@@ -8,7 +8,6 @@ use crate::v2::loop_runtime::{
     session::settlement::{
         SESSION_SERVICE_REQUIRED, append_completed_block, block_message, session_service,
     },
-    support::log,
 };
 use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, LoopInput, UsageSummary};
 use model_access_contracts::inference::StopReason;
@@ -27,7 +26,7 @@ use model_access_contracts::{
     LlmRuntimeService,
     inference::{
         AdapterCall, CallControls, CallPurpose, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
-        ModelTargetOptions, ModelUsage, PrepareCallOptions, ReasoningDelta,
+        ModelTargetOptions, ModelUsage, PrepareCallOptions,
     },
 };
 use std::{
@@ -54,7 +53,9 @@ impl LoopEngine {
                 agent_telemetry::event!(Warn, "llm_runtime_service_lookup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    { "error.type" = error.code() },
+                    session_id = %ctx.input.session_id,
+                    agent_id = %ctx.input.agent_context.agent_id,
+                    "error.type" = error.code(),
                     "llm_runtime_service_lookup_failed"
                 );
                 return match error {
@@ -234,16 +235,10 @@ async fn request_model(
     // 记住消息标识是因为重试会让下一次尝试换一个标识，缓冲的块仍属于上一次尝试。
     let mut pending: Option<(String, ContentBlock)> = None;
     let mut attempt = None;
-    let print_chunks = log::model_chunk_logging_enabled();
-    // Count the full request stream independently of the local per-chunk log switch.
+    // Count the full request stream for terminal diagnostics and telemetry.
     let mut telemetry_chunks = 0u64;
-    let mut chunk_sequence = 0i32;
     while let Some(chunk) = chunks.next().await {
         telemetry_chunks = telemetry_chunks.saturating_add(1);
-        if print_chunks {
-            chunk_sequence += 1i32;
-            log_model_chunk(chunk_sequence, &chunk);
-        }
         if let Chunk::BlockCompleted { block, .. } = &chunk {
             match calls.record(block) {
                 Ok(true) => {}
@@ -275,6 +270,7 @@ async fn request_model(
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %ctx.input.session_id,
+                agent_id = %ctx.input.agent_context.agent_id,
                 run_id = %ctx.run_id(),
                 "model stream cancelled before publication completed"
             );
@@ -448,6 +444,16 @@ async fn request_model(
                     input_tokens = known_usage.map(|u| u.input_tokens),
                     output_tokens = known_usage.map(|u| u.output_tokens),
                 );
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %ctx.input.session_id,
+                    agent_id = %ctx.input.agent_context.agent_id,
+                    stream_chunks = telemetry_chunks,
+                    category = ?failure.category,
+                    input_tokens = known_usage.map(|u| u.input_tokens),
+                    output_tokens = known_usage.map(|u| u.output_tokens),
+                    "model_stream_failed"
+                );
                 // 末块被会话拒写时，失败终态和已知用量仍要归集到本轮，再报告写入失败。
                 if let Err(error) = append_result {
                     record_failed_llm_call(
@@ -541,95 +547,6 @@ async fn write_block(
     )
     .await
     .map_err(|error| (LoopErrorReason::HandlerFailed, error))
-}
-
-/// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
-fn log_model_chunk(sequence: i32, chunk: &Chunk) {
-    match chunk {
-        Chunk::Start(header) => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "block_start",
-            attempt_id = header.attempt_id,
-            "model_chunk"
-        ),
-        Chunk::TextDelta { block_index, text } => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "text_delta",
-            block_index,
-            text_chars = text.chars().count(),
-            "model_chunk"
-        ),
-        Chunk::ReasoningDelta { block_index, delta } => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "reasoning_delta",
-            block_index,
-            reasoning_chars = match delta {
-                ReasoningDelta::Thinking { text, .. } => text.chars().count(),
-            },
-            "model_chunk"
-        ),
-        Chunk::ToolCallDelta { block_index, delta } => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "tool_call_delta",
-            block_index,
-            partial_json_chars = delta.partial_json.chars().count(),
-            "model_chunk"
-        ),
-        Chunk::BlockCompleted { block_index, .. } => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "block_completed",
-            block_index,
-            "model_chunk"
-        ),
-        Chunk::Usage(usage) => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "usage",
-            input_tokens = usage.input_tokens,
-            output_tokens = usage.output_tokens,
-            cached_input_tokens = usage.cached_input_tokens,
-            "model_chunk"
-        ),
-        Chunk::Finish(Ok(reply)) => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "finish",
-            status = "ok",
-            content_blocks = reply.content.len(),
-            input_tokens = reply.usage.input_tokens,
-            output_tokens = reply.usage.output_tokens,
-            "model_chunk"
-        ),
-        Chunk::Finish(Err(failure)) => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "finish",
-            status = "error",
-            category = ?failure.category,
-            "model_chunk"
-        ),
-        Chunk::Extension {
-            block_index, kind, ..
-        } => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "extension",
-            block_index = ?block_index,
-            kind_chars = kind.chars().count(),
-            "model_chunk"
-        ),
-        _ => tracing::debug!(
-            target: LOG_TARGET,
-            sequence,
-            chunk_type = "unknown",
-            "model_chunk"
-        ),
-    }
 }
 
 #[derive(Default)]
@@ -789,6 +706,8 @@ async fn apply_llm_request_pre_waterfall(
     );
     tracing::debug!(
         target: LOG_TARGET,
+        session_id = %ctx.input.session_id,
+        agent_id = %ctx.input.agent_context.agent_id,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
         run_id = %ctx.run_id(),
         turn_id = %ctx.turn().summary.turn_id,
@@ -814,6 +733,8 @@ async fn apply_llm_request_pre_waterfall(
             );
             tracing::debug!(
                 target: LOG_TARGET,
+                session_id = %ctx.input.session_id,
+                agent_id = %ctx.input.agent_context.agent_id,
                 waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
                 run_id = %ctx.run_id(),
                 turn_id = %ctx.turn().summary.turn_id,
@@ -832,6 +753,8 @@ async fn apply_llm_request_pre_waterfall(
     );
     tracing::debug!(
         target: LOG_TARGET,
+        session_id = %ctx.input.session_id,
+        agent_id = %ctx.input.agent_context.agent_id,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
         run_id = %ctx.run_id(),
         turn_id = %ctx.turn().summary.turn_id,

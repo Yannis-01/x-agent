@@ -205,6 +205,7 @@ pub(crate) async fn model_permit(
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = input.session_id.as_str(),
+                    agent_id = input.agent_context.agent_id.as_str(),
                     reason = "recovery_phase_unexpected",
                     phase = ?other,
                     "session_unavailable"
