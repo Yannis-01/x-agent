@@ -1,4 +1,4 @@
-use super::{SseEventBusService, encode, routing::EventRouting};
+use super::{SseEventBusService, encode, observation::Subscription, routing::EventRouting};
 use agent_event_journal::{EventJournal, EventView, JournalError, JournalRecord};
 use axum::response::sse::{Event as SseEvent, Sse};
 use futures_util::{Future, FutureExt, Stream, stream};
@@ -35,7 +35,8 @@ pub fn create_global_sse_stream(
 }
 
 struct SseStreamState {
-    _observation: Option<core_contracts::sse_event::EventRegistration>,
+    subscription: Subscription,
+    _admission: Option<core_contracts::sse_event::EventRegistration>,
     bus: SseEventBusService,
     journal: Arc<EventJournal>,
     view: EventView,
@@ -77,7 +78,8 @@ fn open_stream(
     let observation = options.admission.or_else(|| bus.stream_registration().ok());
     let finished = observation.is_none() || !view.global && view.workspace.is_none();
     let state = SseStreamState {
-        _observation: observation,
+        subscription: Subscription::start(global),
+        _admission: observation,
         retirement: bus.retirement(),
         bus,
         journal,
@@ -98,10 +100,24 @@ fn open_stream(
         cursor_frames: options.cursor_frames.unwrap_or(true),
         journal_controls: options.cursor_frames == Some(true),
     };
+    if finished {
+        state.subscription.context.complete("rejected");
+    }
     stream::unfold(state, |mut state| async move {
-        let frame = state.next_frame().await?;
+        let connecting = !state.connected;
+        let context = state.subscription.context.clone();
+        let Some(frame) = agent_observation::in_turn(Some(context), state.next_frame()).await
+        else {
+            state.subscription.context.complete("completed");
+            return None;
+        };
         if frame.is_err() {
+            state.subscription.failed("sse_output");
             state.finished = true;
+        } else if state.finished {
+            state.subscription.failed("stream_reset");
+        } else if connecting {
+            state.subscription.context.log("sse.connected");
         }
         Some((frame, state))
     })
@@ -109,6 +125,15 @@ fn open_stream(
 
 impl SseStreamState {
     fn encode(&self, frame: SseOutputFrame, cursor: Option<&str>) -> Result<SseEvent, io::Error> {
+        self.encode_with_parent(frame, cursor, None)
+    }
+
+    fn encode_with_parent(
+        &self,
+        frame: SseOutputFrame,
+        cursor: Option<&str>,
+        parent: Option<&str>,
+    ) -> Result<SseEvent, io::Error> {
         catch_unwind(AssertUnwindSafe(|| {
             let wire = if self.journal_controls && !matches!(&frame, SseOutputFrame::Data { .. }) {
                 // Cursor-aware control frames are journal metadata. Business
@@ -117,7 +142,13 @@ impl SseStreamState {
             } else {
                 self.bus.convert_output(&frame).map_err(io::Error::other)?
             };
-            encode::frame(wire, cursor, self.bus.limits().max_frame_bytes)
+            let max = self.bus.limits().max_frame_bytes;
+            match parent {
+                Some(parent) if self.subscription.negotiated => {
+                    encode::traced_frame(wire, self.view.global, parent, cursor, max)
+                }
+                _ => encode::frame(&wire, cursor, max),
+            }
         }))
         .unwrap_or_else(|_| Err(io::Error::other("SSE output adapter panicked")))
     }
@@ -156,7 +187,7 @@ impl SseStreamState {
                 };
                 let next_position = record.event.sequence;
                 let next_cursor = self.journal.cursor(&self.view, next_position);
-                let result = self.encode(
+                let result = self.encode_with_parent(
                     SseOutputFrame::Data {
                         event,
                         fact_id: record.event.id,
@@ -164,6 +195,7 @@ impl SseStreamState {
                         global: self.view.global,
                     },
                     self.cursor_frames.then_some(next_cursor.as_str()),
+                    record.traceparent.as_deref(),
                 );
                 match result {
                     Ok(frame) => {

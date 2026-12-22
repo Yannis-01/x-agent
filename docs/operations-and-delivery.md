@@ -265,7 +265,7 @@ python -B scripts/service_acceptance.py --execute --server <codeagent 可执行�
 
 服务端通过部署环境中的 `CODEAGENT_OTLP_ENDPOINT` 显式启用 OTLP gRPC。该地址必须是 HTTPS，或使用 IP 字面量的 HTTP 回环地址。HTTPS 使用系统信任根。部署者可在 HTTPS 下通过 `CODEAGENT_OTLP_BEARER_TOKEN` 提供认证，通过 `CODEAGENT_OTLP_SAMPLE_PERCENT` 设置 0 至 100 的 Trace 采样比例，默认 100。无效配置只写本机告警，服务仍可启动。通用 `OTEL_EXPORTER_OTLP_ENDPOINT` 不会启用导出。
 
-当前服务入口和 HTTP 中间件记录服务生命周期、请求响应状态和耗时。后台调度器为每次 Turn 派发创建 Trace，其中模型、Worker/WASI 工具和 WASI 记忆适配的调用按子 span 关联。选定的 Worker/WASI 文本调用收到该 Trace 的 trace_id，独立的请求标识保持原有规则。提交 Turn 的 HTTP Trace、审批续跑的新派发以及服务重启后的派发目前各自生成 Trace。
+当前服务入口和 HTTP 中间件记录服务生命周期、请求响应状态和耗时。旧版持久 Turn 的后台派发循环已移除，不能再通过该调度器的派发 Trace 判断 V2 对话是否运行。
 
 遥测只记录受控类型、结果、重试标记和耗时，不采集 URL、业务标识、请求头、正文、工作区路径或凭据。导出采用有界批处理。Collector 暂时不可用时，本机服务继续运行，失败批次可能丢失。
 

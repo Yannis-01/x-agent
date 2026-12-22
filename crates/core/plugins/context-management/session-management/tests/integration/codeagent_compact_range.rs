@@ -8,7 +8,9 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::plugin::codeagent::compact_range::{
     CompactRangeConfig, CompactRangePlugin,
 };
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context::{
+    ContextPlugin, ContextPluginConfig,
+};
 use context_management_contracts::QuerySource;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::{
@@ -62,7 +64,9 @@ async fn mounted(
         .await
         .unwrap();
     root.plugin(FakePromptPlugin, prompt.clone()).await.unwrap();
-    root.plugin(ContextPlugin, ()).await.unwrap();
+    root.plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     if let Some(enabled) = with_compact_range {
         root.plugin(CompactRangePlugin, CompactRangeConfig::explicit(enabled))
             .await

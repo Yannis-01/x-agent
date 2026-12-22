@@ -370,6 +370,7 @@ fn batched_retries_share_receipts_and_publish_progress_once_before_broadcast() {
             let writes = bus.activity.clone();
             let reply = tx.clone();
             WriteEntry {
+                traceparent: None,
                 request: agent_event_journal::BatchAppend {
                     workspace: Some("/queue".into()),
                     publication_key: format!("progress:{index}"),

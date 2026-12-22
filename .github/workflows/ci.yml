@@ -24,6 +24,24 @@ jobs:
           python3 -B scripts/check_test_layout.py
           python3 -B -m unittest discover -s scripts/tests -p test_plugin_boundaries.py
           python3 -B scripts/check_plugin_boundaries.py
+          python3 -B -m unittest discover -s scripts/tests -p test_check_architecture_principles.py
+          python3 -B -m unittest discover -s scripts/tests -p test_architecture_constraints.py
+          python3 -B scripts/check_architecture_principles.py
+          python3 -B scripts/check_architecture_constraints.py
+          python3 -B scripts/check_domain_purity.py
+          python3 -B -m unittest discover -s scripts/tests -p test_cohesion.py
+          python3 -B -m unittest discover -s scripts/tests -p test_architecture_ratchet.py
+          python3 -B scripts/analyze_cohesion.py --report tmp/ci/cohesion-report.json
+          python3 -B scripts/check_architecture_ratchet.py
+          python3 -B -m unittest discover -s scripts/tests -p test_service_dependencies.py
+          python3 -B scripts/check_service_dependencies.py
+          python3 -B -m unittest discover -s scripts/tests -p test_design_authority.py
+          python3 -B -m unittest discover -s scripts/tests -p test_sbom_provenance.py
+          python3 -B scripts/check_design_authority.py
+          python3 -B scripts/check_sbom_provenance.py
+          python3 -B -m unittest discover -s scripts/tests -p test_spec_test_traceability.py
+          python3 -B scripts/check_spec_test_traceability.py
+          python3 -B scripts/check_product_definition.py --self-test
       - run: rustup update stable --no-self-update
       - run: rustup component add --toolchain stable rustfmt
       - name: Export OpenAPI contracts from the Core host

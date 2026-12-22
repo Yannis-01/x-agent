@@ -1,4 +1,4 @@
-﻿//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
+//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
 use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, PermissionPolicy};
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;
@@ -15,6 +15,7 @@ use crate::contracts::services::permission_rules::{
     EditPermissionRulesService, RuleManagementService,
 };
 use crate::permission_evaluate::EvaluatePermission;
+use crate::permission_evaluate::ExemptToolRegistry;
 use crate::permission_evaluate::handle_tool_execute_before::handle_tool_execute_before;
 use crate::permission_evaluate::list_available_permission_modes::ListAvailablePermissionModesImpl;
 use crate::permission_evaluate::session_mode_switch::{SessionModeQuerier, SessionModeSwitcher};
@@ -422,15 +423,35 @@ impl Plugin for PermissionEvaluatePlugin {
             move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
                 let session_id = envelope.session_id();
                 let payload = envelope.properties;
-                if let Some(mode) = payload
+                let explicit = payload
                     .params
                     // 键名与接口契约一致，是 `permission_mode`；`permissionMode` 是早期接口和命令行
                     // 使用的键名，继续兼容。
                     .get("permission_mode")
                     .or_else(|| payload.params.get("permissionMode"))
                     .and_then(serde_json::Value::as_str)
-                {
-                    creation_records.set_initial_mode(&session_id.to_string(), mode);
+                    .map(str::to_owned);
+                // 分叉或子会话没有携带显式模式时，沿用父会话当前生效的模式。
+                let mode = explicit.or_else(|| {
+                    payload
+                        .parent_session_id
+                        .as_ref()
+                        .and_then(|parent| {
+                            creation_records.find_session_permission_mode(parent.as_str())
+                        })
+                        .map(|snapshot| snapshot.binding.mode_id)
+                });
+                // 不落盘的派生会话没有转录，也没有可写的会话元数据：权限状态只保存在内存。
+                let in_memory = payload
+                    .params
+                    .get("disablePersistence")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if in_memory {
+                    creation_records
+                        .set_in_memory_session(&session_id.to_string(), mode.as_deref());
+                } else if let Some(mode) = mode {
+                    creation_records.set_initial_mode(&session_id.to_string(), &mode);
                 }
                 Ok(())
             },
@@ -597,13 +618,19 @@ impl Plugin for PermissionEvaluatePlugin {
         // 监听工具运行时的 tool.execute.before：每次工具调用执行前做一次权限判断。
         // 判断为允许或拒绝时直接给出结论；判断为询问时交给工具运行时发起 tool.execute.ask，
         // 由审批插件等待用户回复。
+        let exempt_tools = Arc::new(ExemptToolRegistry::new());
+        ctx.provide(Arc::new(
+            permission_contracts::PermissionExemptToolsService::new(exempt_tools.clone()),
+        ))
+        .map_err(std::io::Error::other)?;
         let engine = Arc::new(EvaluatePermission::new(
             Arc::new(CordisGetPermissionMode(ctx.context().clone())),
             Arc::new(CordisGetPermissionCheckRules(ctx.context().clone())),
             // 权限判断、可用模式查询和对外服务使用同一个会话权限状态对象。
             shared_sessions.clone(),
             config.clone(),
-        ));
+        )
+        .with_exempt_tools(exempt_tools));
         // 额外工作目录由本领域注册系统提示词段注入内容：组装器不再接收目录清单。
         // 段落与权限判断共用同一个编排器，模型看到的目录就是判断时放行的目录。
         crate::prompt_section::register(&ctx, Arc::clone(&engine))?;
@@ -635,6 +662,12 @@ impl Plugin for PermissionEvaluatePlugin {
                     let engine = authority.clone();
                     let call = tool_call_from_policy(request.input().execution());
                     let approved_reasons = request.input().reasons().to_vec();
+                    let exempt = crate::permission_evaluate::handle_tool_execute_before::is_exempt_from_permission(
+                        call.tool_name.as_str(),
+                    ) || engine.is_tool_exempt(
+                        request.input().execution().registration().source(),
+                        call.tool_name.as_str(),
+                    );
                     Box::pin(async move {
                         let resolution = next.run(request).await?;
                         if !matches!(resolution, AskResolution::Allow) {
@@ -643,9 +676,7 @@ impl Plugin for PermissionEvaluatePlugin {
                         // plan 模式工具和问答工具的询问不来自普通权限判断（例如退出 plan 模式
                         // 来自拦截事件），批准后不做权限重校验，否则 plan 模式对写操作的拒绝
                         // 会覆盖用户刚刚给出的批准。
-                        if crate::permission_evaluate::handle_tool_execute_before::is_exempt_from_permission(
-                            call.tool_name.as_str(),
-                        ) {
+                        if exempt {
                             return Ok(resolution);
                         }
                         let Ok(current) = engine.evaluate_permission(call).await else {

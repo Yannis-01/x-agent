@@ -66,6 +66,7 @@ impl Plugin for CompactRangePlugin {
             .optional::<ContextPromptService>()
             .optional::<ContextTokenMeterService>()
             .optional::<SessionMetaService>()
+            .optional::<context_management_contracts::session::service::SessionViewLogService>()
             .optional::<ToolCatalogService>()
             .optional::<ModelSelector>()
             .optional::<ToolRuntimeService>()

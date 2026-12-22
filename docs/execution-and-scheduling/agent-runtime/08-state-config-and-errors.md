@@ -92,7 +92,7 @@ pub fn compute_status(
 
 ### 9.2 状态快照与日志
 
-状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`，外层带统一的事件信封），监听方错误不打断状态机。读取 `status()` / `list()` 时采样到的 Loop 状态写回状态机里的 `loop_status`，查询本身不唤醒订阅者。
+状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`，外层使用契约仓 `EventEnvelope::now` 生成统一的事件信封），监听方错误不打断状态机。读取 `status()` / `list()` 时采样到的 Loop 状态写回状态机里的 `loop_status`，查询本身不唤醒订阅者。
 
 **一种采样结果不写回。** 真实的 Loop 句柄在交出报告之前就回到空闲。查询恰好在"Loop 已回到空闲"和"这次 Run 结算"之间发生时，采到的是空闲，而这次 Run 仍占用活动槽位、还没有进入续推占位。这时 Runtime 不把采到的空闲写回状态机：结算要靠状态机里"Loop 仍在运行"这个条件，才会经状态机结束这次 Run 的 Loop；提前写回会让结算跳过这一步，回到空闲的对外状态变化因此丢失，续推询问也不再发布。
 

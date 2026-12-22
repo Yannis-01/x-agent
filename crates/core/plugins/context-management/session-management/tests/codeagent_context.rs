@@ -30,7 +30,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopSta
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context::{
+    ContextPlugin, ContextPluginConfig,
+};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
 use context_management_contracts::QuerySource;
@@ -106,7 +108,9 @@ async fn mounted_with(
     let (runtime, root) = support::runtime();
     root.plugin(support::FakeSessionPlugin, fake).await.unwrap();
     root.plugin(FakePromptPlugin, prompt).await.unwrap();
-    root.plugin(ContextPlugin, ()).await.unwrap();
+    root.plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     let context = root.service_snapshot::<ContextService>().unwrap();
     (runtime, root, context)
 }
@@ -125,7 +129,9 @@ where
     root.plugin(support::FakeSessionPlugin, fake).await.unwrap();
     root.plugin(FakePromptPlugin, prompt).await.unwrap();
     setup(root.clone()).await;
-    root.plugin(ContextPlugin, ()).await.unwrap();
+    root.plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     let context = root.service_snapshot::<ContextService>().unwrap();
     (runtime, root, context)
 }
@@ -1603,3 +1609,5 @@ mod session;
 mod session_usage;
 #[path = "codeagent_context/system_prompt.rs"]
 mod system_prompt;
+#[path = "codeagent_context/usage.rs"]
+mod usage;

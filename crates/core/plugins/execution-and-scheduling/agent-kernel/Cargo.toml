@@ -28,6 +28,7 @@ serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+codeagent-plugin-session-state = { path = "../../session-state" }
 agent-core-embedded = { path = "../../../../common/agent-core-embedded" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 # 差分测试（sdv_loop_diff）：同一 Cordis 监听器分别驱动 v2 正本与 AgentKernel。

@@ -55,6 +55,7 @@ fn envelope(domain: &str, schema_version: u32, payload: &serde_json::Value) -> s
 }
 
 /// 每个候选域：Rust domain_digest 重算必须等于独立推导的黄金摘要。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn digest_vectors_match_independent_golden() {
     let f = fixture();
@@ -72,6 +73,7 @@ fn digest_vectors_match_independent_golden() {
 }
 
 /// 信封规范化 JSON 必须与独立推导一致（排序键、紧凑分隔符、UTF-8）。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn canonical_json_matches_independent_derivation() {
     let f = fixture();
@@ -89,6 +91,7 @@ fn canonical_json_matches_independent_derivation() {
 /// 独立交叉核验：用公开 sha256_hex＋canonical_json 重组成信封
 /// {domain,schema_version,payload} 并直接哈希规范化字节，不调用 domain_digest，
 /// 验证其组合逻辑与黄金值一致。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn independent_envelope_composition_cross_check() {
     let f = fixture();
@@ -105,6 +108,7 @@ fn independent_envelope_composition_cross_check() {
 }
 
 /// 黄金向量稳定：同一输入多次重算摘要不变（确定性）。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn digest_vectors_stable_across_recomputation() {
     let f = fixture();
@@ -121,6 +125,7 @@ fn digest_vectors_stable_across_recomputation() {
 }
 
 /// 域分离：同一 payload 在不同域摘要不同，禁止跨域比较。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn domain_separation_holds() {
     let payload = serde_json::json!({"call_id": "call-a", "x": 1});
@@ -136,6 +141,7 @@ fn domain_separation_holds() {
 }
 
 /// schema_version 绑定进信封：同域同 payload 不同 schema_version 摘要不同。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn schema_version_is_bound_into_envelope() {
     let payload = serde_json::json!({"call_id": "call-a", "x": 1});
@@ -146,6 +152,7 @@ fn schema_version_is_bound_into_envelope() {
 
 /// 信封字段来自参数而非 payload：payload 内伪造 domain/schema_version 键
 /// 不能冒充其他域或其他版本的摘要。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn payload_cannot_spoof_envelope_fields() {
     let spoof = serde_json::json!({
@@ -167,6 +174,7 @@ fn payload_cannot_spoof_envelope_fields() {
 }
 
 /// 规范化性质：对象键排序、紧凑分隔符；键序不同的等价对象摘要相同。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn canonical_json_sorts_keys_and_is_compact() {
     let ordered = serde_json::json!({"a": 1, "b": 2, "c": 3});
@@ -237,6 +245,7 @@ fn pending_domains_documented_without_fabrication() {
 
 /// 生产摘要助手与通用域摘要一致：run_binding/tool_outcome/fact_payload 助手
 /// 等于对 DTO 投影调用 domain_digest（链接助手与黄金向量域）。
+// covers: AK-F-009, AK-F-012
 #[test]
 fn production_helpers_align_with_domain_digest() {
     let binding = support::binding();

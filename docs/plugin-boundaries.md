@@ -42,7 +42,7 @@ examples/plugins/                    # 可运行插件示例、Cargo 项目和�
 
 Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，跟随上游默认分支，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
 
-`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环已从 `agent-runtime` 删除；宿主暂时经 `bootstrap/src/mock_runtime` 的占位实现保持编译，Turn 执行降级为不可用，待 V2 补齐宿主持久 Turn 后再替换。
+`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。V2 对话由 `agent-runtime` 的会话 Worker 驱动。旧版持久 Turn 内核及轮询派发循环已移除。`bootstrap-runtime` 保留审批续期和维护排空。
 
 根目录 `contracts/` 保存跨语言 Proto、JSON Schema 和逻辑插件清单；`crates/core/contracts/` 保存 Core 专有的 Service 槽、SDK 与业务插件的契约子 crate；核心插件与公共能力的领域端口和 Service 槽在独立仓 CodeAgentContracts 的各 `<名称>-contracts` crate 中。例如，`contracts/schemas/codeagent/v1/client/CreateSession.schema.json` 规定客户端 JSON 请求字段，`context-management-contracts` 中的 `SessionCreator` 规定进程内创建会话的 Rust 接口，其 `services` 模块中的 `SessionCreateService` 提供 Cordis 服务槽。传输边界负责解析、鉴权并转换为内部命令。
 
@@ -87,7 +87,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `execution-and-scheduling` | `subagent` | `codeagent-plugin-subagent` | MVP，子代理派发插件：定义解析、门控、执行形态、结果台账与恢复；注册 `Agent`（派发）与 `SendMessage`（给既有子代理投递）两个工具（恒注册，不读特性开关）与两条子代理恢复 REST；发布 `SubagentService`（`codeagent.agent.subagent`）与 `SubagentMetadataService`（`codeagent.agent.subagent-metadata`）；任务端口适配器与 `agent_team` 共享（`crates/common/task-jobs-adapter`） |
 | `execution-and-scheduling` | `agent_team` | `codeagent-plugin-agent-team` | MVP，团队编排插件：档案、邮箱、身份、生命周期、关闭、审批、回收与事件；注册 `TeamCreate`/`Teammate`/`TeamMessage`/`TeamDelete` 四个工具（`team.enabled` 打开才注册，关闭即不注册）与五条团队 REST；发布 `AgentTeamService`（`codeagent.agent.team`）；与 `subagent` 插件之间零依赖、零运行时调用 |
 | `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | 会话调度、对话执行、Turn 检查点与恢复 |
-| `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP，进程内协作任务宿主与 Turn 调度器 |
+| `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP，进程内协作任务宿主与后台服务生命周期管理 |
 | `task-jobs`（根级） | `task_jobs` | `codeagent-plugin-task-jobs` | MVP，模型侧后台任务的注册表；不占业务域 |
 | `interfaces-and-services` | `http_server` | `codeagent-plugin-http-server` | MVP |
 | `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |

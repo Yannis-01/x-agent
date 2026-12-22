@@ -1,34 +1,28 @@
-//! Native Provider 每轮保留已验证进程租约，缺失或不匹配时直接收束。
+//! 原生 Provider 的接纳身份查询与审批续期回执重放。
 
 use super::{
-    super::{SchedulerSettings, model_observation::TextObservation, supervise},
-    DispatchRuntime, load_pin, matches_binding,
+    super::{SchedulerSettings, supervise},
+    DispatchRuntime,
 };
 use crate::mock_runtime::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-    TextProviderIdentity,
+    CheckpointSealKey, KernelLimits, KernelModelProvider, KernelTextGateway, TextProviderIdentity,
 };
-use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState,
     approval::renewal::Renewal,
-    model_inference::BoundTurnRuntime,
     service::plugin_admin_runtime::PluginAdminRuntime,
-    turn_runner::{
-        TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled, selected_store,
-    },
+    turn_runner::{TurnRunnerError, selected_store},
 };
-use codeagent_plugin_cac_llm::provider_for_turn;
-use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::ErrorCategory;
-use std::{io, sync::Arc};
+use codeagent_plugin_session_management::storage::ApprovalRenewalReceipt;
+use std::io;
 use tokio::{sync::watch, task::spawn_blocking};
 
 // 签名 Manifest 要求有效 SemVer，停用或失联快照无法与任何 Worker 匹配。
 const NO_NATIVE_PROVIDER_VERSION: &str = "unavailable";
 
 pub(crate) struct NativeDispatch<G> {
-    pub(crate) gateway: G,
+    /// 保持网关与宿主服务的生命周期一致。
+    pub(crate) _gateway: G,
     pub(crate) runtime: PluginAdminRuntime,
     pub(crate) checkpoint_key: Option<CheckpointSealKey>,
     pub(crate) settings: SchedulerSettings,
@@ -66,64 +60,6 @@ impl<G: KernelTextGateway> NativeDispatch<G> {
 }
 
 impl<G: KernelTextGateway> DispatchRuntime for NativeDispatch<G> {
-    async fn execute(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        context: KernelContext,
-        approval: Option<LinkedApprovalState>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-        if let Some(disposition) = approval {
-            // 已签名 Worker Provider 只提供模型文本，不拥有任何需审批的工具。
-            if disposition == LinkedApprovalState::Approved {
-                return Err(TurnRunnerError::ContextMismatch);
-            }
-            let key = self
-                .checkpoint_key
-                .as_ref()
-                .ok_or(TurnRunnerError::CheckpointKeyRequired)?;
-            return close_scheduled_approval(state, turn, context, disposition, key).await;
-        }
-        let store = state.storage.as_ref().ok_or(TurnRunnerError::NoStorage)?;
-        let pin = load_pin(state, turn).await?;
-        let (active, previous) = self.runtime.provider_candidates();
-        let selected = match &pin {
-            Some(pin) => active
-                .into_iter()
-                .chain(previous)
-                .find(|provider| matches_binding(provider, pin)),
-            None => active,
-        };
-        let Some(selected) = selected else {
-            let category = if self.runtime.manager_available()
-                && pin
-                    .as_ref()
-                    .is_some_and(|pin| pin.plugin_version != NO_NATIVE_PROVIDER_VERSION)
-            {
-                ErrorCategory::Conflict
-            } else {
-                ErrorCategory::Unavailable
-            };
-            return reject_scheduled(state, turn, &context, shutdown, category).await;
-        };
-        let observer = selected
-            .text_provider_identity()
-            .map(|identity| TextObservation::new(store.clone(), identity));
-        let provider = provider_for_turn(selected.model_ref(), Arc::new(selected.clone()));
-        let runtime = BoundTurnRuntime::new(&provider, state);
-        let mut runner = state
-            .turn_runner(&selected, &self.gateway)?
-            .with_model_runtime(&runtime);
-        if let Some(observer) = &observer {
-            runner = runner.with_model_observer(observer);
-        }
-        runner
-            .run_scheduled(state, turn, context, &shutdown)
-            .await
-            .map(Some)
-    }
-
     async fn renew(
         &self,
         state: &ServerState,

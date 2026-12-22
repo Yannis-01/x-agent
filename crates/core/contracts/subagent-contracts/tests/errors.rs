@@ -45,6 +45,11 @@ fn codes_are_stable() {
         "concurrency_exceeded"
     );
     assert_eq!(
+        SubagentError::InstanceLimit.code(),
+        "instance_limit",
+        "a capacity rejection has its own code, not the generic runtime one"
+    );
+    assert_eq!(
         SubagentError::NestedAsyncSubagentNotAllowed.code(),
         "nested_async_subagent_not_allowed"
     );

@@ -8,7 +8,9 @@ mod load;
 mod raw_scan;
 mod store;
 mod stream;
+mod stream_parallel;
 mod time;
+mod uuid_bloom;
 mod write_engine;
 mod write_init;
 

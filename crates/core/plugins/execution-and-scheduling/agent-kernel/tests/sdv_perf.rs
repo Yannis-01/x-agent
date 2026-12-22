@@ -135,6 +135,7 @@ async fn streaming_commit_counts(deltas: usize) -> (u64, u64, Vec<u64>) {
     )
 }
 
+// covers: AK-F-005
 #[tokio::test]
 async fn incremental_deltas_do_not_write_runstore() {
     let (base_commits, base_facts, _) = streaming_commit_counts(0).await;
@@ -186,6 +187,7 @@ async fn incremental_deltas_do_not_write_runstore() {
 }
 
 /// 有界扫描背压：分页有界、背压排空、零/非法 limit 拒绝。
+// covers: AK-F-014
 #[tokio::test]
 async fn bounded_scan_backpressure_paginates_and_rejects_invalid() {
     let store = Arc::new(MemoryRunStore::new());
@@ -259,6 +261,7 @@ async fn bounded_scan_backpressure_paginates_and_rejects_invalid() {
 }
 
 /// 分位算法正确性：已知样本的 P50/P95/P99（线性插值与最近秩）。
+// covers: AK-F-017
 #[test]
 fn quantile_algorithm_correctness() {
     let samples: Vec<u64> = (1..=100).collect();
@@ -282,6 +285,7 @@ fn quantile_algorithm_correctness() {
 }
 
 /// 性能框架可运行：跑全部工作负载，产出含原始样本与分位算法的报告并回读。
+// covers: AK-F-017
 #[tokio::test]
 async fn perf_framework_produces_report() {
     let mut workloads = Vec::new();
@@ -395,6 +399,7 @@ async fn perf_framework_produces_report() {
 }
 
 /// 黄金两轮事实提交时延样本可采集且分位可计算。
+// covers: AK-F-017
 #[tokio::test]
 async fn golden_two_round_commit_latency_samples() {
     let w = measure_on(
@@ -415,6 +420,7 @@ async fn golden_two_round_commit_latency_samples() {
 }
 
 /// 审批恢复事实提交时延样本可采集。
+// covers: AK-F-017
 #[tokio::test]
 async fn approval_recovery_commit_latency_samples() {
     let w = measure_on(
@@ -430,6 +436,7 @@ async fn approval_recovery_commit_latency_samples() {
 }
 
 /// 持久化提交时延样本可采集（SQLite 引擎）。
+// covers: AK-F-017
 #[tokio::test]
 async fn durable_commit_latency_samples() {
     let db = support::temp_db();

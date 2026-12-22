@@ -6,6 +6,8 @@ environment_management_contracts::declare!(
     "memory_management.auto_experience",
     Field::new("CODEAGENT3_MEMORY_FORK_IDLE_TIMEOUT_MS")
         .description("Idle timeout in milliseconds for headless memory extraction forks."),
+    Field::new("CODEAGENT3_MEMORY_DIR_OVERRIDE")
+        .description("Overrides the auto-memory directory without tilde expansion."),
     Field::new("CODEAGENT3_REMOTE_MEMORY_DIR")
         .description("Remote persistent memory base directory."),
     Field::new("CODEAGENT3_DISABLE_AUTO_MEMORY").description("Disables auto memory when truthy."),

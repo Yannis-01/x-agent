@@ -82,6 +82,7 @@ pub mod approval;
 pub mod archive;
 pub mod attachments;
 pub mod events;
+pub mod history;
 pub mod identity;
 pub mod launch;
 pub mod lease;
@@ -91,8 +92,10 @@ pub mod location;
 pub mod mailbox;
 pub mod members;
 pub mod mode;
+pub(crate) mod observe;
 pub(crate) mod plan;
 pub mod probe;
+pub mod progress;
 pub mod recovery;
 pub mod shutdown;
 mod state;
@@ -107,6 +110,7 @@ pub use attachments::{
     register, register_mappers, unregister,
 };
 pub use events::TeamEventSink;
+pub use history::{TaskHistoryLayer, TaskHistoryOutcome, TaskHistoryRecord};
 pub use identity::{IdentityLayer, IdentityResolver, cross_check};
 pub use launch::{
     LaunchFuture, LaunchSpec, LaunchedPane, PaneLauncher, SubprocessPaneLauncher, iterm2_script,
@@ -123,6 +127,7 @@ pub use probe::{
     DegradeReason, HostEnvironment, HostOs, RuntimeProbe, Selection, StaticProbe, backend_name,
     current_os, select_backend,
 };
+pub use progress::TeamProgress;
 pub use recovery::{OrphanSweeper, RetainReason, RetainedTeam};
 pub use shutdown::{ConvergenceReport, ShutdownCoordinator};
 pub use types::{TeamPaths, TeamSessionState};
@@ -223,6 +228,10 @@ pub struct TeamPorts {
     pub settings: Option<Arc<SettingsProvider>>,
     /// 规则编辑服务（可选）：派生成员时把 `allowed_paths` 写成会话级 allow 规则。
     pub permission_rules: Option<Arc<EditPermissionRulesService>>,
+    /// 成员进度表：存活超时判定读取最近阶段与进展时刻。
+    pub progress: Arc<TeamProgress>,
+    /// 任务历史层：每轮结算追加一条记录，按保留期清理。
+    pub history: Arc<TaskHistoryLayer>,
     /// 团队目录布局：解散团队时整目录删除。
     pub paths: TeamPaths,
 }
@@ -307,6 +316,11 @@ impl TeamCoordinator {
         Arc::clone(&self.cache)
     }
 
+    /// 成员进度表；存活巡检与诊断读同一份。
+    pub fn progress(&self) -> Arc<TeamProgress> {
+        Arc::clone(&self.ports.progress)
+    }
+
     /// 绑定调用方，返回把"这次调用是谁"固定下来的视图。
     ///
     /// 视图借用协调器（不复制端口、缓存与计数），因此只能在本次调用的调用栈里使用；宿主在每次
@@ -319,6 +333,64 @@ impl TeamCoordinator {
                 agent_id,
             },
         }
+    }
+
+    /// 读一次全局 `cleanupPeriodDays`；缺失、非数字或非正数时按 30 天。
+    async fn cleanup_period_days(&self, session_id: &SessionId) -> u64 {
+        const FIELD: &str = "cleanupPeriodDays";
+        const DEFAULT: u64 = 30;
+        let Some(settings) = self.ports.settings.as_ref() else {
+            return DEFAULT;
+        };
+        let Ok(cwd) = self.ports.session.api.get_cwd(session_id) else {
+            return DEFAULT;
+        };
+        let Ok(workspace) = settings
+            .bind_workspace(WorkspaceBinding {
+                root: cwd.clone(),
+                directory: cwd,
+                enabled_sources: None,
+                flag_document: None,
+            })
+            .await
+        else {
+            return DEFAULT;
+        };
+        let Ok(ConfigRead::Workspace(view)) = settings.read_config(&workspace, None).await else {
+            return DEFAULT;
+        };
+        view.effective
+            .get(FIELD)
+            .and_then(|value| value.as_number())
+            .and_then(|number| number.as_str().parse::<u64>().ok())
+            .filter(|days| *days > 0)
+            .unwrap_or(DEFAULT)
+    }
+
+    /// 按每支团队的全局保留期清理任务历史；单队失败只 WARN，继续下一队。
+    pub async fn prune_task_history_as(&self) -> Result<(), AgentTeamError> {
+        let manifests = self.ports.archive.list().await?;
+        for manifest in manifests {
+            let days = match &manifest.leader_session {
+                Some(session) => self.cleanup_period_days(session).await,
+                None => 30,
+            };
+            let cutoff = Utc::now() - chrono::Duration::days(i64::try_from(days).unwrap_or(30));
+            if self
+                .ports
+                .history
+                .prune(&manifest.name, cutoff)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    team_name = %manifest.name,
+                    "the task history could not be pruned"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// 读一次 `teammateDefaultModel` 并解析成团队快照。
@@ -385,6 +457,7 @@ impl TeamCoordinator {
         teammate_mode: Option<RuntimeLocation>,
         allowed_paths: Vec<AllowedPath>,
     ) -> Result<TeamInfo, AgentTeamError> {
+        let started = Instant::now();
         let name = name.trim();
         validate_team_name(name)?;
         let entries = self.ports.archive.scan().await?;
@@ -453,6 +526,12 @@ impl TeamCoordinator {
         // 5. leader 的冻结选项：成员轮次结算后唤醒 leader 的唯一来路（裁决 95）。
         self.supply_leader_options(&stored);
         self.refresh_cache(&caller.session_id).await;
+        observe::creation_finished(
+            &stored.name,
+            "succeeded",
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            0,
+        );
         Ok(team_info(&stored))
     }
 
@@ -515,6 +594,10 @@ impl TeamCoordinator {
                 .await?;
             if result.status != MemberOperationStatus::Terminated {
                 active_members.push(member.name.clone());
+            } else {
+                self.ports
+                    .progress
+                    .forget(&SessionId::from(member.member_agent_id.as_str()));
             }
         }
         // 3. 删除之前再确认一次名册：还有成员就不删（删除不可恢复）。
@@ -586,7 +669,7 @@ impl TeamCoordinator {
                     behavior: RuleBehavior::Allow,
                     rule_value: PermissionRuleValue {
                         tool_name: template.tool.to_owned(),
-                        rule_content: Some(template.content),
+                        rule_content: Some(template.content.clone()),
                     },
                     directory: None,
                     workspace: None,
@@ -598,6 +681,18 @@ impl TeamCoordinator {
                         team_name = %manifest.name,
                         member_name = %member.name,
                         "an allowed-path session rule was not applied"
+                    );
+                } else {
+                    let mut rules = BTreeMap::new();
+                    rules.insert(
+                        "content".to_owned(),
+                        serde_json::Value::String(template.content.clone()),
+                    );
+                    self.ports.events.permission_update(
+                        &manifest.name,
+                        template.tool,
+                        rules,
+                        "allow",
                     );
                 }
             }
@@ -714,6 +809,8 @@ impl TeamCoordinator {
             pre_plan_mode,
         };
         self.append_member(&team_name, member.clone()).await?;
+        let progress_session = SessionId::from(member.member_agent_id.as_str());
+        self.ports.progress.track(progress_session.clone());
         // 会话建好、首轮提交之前把团队允许路径转成该成员的会话规则；失败只告警，不阻断派生。
         self.apply_allowed_paths(&manifest, &member, &caller.session_id)
             .await;
@@ -735,6 +832,7 @@ impl TeamCoordinator {
                 Ok(info)
             }
             Err(error) => {
+                self.ports.progress.forget(&progress_session);
                 if let Err(cleanup) =
                     remove_member(&*self.ports.archive, &team_name, &member.name).await
                 {
@@ -907,6 +1005,17 @@ impl TeamCoordinator {
         let manifest = self.ports.archive.load(team_name).await?;
         ensure_leader(&manifest, caller)?;
         let result = self.ports.shutdown.terminate(team_name, member_name).await;
+        if let Ok(result) = &result
+            && result.status == MemberOperationStatus::Terminated
+            && let Some(member) = manifest
+                .members
+                .iter()
+                .find(|member| member.name == member_name)
+        {
+            self.ports
+                .progress
+                .forget(&SessionId::from(member.member_agent_id.as_str()));
+        }
         // 终止会写名册：leader 身份缓存按保守口径失效。
         self.cache.forget_leader_identity(&caller.session_id);
         result
@@ -1021,6 +1130,9 @@ impl TeamCoordinator {
             // 已知代价：若 save 的内容被磁盘优先合并掉、确认又失败，重试会对同一成员再发一次
             // ——这里接受"重复"而不是"丢失"（消费方可按成员与 revision 去重）。
             for change in &applied {
+                self.ports
+                    .events
+                    .mode_set_request(&team_name, &change.current_mode);
                 self.ports.events.member_mode_changed(
                     &team_name,
                     &change.member_name,
@@ -1191,9 +1303,16 @@ impl TeamCoordinator {
     /// 7 天）与"无活跃成员"是它防误删的全部边界。同一进程里重新装配本插件时，这个前提不再成立，
     /// 宿主需要保证没有别的活跃会话（见 [`recovery`] 的模块文档）。
     pub(crate) async fn sweep_orphans_as(&self) -> Result<Vec<String>, AgentTeamError> {
+        let started = Instant::now();
         let swept = self.ports.sweeper.sweep_all().await?;
         // 与显式调用同一口径：删掉的团队可能还留在 leader 身份缓存里。
         self.cache.clear_leader_identities();
+        observe::recovery_finished(
+            None,
+            "succeeded",
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            swept.len(),
+        );
         Ok(swept)
     }
 
@@ -1278,6 +1397,73 @@ impl TeamCoordinator {
 
     /// 对一支团队的每个成员做一次存活观测，返回每个成员的报告。
     ///
+    /// 扫描所有团队的进程内成员，终止已经超过阶段阈值与缓冲的成员。
+    ///
+    /// 进度表由运行时事件维护；没有进度记录的成员（例如本进程恢复出的旧成员）跳过，避免把
+    /// "没有观测"误判成"没有进展"。终止失败只记 WARN，下一拍重试。
+    pub async fn reap_stale_members_as(&self) -> Result<(), AgentTeamError> {
+        let manifests = self.ports.archive.list().await?;
+        let now = Instant::now();
+        let thresholds = HeartbeatThresholds::default();
+        for manifest in manifests {
+            for member in &manifest.members {
+                if member.backend != TeamBackend::InProcess
+                    || member.status != MemberStatus::Running
+                {
+                    continue;
+                }
+                let session = SessionId::from(member.member_agent_id.as_str());
+                let Some(progress) = self.ports.progress.snapshot(&session) else {
+                    continue;
+                };
+                let Ok(snapshot) = self.ports.runtime.api.status(&session) else {
+                    continue;
+                };
+                let report = evaluate(
+                    &LivenessInput {
+                        snapshot: &snapshot,
+                        stage: Some(progress.phase),
+                        last_progress: Some(progress.last_progress),
+                        now,
+                        member_name: &member.name,
+                    },
+                    &thresholds,
+                );
+                if report.alive {
+                    continue;
+                }
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    team_name = %manifest.name,
+                    member_name = %member.name,
+                    phase = ?report.phase,
+                    "a stale team member was terminated"
+                );
+                match self
+                    .ports
+                    .shutdown
+                    .terminate_with_reason(&manifest.name, &member.name, "terminated")
+                    .await
+                {
+                    Ok(result) if result.status == MemberOperationStatus::Terminated => {
+                        self.ports.progress.forget(&session);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            target: crate::LOG_TARGET,
+                            team_name = %manifest.name,
+                            member_name = %member.name,
+                            code = error.code(),
+                            "a stale team member could not be terminated"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 团队名先按单段路径名校验，不合法返回 `Internal { detail: "invalid team name" }`。
     /// 只读：不写心跳文件、不因为判定失联就终止成员。`stage` 与 `last_progress` 都给 `None`：本期
     /// 没有进程内的阶段记录源，判定因此按"运行时状态 + 无进展"计算（空闲永不判死，见 [`liveness`]）。

@@ -2175,7 +2175,7 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 | `latestEvaluation` | 最近一次评估的结果和理由，没有评估过时为空 |
 | `createdAt`、`updatedAt` | 创建时间和最后修改时间 |
 
-`show` 和 `clear` 在没有目标时返回空（`null`）。需要确认替换时返回 409，错误类别是 `pending_goal_replacement`，错误信息里带有当前目标、新目标和确认的方式；客户端要显示当前目标时用 `show` 取回。
+`show` 和 `clear` 在没有目标时返回空（`null`）。需要确认替换时返回 409，错误码是 `session.goal.pending_replacement`，错误信息里带有当前目标、新目标和确认的方式；客户端要显示当前目标时用 `show` 取回。
 
 目标写入成功、但运行没有启动时，请求以错误结束，错误信息说明运行为什么没有启动。这时目标已经保存。有一种例外：目标在提交运行之前被清除（例如从另一个入口清除了它）。这时错误信息说明目标已保存但已被清除、没有启动运行，客户端用 `show` 重新读取目标。
 
@@ -2185,8 +2185,8 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 |---|---|---|
 | `show` | 无 | 返回目标 |
 | `set`，没有目标或目标是 `complete` | `objective` 非空 | 创建，启动 Run |
-| `set`，已有未完成目标，文本相同 | `objective` 非空 | 不新建目标。不带 `tokenBudget` 字段时保留现有预算；目标因此从 `paused` 或 `budget_limited` 回到 `active` 时启动 Run，否则只改预算 |
-| `set`，已有未完成目标，文本不同，`confirmed` 为假或未提供 | `objective` 非空 | 写入待替换记录，返回 409（`pending_goal_replacement`） |
+| `set`，已有未完成目标，文本相同 | `objective` 非空 | 不新建目标。不带 `tokenBudget` 字段时清除现有预算；目标因此从 `paused` 或 `budget_limited` 回到 `active` 时启动 Run，否则只改预算 |
+| `set`，已有未完成目标，文本不同，`confirmed` 为假或未提供 | `objective` 非空 | 写入待替换记录，返回 409（`session.goal.pending_replacement`） |
 | `set`，已有待替换记录，`confirmed` 为真 | 四项内容与记录一致 | 执行替换，启动 Run |
 | `budget` | 必须带 `tokenBudget`：给出预算是设置，传 `null` 是清除 | 设置或清除预算。`budget_limited` 的目标因此恢复时启动 Run |
 | `pause` | 目标是 `active` | 暂停 |
@@ -2195,28 +2195,28 @@ Core 里目前没有其他业务插件修改 `pre/context` 载荷里的工具名
 
 #### 9.3.3 错误码
 
-HTTP 辅助库里已经为 goal 定义了错误类别，并规定了每个类别允许的状态码（`crates/common/plugin-http/src/api_error.rs:45-51`、`:69-95`）。本设计直接使用它们，不新增错误类别。
+HTTP 辅助库里已经为 goal 定义了错误类别，并规定了每个类别允许的状态码（`crates/common/plugin-http/src/api_error.rs:45-51`、`:69-95`）。goal 接口在这些类别外使用稳定的 `session.goal` 错误码命名空间，并保留 3.2 基线中的历史别名。
 
 | 情况 | 错误类别 | 状态码 |
 |---|---|---|
-| 需要目标的操作（`budget`、`pause`、`resume`）在没有目标时执行。`show` 和 `clear` 不在此列：没有目标时它们返回 `null`，算成功 | `no_current_goal` | 404 |
-| 需要先确认替换 | `pending_goal_replacement` | 409 |
-| 确认替换时没有待替换记录，或内容不一致 | `no_pending_replacement` | 409 |
-| 暂停一个不是 `active` 的目标 | `only_active_can_pause` | 409 |
-| 恢复一个不是 `paused` 的目标 | `only_paused_can_resume` | 409 |
-| 对预算触顶的目标恢复，或给出的新预算不高于已用 token | `only_paused_can_resume` | 409 |
+| 需要目标的操作（`budget`、`pause`、`resume`）在没有目标时执行。`show` 和 `clear` 不在此列：没有目标时它们返回 `null`，算成功 | `session.goal.not_found` | 404 |
+| 需要先确认替换 | `session.goal.pending_replacement` | 409 |
+| 确认替换时没有待替换记录，或内容不一致 | `session.goal.no_pending_replacement` | 409 |
+| 暂停一个不是 `active` 的目标 | `session.goal.only_active_can_pause` | 409 |
+| 恢复一个不是 `paused` 的目标 | `session.goal.only_paused_can_resume` | 409 |
+| 对预算触顶的目标恢复，或给出的新预算不高于已用 token | `session.goal.only_paused_can_resume` | 409 |
 | 请求没有登录身份 | 不属于 goal 的错误类别，由 HTTP 服务层按通用规则处理 | 401 |
-| 请求的内容不合规：目标文本为空或超过 4000 个字符；`set` 没有带 `objective`；`budget` 没有带 `tokenBudget`；预算不是正整数 | `invalid_request` | 400 |
-| 写入时发现目标已被别的写入方改过，或者写入之后被覆盖 | `conflict` | 409 |
-| 目标已保存，但运行没有启动：会话已有的代理实例与目标启动运行所要求的身份不一致（Runtime 返回“配置冲突”） | `conflict` | 409 |
-| 目标已保存，但运行没有启动：目标写入之后、提交之前被清除（例如从另一个入口清除了它）。客户端用 `show` 重新读取目标 | `conflict` | 409 |
-| 目标已保存，但运行没有启动：装配里没有 Agent Runtime | `service_unavailable` | 503 |
-| 读取或写入目标失败 | `server_error` | 500 |
-| 目标已保存，但运行没有启动：Runtime 因为其他原因没有受理启动运行的请求 | `server_error` | 500 |
+| 请求的内容不合规：目标文本为空或超过 4000 个字符；`set` 没有带 `objective`；`budget` 没有带 `tokenBudget`；预算不是正整数 | `session.goal.invalid_request` | 400 |
+| 写入时发现目标已被别的写入方改过，或者写入之后被覆盖 | `session.goal.conflict` | 409 |
+| 目标已保存，但运行没有启动：会话已有的代理实例与目标启动运行所要求的身份不一致（Runtime 返回“配置冲突”） | `session.goal.conflict` | 409 |
+| 目标已保存，但运行没有启动：目标写入之后、提交之前被清除（例如从另一个入口清除了它）。客户端用 `show` 重新读取目标 | `session.goal.conflict` | 409 |
+| 目标已保存，但运行没有启动：装配里没有 Agent Runtime | `session.goal.service_unavailable` | 503 |
+| 读取或写入目标失败 | `session.goal.server_error` | 500 |
+| 目标已保存，但运行没有启动：Runtime 因为其他原因没有受理启动运行的请求 | `session.goal.server_error` | 500 |
 
-响应里另有一个按请求路径生成的错误原因（辅助库的 `ApiError::reason()` 返回它），形式是 `session.<错误类别>`，例如 `session.no_current_goal`、`session.server_error`。生成规则见 `crates/common/plugin-http/src/api_error.rs` 的 `default_error_code`。
+响应里另有一个 goal 专用的错误原因（辅助库的 `ApiError::reason()` 返回它），形式是 `session.goal.<错误类别>`。3.2 基线中的 `NoCurrentGoal` 和 `PendingGoalReplacement` 分别使用 `not_found` 和 `pending_replacement` 这两个历史别名，其他类别沿用公共错误类别名。
 
-"没有目标"返回 404 而不是 409。这是现有辅助库的规定：`no_current_goal` 只允许 404。
+"没有目标"返回 404。这是现有辅助库的规定：`NoCurrentGoal` 只允许 404。
 
 #### 9.3.4 会话正在运行时
 

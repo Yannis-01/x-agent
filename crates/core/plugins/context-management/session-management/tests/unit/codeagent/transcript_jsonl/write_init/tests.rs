@@ -17,8 +17,33 @@ fn assert_matches_loaded(path: &std::path::Path) {
         "has_records mismatch"
     );
     assert_eq!(init.revision, loaded.revision(), "revision mismatch");
+    let expected_messages = loaded.records.iter().fold(0_u64, |total, record| {
+        total.saturating_add(entry_message_count(&record.entry))
+    });
+    assert_eq!(
+        init.message_count, expected_messages,
+        "message_count mismatch"
+    );
     assert!(init.identity.is_empty(), "write init scan must stay lazy");
     assert!(!init.identity_loaded);
+    if !loaded.records.is_empty() {
+        assert!(init.bloom_loaded);
+        for record in &loaded.records {
+            if let Some(uuid) = record.entry.get("uuid").and_then(|value| value.as_str())
+                && !uuid.is_empty()
+            {
+                assert!(
+                    init.bloom.may_contain_uuid(uuid),
+                    "bloom must include {uuid}"
+                );
+            }
+        }
+        assert!(
+            !init
+                .bloom
+                .may_contain_uuid("missing-uuid-that-was-never-written")
+        );
+    }
     let with_identity = scan_blocking_impl(path, true);
     assert!(with_identity.identity_loaded || loaded.records.is_empty());
     assert_eq!(
@@ -55,7 +80,7 @@ fn modern_transcript_matches_full_load() {
             "subtype": "init",
             "uuid": "init",
             "timestamp": "2026-01-01T00:00:00.000Z",
-            "_codeagentRevision": 0,
+            "revision": 0,
             "format": 2,
             "cwd": "/w",
         })),
@@ -63,21 +88,21 @@ fn modern_transcript_matches_full_load() {
             "type": "user",
             "uuid": "u-1",
             "timestamp": "2026-01-01T00:00:01.000Z",
-            "_codeagentRevision": 1,
+            "revision": 1,
             "message": {"role": "user", "content": "hi"},
         })),
         encode(json!({
             "type": "user",
             "uuid": "u-2",
             "timestamp": "2026-01-01T00:00:02.000Z",
-            "_codeagentRevision": 4,
+            "revision": 4,
             "message": {"role": "user", "content": "there"},
         })),
         encode(json!({
             "type": "user",
             "uuid": "u-1",
             "timestamp": "2026-01-01T00:00:03.000Z",
-            "_codeagentRevision": 5,
+            "revision": 5,
             "message": {"role": "user", "content": "duplicate uuid"},
         })),
         encode(json!({
@@ -86,18 +111,19 @@ fn modern_transcript_matches_full_load() {
             "isMute": true,
             "uuid": "m-1",
             "timestamp": "2026-01-01T00:00:04.000Z",
-            "_codeagentRevision": 7,
+            "revision": 7,
             "plugin_name": "p",
             "name": "n",
             "value": "v",
         })),
         // 行首含带转义反斜杠的路径（Windows cwd），且修订号排在路径之后。
-        b"{\"type\":\"user\",\"uuid\":\"u-3\",\"timestamp\":\"2026-01-01T00:00:05.000Z\",\"cwd\":\"D:\\\\work\\\\dir\",\"_codeagentRevision\":8,\"message\":{\"role\":\"user\",\"content\":\"win\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-3\",\"timestamp\":\"2026-01-01T00:00:05.000Z\",\"cwd\":\"D:\\\\work\\\\dir\",\"revision\":8,\"message\":{\"role\":\"user\",\"content\":\"win\"}}\n".to_vec(),
     ];
     let path = write("modern.jsonl", &lines);
     assert_matches_loaded(&path);
     let init = scan_blocking(&path);
     assert_eq!(init.revision, 9);
+    assert_eq!(init.message_count, 4);
     assert_eq!(init.format, Some(2));
     let identity = scan_blocking_impl(&path, true).identity;
     assert_eq!(identity.get("u-1"), Some(1), "重复 uuid 取首个修订号");
@@ -107,7 +133,7 @@ fn modern_transcript_matches_full_load() {
 
 #[test]
 fn modern_line_with_escaped_path_uses_prefix_scan() {
-    let line = b"{\"type\":\"user\",\"uuid\":\"u-9\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"D:\\\\work\",\"_codeagentRevision\":6,\"message\":{\"content\":\"x\"}}";
+    let line = b"{\"type\":\"user\",\"uuid\":\"u-9\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"D:\\\\work\",\"revision\":6,\"message\":{\"content\":\"x\"}}";
     let scanned = scan_modern_line(line).expect("writer-shaped line should take the fast path");
     assert_eq!(scanned.revision, 6);
     assert_eq!(scanned.uuid.as_deref(), Some("u-9"));
@@ -123,10 +149,7 @@ fn modern_line_with_escaped_path_uses_prefix_scan() {
         )
         .is_none()
     );
-    assert!(
-        scan_modern_line(b"{\"type\":\"unknown\",\"uuid\":\"u-9\",\"_codeagentRevision\":1}")
-            .is_none()
-    );
+    assert!(scan_modern_line(b"{\"type\":\"unknown\",\"uuid\":\"u-9\",\"revision\":1}").is_none());
 }
 
 #[test]
@@ -173,14 +196,14 @@ fn branch_pointer_and_modern_lines_match_full_load() {
             "type": "user",
             "uuid": "own-0",
             "timestamp": "2026-01-01T00:00:00.000Z",
-            "_codeagentRevision": 0,
+            "revision": 0,
             "message": {"role": "user", "content": "a"},
         })),
         encode(json!({
             "type": "user",
             "uuid": "own-1",
             "timestamp": "2026-01-01T00:00:01.000Z",
-            "_codeagentRevision": 1,
+            "revision": 1,
             "message": {"role": "user", "content": "b"},
         })),
     ];
@@ -227,7 +250,7 @@ fn streaming_scan_matches_full_load_for_large_file() {
             "type": "user",
             "uuid": format!("u-{index}"),
             "timestamp": "2026-01-01T00:00:00.000Z",
-            "_codeagentRevision": index as u64 + 1,
+            "revision": index as u64 + 1,
             "message": {"role": "user", "content": "x".repeat(800)},
         })));
     }

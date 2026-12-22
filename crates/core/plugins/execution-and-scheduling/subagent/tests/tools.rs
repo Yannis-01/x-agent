@@ -304,6 +304,34 @@ async fn a_failing_dispatch_is_denied_with_the_stable_cause_and_without_the_deta
     );
 }
 
+#[tokio::test]
+async fn a_capacity_rejection_tells_the_model_to_stop_retrying() {
+    // 现场：模型在实例上限下连续派发 374 次，每次只看到「the agent run failed」，无法判断
+    // 重试是否还有意义。容量拒绝必须有独立的码和一句可执行的说明。
+    let harness = Harness::new();
+    harness.runtime.fail_run(AgentError::InstanceLimit);
+    let definition = agent_definition(&harness);
+
+    let output = definition
+        .execute(execution(
+            json!({ "description": "review", "prompt": "say hi" }),
+        ))
+        .await
+        .expect("a denied dispatch is still a body result");
+    let ToolBodyOutput::Denied { reason, code } = output else {
+        panic!("a capacity rejection is denied, not produced");
+    };
+
+    assert_eq!(code.as_deref(), Some("instance_limit"));
+    assert_eq!(
+        reason,
+        "the agent runtime is at its instance limit, so another agent cannot start now; \
+         do not keep retrying, finish the task yourself or report the limit to the caller"
+    );
+    // 说明仍然是固定句子：上游原文（可能含本机路径）不进入工具载荷。
+    assert!(!reason.contains("agent.runtime"), "{reason}");
+}
+
 /// 布置一条**已收场**的子代理记录：派发过一次同步子代理。
 ///
 /// 台账只由协调器登记，而本文件的装配直接走执行层，因此这里显式补登记与终态通知——与生产

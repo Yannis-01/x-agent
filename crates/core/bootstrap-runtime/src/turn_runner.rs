@@ -6,20 +6,18 @@ use crate::mock_runtime::agent_loop::{
 };
 use crate::mock_runtime::application::TurnSnapshot;
 use crate::{ServerState, approval::is_runtime_approval_id, observability::turn_metrics};
-use codeagent_plugin_session_management::storage::LinkedApprovalState;
 use core_contracts::{ApprovalId, ErrorCategory, PublicModelError, TurnId, TurnState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 
 mod checkpoint;
-pub(crate) use checkpoint::{capture_snapshot, selected_store};
+pub(crate) use checkpoint::selected_store;
 mod claim;
 mod models;
 mod provider_pin;
 
-use checkpoint::runtime::{ResolvedCheckpoint, RuntimeApproval};
+use checkpoint::runtime::RuntimeApproval;
 use checkpoint::{ResumeRequest, consume_checked, persist_waiting};
 use claim::{PreparedTurn, prepare_turn};
 pub(crate) use claim::{TurnContextPlugin, TurnContextService, read_context_error};
@@ -73,33 +71,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         &self,
         state: &ServerState,
         turn_id: &TurnId,
-        context: KernelContext,
-    ) -> Result<TurnRunOutcome, TurnRunnerError> {
-        self.run_active_checked(state, turn_id, context, None).await
-    }
-
-    pub(crate) async fn run_scheduled(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        context: KernelContext,
-        shutdown: &watch::Receiver<bool>,
-    ) -> Result<TurnRunOutcome, TurnRunnerError> {
-        self.run_active_checked(
-            state,
-            &turn.turn_id,
-            context,
-            Some((turn.state_version, shutdown)),
-        )
-        .await
-    }
-
-    async fn run_active_checked(
-        &self,
-        state: &ServerState,
-        turn_id: &TurnId,
         mut context: KernelContext,
-        scheduled: Option<(i64, &watch::Receiver<bool>)>,
     ) -> Result<TurnRunOutcome, TurnRunnerError> {
         let dispatch_start = Instant::now();
         if context.call.turn_id.as_ref() != Some(turn_id)
@@ -117,7 +89,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         let selected_turn = turn_id.clone();
         let scope = context.call.clone();
         let max_context_bytes = context.limits.max_context_bytes;
-        let start_conditions = scheduled.map(|(version, shutdown)| (version, shutdown.clone()));
         let PreparedTurn {
             mut machine,
             history,
@@ -125,17 +96,9 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             workspace,
             retry_budget,
             runtime,
-        } = spawn_blocking(move || {
-            prepare_turn(
-                &owner,
-                &selected_turn,
-                &scope,
-                start_conditions,
-                max_context_bytes,
-            )
-        })
-        .await
-        .map_err(TurnRunnerError::Background)??;
+        } = spawn_blocking(move || prepare_turn(&owner, &selected_turn, &scope, max_context_bytes))
+            .await
+            .map_err(TurnRunnerError::Background)??;
         context.call.workspace_id = Some(workspace);
         if let Some(runtime) = &runtime {
             // 部署重启可以调整冻结字段，旧 Turn 仍保留更严格的原时限与检索边界。
@@ -186,8 +149,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             }
             Err(error) => Err(error),
         };
-        self.record_outcome(state, machine, context, outcome, scheduled.is_some())
-            .await
+        self.record_outcome(state, machine, context, outcome).await
     }
 
     /// 审批提交后消费句柄。内核重新通过能力门禁，已完成的模型步骤不会重复执行。
@@ -218,7 +180,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                 key: key.clone(),
                 original: Some((machine, checkpoint)),
                 authorization: None,
-                shutdown: None,
             };
             return self.run_checked_approval(state, request).await;
         }
@@ -234,8 +195,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .continue_turn(&mut machine, checkpoint, &context)
             .await;
         drop(signals);
-        self.record_outcome(&owner, machine, context, outcome, false)
-            .await
+        self.record_outcome(&owner, machine, context, outcome).await
     }
 
     /// 由可信应用使用原已固定的 Provider 和门禁恢复等待中的 Turn。
@@ -263,71 +223,9 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                 key,
                 original: None,
                 authorization: None,
-                shutdown: None,
             },
         )
         .await
-    }
-
-    /// 调度器依据持久决定和签名检查点尝试接续当前等待版本。
-    pub(crate) async fn run_scheduled_approval(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        mut context: KernelContext,
-        disposition: LinkedApprovalState,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-        if disposition != LinkedApprovalState::Approved {
-            let key = self
-                .checkpoint_key
-                .as_ref()
-                .ok_or(TurnRunnerError::CheckpointKeyRequired)?;
-            return close_scheduled_approval(state, turn, context, disposition, key).await;
-        }
-        let key = self
-            .checkpoint_key
-            .clone()
-            .ok_or(TurnRunnerError::CheckpointKeyRequired)?;
-        let owner = state.clone();
-        let turn_id = turn.turn_id.clone();
-        let version = turn.state_version;
-        let read_key = key.clone();
-        let saved = spawn_blocking(move || {
-            ResolvedCheckpoint::load(&owner, &turn_id, version, &read_key, false)
-        })
-        .await
-        .map_err(TurnRunnerError::Background)??;
-        saved.scope(&mut context)?;
-        let checkpoint = saved
-            .checkpoint
-            .as_ref()
-            .ok_or(TurnRunnerError::ContextMismatch)?;
-        let (capability, provider) = self
-            .kernel
-            .approval_capability(checkpoint, &context)
-            .ok_or(TurnRunnerError::ContextMismatch)?;
-        let authorization = RuntimeApproval::new(checkpoint, &context, capability, provider)?;
-        // 当前 Provider 和能力组合不符合签名绑定，保留已批准的等待版本。
-        authorization
-            .require_matches(checkpoint)
-            .map_err(|_| TurnRunnerError::PinnedRouteUnavailable)?;
-        self.run_checked_approval(
-            state,
-            ResumeRequest {
-                state: state.clone(),
-                turn_id: turn.turn_id.clone(),
-                approval_id: checkpoint.approval_id().clone(),
-                waiting_version: version,
-                context,
-                key,
-                original: None,
-                authorization: Some(authorization),
-                shutdown: Some(shutdown),
-            },
-        )
-        .await
-        .map(Some)
     }
 
     async fn run_checked_approval(
@@ -336,7 +234,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         request: ResumeRequest,
     ) -> Result<TurnRunOutcome, TurnRunnerError> {
         provider_pin::verify_approval_credential_route(state, &request.turn_id).await?;
-        let scheduled = request.shutdown.is_some();
         let (mut machine, checkpoint, mut context) =
             spawn_blocking(move || consume_checked(request))
                 .await
@@ -349,8 +246,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             .continue_turn(&mut machine, checkpoint, &context)
             .await;
         drop(signals);
-        self.record_outcome(state, machine, context, outcome, scheduled)
-            .await
+        self.record_outcome(state, machine, context, outcome).await
     }
 
     async fn record_outcome(
@@ -359,7 +255,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         mut machine: TurnMachine,
         context: KernelContext,
         outcome: Result<KernelOutcome, KernelRunError>,
-        suspend_on_cancellation: bool,
     ) -> Result<TurnRunOutcome, TurnRunnerError> {
         match outcome {
             Ok(KernelOutcome::Completed { text, usage }) => {
@@ -433,77 +328,15 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                     },
                 ))))
             }
-            Err(error) => {
-                record_failure(state, &machine, &context, error, suspend_on_cancellation).await
-            }
+            Err(error) => record_failure(state, &machine, error).await,
         }
     }
-}
-
-/// 否决和撤销只收束审批，不依赖当前工具或模型路由。
-pub(crate) async fn close_scheduled_approval(
-    state: &ServerState,
-    turn: &TurnSnapshot,
-    mut context: KernelContext,
-    disposition: LinkedApprovalState,
-    key: &CheckpointSealKey,
-) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-    debug_assert_ne!(disposition, LinkedApprovalState::Approved);
-    let owner = state.clone();
-    let turn_id = turn.turn_id.clone();
-    let version = turn.state_version;
-    let key = key.clone();
-    spawn_blocking(move || {
-        let saved = ResolvedCheckpoint::load(&owner, &turn_id, version, &key, true)?;
-        saved.scope(&mut context)?;
-        saved.close(&owner, disposition)
-    })
-    .await
-    .map_err(TurnRunnerError::Background)??;
-    Ok(None)
-}
-
-/// 没有符合固定配置的 Provider 时保持普通失败语义，禁止请求替代模型。
-pub(crate) async fn reject_scheduled(
-    state: &ServerState,
-    turn: &TurnSnapshot,
-    context: &KernelContext,
-    shutdown: watch::Receiver<bool>,
-    reason: ErrorCategory,
-) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-    let owner = state.clone();
-    let turn_id = turn.turn_id.clone();
-    let version = turn.state_version;
-    let call = context.call.clone();
-    let PreparedTurn { machine, .. } =
-        spawn_blocking(move || prepare_turn(&owner, &turn_id, &call, Some((version, shutdown)), 0))
-            .await
-            .map_err(TurnRunnerError::Background)??;
-    let category = if machine.is_cancelled() || context.call.is_cancelled() {
-        ErrorCategory::Cancelled
-    } else {
-        reason
-    };
-    record_failure(
-        state,
-        &machine,
-        context,
-        KernelRunError::new(
-            category,
-            crate::mock_runtime::agent_loop::KernelUsage::default(),
-        ),
-        true,
-    )
-    .await
-    .map(Some)
 }
 
 async fn record_failure(
     state: &ServerState,
     machine: &TurnMachine,
-    context: &KernelContext,
     error: KernelRunError,
-    suspend_on_cancellation: bool,
 ) -> Result<TurnRunOutcome, TurnRunnerError> {
     if crate::side_effects::reconcile_unresolved(state, machine).await? {
         return Err(TurnRunnerError::Kernel(KernelRunError::new(
@@ -513,20 +346,7 @@ async fn record_failure(
     }
     // 用户取消已持久完成，由原 Turn 的取消标记通知执行副本。
     if !(error.category == ErrorCategory::Cancelled && machine.is_cancelled()) {
-        let next = if suspend_on_cancellation
-            && error.category == ErrorCategory::Cancelled
-            && context.call.is_cancelled()
-        {
-            TurnState::Suspended
-        } else {
-            TurnState::Failed
-        };
-        let model_error = if next == TurnState::Failed {
-            error.model_error()
-        } else {
-            None
-        };
-        transition(state, machine, next, model_error).await?;
+        transition(state, machine, TurnState::Failed, error.model_error()).await?;
     }
     Err(TurnRunnerError::Kernel(error))
 }
@@ -550,44 +370,4 @@ async fn transition(
     .await
     .map_err(TurnRunnerError::Background)?
     .map_err(TurnRunnerError::Persistence)
-}
-
-/// Project runner and storage errors into the supervisor's execution vocabulary.
-pub(crate) fn dispatch_result(
-    result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
-) -> codeagent_plugin_agent_runtime::dispatch_supervisor::DispatchResult<PendingApproval> {
-    use crate::TurnPersistenceError;
-    use codeagent_plugin_agent_runtime::dispatch_supervisor::{DispatchFailure, DispatchResult};
-    use codeagent_plugin_authorization_and_approval::approval::is_dispatch_checkpoint_failure;
-
-    let error = match result {
-        Ok(None | Some(TurnRunOutcome::Completed { .. })) => return DispatchResult::Released,
-        Ok(Some(TurnRunOutcome::WaitingApproval(pending))) => {
-            return DispatchResult::WaitingApproval {
-                durable: pending.is_durable(),
-                pending,
-            };
-        }
-        Err(TurnRunnerError::Shutdown) => return DispatchResult::Stopping,
-        Err(error) => error,
-    };
-    DispatchResult::Failed(match error {
-        TurnRunnerError::KernelUnavailable => DispatchFailure::Unavailable,
-        TurnRunnerError::PinnedRouteUnavailable => DispatchFailure::PinnedRouteUnavailable,
-        TurnRunnerError::NotActive
-        | TurnRunnerError::AlreadyClaimed
-        | TurnRunnerError::Kernel(_) => DispatchFailure::Terminal,
-        TurnRunnerError::CheckpointStorage(ref source)
-            if is_dispatch_checkpoint_failure(source) =>
-        {
-            DispatchFailure::ApprovalCheckpoint(std::io::Error::other(error))
-        }
-        TurnRunnerError::Storage(ref source)
-        | TurnRunnerError::Persistence(TurnPersistenceError::Storage(ref source))
-            if source.is_dispatch_storage_failure() =>
-        {
-            DispatchFailure::Storage(std::io::Error::other(error))
-        }
-        error => DispatchFailure::Other(std::io::Error::other(error)),
-    })
 }

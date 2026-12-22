@@ -1,4 +1,3 @@
-use crate::v2::envelope::envelope;
 use crate::v2::loop_runtime::{
     LoopContext, LoopEngine,
     model::types::{LlmOptions, LlmRequest, LlmRequestState},
@@ -35,11 +34,12 @@ impl LoopEngine {
         let session_id = started.session_id.clone();
         let run_id = started.run_id.clone();
         let turn_id = started.turn_id.clone();
-        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(envelope(
-            ev::ContextAssemblyStartedEvent::NAME,
-            ctx.input.session_id.to_string(),
-            started,
-        ));
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(
+            ev::EventEnvelope::now(ev::ContextAssemblyStartedEvent::NAME, started)
+                .with_source(ev::SOURCE)
+                .with_session_id(ctx.input.session_id.to_string())
+                .with_visibility(ev::ContextAssemblyStartedEvent::VISIBILITY),
+        );
         Self::report_emit_failure("loop.context_assembly_started", emitted);
         let result = self.assemble_context(ctx).await;
         let outcome = match &result {
@@ -51,16 +51,20 @@ impl LoopEngine {
                 message: message.clone(),
             },
         };
-        let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(envelope(
-            ev::ContextAssemblyCompletedEvent::NAME,
-            session_id.to_string(),
-            ev::ContextAssemblyCompleted {
-                session_id,
-                run_id,
-                turn_id,
-                outcome,
-            },
-        ));
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(
+            ev::EventEnvelope::now(
+                ev::ContextAssemblyCompletedEvent::NAME,
+                ev::ContextAssemblyCompleted {
+                    session_id,
+                    run_id,
+                    turn_id,
+                    outcome,
+                },
+            )
+            .with_source(ev::SOURCE)
+            .with_session_id(ctx.input.session_id.to_string())
+            .with_visibility(ev::ContextAssemblyCompletedEvent::VISIBILITY),
+        );
         Self::report_emit_failure("loop.context_assembly_completed", emitted);
         result.map(|_| ())
     }

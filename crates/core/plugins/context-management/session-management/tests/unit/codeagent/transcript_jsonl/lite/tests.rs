@@ -7,12 +7,11 @@ use std::time::{Duration, UNIX_EPOCH};
 /// 2026-01-01T00:00:00Z 的 epoch 毫秒（手工换算，不经被测代码）。
 const DAY_MS: u64 = 1_767_225_600_000;
 
-/// 固定的 UUID 形状会话 ID；字母序 A < B < C < D < E。
+/// 固定的 UUID 形状会话 ID；字母序 A < B < C < D。
 const SESSION_A: &str = "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6b";
 const SESSION_B: &str = "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6c";
 const SESSION_C: &str = "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6d";
 const SESSION_D: &str = "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6e";
-const SESSION_E: &str = "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6f";
 
 /// `2026-01-01T00:00:{second}Z` 的 epoch 毫秒（`second ≤ 59`）。
 fn at(second: u64) -> u64 {
@@ -67,11 +66,6 @@ fn assistant_line(n: usize, timestamp: Option<&str>) -> Vec<u8> {
         timestamp,
         json!({"content": [{"type": "text", "text": "ok"}]}),
     )
-}
-
-/// 一条 `first-prompt` 元数据行。
-fn first_prompt_line(text: serde_json::Value) -> Vec<u8> {
-    line(json!({"type": "first-prompt", "sessionId": "s", "firstPrompt": text}))
 }
 
 /// 直接按设计稿拼出 `{config_home}/projects/{project}/{name}`，不经过被测代码。
@@ -157,12 +151,6 @@ fn three_sessions(config_home: &Path) -> [PathBuf; 3] {
 }
 
 #[test]
-fn constants_match_the_design_values() {
-    assert_eq!(TAIL_WINDOW_BYTES, 64 * 1024);
-    assert_eq!(PROMPT_TRUNCATE_LENGTH, 200);
-}
-
-#[test]
 fn scan_summaries_future_is_send() {
     fn assert_send<T: Send>(_: &T) {}
     let layout = Layout::new(Path::new("/cfg"));
@@ -208,21 +196,21 @@ async fn scan_returns_summaries_newest_first_across_projects() {
     assert_eq!(c_row.session_id.as_str(), SESSION_C);
     assert_eq!(c_row.file_size, file_size(&c));
     assert_eq!(c_row.message_count, 2);
-    assert_eq!(c_row.first_prompt.as_deref(), Some("first c"));
+    assert_eq!(c_row.first_prompt, None);
     assert_eq!(c_row.created_at, at(5));
     assert_eq!(c_row.updated_at, at(59));
 
     assert_eq!(b_row.session_id.as_str(), SESSION_B);
     assert_eq!(b_row.file_size, file_size(&b));
     assert_eq!(b_row.message_count, 3);
-    assert_eq!(b_row.first_prompt.as_deref(), Some("first b"));
+    assert_eq!(b_row.first_prompt, None);
     assert_eq!(b_row.created_at, at(30));
     assert_eq!(b_row.updated_at, at(50));
 
     assert_eq!(a_row.session_id.as_str(), SESSION_A);
     assert_eq!(a_row.file_size, file_size(&a));
     assert_eq!(a_row.message_count, 2);
-    assert_eq!(a_row.first_prompt.as_deref(), Some("first a"));
+    assert_eq!(a_row.first_prompt, None);
     assert_eq!(a_row.created_at, at(10));
     assert_eq!(a_row.updated_at, at(20));
 }
@@ -275,179 +263,6 @@ async fn scan_breaks_updated_at_ties_by_session_id_ascending() {
 }
 
 #[tokio::test]
-async fn first_prompt_prefers_first_prompt_entry_then_user_text_and_truncates() {
-    let config_home = tempfile::tempdir().unwrap();
-    let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
-
-    // A：`first-prompt` 条目优先于任何 user 行，哪怕它排在 user 行之后。
-    write_file(
-        &p(SESSION_A),
-        [
-            user_line(1, "user first", None),
-            assistant_line(2, None),
-            first_prompt_line(json!("prompt from entry")),
-            user_line(3, "from user", None),
-        ]
-        .concat(),
-    );
-    // B：没有 first-prompt → 首条非旁路 user 的字符串 content。
-    write_file(
-        &p(SESSION_B),
-        [
-            assistant_line(1, None),
-            user_line(2, "from user text", None),
-            user_line(3, "later", None),
-        ]
-        .concat(),
-    );
-    // C：没有 first-prompt → content 为数组时取首个 text 块。
-    write_file(
-        &p(SESSION_C),
-        message_line(
-            "user",
-            1,
-            None,
-            json!({"content": [
-                {"type": "text", "text": "block text"},
-                {"type": "text", "text": "second block"},
-            ]}),
-        ),
-    );
-    // D：超过 200 字符 → 截到 200 字符 + "…"。
-    let long = "x".repeat(PROMPT_TRUNCATE_LENGTH + 50);
-    write_file(&p(SESSION_D), user_line(1, &long, None));
-    // E：恰好 200 字符 → 原样，不加省略号。
-    let exact = "y".repeat(PROMPT_TRUNCATE_LENGTH);
-    write_file(&p(SESSION_E), user_line(1, &exact, None));
-
-    let summaries = scan_summaries(&layout, None).await.unwrap();
-    assert_eq!(
-        by_id(&summaries, SESSION_A).first_prompt.as_deref(),
-        Some("prompt from entry")
-    );
-    assert_eq!(
-        by_id(&summaries, SESSION_B).first_prompt.as_deref(),
-        Some("from user text")
-    );
-    assert_eq!(
-        by_id(&summaries, SESSION_C).first_prompt.as_deref(),
-        Some("block text")
-    );
-    assert_eq!(
-        by_id(&summaries, SESSION_D).first_prompt,
-        Some(format!("{}…", "x".repeat(PROMPT_TRUNCATE_LENGTH)))
-    );
-    assert_eq!(by_id(&summaries, SESSION_E).first_prompt, Some(exact));
-}
-
-#[tokio::test]
-async fn first_prompt_skips_meta_users_and_content_without_text() {
-    let config_home = tempfile::tempdir().unwrap();
-    let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
-
-    // A：旁路 user（isMeta=true）、content 为数字 / 对象 / 空串 / 首 text 块为空 / 数组里没有
-    //    text 块的 user 都不算，assistant 行即使有文本也不算，直到一条真正的文本 user。
-    write_file(
-        &p(SESSION_A),
-        [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"content": [{"type": "text", "text": "meta block"}]}})),
-            line(json!({"type": "user", "uuid": "u-3", "message": {"content": 42}})),
-            line(json!({"type": "user", "uuid": "u-4", "message": {"content": {"role": "user", "content": "nested"}}})),
-            line(json!({"type": "user", "uuid": "u-5", "message": {"content": ""}})),
-            line(json!({"type": "user", "uuid": "u-6", "message": {"content": [{"type": "image"}, {"type": "text", "text": ""}]}})),
-            line(json!({"type": "user", "uuid": "u-7", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}})),
-            line(json!({"type": "user", "uuid": "u-8", "message": {"content": []}})),
-            line(json!({"type": "assistant", "uuid": "a-1", "message": {"content": "assistant text"}})),
-            line(json!({"type": "user", "uuid": "u-9", "message": {"content": [{"type": "text", "text": "real"}]}})),
-        ]
-        .concat(),
-    );
-    // B：只有旁路 user 与 assistant → 无。
-    write_file(
-        &p(SESSION_B),
-        [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
-            assistant_line(2, None),
-        ]
-        .concat(),
-    );
-    // C：first-prompt 条目的 firstPrompt 为空串 / 非字符串 → 视为无，退到 user 文本。
-    write_file(
-        &p(SESSION_C),
-        [
-            first_prompt_line(json!("")),
-            first_prompt_line(json!(123)),
-            user_line(1, "fallback", None),
-        ]
-        .concat(),
-    );
-    // D：isMeta 为 null / false / 缺失都算非旁路，只有 true 才跳过。
-    write_file(
-        &p(SESSION_D),
-        [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": null, "message": {"content": "null meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": false, "message": {"content": "false meta"}})),
-        ]
-        .concat(),
-    );
-    // E：只有非消息元数据 → 无。
-    write_file(
-        &p(SESSION_E),
-        [
-            line(json!({"type": "summary", "leafUuid": "s-1", "summary": "s"})),
-            line(json!({"type": "custom-title", "sessionId": "s", "customTitle": "t"})),
-        ]
-        .concat(),
-    );
-
-    let summaries = scan_summaries(&layout, None).await.unwrap();
-    assert_eq!(
-        by_id(&summaries, SESSION_A).first_prompt.as_deref(),
-        Some("real")
-    );
-    assert_eq!(by_id(&summaries, SESSION_B).first_prompt, None);
-    assert_eq!(
-        by_id(&summaries, SESSION_C).first_prompt.as_deref(),
-        Some("fallback")
-    );
-    assert_eq!(
-        by_id(&summaries, SESSION_D).first_prompt.as_deref(),
-        Some("null meta")
-    );
-    assert_eq!(by_id(&summaries, SESSION_E).first_prompt, None);
-}
-
-#[test]
-fn truncate_prompt_cuts_on_char_boundaries_and_only_when_too_long() {
-    // 恰好 200 字符：原样。
-    let exact = "中".repeat(PROMPT_TRUNCATE_LENGTH);
-    assert_eq!(truncate_prompt(&exact), exact);
-    // 201 个 3 字节字符：截到 200 字符 + "…"（共 201 字符、601 字节），不会在字符中间断开。
-    let truncated = truncate_prompt(&format!("{exact}中"));
-    assert_eq!(truncated.chars().count(), PROMPT_TRUNCATE_LENGTH + 1);
-    assert_eq!(truncated.len(), PROMPT_TRUNCATE_LENGTH * 3 + "…".len());
-    assert_eq!(truncated.chars().last(), Some('…'));
-    assert_eq!(truncated.trim_end_matches('…'), exact);
-    // 4 字节 emoji 同理。
-    let emoji = "🎉".repeat(PROMPT_TRUNCATE_LENGTH + 5);
-    let truncated = truncate_prompt(&emoji);
-    assert_eq!(truncated.chars().count(), PROMPT_TRUNCATE_LENGTH + 1);
-    assert_eq!(
-        truncated
-            .chars()
-            .take(PROMPT_TRUNCATE_LENGTH)
-            .collect::<String>(),
-        "🎉".repeat(PROMPT_TRUNCATE_LENGTH)
-    );
-    // 空串与短串原样。
-    assert_eq!(truncate_prompt(""), "");
-    assert_eq!(truncate_prompt("hi"), "hi");
-}
-
-#[tokio::test]
 async fn scan_counts_messages_exactly_even_beyond_tail_window() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
@@ -470,8 +285,8 @@ async fn scan_counts_messages_exactly_even_beyond_tail_window() {
     bytes.extend(line(
         json!({"type": "summary", "leafUuid": "u-2998", "summary": "tail metadata"}),
     ));
-    // 总大小远超 64KB 的 head 窗口：末尾那条带时间戳的行在窗口之外。
-    assert!(bytes.len() as u64 > TAIL_WINDOW_BYTES);
+    // 总大小远超 64KB。
+    assert!(bytes.len() as u64 > 64 * 1024);
     let path = write_file(
         &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
         &bytes,
@@ -485,11 +300,10 @@ async fn scan_counts_messages_exactly_even_beyond_tail_window() {
     assert_eq!(summary.file_size, bytes.len() as u64);
     assert_eq!(fs::metadata(&path).unwrap().len(), bytes.len() as u64);
     assert_eq!(summary.message_count, 3000);
-    // created_at / updated_at 来自全文件遍历的首 / 末个可解析时间戳（末行 summary 没有时间戳，
-    // 被跳过）；带末个时间戳的那一行在 head 窗口之外，窗口取不到。
+    // created_at / updated_at 来自首 / 末个可解析时间戳（末行 summary 没有时间戳，被跳过）。
     assert_eq!(summary.created_at, at(10));
     assert_eq!(summary.updated_at, at(59));
-    assert_eq!(summary.first_prompt.as_deref(), Some("first"));
+    assert_eq!(summary.first_prompt, None);
 }
 
 #[tokio::test]
@@ -588,46 +402,6 @@ async fn scan_falls_back_to_file_mtime_when_no_timestamp_is_parseable() {
 }
 
 #[tokio::test]
-async fn first_prompt_comes_from_the_head_window_only() {
-    let config_home = tempfile::tempdir().unwrap();
-    let layout = Layout::new(config_home.path());
-    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
-    let filler: Vec<u8> = (0..1500).flat_map(|n| assistant_line(n, None)).collect();
-    assert!(filler.len() as u64 > TAIL_WINDOW_BYTES);
-
-    // A：head 内只有 assistant，真正的首条 user 与 first-prompt 条目都在 64KB 之后 → 无。
-    write_file(
-        &p(SESSION_A),
-        [
-            filler.clone(),
-            user_line(1, "beyond head", None),
-            first_prompt_line(json!("beyond head too")),
-        ]
-        .concat(),
-    );
-    // B：head 内有 user；文件末尾的 first-prompt 条目在 head 之外，不被采用。
-    write_file(
-        &p(SESSION_B),
-        [
-            user_line(1, "head user", None),
-            filler,
-            first_prompt_line(json!("late entry")),
-        ]
-        .concat(),
-    );
-
-    let summaries = scan_summaries(&layout, None).await.unwrap();
-    assert_eq!(by_id(&summaries, SESSION_A).first_prompt, None);
-    assert_eq!(
-        by_id(&summaries, SESSION_B).first_prompt.as_deref(),
-        Some("head user")
-    );
-    // 计数仍是全文件精确值（1500 条 assistant + 1 条 user）。
-    assert_eq!(by_id(&summaries, SESSION_A).message_count, 1501);
-    assert_eq!(by_id(&summaries, SESSION_B).message_count, 1501);
-}
-
-#[tokio::test]
 async fn scan_ignores_non_project_entries_and_nested_directories() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
@@ -703,9 +477,8 @@ fn count_file_counts_every_parsed_line_including_unterminated_and_long_ones() {
 async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the_window() {
     let config_home = tempfile::tempdir().unwrap();
     let layout = Layout::new(config_home.path());
-    // 首行短（ts 10s）；末行是一条 > 64KB 的消息（ts 40s）。head 窗口里只有首行这一条完整行，
-    // 文件末尾的 64KB 全在这一行内部、没有任何完整行：按窗口取末个时间戳会一无所获，
-    // 时间戳必须来自读完了整行的全文件遍历。mtime 故意设成 2023 年，退到 mtime 会被发现。
+    // 首行短（ts 10s）；末行是一条 > 64KB 的消息（ts 40s）。时间戳必须来自读完整个末行的
+    // 尾行回扫；mtime 故意设成 2023 年，退到 mtime 会被发现。
     let giant = message_line(
         "assistant",
         2,
@@ -713,15 +486,7 @@ async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the
         json!({"content": [{"type": "text", "text": "x".repeat(200 * 1024)}]}),
     );
     let bytes = [user_line(1, "first", Some(&iso(10))), giant].concat();
-    assert!(bytes.len() as u64 > TAIL_WINDOW_BYTES);
-    let newlines_in_window = bytes[..TAIL_WINDOW_BYTES as usize]
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count();
-    assert_eq!(
-        newlines_in_window, 1,
-        "only the first line is complete inside the window"
-    );
+    assert!(bytes.len() as u64 > 64 * 1024);
     let path = write_file_with_mtime(
         &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
         &bytes,
@@ -734,7 +499,7 @@ async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the
     };
     assert_eq!((summary.created_at, summary.updated_at), (at(10), at(40)));
     assert_eq!(summary.message_count, 2);
-    assert_eq!(summary.first_prompt.as_deref(), Some("first"));
+    assert_eq!(summary.first_prompt, None);
     assert_eq!(summary.file_size, fs::metadata(&path).unwrap().len());
 }
 
@@ -829,7 +594,7 @@ async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory()
     );
     let child = &listed[1].summary;
     assert_eq!(child.message_count, 2);
-    assert_eq!(child.first_prompt.as_deref(), Some("child task"));
+    assert_eq!(child.first_prompt, None);
     assert_eq!((child.created_at, child.updated_at), (at(10), at(11)));
 }
 
@@ -911,7 +676,7 @@ fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
             "subtype": "init",
             "uuid": "init",
             "timestamp": "2026-01-01T00:00:00.000Z",
-            "_codeagentRevision": 0,
+            "revision": 0,
             "format": 2,
             "cwd": "/w"
         })),
@@ -919,7 +684,7 @@ fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
             "type": "user",
             "uuid": "u-1",
             "timestamp": "2026-01-01T00:00:01.000Z",
-            "_codeagentRevision": 1,
+            "revision": 1,
             "cwd": "D:\\work",
             "message": {"role": "user", "content": "first question"}
         })),
@@ -929,7 +694,7 @@ fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
             "isMute": true,
             "uuid": "m-1",
             "timestamp": "2026-01-01T00:00:02.000Z",
-            "_codeagentRevision": 2,
+            "revision": 2,
             "plugin_name": "p",
             "name": "n",
             "value": "v"
@@ -938,12 +703,12 @@ fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
             "type": "user",
             "uuid": "u-2",
             "timestamp": "2026-01-01T00:00:03.000Z",
-            "_codeagentRevision": 3,
+            "revision": 3,
             "cwd": "D:\\work",
             "message": {"role": "user", "content": "second question"}
         })),
         // 末尾没有换行但仍是完整 JSON 的一行：read_until 到 EOF 仍会返回它，计数语义与旧实现一致。
-        b"{\"type\":\"user\",\"uuid\":\"tail\",\"_codeagentRevision\":4}".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"tail\",\"revision\":4}".to_vec(),
     ];
     let mut bytes = Vec::new();
     for line in lines {
@@ -953,7 +718,136 @@ fn modern_written_lines_summarize_with_fast_count_and_match_parse() {
     let session_id = SessionId::from(SESSION_A);
     let summary = scan_file(&path, &session_id).expect("summary should be produced");
     assert_eq!(summary.message_count, 3);
-    assert_eq!(summary.first_prompt.as_deref(), Some("first question"));
+    assert_eq!(summary.first_prompt, None);
     assert_eq!(summary.created_at, at(0));
     assert_eq!(summary.updated_at, at(3));
+}
+
+/// 带内部累积消息数的新格式行。
+fn summarized_user_line(n: usize, text: &str, second: u64, count: u64) -> Vec<u8> {
+    let mut value = json!({
+        "type": "user",
+        "uuid": format!("u-{n}"),
+        "timestamp": iso(second),
+        "revision": n,
+        "msg_count": count,
+        "message": {"role": "user", "content": text},
+    });
+    if n == 0 {
+        value["format"] = json!(2);
+    }
+    line(value)
+}
+
+#[tokio::test]
+async fn tail_summary_reads_cumulative_message_count_and_latest_timestamp() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    let path = write_file(
+        &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
+        [
+            summarized_user_line(0, "first", 10, 1),
+            summarized_user_line(1, "second", 20, 2),
+            // 末尾元数据没有时间戳：updated_at 要回退到上一条带时间戳的记录。
+            line(json!({
+                "type": "summary",
+                "summary": "tail metadata",
+                "msg_count": 2,
+            })),
+        ]
+        .concat(),
+    );
+
+    let summaries = scan_summaries(&layout, None).await.unwrap();
+    let [summary] = summaries.as_slice() else {
+        panic!("expected exactly one summary");
+    };
+    assert_eq!(summary.message_count, 2);
+    assert_eq!(summary.first_prompt, None);
+    assert_eq!((summary.created_at, summary.updated_at), (at(10), at(20)));
+    assert_eq!(summary.file_size, fs::metadata(&path).unwrap().len());
+}
+
+#[tokio::test]
+async fn tail_summary_handles_chunk_boundaries_long_lines_and_no_trailing_newline() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    let mut bytes = summarized_user_line(0, "first", 5, 1);
+    bytes.extend(summarized_user_line(1, "middle", 10, 2));
+    // 最后一行超过回扫块大小，且没有换行结尾。
+    let long = "x".repeat(TAIL_READ_CHUNK_BYTES + 1024);
+    let mut last = summarized_user_line(2, &long, 40, 3);
+    assert_eq!(last.pop(), Some(b'\n'));
+    bytes.extend(last);
+    write_file(
+        &file_in(config_home.path(), "p", &format!("{SESSION_A}.v2.jsonl")),
+        &bytes,
+    );
+
+    let summaries = scan_summaries(&layout, None).await.unwrap();
+    let [summary] = summaries.as_slice() else {
+        panic!("expected exactly one summary");
+    };
+    assert_eq!(summary.message_count, 3);
+    assert_eq!(summary.created_at, at(5));
+    assert_eq!(summary.updated_at, at(40));
+    assert_eq!(summary.first_prompt, None);
+}
+
+#[tokio::test]
+async fn tail_summary_skips_corrupt_trailing_lines_and_falls_back_for_legacy_tail() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    let p = |id: &str| file_in(config_home.path(), "p", &format!("{id}.v2.jsonl"));
+
+    // 末尾有效换行后的坏行被跳过，仍用上一条新格式记录的累积值。
+    write_file(
+        &p(SESSION_A),
+        [summarized_user_line(0, "a", 10, 1), b"{broken\n".to_vec()].concat(),
+    );
+    // 新格式文件尾被旧写入端追加了没有累积字段的元数据行：回退全文遍历，仍给出精确值。
+    write_file(
+        &p(SESSION_B),
+        [
+            summarized_user_line(0, "b", 20, 1),
+            line(json!({"type": "summary", "summary": "legacy tail", "timestamp": iso(30)})),
+        ]
+        .concat(),
+    );
+
+    let summaries = scan_summaries(&layout, None).await.unwrap();
+    let a = by_id(&summaries, SESSION_A);
+    assert_eq!(a.message_count, 1);
+    assert_eq!(a.updated_at, at(10));
+    let b = by_id(&summaries, SESSION_B);
+    assert_eq!(b.message_count, 1);
+    assert_eq!(b.updated_at, at(30));
+}
+
+#[test]
+fn tail_lines_walks_newest_to_oldest_across_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lines.jsonl");
+    // 每行长度跨块边界，末行不带换行。
+    let mut bytes = Vec::new();
+    for index in 0..5_u32 {
+        bytes.extend_from_slice(format!("line-{index}-").as_bytes());
+        bytes.extend(std::iter::repeat_n(b'y', TAIL_READ_CHUNK_BYTES / 2 + 17));
+        if index < 4 {
+            bytes.push(b'\n');
+        }
+    }
+    fs::write(&path, &bytes).unwrap();
+    let mut file = File::open(&path).unwrap();
+    let size = file.metadata().unwrap().len();
+    let mut lines = TailLines::new(&mut file, size);
+    let mut seen = Vec::new();
+    while let Some(line) = lines.next_line().unwrap() {
+        seen.push(line);
+    }
+    assert_eq!(seen.len(), 5);
+    for (index, line) in seen.iter().enumerate() {
+        let expected = 4 - index as u32;
+        assert!(line.starts_with(format!("line-{expected}-").as_bytes()));
+    }
 }

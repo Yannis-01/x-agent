@@ -171,6 +171,7 @@ fn production_sources() -> Vec<PathBuf> {
 }
 
 /// AC-19：生产依赖只含端口契约＋SDK＋基础库，无产品宿主/具体模型/工具/传输/品牌。
+// covers: AK-F-001
 #[test]
 fn production_dependencies_only_port_contracts_and_sdk() {
     let deps = production_dependencies();
@@ -204,6 +205,7 @@ fn production_dependencies_only_port_contracts_and_sdk() {
 }
 
 /// AC-19：生产源码不引用产品宿主/具体模型/工具/品牌/测试桩。
+// covers: AK-F-001
 #[test]
 fn production_source_has_no_host_model_tool_references() {
     let sources = production_sources();
@@ -220,6 +222,7 @@ fn production_source_has_no_host_model_tool_references() {
 }
 
 /// AC-19：生产代码无运行期 unwrap/expect/panic（const 目录查找除外）。
+// covers: AK-F-001
 #[test]
 fn production_code_has_no_runtime_panic() {
     let sources = production_sources();
@@ -237,6 +240,7 @@ fn production_code_has_no_runtime_panic() {
 }
 
 /// 负向控制：检查器必须检出故意构造的禁用依赖/品牌词/运行期 panic。
+// covers: AK-F-001
 #[test]
 fn negative_control_samples_are_detected() {
     // 禁用依赖：产品宿主插件、传输 wire、未知越界依赖。
@@ -274,6 +278,7 @@ fn negative_control_samples_are_detected() {
 }
 
 /// 旁路探针零违规：黄金脚本在两存储引擎均无绕过提交门/屏障的执行。
+// covers: AK-F-001, AK-F-018
 #[tokio::test]
 async fn bypass_probe_zero_violations_on_golden() {
     for scenario in [
@@ -291,6 +296,7 @@ async fn bypass_probe_zero_violations_on_golden() {
 }
 
 /// 测试桩不进入生产依赖图：mock 设施只存在于 tests/，生产源码零引用。
+// covers: AK-F-001
 #[test]
 fn test_stubs_absent_from_production_graph() {
     let deps = production_dependencies();

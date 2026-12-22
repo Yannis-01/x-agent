@@ -9,6 +9,48 @@ fn credentials(token: &'static str) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn only_credential_verified_native_launchers_may_supply_trace_context() {
+    for (protected, native, trusted) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let state = if protected {
+            ServerState::with_auth_token("secret")
+        } else {
+            ServerState::default()
+        };
+        let (_stop, signal) = watch::channel(false);
+        let access = LocalAccess::new(
+            "127.0.0.1:8765".parse().unwrap(),
+            state,
+            TokenBucket::new(&RateLimit::default()).unwrap(),
+            false,
+            Arc::new(tempfile::tempfile().unwrap()),
+            signal,
+        );
+        let (mut parts, _) = axum::http::Request::get("/probe")
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(())
+            .unwrap()
+            .into_parts();
+        if !native {
+            parts
+                .headers
+                .insert("sec-fetch-mode", "cors".parse().unwrap());
+        }
+        let (is_native, origin) = request_source(&access, &parts.headers).unwrap();
+        let route = BearerRoute::classify(&access, &parts, is_native, origin).unwrap();
+        authorize_bearer(&access, &mut parts, route).await.unwrap();
+        assert_eq!(
+            parts.extensions.get::<TrustedTraceClient>().is_some(),
+            trusted
+        );
+    }
+}
+
+#[tokio::test]
 async fn route_count_does_not_multiply_service_ownership() {
     use crate::service::{host_activity::Monitor, stop_control};
     use axum::{middleware, routing::get};

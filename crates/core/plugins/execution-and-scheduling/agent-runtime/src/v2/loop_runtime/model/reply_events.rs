@@ -13,7 +13,6 @@
 //!
 //! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
-use crate::v2::envelope::{envelope, public_envelope};
 use crate::v2::loop_runtime::LoopEngine;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
@@ -124,7 +123,9 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 当前这次模型回复的消息标识，写入会话时使用。
     ///
     /// 内容块完成分片到达时消息标识一定已经得到，因为发布器先于会话写入处理同一个分片。
-    pub(in crate::v2::loop_runtime) fn message_id(&self) -> &str {
+    /// 仅有终态的回复没有流头，第一次读取标识时先分配，之后补发的块事件沿用它。
+    pub(in crate::v2::loop_runtime) fn message_id(&mut self) -> &str {
+        self.ensure_message_id();
         &self.message_id
     }
 
@@ -220,9 +221,8 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         // 对外公开事件：父消息（本轮的用户输入或工具结果）随信封标签带出，读侧整形
         // `message.created` 的 `info.parentID`。
-        let mut started = public_envelope(
+        let mut started = ev::EventEnvelope::now(
             ev::LlmReplyStartedEvent::NAME,
-            self.session_id.to_string(),
             ev::LlmReplyStarted {
                 session_id: self.session_id.clone(),
                 run_id: self.run_id.clone(),
@@ -232,7 +232,10 @@ impl<'a> ReplyEventEmitter<'a> {
                 model_id: self.announced_model_id.clone(),
                 mode: self.model.mode.clone(),
             },
-        );
+        )
+        .with_source(ev::SOURCE)
+        .with_session_id(self.session_id.to_string())
+        .with_visibility(ev::LlmReplyStartedEvent::VISIBILITY);
         if let Some(parent) = crate::plugin::parent_for_assistant(self.session_id.as_str()) {
             started = started.with_tags(std::collections::BTreeMap::from([(
                 crate::plugin::REPLY_PARENT_TAG.to_owned(),
@@ -259,9 +262,8 @@ impl<'a> ReplyEventEmitter<'a> {
             (outcome, _) => outcome,
         };
         // 对外公开事件：父消息随信封标签带出，读侧整形失败收尾的 `message.updated`。
-        let mut completed = public_envelope(
+        let mut completed = ev::EventEnvelope::now(
             ev::LlmReplyCompletedEvent::NAME,
-            self.session_id.to_string(),
             ev::LlmReplyCompleted {
                 session_id: self.session_id.clone(),
                 run_id: self.run_id.clone(),
@@ -273,7 +275,10 @@ impl<'a> ReplyEventEmitter<'a> {
                 created_at_ms: self.announced_at_ms,
                 outcome,
             },
-        );
+        )
+        .with_source(ev::SOURCE)
+        .with_session_id(self.session_id.to_string())
+        .with_visibility(ev::LlmReplyCompletedEvent::VISIBILITY);
         let mut tags = std::collections::BTreeMap::new();
         if let Some(parent) = crate::plugin::parent_for_assistant(self.session_id.as_str()) {
             tags.insert(crate::plugin::REPLY_PARENT_TAG.to_owned(), parent);
@@ -378,12 +383,10 @@ impl<'a> ReplyEventEmitter<'a> {
             },
         };
         // 公开内容块由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-        let event = envelope(
-            ev::LlmBlockReceivedEvent::NAME,
-            self.session_id.to_string(),
-            payload,
-        )
-        .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
+        let event = ev::EventEnvelope::now(ev::LlmBlockReceivedEvent::NAME, payload)
+            .with_source(ev::SOURCE)
+            .with_session_id(self.session_id.to_string())
+            .with_visibility(ev::LlmBlockReceivedEvent::VISIBILITY);
         let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_block_received", emitted);
     }
@@ -391,7 +394,9 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 发布一个小块；`field` 说明它属于内容块的哪一部分。
     ///
     /// 公开分片由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-    async fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+    async fn emit_chunk(&mut self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+        // 无 Start / BlockStart 的流也必须先认定回复，展示钩子和增量沿用同一标识。
+        self.announce_started("");
         // MessageDisplay：文本增量展示前派发可等待变换；Some 替换展示文本。
         let display_delta = if field == ev::LlmChunkField::Text {
             self.plugin_ctx
@@ -422,12 +427,10 @@ impl<'a> ReplyEventEmitter<'a> {
             chunk: chunk.to_owned(),
             display_delta,
         };
-        let event = envelope(
-            ev::LlmChunkReceivedEvent::NAME,
-            self.session_id.to_string(),
-            payload,
-        )
-        .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
+        let event = ev::EventEnvelope::now(ev::LlmChunkReceivedEvent::NAME, payload)
+            .with_source(ev::SOURCE)
+            .with_session_id(self.session_id.to_string())
+            .with_visibility(ev::LlmChunkReceivedEvent::VISIBILITY);
         let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(event);
         LoopEngine::report_emit_failure("loop.llm_chunk_received", emitted);
     }

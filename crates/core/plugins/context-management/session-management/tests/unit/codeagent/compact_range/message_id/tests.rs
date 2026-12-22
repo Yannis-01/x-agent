@@ -49,8 +49,10 @@ fn appends_tag_to_text_message() {
         MessageContent::Text("hello\n<message-id>msg-1</message-id>".to_owned())
     );
     assert_eq!(
-        state.resolve(&session(), "msg-1"),
-        Some(MessageId("m1".to_owned()))
+        state.resolve_hash(&session(), "msg-1"),
+        Some(crate::codeagent::session::message_store::hash_message_id(
+            "m1"
+        ))
     );
 }
 
@@ -104,8 +106,10 @@ fn does_not_duplicate_existing_tag() {
         MessageContent::Text("hello\n<message-id>msg-1</message-id>".to_owned())
     );
     assert_eq!(
-        state.resolve(&session(), "msg-1"),
-        Some(MessageId("m3".to_owned()))
+        state.resolve_hash(&session(), "msg-1"),
+        Some(crate::codeagent::session::message_store::hash_message_id(
+            "m3"
+        ))
     );
 }
 
@@ -131,7 +135,7 @@ fn skips_assistant_without_text_block() {
             if blocks.len() == 1 && matches!(&blocks[0], ContentBlock::ToolUse { .. })
     ));
     // 没有注入位置的消息也不占编号：下一条可注入的消息仍然是 msg-1。
-    assert_eq!(state.resolve(&session(), "msg-1"), None);
+    assert_eq!(state.resolve_hash(&session(), "msg-1"), None);
 }
 
 /// UT for user 无正文块：补一个只含标签的合成文本块。
@@ -175,7 +179,7 @@ fn skips_tool_messages() {
     adapter_impl.adapt(&session(), &main(), &message, &mut adapted);
 
     assert_eq!(adapted.content, MessageContent::Text("result".to_owned()));
-    assert_eq!(state.resolve(&session(), "msg-1"), None);
+    assert_eq!(state.resolve_hash(&session(), "msg-1"), None);
 }
 
 /// UT for 子代理：不注入标签也不占编号（与工具拒绝子代理一致）。
@@ -194,5 +198,5 @@ fn skips_subagent_requests() {
     );
 
     assert_eq!(adapted.content, MessageContent::Text("hello".to_owned()));
-    assert_eq!(state.resolve(&session(), "msg-1"), None);
+    assert_eq!(state.resolve_hash(&session(), "msg-1"), None);
 }

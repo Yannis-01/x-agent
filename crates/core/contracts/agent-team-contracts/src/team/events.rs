@@ -165,14 +165,20 @@ pub const TEAM_EVENT_NAMES: [&str; 13] = [
     TeamModeSetRequestEvent::NAME,
 ];
 
-/// 本轮**真正有发射点**的事件名：与 [`TEAM_EVENT_NAMES`] 的前 5 项相同。
+/// 登记进公开事件目录的团队事件名。
 ///
-/// 公开事件目录只登记这一组：目录是"客户端可能收到什么"的清单，声明了却永远不发的类型进目录
-/// 只会让订阅方等一条永远不会到的帧。
-pub const LIVE_TEAM_EVENT_NAMES: [&str; 5] = [
+/// 沙箱权限两类仍只声明、不登记：沙箱拦截能力尚不存在。其余 11 类都有发射出口；其中
+/// 计划审批与权限询问的发射点依赖上游审批链，沙箱两类不在此列。
+pub const LIVE_TEAM_EVENT_NAMES: [&str; 11] = [
     TeamMemberStatusChangedEvent::NAME,
     TeamMemberModeChangedEvent::NAME,
     TeamMemberTerminatedEvent::NAME,
     TeamInboxMessageEvent::NAME,
     TeamDeletedEvent::NAME,
+    TeamPlanApprovalRequestEvent::NAME,
+    TeamPlanApprovalResponseEvent::NAME,
+    TeamPermissionRequestEvent::NAME,
+    TeamPermissionResponseEvent::NAME,
+    TeamPermissionUpdateEvent::NAME,
+    TeamModeSetRequestEvent::NAME,
 ];

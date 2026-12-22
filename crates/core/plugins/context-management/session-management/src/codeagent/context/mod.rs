@@ -17,6 +17,7 @@ pub(crate) mod session_usage;
 mod tool_phase;
 mod tool_result_backfill;
 mod usage;
+pub(crate) mod usage_store;
 
 pub use message_adapter::{FnMessageAdapter, MessageAdapters};
 pub(crate) use request::adapter_messages;

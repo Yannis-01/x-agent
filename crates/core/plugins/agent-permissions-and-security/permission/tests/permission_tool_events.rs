@@ -7,6 +7,7 @@ use codeagent_plugin_permission::{
     ENTER_PLAN_MODE, EXIT_PLAN_MODE, PlanModeTools, is_plan_mode_tool,
 };
 use core_contracts::{AgentId, CallContext, CancellationToken, SessionId, ToolCallId};
+use permission_contracts::ManagePermissionExemptTools;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -25,6 +26,17 @@ fn policy_input(
     effect: ToolEffect,
     subject_path: Option<&str>,
 ) -> Arc<ToolPolicyInput> {
+    policy_input_from(tool, arguments, effect, subject_path, "test-source")
+}
+
+/// 与 [policy_input] 相同，但可以指定工具注册来源；豁免登记按来源匹配。
+fn policy_input_from(
+    tool: &str,
+    arguments: Value,
+    effect: ToolEffect,
+    subject_path: Option<&str>,
+    source: &str,
+) -> Arc<ToolPolicyInput> {
     let authority = ToolAuthority::new();
     let caller = authority
         .caller(
@@ -37,7 +49,7 @@ fn policy_input(
     let registration = ToolRegistration::new(authority.root_scope(), name.clone(), 0);
     let invocation = ToolInvocationRegistration::new(
         registration.reference(),
-        ToolSourceId::new("test-source").unwrap(),
+        ToolSourceId::new(source).unwrap(),
     )
     .with_subject(effect, subject_path.map(str::to_owned));
     let call = ToolCall {
@@ -238,16 +250,17 @@ async fn sdv_read_only_tool_without_a_path_is_allowed() {
     plugin.dispose().await.unwrap();
 }
 
-/// 交互式问答工具本身就是向用户提问的通道：执行前不进入权限审批，
-/// 让提问在工具调用时立即登记（否则用户要先过一层权限弹窗）。
+/// 工具插件向豁免登记表登记后，执行前不再进入权限判断；未登记的工具照常判断。
 #[tokio::test]
-async fn sdv_ask_user_question_is_not_gated_by_permission() {
+async fn sdv_registered_exempt_tool_is_not_gated_by_permission() {
     let runtime = support::permission_evaluate::runtime();
     let root = runtime.context();
     let plugin = support::permission_evaluate::mount_permission(&root, vec![]).await;
     support::permission_evaluate::open(&root, "default").await;
     let evaluator = support::permission_evaluate::evaluator(&root);
 
+    // 登记前：按普通工具进入权限判断。问答工具声明为只读且没有目标路径，所以 default
+    // 模式直接允许；这里用一个未登记的可写工具验证它确实没有被豁免。
     let question = policy_input("AskUserQuestion", json!({}), ToolEffect::ReadOnly, None);
     assert_eq!(
         handle_tool_execute_before(&evaluator, &question)
@@ -255,13 +268,149 @@ async fn sdv_ask_user_question_is_not_gated_by_permission() {
             .unwrap(),
         PreToolDecision::Allow
     );
-
-    // 没有声明只读的调用不是文件操作以外的保证：仍然进入询问。
     let write = policy_input("Read", json!({}), ToolEffect::Mutating, None);
     assert!(matches!(
         handle_tool_execute_before(&evaluator, &write).await.unwrap(),
         PreToolDecision::Ask { .. }
     ));
 
+    // 登记后：同一来源的 Read 不再进入权限判断。
+    let registry = root
+        .get::<permission_contracts::PermissionExemptToolsService>()
+        .unwrap();
+    let receipt = registry
+        .call(|service, _| {
+            service.register(
+                ToolSourceId::new("test-source").unwrap(),
+                Some(vec![ToolName::new("Read").unwrap()]),
+            )
+        })
+        .unwrap();
+    let question = policy_input("AskUserQuestion", json!({}), ToolEffect::ReadOnly, None);
+    let read = policy_input("Read", json!({}), ToolEffect::Mutating, None);
+    assert_eq!(
+        handle_tool_execute_before(&evaluator, &question)
+            .await
+            .unwrap(),
+        PreToolDecision::Allow
+    );
+    assert_eq!(
+        handle_tool_execute_before(&evaluator, &read).await.unwrap(),
+        PreToolDecision::Allow
+    );
+    // 豁免按来源匹配：别的来源注册的同名工具照常进入权限判断。
+    let other_source = policy_input_from(
+        "Read",
+        json!({}),
+        ToolEffect::Mutating,
+        None,
+        "another-source",
+    );
+    assert!(matches!(
+        handle_tool_execute_before(&evaluator, &other_source)
+            .await
+            .unwrap(),
+        PreToolDecision::Ask { .. }
+    ));
+
+    // 注销后恢复权限判断。
+    registry
+        .call(|service, _| service.unregister(&receipt))
+        .unwrap();
+    assert!(matches!(
+        handle_tool_execute_before(&evaluator, &read).await.unwrap(),
+        PreToolDecision::Ask { .. }
+    ));
+
+    plugin.dispose().await.unwrap();
+}
+
+/// 端到端：工具插件经 Cordis 服务登记豁免后，四个内置工具在全部六种权限模式下都不产生审批。
+///
+/// 这是“跳过权限检查的工具在任何模式下都不弹权限请求”的验收：对每个工具、每个模式，
+/// 执行前判断都必须是 `Allow`；`Ask` 意味着工具运行时会派发 `tool.execute.ask`。
+#[tokio::test]
+async fn sdv_exempt_tools_never_ask_in_any_permission_mode() {
+    use codeagent_plugin_permission::permission_modes;
+
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let plugin = support::permission_evaluate::mount_permission(&root, vec![]).await;
+    // bypassPermissions 要求环境变量读取可用：挂载真实环境服务，和 bypass 用例的夹具一致。
+    let environment = support::permission_evaluate::mount_environment(&root).await;
+    let evaluator = support::permission_evaluate::evaluator(&root);
+
+    // 模拟三个工具插件的装配：各自用注册工具时的来源标识登记豁免。
+    let registry = root
+        .get::<permission_contracts::PermissionExemptToolsService>()
+        .unwrap();
+    let receipts = [
+        (
+            "tool_ask_user",
+            vec!["AskUserQuestion"],
+        ),
+        ("subagent", vec!["Agent", "SendMessage"]),
+        ("tool_task", vec!["TaskOutput"]),
+    ]
+    .into_iter()
+    .map(|(source, tools)| {
+        registry
+            .call(|service, _| {
+                service.register(
+                    ToolSourceId::new(source).unwrap(),
+                    Some(
+                        tools
+                            .iter()
+                            .map(|tool| ToolName::new(*tool).unwrap())
+                            .collect(),
+                    ),
+                )
+            })
+            .unwrap()
+    })
+    .collect::<Vec<_>>();
+
+    // 每个工具用它自己插件的来源标识；未登记的同名工具仍受管（见上一个用例）。
+    let cases = [
+        ("tool_ask_user", "AskUserQuestion"),
+        ("subagent", "Agent"),
+        ("subagent", "SendMessage"),
+        ("tool_task", "TaskOutput"),
+    ];
+    let modes = [
+        permission_modes::DEFAULT_MODE_ID,
+        permission_modes::PLAN_MODE_ID,
+        permission_modes::ACCEPT_EDITS_MODE_ID,
+        permission_modes::BYPASS_PERMISSIONS_MODE_ID,
+        permission_modes::DONT_ASK_MODE_ID,
+        permission_modes::AUTO_MODE_ID,
+    ];
+    for mode in modes {
+        support::permission_evaluate::open(&root, mode).await;
+        for (source, tool) in cases {
+            // 工具声明为可写：豁免必须先于四层判断，否则 plan/dontAsk 等模式会拒绝或询问。
+            let input = policy_input_from(tool, json!({}), ToolEffect::Mutating, None, source);
+            assert_eq!(
+                handle_tool_execute_before(&evaluator, &input).await.unwrap(),
+                PreToolDecision::Allow,
+                "{tool} must not ask in {mode} mode"
+            );
+        }
+    }
+
+    // 对照：同一会话、同一模式下，未登记的可写工具仍然进入权限判断。
+    support::permission_evaluate::open(&root, permission_modes::DEFAULT_MODE_ID).await;
+    let write = policy_input("Write", json!({}), ToolEffect::Mutating, None);
+    assert!(matches!(
+        handle_tool_execute_before(&evaluator, &write).await.unwrap(),
+        PreToolDecision::Ask { .. }
+    ));
+
+    for receipt in &receipts {
+        registry
+            .call(|service, _| service.unregister(receipt))
+            .unwrap();
+    }
+    environment.dispose().await.unwrap();
     plugin.dispose().await.unwrap();
 }

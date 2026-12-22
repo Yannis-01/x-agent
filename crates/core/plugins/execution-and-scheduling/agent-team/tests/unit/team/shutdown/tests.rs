@@ -8,6 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
+
 use super::*;
 use crate::team::members::{MemberLedger, MemberRound, SettleFuture};
 use subagent_contracts::ports::{
@@ -78,6 +80,7 @@ fn round(member_name: &str) -> MemberRound {
         session_id: SessionId::from(format!("session-{member_name}")),
         submission_id: "submission-0".to_owned(),
         task_id: None,
+        started_at: Utc::now(),
     }
 }
 

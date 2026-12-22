@@ -86,6 +86,7 @@ fn count(hooks: &LifecycleCounter, stage: LoopLifecycleStage) -> usize {
 /// 驱动曾只用内存标志 `lifecycle_started` 防止重复，Driver 重建后该标志归零，
 /// 恢复时会把 BeforeLoopStart 重新执行一遍（实测 2 次）。现以耐久事实为准：
 /// Run 中已有 `RunResumed` 即表示它被恢复过，不再执行启动钩子。
+// covers: AK-F-013
 #[tokio::test]
 async fn resume_does_not_replay_before_loop_start() {
     use agent_runtime_contracts::agent_kernel::ResumeRunRequest;
@@ -185,6 +186,7 @@ async fn resume_does_not_replay_before_loop_start() {
 /// 恢复扫描本身只返回可恢复 Run 的清单，不执行任何动作；让 Run 继续的是随后的恢复调用。
 /// 本用例确认这条路径同样不会重放启动副作用，且判定依据确实落在持久库里，
 /// 而不是留在第一个内核的内存中。
+// covers: AK-F-013
 #[tokio::test]
 async fn crash_recovery_scan_then_resume_does_not_replay_before_loop_start() {
     use agent_runtime_contracts::agent_kernel::{
@@ -349,6 +351,7 @@ impl LoopHooks for PhaseCounter {
 ///
 /// 模型请求只完成一次，因此 `after(ModelRequest, Completed)` 必须恰好一次。
 /// 等待不是完成；恢复也不得把同一结果再通知一遍。
+// covers: AK-F-013, UC-AK-02
 #[tokio::test]
 async fn resume_across_approval_wait_does_not_repeat_completed_phase_hooks() {
     use agent_runtime_contracts::agent_kernel::{ResumeRunRequest, ToolExecutionMode};
@@ -540,6 +543,7 @@ async fn wait_terminal(kernel: &AgentKernel, run_id: &RunId) -> RunTerminal {
     panic!("Run did not terminate")
 }
 
+// covers: AK-F-003
 #[tokio::test]
 async fn legacy_waterfalls_receive_agent_context_and_control_continuation() {
     let store = Arc::new(MemoryRunStore::new());
@@ -592,6 +596,7 @@ async fn legacy_waterfalls_receive_agent_context_and_control_continuation() {
     );
 }
 
+// covers: AK-F-003, AK-F-017
 #[tokio::test]
 async fn legacy_stop_before_tool_execution_never_runs_the_tool() {
     let store = Arc::new(MemoryRunStore::new());

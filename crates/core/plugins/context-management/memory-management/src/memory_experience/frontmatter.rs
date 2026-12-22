@@ -45,19 +45,20 @@ pub fn now_ms() -> u64 {
 }
 
 fn split_frontmatter(text: &str) -> Result<Option<&str>, String> {
-    let mut lines = text.lines();
+    let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next() else {
         return Ok(None);
     };
-    if first.trim_end_matches('\r').trim() != "---" {
+    if first.trim_end_matches(['\r', '\n']).trim() != "---" {
         return Ok(None);
     }
-    let start = first.len() + 1_usize;
+    let start = first.len();
     let mut offset = start;
     for line in lines.take(199_usize) {
-        offset += line.len() + 1_usize;
-        if line.trim_end_matches('\r').trim() == "---" {
-            let end = offset - line.len() - 1_usize - usize::from(line.ends_with('\r'));
+        let line_start = offset;
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']).trim() == "---" {
+            let end = line_start;
             return Ok(text.get(start..end));
         }
     }
@@ -66,13 +67,13 @@ fn split_frontmatter(text: &str) -> Result<Option<&str>, String> {
 
 /// Body after frontmatter.
 pub fn strip_frontmatter(text: &str) -> &str {
-    let mut lines = text.lines();
+    let mut lines = text.split_inclusive('\n');
     match lines.next() {
-        Some(first) if first.trim_end_matches('\r').trim() == "---" => {
-            let mut offset = first.len() + 1_usize;
+        Some(first) if first.trim_end_matches(['\r', '\n']).trim() == "---" => {
+            let mut offset = first.len();
             for line in lines.take(200_usize) {
-                offset += line.len() + 1_usize;
-                if line.trim_end_matches('\r').trim() == "---" {
+                offset += line.len();
+                if line.trim_end_matches(['\r', '\n']).trim() == "---" {
                     return text.get(offset.min(text.len())..).unwrap_or("");
                 }
             }

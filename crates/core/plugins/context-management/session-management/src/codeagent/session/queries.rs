@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
+use context_management_contracts::session::service::{SessionViewLog, SessionViewSlot};
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
     CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, ParentType,
@@ -54,10 +55,12 @@ pub const ARCHIVED_TAG: &str =
 /// 标题回退链的终点。
 pub const DEFAULT_TITLE: &str = "(session)";
 
-/// 标题回退链（AR-SE-39）：`custom_title` 非占位 → `ai_title` → 首条 prompt → [`DEFAULT_TITLE`]。
+/// 标题回退链（AR-SE-39）：`custom_title` 非占位 → `ai_title` → 元数据里的首条 prompt →
+/// [`DEFAULT_TITLE`]。
 ///
 /// 占位降级只作用于 `custom_title`；`ai_title` 与首条 prompt 按原值使用，纯空白的视为没有。
-/// 首条 prompt 优先取标题插件落盘的 `first_prompt`，缺失时再用转录摘要里的首条用户消息。
+/// 首条 prompt 统一取标题插件落在 session-meta 的 `first_prompt`；`first_prompt` 参数仅供导出
+/// 文件名等已经持有消息文本的调用方作缺省回退，会话列表/详情不传转录摘要里的值。
 /// 元数据值不是字符串时同样视为没有。
 pub fn resolve_title(metas: &HashMap<String, MetaValue>, first_prompt: Option<&str>) -> String {
     if let Some(title) =
@@ -128,8 +131,46 @@ impl MessageStreamSnapshot {
     }
 }
 
-/// 组装会话响应所需的事实：身份信息来自注册表或 init 条目，大小、消息数、首条 prompt 与修改
-/// 时间另行取自转录摘要。
+pub(crate) struct ViewLogSnapshot {
+    slots: Arc<[SlotId]>,
+    store: Arc<MessageStore>,
+}
+
+impl SessionViewLog for ViewLogSnapshot {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn slot(&self, index: usize) -> Result<Option<SessionViewSlot>, SessionError> {
+        let Some(slot) = self.slots.get(index).copied() else {
+            return Ok(None);
+        };
+        let meta = self
+            .store
+            .slot_meta(slot)
+            .ok_or_else(|| SessionError::Internal("view slot metadata unavailable".into()))?;
+        Ok(Some(SessionViewSlot {
+            message_id_hash: meta.message_id_hash,
+            is_user: meta.flags.is_user_message(),
+            is_assistant: meta.flags.is_assistant(),
+            assistant_has_text: meta.flags.assistant_has_text(),
+            empty_message_id: meta.flags.empty_message_id(),
+        }))
+    }
+
+    fn message(&self, index: usize) -> Result<Option<Message>, SessionError> {
+        let Some(slot) = self.slots.get(index) else {
+            return Ok(None);
+        };
+        self.store
+            .load(*slot)
+            .map(Some)
+            .map_err(|error| SessionError::Internal(error.to_string()))
+    }
+}
+
+/// 组装会话响应所需的事实：身份信息来自注册表或 init 条目，大小、消息数与修改时间取自转录
+/// 摘要，标题与首条 prompt 取自 session-meta。
 struct Facts {
     /// 会话目录；未知时为空路径。
     directory: PathBuf,
@@ -322,19 +363,21 @@ impl Session {
             .collect())
     }
 
-    /// 读取单个会话（AR-SE-40）：目录、父会话与创建时刻取注册表，未登记时取 init 条目；注册表、
-    /// init 条目与转录摘要三处都没有才是 `NotFound`。其余字段同 [`Session::list_sessions`]。
-    /// 会话累计 usage：只扫描 assistant 槽位并按页加载，避免为了 token 统计物化整份消息视图。
-    pub(crate) fn session_usage_totals(
+    /// 只读访问当前视图日志：仅对已登记会话生效，不触发开会话/恢复等副作用。
+    pub(crate) fn view_log_snapshot(
         &self,
         session_id: &SessionId,
-    ) -> Result<Option<serde_json::Value>, SessionError> {
-        self.with_entry(session_id, |entry| {
-            entry
-                .log
-                .usage_totals()
-                .map_err(|error| SessionError::Internal(error.to_string()))
-        })?
+    ) -> Result<ViewLogSnapshot, SessionError> {
+        if self.registered(session_id)?.is_none() {
+            return Err(SessionError::NotFound);
+        }
+        let (slots, store) = self.with_entry(session_id, |entry| {
+            (
+                Arc::<[SlotId]>::from(entry.log.view_slots()),
+                entry.log.store(),
+            )
+        })?;
+        Ok(ViewLogSnapshot { slots, store })
     }
 
     /// 为 `/message` 构造槽位快照；未登记会话先按断言打开，不物化消息正文。
@@ -363,6 +406,8 @@ impl Session {
         })
     }
 
+    /// 读取单个会话（AR-SE-40）：目录、父会话与创建时刻取注册表，未登记时取 init 条目；注册表、
+    /// init 条目与转录摘要三处都没有才是 `NotFound`。其余字段同 [`Session::list_sessions`]。
     pub(super) async fn get_session(
         &self,
         session_id: &SessionId,
@@ -728,8 +773,9 @@ fn recorded_directory(init: Option<InitInfo>) -> Result<PathBuf, SessionError> {
         .ok_or(SessionError::NotFound)
 }
 
-/// 组装 [`SessionResponse`]：标题与 tag 取自元数据（标题回退到摘要的首条 prompt），版本与创建
-/// 时刻缺省取当前版本与摘要的 `created_at`；大小、消息数与修改时间取摘要，会话没有转录时为 `None`。
+/// 组装 [`SessionResponse`]：标题与 tag 取自元数据（标题回退到元数据里的首条 prompt），版本与
+/// 创建时刻缺省取当前版本与摘要的 `created_at`；大小、消息数与修改时间取摘要，会话没有转录
+/// 时为 `None`。
 fn assemble(
     session_id: &SessionId,
     facts: Facts,
@@ -743,7 +789,6 @@ fn assemble(
         created,
         metas,
     } = facts;
-    let first_prompt = summary.and_then(|summary| summary.first_prompt.as_deref());
     // 归档是标签语义：带 `archived` 标签的会话以转录的修改时间作为归档时间。
     let archived = (meta_text(&metas, META_TAG) == Some(ARCHIVED_TAG))
         .then_some(summary.map(|summary| summary.updated_at))
@@ -763,7 +808,7 @@ fn assemble(
             parent_id,
             parent_type,
         },
-        title: Some(resolve_title(&metas, first_prompt)),
+        title: Some(resolve_title(&metas, None)),
         tag: meta_text(&metas, META_TAG).map(str::to_owned),
         metadata: metas.into_iter().collect(),
         file_size: summary.map(|summary| summary.file_size),

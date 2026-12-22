@@ -1,0 +1,19 @@
+[package]
+name = "agent-observation-codegen"
+version = "0.1.1"
+edition = "2024"
+description = "Build-time compiler for typed CodeAgent observation events"
+
+include = ["src/**", "tests/unit/**", "Cargo.toml"]
+
+[dependencies]
+heck = "0.5"
+prettyplease = "0.2"
+proc-macro2 = "1"
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+syn = { version = "2", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"

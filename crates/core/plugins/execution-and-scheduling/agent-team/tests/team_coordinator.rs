@@ -8,8 +8,11 @@
 mod support;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilityStatus};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentError, AgentStatus, VisibilityStatus,
+};
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{
     AgentTeam, AllowedPath, CompletionStatus, CreateTeamRequest, Identity, IdleReason,
@@ -17,12 +20,14 @@ use agent_team_contracts::team::{
     SetMemberModesRequest, StructuredMessage, TeamBackend, TeamRole,
 };
 use codeagent_plugin_agent_team::team::MemberLifecycle;
+use context_management_contracts::context::PermissionMode;
 use core_contracts::{AgentId, SessionId};
 use fs_contracts::FsErrorCode;
 use permission_contracts::{
-    AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
-    EditPermissionRules, ListPermissionRulesQuery, PermissionError, PermissionFuture,
-    PermissionRuleItem, RuleBehavior,
+    AddPermissionRuleReceipt, AddPermissionRuleRequest, BoxFuture as PermissionBoxFuture,
+    DeletePermissionRuleRequest, EditPermissionRules, ListPermissionRulesQuery, PermissionError,
+    PermissionFuture, PermissionRuleItem, QuerySessionPermissionMode, RuleBehavior,
+    SessionModeQueryError, SessionModeSwitch, SessionModeSwitchError, SwitchSessionPermissionMode,
 };
 use subagent_contracts::CallerContext;
 use subagent_contracts::ports::TaskId;
@@ -100,6 +105,44 @@ impl EditPermissionRules for RejectingRules {
         _query: ListPermissionRulesQuery,
     ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// 记录计划模式查询，返回脚本化的当前模式。
+struct RecordingModeQuery {
+    /// 被查询的会话，按调用顺序。
+    queries: Arc<Mutex<Vec<String>>>,
+    /// 查询结果。
+    mode: String,
+}
+
+impl QuerySessionPermissionMode for RecordingModeQuery {
+    fn get_session_permission_mode<'a>(
+        &'a self,
+        session_id: String,
+    ) -> PermissionBoxFuture<'a, Result<String, SessionModeQueryError>> {
+        self.queries.lock().unwrap().push(session_id);
+        let mode = self.mode.clone();
+        Box::pin(async move { Ok(mode) })
+    }
+}
+
+/// 记录计划模式切换。
+struct RecordingModeSwitch {
+    /// 被切换的会话与目标模式，按调用顺序。
+    switches: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl SwitchSessionPermissionMode for RecordingModeSwitch {
+    fn switch_session_permission_mode<'a>(
+        &'a self,
+        switch: SessionModeSwitch,
+    ) -> PermissionBoxFuture<'a, Result<String, SessionModeSwitchError>> {
+        self.switches
+            .lock()
+            .unwrap()
+            .push((switch.session, switch.mode.clone()));
+        Box::pin(async move { Ok(switch.mode) })
     }
 }
 
@@ -188,6 +231,62 @@ async fn a_force_plan_member_snapshots_the_requested_mode_as_pre_plan_mode() {
     assert!(member.force_plan);
     assert_eq!(member.permission_mode.as_deref(), Some("plan"));
     assert_eq!(member.pre_plan_mode.as_deref(), Some("acceptEdits"));
+}
+
+/// 强制计划先以请求模式建会话，再查询并切到 plan，使权限插件保存进入前的模式。
+#[tokio::test]
+async fn a_force_plan_member_enters_plan_through_the_permission_services() {
+    let harness = CoordinatorHarness::new();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let switches = Arc::new(Mutex::new(Vec::new()));
+    harness.set_permission_modes(
+        Arc::new(RecordingModeQuery {
+            queries: Arc::clone(&queries),
+            mode: "acceptEdits".to_owned(),
+        }),
+        Arc::new(RecordingModeSwitch {
+            switches: Arc::clone(&switches),
+        }),
+    );
+    harness.create_team(TEAM, None).await.expect("a team");
+
+    let mut request = harness.member_request("planner", "draft a plan first");
+    request.force_plan = true;
+    request.permission_mode = Some("acceptEdits".to_owned());
+    harness
+        .bound()
+        .create_member(request)
+        .await
+        .expect("a force-plan member is spawned");
+
+    assert_eq!(
+        harness.session.created_sessions()[0].permission_mode,
+        Some(PermissionMode::AcceptEdits),
+        "the session starts in the pre-plan mode"
+    );
+    assert_eq!(
+        *queries.lock().unwrap(),
+        vec![
+            harness
+                .member("planner")
+                .await
+                .member_agent_id
+                .as_str()
+                .to_owned()
+        ]
+    );
+    assert_eq!(
+        *switches.lock().unwrap(),
+        vec![(
+            harness
+                .member("planner")
+                .await
+                .member_agent_id
+                .as_str()
+                .to_owned(),
+            "plan".to_owned()
+        )]
+    );
 }
 
 /// 不强制计划的成员不占 `pre_plan_mode`，请求的模式直接生效。
@@ -300,6 +399,35 @@ async fn a_failed_allowed_path_rule_does_not_block_member_creation() {
         .await
         .expect("a refused rule does not block the member");
     assert_eq!(harness.member("explorer").await.name, "explorer");
+}
+
+/// 进度超过阶段阈值 + 缓冲后，存活巡检终止该成员并移出名册。
+#[tokio::test]
+async fn a_member_without_progress_is_terminated_by_the_liveness_sweep() {
+    let harness = CoordinatorHarness::new();
+    harness.runtime.script_agent_status(AgentStatus::Running);
+    harness.create_team(TEAM, None).await.expect("a team");
+    harness
+        .create_member("explorer", "map the crate")
+        .await
+        .expect("a member is spawned");
+
+    let member = harness.member("explorer").await;
+    let session = SessionId::from(member.member_agent_id.as_str());
+    harness
+        .coordinator()
+        .progress()
+        .backdate(&session, Duration::from_secs(400));
+    harness
+        .coordinator()
+        .reap_stale_members_as()
+        .await
+        .expect("the liveness sweep succeeds");
+
+    assert!(
+        harness.member_opt("explorer").await.is_none(),
+        "the stale member is removed from the roster"
+    );
 }
 
 /// 派生模型优先级：调用参数覆盖团队快照，两者都没有时为 `None`。

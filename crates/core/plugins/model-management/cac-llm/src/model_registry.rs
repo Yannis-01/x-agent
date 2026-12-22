@@ -21,7 +21,7 @@ use model_providers_contracts::events::{
 };
 use model_selection_contracts::services::CatalogRefreshActivity;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     sync::{
         Arc, RwLock, Weak,
@@ -42,7 +42,7 @@ enum CatalogChange {
 struct RegistryState {
     active: bool,
     providers: BTreeMap<String, Arc<Registration>>,
-    scoped: BTreeMap<ModelRouteScope, ScopedRegistrations>,
+    scoped: BTreeMap<ModelRouteScope, ScopedLayer>,
     deployment_default: DeploymentDefault,
     startup_default: ModelRef,
     catalog_revision: u64,
@@ -52,6 +52,33 @@ struct RegistryState {
 enum DeploymentDefault {
     Startup,
     Published(Option<ModelRef>),
+}
+
+/// 同层各租约独立发布，只有实际登记的 provider ID 互斥。屏蔽列表只作用于下层。
+#[derive(Default)]
+struct ScopedLayer {
+    snapshots: Vec<ScopedRegistrations>,
+}
+
+impl ScopedLayer {
+    fn owner_index(&self, owner: &Arc<()>) -> Option<usize> {
+        self.snapshots
+            .iter()
+            .position(|snapshot| Arc::ptr_eq(&snapshot.owner, owner))
+    }
+
+    fn check_conflicts(&self, pending: &ScopedRegistrations) -> Result<(), ErrorCategory> {
+        if self.snapshots.iter().any(|other| {
+            !Arc::ptr_eq(&other.owner, &pending.owner)
+                && pending
+                    .providers
+                    .keys()
+                    .any(|id| other.providers.contains_key(id))
+        }) {
+            return Err(ErrorCategory::Conflict);
+        }
+        Ok(())
+    }
 }
 
 struct ScopedRegistrations {
@@ -145,12 +172,12 @@ impl RegistryState {
         }
     }
 
-    fn layers(&self, scope: &ModelRouteScope) -> [Option<&ScopedRegistrations>; 2] {
+    fn layers(&self, scope: &ModelRouteScope) -> impl DoubleEndedIterator<Item = &ScopedLayer> {
         let user = scope.workspace_id.as_ref().and_then(|_| {
             self.scoped
                 .get(&ModelRouteScope::new(&scope.owner_id, None))
         });
-        [self.scoped.get(scope), user]
+        [self.scoped.get(scope), user].into_iter().flatten()
     }
 
     fn effective_provider(
@@ -159,11 +186,19 @@ impl RegistryState {
         provider_id: &str,
     ) -> Option<&Arc<Registration>> {
         if let Some(scope) = scope {
-            for snapshot in self.layers(scope).into_iter().flatten() {
-                if let Some(registration) = snapshot.providers.get(provider_id) {
+            for layer in self.layers(scope) {
+                if let Some(registration) = layer
+                    .snapshots
+                    .iter()
+                    .find_map(|snapshot| snapshot.providers.get(provider_id))
+                {
                     return Some(registration);
                 }
-                if snapshot.masks.contains(provider_id) {
+                if layer
+                    .snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.masks.contains(provider_id))
+                {
                     return None;
                 }
             }
@@ -177,11 +212,14 @@ impl RegistryState {
     ) -> BTreeMap<String, Arc<Registration>> {
         let mut providers = self.providers.clone();
         if let Some(scope) = scope {
-            for snapshot in self.layers(scope).into_iter().rev().flatten() {
-                for provider in &snapshot.masks {
-                    providers.remove(provider);
+            for layer in self.layers(scope).rev() {
+                // 先移除下层被屏蔽的项，再合并同层所有来源，结果与登记顺序无关。
+                for id in layer.snapshots.iter().flat_map(|snapshot| &snapshot.masks) {
+                    providers.remove(id);
                 }
-                providers.extend(snapshot.providers.clone());
+                for snapshot in &layer.snapshots {
+                    providers.extend(snapshot.providers.clone());
+                }
             }
         }
         providers
@@ -394,7 +432,7 @@ impl ModelRegistry {
             for registration in registry.providers.values() {
                 registration.lease.store(false, Ordering::Release);
             }
-            for snapshot in registry.scoped.values() {
+            for snapshot in registry.scoped.values().flat_map(|layer| &layer.snapshots) {
                 snapshot.retire();
             }
             (
@@ -696,9 +734,14 @@ impl ScopedAdapterLease for ScopedLease {
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
         let before = registry.catalog_view(Some(&self.scope));
-        let snapshot = registry
+        let layer = registry
             .scoped
             .get_mut(&self.scope)
+            .ok_or(ErrorCategory::Unavailable)?;
+        let snapshot = layer
+            .snapshots
+            .iter_mut()
+            .find(|snapshot| snapshot.providers.contains_key(&provider_id))
             .ok_or(ErrorCategory::Unavailable)?;
         if !Arc::ptr_eq(&snapshot.owner, &self.owner) {
             return Err(ErrorCategory::Conflict);
@@ -747,13 +790,15 @@ impl ScopedAdapterLease for ScopedLease {
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
         let before = registry.catalog_view(Some(&self.scope));
-        let previous = registry
+        let layer = registry
             .scoped
             .get_mut(&self.scope)
             .ok_or(ErrorCategory::Unavailable)?;
-        if !Arc::ptr_eq(&previous.owner, &self.owner) {
-            return Err(ErrorCategory::Conflict);
-        }
+        let index = layer
+            .owner_index(&self.owner)
+            .ok_or(ErrorCategory::Conflict)?;
+        layer.check_conflicts(&pending)?;
+        let previous = &mut layer.snapshots[index];
         let mut superseded = Vec::new();
         for (provider_id, proposed) in &mut pending.providers {
             if previous
@@ -781,12 +826,13 @@ impl Drop for ScopedLease {
         let result = self.registry.upgrade().and_then(|registry| {
             let mut registry = registry.write().unwrap_or_else(|error| error.into_inner());
             let before = registry.catalog_view(Some(&self.scope));
-            let previous = registry.scoped.get(&self.scope)?;
-            if !Arc::ptr_eq(&previous.owner, &self.owner) {
-                return None;
+            let layer = registry.scoped.get_mut(&self.scope)?;
+            let index = layer.owner_index(&self.owner)?;
+            let removed = layer.snapshots.remove(index);
+            removed.retire();
+            if layer.snapshots.is_empty() {
+                registry.scoped.remove(&self.scope);
             }
-            previous.retire();
-            let removed = registry.scoped.remove(&self.scope);
             let change = registry.catalog_change(before, Some(&self.scope));
             Some((removed, change))
         });
@@ -1417,8 +1463,7 @@ impl ModelRuntimeBackend for ModelRegistry {
         let configured_default = registry.default_model(&self.default).cloned();
         let scoped_ids: BTreeSet<_> = registry
             .layers(scope)
-            .into_iter()
-            .flatten()
+            .flat_map(|layer| &layer.snapshots)
             .flat_map(|snapshot| snapshot.providers.keys().cloned())
             .collect();
         let providers = registry.effective_providers(Some(scope));
@@ -1611,12 +1656,9 @@ impl ModelRuntimeBackend for ModelRegistry {
             return Err(ErrorCategory::Unavailable);
         }
         let before = registry.catalog_view(Some(scope));
-        match registry.scoped.entry(scope.clone()) {
-            Entry::Vacant(entry) => {
-                entry.insert(snapshot);
-            }
-            Entry::Occupied(_) => return Err(ErrorCategory::Conflict),
-        }
+        let layer = registry.scoped.entry(scope.clone()).or_default();
+        layer.check_conflicts(&snapshot)?;
+        layer.snapshots.push(snapshot);
         let change = registry.catalog_change(before, Some(scope));
         drop(registry);
         emit_catalog_change(change, Some(scope));

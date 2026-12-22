@@ -699,10 +699,14 @@ impl ApprovalStore for MemoryApprovalStore {
             self.run(|data, _, _, _| {
                 Ok(data
                     .pending
-                    .iter()
-                    .filter(|(scope, _)| scope.session.as_deref() == Some(session_id.as_str()))
-                    .map(|(_, ids)| ids.len())
-                    .sum())
+                    .values()
+                    .flatten()
+                    .filter(|id| {
+                        data.records.get(*id).is_some_and(|entry| {
+                            routing_session(&entry.record.view) == Some(session_id.as_str())
+                        })
+                    })
+                    .count())
             })
         })
     }
@@ -728,7 +732,7 @@ impl ApprovalStore for MemoryApprovalStore {
                             .view;
                         if session
                             .as_deref()
-                            .is_some_and(|value| view.scope.session.as_deref() != Some(value))
+                            .is_some_and(|value| routing_session(view) != Some(value))
                         {
                             continue;
                         }

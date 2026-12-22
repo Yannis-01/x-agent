@@ -15,8 +15,8 @@ async fn second_submission_restores_closed_session_history() {
         Arc::new(support::RecordingEventSink {
             events: Arc::default(),
             fail: Arc::default(),
-         bindings: Arc::default(),
-     }),
+            bindings: Arc::default(),
+        }),
         config,
         pending,
     );
@@ -39,7 +39,9 @@ async fn second_submission_restores_closed_session_history() {
     root.plugin(FakePromptPlugin, FakePrompt::new("SYS"))
         .await
         .unwrap();
-    root.plugin(ContextPlugin, ()).await.unwrap();
+    root.plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     let context = root.get::<ContextService>().unwrap();
     let id = SessionId::from("idle-session");
 
@@ -206,7 +208,10 @@ async fn create_session_context_maps_already_exists() {
         .plugin(FakePromptPlugin, FakePrompt::new("SYS"))
         .await
         .unwrap();
-    let _context = root.plugin(ContextPlugin, ()).await.unwrap();
+    let _context = root
+        .plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     let context = root.service_snapshot::<ContextService>().unwrap();
     let s = SessionId::from("already-exists");
 
@@ -310,7 +315,10 @@ async fn context_plugin_withdraws_service_on_dispose() {
         .unwrap();
     assert!(root.service_snapshot::<ContextService>().is_err());
 
-    let fiber = root.plugin(ContextPlugin, ()).await.unwrap();
+    let fiber = root
+        .plugin(ContextPlugin, ContextPluginConfig::default())
+        .await
+        .unwrap();
     assert!(root.service_snapshot::<ContextService>().is_ok());
 
     fiber.dispose().await.unwrap();

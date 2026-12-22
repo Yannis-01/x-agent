@@ -28,7 +28,9 @@ use core_runtime_services::public_events::{
 
 use agent_team_contracts::team::events::{
     TeamDeletedEvent, TeamInboxMessageEvent, TeamMemberModeChangedEvent,
-    TeamMemberStatusChangedEvent, TeamMemberTerminatedEvent,
+    TeamMemberStatusChangedEvent, TeamMemberTerminatedEvent, TeamModeSetRequestEvent,
+    TeamPermissionRequestEvent, TeamPermissionResponseEvent, TeamPermissionUpdateEvent,
+    TeamPlanApprovalRequestEvent, TeamPlanApprovalResponseEvent,
 };
 
 /// 在插件激活时登记 5 条团队事件映射；传输适配器缺席时由调用方跳过。
@@ -58,12 +60,30 @@ fn mappings() -> Vec<ErasedMapping> {
     let inbox_message =
         EventMapping::<TeamInboxMessageEvent>::envelope_typed(EventDelivery::Global).into();
     let deleted = EventMapping::<TeamDeletedEvent>::envelope_typed(EventDelivery::Global).into();
+    let plan_request =
+        EventMapping::<TeamPlanApprovalRequestEvent>::envelope_typed(EventDelivery::Global).into();
+    let plan_response =
+        EventMapping::<TeamPlanApprovalResponseEvent>::envelope_typed(EventDelivery::Global).into();
+    let permission_request =
+        EventMapping::<TeamPermissionRequestEvent>::envelope_typed(EventDelivery::Global).into();
+    let permission_response =
+        EventMapping::<TeamPermissionResponseEvent>::envelope_typed(EventDelivery::Global).into();
+    let permission_update =
+        EventMapping::<TeamPermissionUpdateEvent>::envelope_typed(EventDelivery::Global).into();
+    let mode_set_request =
+        EventMapping::<TeamModeSetRequestEvent>::envelope_typed(EventDelivery::Global).into();
     vec![
         status_changed,
         mode_changed,
         terminated,
         inbox_message,
         deleted,
+        plan_request,
+        plan_response,
+        permission_request,
+        permission_response,
+        permission_update,
+        mode_set_request,
     ]
 }
 

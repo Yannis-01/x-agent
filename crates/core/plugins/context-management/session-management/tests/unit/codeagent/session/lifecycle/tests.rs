@@ -1,9 +1,12 @@
 use super::*;
+use crate::codeagent::session::view_log::ViewLog;
 use crate::support::{
     InMemoryBackend, RecordedEvent, RecordingEventSink, meta_service, stored_cwd, test_config,
     transcript_service_with_pending, user_message,
 };
-use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::session::{CreateSessionParams, SessionApi};
+use serde_json::Value;
 
 /// 测试台：真实契约层 + 内存转录后端、记录型事件订阅方与元数据假件，外加一个真实的 `Session`。
 struct Harness {

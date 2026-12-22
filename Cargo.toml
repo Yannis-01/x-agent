@@ -5,6 +5,8 @@ resolver = "3"
 default-members = ["apps/server"]
 exclude = ["packaging/windows-installer"]
 members = [
+    "crates/common/observability/sdk",
+    "crates/common/observability/codegen",
     "crates/common/agent-core-embedded",
     "crates/common/run-store-sqlite",
     "crates/common/agent-core-kernel",

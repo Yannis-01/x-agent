@@ -40,7 +40,7 @@ pub(crate) fn standard(frame: &SseOutputFrame) -> SseWireFrame {
 }
 
 pub(crate) fn frame(
-    wire: SseWireFrame,
+    wire: &SseWireFrame,
     cursor: Option<&str>,
     max_bytes: usize,
 ) -> Result<SseEvent, io::Error> {
@@ -55,9 +55,57 @@ pub(crate) fn frame(
             "event exceeds SSE frame budget",
         ));
     }
-    let mut event = SseEvent::default().event(wire.event);
+    let mut event = SseEvent::default().event(&wire.event);
     if let Some(cursor) = cursor {
         event = event.id(cursor);
     }
     Ok(event.data(data))
+}
+
+/// Attach transport metadata only to a projected SDK data envelope. An optional
+/// extension must never push an otherwise deliverable event over its budget.
+pub(super) fn traced_frame(
+    mut wire: SseWireFrame,
+    global: bool,
+    parent: &str,
+    cursor: Option<&str>,
+    max_bytes: usize,
+) -> Result<SseEvent, io::Error> {
+    let Some(parent) = agent_observation::TraceParent::parse(parent) else {
+        return frame(&wire, cursor, max_bytes);
+    };
+    if let Some(object) = payload(&mut wire, global)
+        && object.contains_key("id")
+        && !object.contains_key("metadata")
+    {
+        let metadata = core_wire::events::sse::SseTraceMetadata {
+            traceparent: parent.to_string(),
+            tracestate: None,
+            session_id: None,
+            operation_id: None,
+            turn_id: None,
+            agent_id: None,
+        };
+        object.insert("metadata".into(), json!(metadata));
+        let result = frame(&wire, cursor, max_bytes);
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::FileTooLarge) {
+            return result;
+        }
+        if let Some(object) = payload(&mut wire, global) {
+            object.remove("metadata");
+        }
+    }
+    frame(&wire, cursor, max_bytes)
+}
+
+fn payload(
+    wire: &mut SseWireFrame,
+    global: bool,
+) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
+    let data = if global {
+        wire.data.get_mut("payload")?
+    } else {
+        &mut wire.data
+    };
+    data.as_object_mut()
 }

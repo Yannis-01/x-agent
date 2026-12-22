@@ -84,6 +84,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-011, AK-F-010
 sdv_dual!(barrier_missing_outcome_is_unsatisfied, store, {
     let (_permit_id, gate_revision, fence) = gated(&store).await;
     let error = store
@@ -100,6 +101,7 @@ sdv_dual!(barrier_missing_outcome_is_unsatisfied, store, {
     assert_eq!(error.code, KernelErrorCode::BarrierUnsatisfied);
 });
 
+// covers: AK-F-011
 sdv_dual!(barrier_digest_mismatch_is_unsatisfied, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
@@ -134,6 +136,7 @@ sdv_dual!(barrier_digest_mismatch_is_unsatisfied, store, {
     assert_eq!(error.code, KernelErrorCode::BarrierUnsatisfied);
 });
 
+// covers: AK-F-011
 sdv_dual!(barrier_permit_evidence_mismatch_is_unsatisfied, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store
@@ -268,6 +271,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-011, AK-F-012
 sdv_dual!(barrier_stale_fence_and_revision_conflict, store, {
     let (_permit_id, gate_revision, fence) = gated(&store).await;
     let stale = store
@@ -318,6 +322,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-011
 sdv_dual!(barrier_missing_local_evidence_is_unsatisfied, store, {
     let (permit_id, gate_revision, fence) = gated(&store).await;
     store

@@ -79,6 +79,8 @@ use subagent_contracts::BoxFuture;
 use subagent_contracts::ports::{CancelOrigin, TaskId, TaskRuntimePort};
 use tokio::task::JoinSet;
 
+use chrono::{DateTime, Utc};
+
 use super::lock;
 
 /// 台账关闭后 [`MemberLedger::spawn`] 的固定说明。
@@ -104,6 +106,8 @@ pub struct MemberRound {
     /// 每次受理一轮就登记一次，因此它是**本轮**的编号（不是成员终身一个编号）。结算 future 用它
     /// 把任务结算成终态；终止路径按名册里的 `Member.task_id` 请求 `stop`。
     pub task_id: Option<TaskId>,
+    /// 这一轮开始的时间；任务历史按它记录起止。
+    pub started_at: DateTime<Utc>,
 }
 
 /// 监控任务结束时调用的回调：成功 settle 或被取消。

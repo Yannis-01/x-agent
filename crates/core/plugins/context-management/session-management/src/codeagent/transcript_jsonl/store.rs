@@ -67,7 +67,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, BoxEntryStream, DeleteReport, EntryRecord, EntryType, EntryValue,
-    OperationId, ReadChunk, ReadDirection, ReadParams, ReadStreamParams, Revision,
+    OperationId, ReadChunk, ReadDirection, ReadParams, ReadRange, ReadStreamParams, Revision,
     SubSessionSummary, TranscriptError, TranscriptForkReport, TranscriptForkRequest,
     TranscriptStoreBackend, TranscriptStoreEnvironment, TranscriptSummary, TranscriptTarget,
 };
@@ -75,13 +75,14 @@ use context_management_contracts::transcript::{empty_entry_stream, error_entry_s
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 
-use super::format::{FORMAT_VERSION, RecordKind, entry_type, record_kind};
+use super::format::{FORMAT_VERSION, RecordKind, entry_message_count, entry_type, record_kind};
 use super::identity::IdentityState;
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
 };
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
+use super::uuid_bloom::UuidBloom;
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 use super::write_init::{WriteInit, WriteStamp};
 
@@ -89,6 +90,7 @@ const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
 mod append;
 mod branch;
+mod branch_stream;
 mod config;
 mod delete;
 mod fork;
@@ -108,9 +110,12 @@ pub use shared::SharedJsonlStore;
 struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
+    /// 已占号记录的累积消息数（写入端每条记录带上截至本条的累积值）。
+    message_count: u64,
     identity: IdentityState,
-    /// 是否已经从盘上加载完整 uuid 去重索引。
-    identity_loaded: bool,
+    /// 历史 uuid Bloom 预筛；`bloom_loaded` 为真时可排除不存在的 uuid。
+    bloom: UuidBloom,
+    bloom_loaded: bool,
     /// 是否已从盘上重建过。
     initialized: bool,
     /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
@@ -130,12 +135,14 @@ impl ChainRuntime {
         // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
         self.format_pending = !init.has_records;
         self.revision = init.revision;
+        self.message_count = init.message_count;
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
         if let Some(branch) = init.branch {
             self.revision = self.revision.max(branch.parent_revision);
         }
         self.identity = init.identity;
-        self.identity_loaded = init.identity_loaded;
+        self.bloom = init.bloom;
+        self.bloom_loaded = init.bloom_loaded;
         self.initialized = true;
         true
     }
@@ -145,15 +152,15 @@ fn is_initialized(runtime: &Mutex<ChainRuntime>) -> bool {
     runtime.lock().unwrap().initialized
 }
 
-fn identity_loaded(runtime: &Mutex<ChainRuntime>) -> bool {
-    runtime.lock().unwrap().identity_loaded
+fn bloom_loaded(runtime: &Mutex<ChainRuntime>) -> bool {
+    runtime.lock().unwrap().bloom_loaded
 }
 
-/// 显式 uuid 追加前合并盘上完整去重索引（生成 uuid 的元数据写入不需要扫描历史）。
-fn merge_loaded_identity(runtime: &Mutex<ChainRuntime>, loaded: IdentityState) {
+/// 显式 uuid 追加前补建历史 Bloom 预筛（不加载完整去重索引）。
+fn merge_loaded_bloom(runtime: &Mutex<ChainRuntime>, loaded: UuidBloom) {
     let mut rt = runtime.lock().unwrap();
-    rt.identity.merge(loaded);
-    rt.identity_loaded = true;
+    rt.bloom = loaded;
+    rt.bloom_loaded = true;
 }
 
 fn initialize(runtime: &Mutex<ChainRuntime>, init: WriteInit) -> bool {
@@ -166,8 +173,10 @@ fn rollback_failed_append(
     runtime: &Mutex<ChainRuntime>,
     uuid: Option<&str>,
     declared_format: bool,
+    message_count_delta: u64,
 ) {
     let mut runtime = runtime.lock().unwrap();
+    runtime.message_count = runtime.message_count.saturating_sub(message_count_delta);
     if let Some(uuid) = uuid {
         runtime.identity.remove(uuid);
     }
@@ -286,48 +295,61 @@ fn wrap_write_init_summary(
         stamp: WriteStamp,
         format: Option<u64>,
         max_revision: Option<Revision>,
+        message_count: u64,
         has_records: bool,
+        bloom: UuidBloom,
         failed: bool,
         done: bool,
     }
     impl futures_util::Stream for SummaryStream {
         type Item = Result<Vec<EntryRecord>, TranscriptError>;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            match Pin::new(&mut self.inner).poll_next(cx) {
+            let this = self.as_mut().get_mut();
+            match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
                     if !batch.is_empty() {
-                        self.has_records = true;
-                        let max = self.max_revision.unwrap_or(0);
-                        self.max_revision = Some(
+                        this.has_records = true;
+                        this.message_count =
+                            batch.iter().fold(this.message_count, |total, record| {
+                                total.saturating_add(entry_message_count(&record.entry))
+                            });
+                        let max = this.max_revision.unwrap_or(0);
+                        this.max_revision = Some(
                             batch
                                 .iter()
                                 .map(|record| record.revision)
                                 .fold(max, Revision::max),
                         );
+                        for record in &batch {
+                            this.bloom.add_entry(&record.entry);
+                        }
                     }
                     Poll::Ready(Some(Ok(batch)))
                 }
                 Poll::Ready(Some(Err(error))) => {
-                    self.failed = true;
+                    this.failed = true;
                     Poll::Ready(Some(Err(error)))
                 }
                 Poll::Ready(None) => {
-                    if !self.done {
-                        self.done = true;
-                        if !self.failed {
+                    if !this.done {
+                        this.done = true;
+                        if !this.failed {
                             let init = WriteInit {
-                                format: self.format,
+                                format: this.format,
                                 branch: None,
                                 read_failed: false,
-                                has_records: self.has_records,
-                                revision: self
+                                has_records: this.has_records,
+                                revision: this
                                     .max_revision
                                     .map_or(0, |revision| revision.saturating_add(1)),
+                                message_count: this.message_count,
                                 identity: super::identity::IdentityState::default(),
                                 identity_loaded: false,
+                                bloom: std::mem::take(&mut this.bloom),
+                                bloom_loaded: true,
                             };
-                            self.store
-                                .remember_write_init(self.path.clone(), self.stamp, init);
+                            this.store
+                                .remember_write_init(this.path.clone(), this.stamp, init);
                         }
                     }
                     Poll::Ready(None)
@@ -336,6 +358,7 @@ fn wrap_write_init_summary(
             }
         }
     }
+    let file_len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     Box::pin(SummaryStream {
         inner,
         store,
@@ -343,7 +366,9 @@ fn wrap_write_init_summary(
         stamp,
         format,
         max_revision: None,
+        message_count: 0,
         has_records: false,
+        bloom: UuidBloom::for_file_len(file_len),
         failed: false,
         done: false,
     })
@@ -892,8 +917,15 @@ impl TranscriptStoreBackend for JsonlStore {
                             match super::stream::probe_head(&path, &session_id) {
                                 Ok(Some(head))
                                     if head.format == Some(super::format::FORMAT_VERSION)
-                                        && !head.legacy
-                                        && head.branch.is_none() =>
+                                        && head.branch.is_some() =>
+                                {
+                                    return self
+                                        .branch_entry_stream(session_id, path, params, chunk)
+                                        .await;
+                                }
+                                Ok(Some(head))
+                                    if head.format == Some(super::format::FORMAT_VERSION)
+                                        && !head.legacy =>
                                 {
                                     WriteStamp::of(&path).map(|stamp| {
                                         let inner = super::stream::spawn(
@@ -973,7 +1005,15 @@ impl TranscriptStoreBackend for JsonlStore {
         &self,
         limit: Option<u32>,
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
-        Box::pin(lite::scan_summaries(&self.layout, limit))
+        Box::pin(async move {
+            let scanned = lite::scan_summaries_with_paths(&self.layout, limit).await?;
+            if let Ok(mut cache) = self.path_cache.lock() {
+                for (path, summary) in &scanned {
+                    cache.insert(summary.session_id.clone(), path.clone());
+                }
+            }
+            Ok(scanned.into_iter().map(|(_, summary)| summary).collect())
+        })
     }
 
     fn list_sub_transcripts(
@@ -1029,10 +1069,29 @@ impl JsonlStore {
             && !stream_params.skip_file_history_snapshots;
         let write_stamp = cache_write_init.then(|| WriteStamp::of(&path)).flatten();
         let write_path = write_stamp.map(|_| path.clone());
-        // branch 形态要拼父会话基线，收齐后还要统一过滤 / 截取，不能把 limit 提前到流上。
+        // branch 形态要拼父会话基线，收齐后还要统一过滤 / 截取，不能把 limit/区间提前到流上。
         let stream_params = if head.branch.is_some() {
             ReadStreamParams {
                 limit: None,
+                range: Default::default(),
+                ..stream_params
+            }
+        } else {
+            stream_params
+        };
+        // 非零起点的尾部读取走反向流：元数据投影从水位之后补 replay 时通常没有新记录，
+        // 只读文件尾一个块即可判定，不必正向扫完整份大转录。
+        let backward_tail = !head.legacy
+            && head.branch.is_none()
+            && stream_params.range.from > 0
+            && stream_params.range.to.is_none()
+            && stream_params.range.limit.is_none()
+            && stream_params.limit.is_none()
+            && stream_params.key_values.is_none()
+            && matches!(stream_params.direction, ReadDirection::Forward);
+        let stream_params = if backward_tail {
+            ReadStreamParams {
+                direction: ReadDirection::Backward,
                 ..stream_params
             }
         } else {
@@ -1048,6 +1107,9 @@ impl JsonlStore {
         let mut records = Vec::new();
         while let Some(batch) = stream.next().await {
             records.extend(batch?);
+        }
+        if backward_tail {
+            records.reverse();
         }
         if head.branch.is_some() {
             let loaded = LoadedTranscript {
@@ -1257,13 +1319,20 @@ fn io_error_type(error: &std::io::Error) -> &'static str {
 /// `key_values` / 区间 / `limit` / 方向不在此处施加：流固定正向读回全部选中记录，
 /// 收齐后再由 `passes_filters` 与 `apply_limit_owned` 处理（行为与不推下时完全一致）。
 fn stream_params_for(params: &ReadParams) -> ReadStreamParams {
-    // 正向且其余过滤全在流上生效时，`limit` 可以提前到流上：凑够若干条就停止扫描。
-    // `key_values` / 非零起点区间仍收齐后处理，不能提前截断。
-    let limit = if matches!(params.direction, ReadDirection::Forward)
-        && params.key_values.is_none()
-        && params.range.from == 0
-        && params.range.to.is_none()
-    {
+    // 正向且 `key_values` 为空时区间可安全下推：流按修订过滤，收齐后再按同一条件重放，
+    // 非零起点读取因此能利用反向尾部优化；反向与带 key 过滤的读仍收齐后处理。
+    let forward_keyless =
+        matches!(params.direction, ReadDirection::Forward) && params.key_values.is_none();
+    let range = if forward_keyless {
+        ReadRange {
+            from: params.range.from,
+            to: params.range.to,
+            limit: None,
+        }
+    } else {
+        Default::default()
+    };
+    let limit = if forward_keyless && params.range.from == 0 && params.range.to.is_none() {
         params.limit.or(params.range.limit)
     } else {
         None
@@ -1271,7 +1340,7 @@ fn stream_params_for(params: &ReadParams) -> ReadStreamParams {
     ReadStreamParams {
         select: params.select.clone(),
         key_values: None,
-        range: Default::default(),
+        range,
         limit,
         direction: ReadDirection::Forward,
         skip_file_history_snapshots: params.opts.skip_file_history_snapshots,

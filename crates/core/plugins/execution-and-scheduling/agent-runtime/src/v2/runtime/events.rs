@@ -8,7 +8,6 @@
 //! 与稳定错误分类留在 Agent Runtime 的滚动日志里，供不接事件总线的运维侧定位。
 
 use super::*;
-use crate::v2::envelope::{envelope, public_envelope};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 
@@ -111,44 +110,54 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 *event,
             ),
             RuntimeEvent::StatusChanged(status) => {
-                let emitted = ctx.emit::<ev::AgentStatusChangedEvent>(public_envelope(
-                    ev::AgentStatusChangedEvent::NAME,
-                    identity.session_id.to_string(),
-                    ev::AgentStatusChanged {
-                        identity: identity.clone(),
-                        status: *status,
-                    },
-                ));
-                // 状态变为空闲时追加伴生事件：读侧翻成 `session.idle`（不节流，单独一条记录）。
-                let _ = emitted;
-                if *status == VisibilityStatus::Idle {
-                    ctx.emit::<AgentIdleEvent>(public_envelope(
-                        AgentIdleEvent::NAME,
-                        identity.session_id.to_string(),
+                let emitted = ctx.emit::<ev::AgentStatusChangedEvent>(
+                    ev::EventEnvelope::now(
+                        ev::AgentStatusChangedEvent::NAME,
                         ev::AgentStatusChanged {
                             identity: identity.clone(),
                             status: *status,
                         },
-                    ))
+                    )
+                    .with_source(ev::SOURCE)
+                    .with_session_id(identity.session_id.to_string())
+                    .with_visibility(ev::AgentStatusChangedEvent::VISIBILITY),
+                );
+                // 状态变为空闲时追加伴生事件：读侧翻成 `session.idle`（不节流，单独一条记录）。
+                let _ = emitted;
+                if *status == VisibilityStatus::Idle {
+                    ctx.emit::<AgentIdleEvent>(
+                        ev::EventEnvelope::now(
+                            AgentIdleEvent::NAME,
+                            ev::AgentStatusChanged {
+                                identity: identity.clone(),
+                                status: *status,
+                            },
+                        )
+                        .with_source(ev::SOURCE)
+                        .with_session_id(identity.session_id.to_string())
+                        .with_visibility(ev::AgentStatusChangedEvent::VISIBILITY),
+                    )
                 } else {
                     Ok(())
                 }
             }
             RuntimeEvent::AgentCompleted(payload) => {
                 log_run_failure(payload);
-                let emitted = ctx.emit::<ev::AgentCompletedEvent>(public_envelope(
-                    ev::AgentCompletedEvent::NAME,
-                    identity.session_id.to_string(),
-                    payload.clone(),
-                ));
+                let emitted = ctx.emit::<ev::AgentCompletedEvent>(
+                    ev::EventEnvelope::now(ev::AgentCompletedEvent::NAME, payload.clone())
+                        .with_source(ev::SOURCE)
+                        .with_session_id(identity.session_id.to_string())
+                        .with_visibility(ev::AgentCompletedEvent::VISIBILITY),
+                );
                 // 运行没有成功结束时追加伴生事件：读侧翻成 `session.error`；成功结束不发。
                 let _ = emitted;
                 if payload.outcome != LoopOutcome::Completed {
-                    ctx.emit::<AgentFailedEvent>(public_envelope(
-                        AgentFailedEvent::NAME,
-                        identity.session_id.to_string(),
-                        payload.clone(),
-                    ))
+                    ctx.emit::<AgentFailedEvent>(
+                        ev::EventEnvelope::now(AgentFailedEvent::NAME, payload.clone())
+                            .with_source(ev::SOURCE)
+                            .with_session_id(identity.session_id.to_string())
+                            .with_visibility(ev::AgentCompletedEvent::VISIBILITY),
+                    )
                 } else {
                     Ok(())
                 }
@@ -168,7 +177,12 @@ fn emit_lifecycle(
     // 生命周期事件的载荷类型相同，只是事件类型不同；统一在这里套上外层。
     macro_rules! emit_lifecycle_event {
         ($event:ty) => {
-            ctx.emit::<$event>(envelope(<$event>::NAME, session_id.clone(), payload))
+            ctx.emit::<$event>(
+                ev::EventEnvelope::now(<$event>::NAME, payload.clone())
+                    .with_source(ev::SOURCE)
+                    .with_session_id(session_id.clone())
+                    .with_visibility(<$event>::VISIBILITY),
+            )
         };
     }
     match event {
