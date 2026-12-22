@@ -1,9 +1,35 @@
 import importlib.util, json, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('ratchet', 'scripts/check_architecture_ratchet.py')
 rt = importlib.util.module_from_spec(spec); spec.loader.exec_module(rt)
 
 class Ratchet(unittest.TestCase):
+    def test_premerge_compares_against_target_in_both_directions(self):
+        source, target = 'a' * 40, 'b' * 40
+        env = {'CI_EVENT': 'merge_request', 'CI_HEAD_SHA': source, 'RATCHET_BASE_REF': ''}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rt, 'ROOT', Path(tmp)), \
+                patch.dict(rt.os.environ, env), patch.object(rt, '_git') as git:
+            merge_head = rt.ROOT / '.git' / 'MERGE_HEAD'
+            merge_head.parent.mkdir()
+            git.return_value.returncode = 0
+            git.return_value.stdout = target + '\n'
+            # Jenkins checks out the target, then merges the PR without committing.
+            merge_head.write_text(source + '\n', encoding='utf-8')
+            self.assertEqual(rt.resolve_base(), target)
+            git.assert_called_once_with('rev-parse', '--verify', 'HEAD', check=False)
+            # A local merge of master into the PR has the opposite orientation.
+            git.reset_mock()
+            merge_head.write_text(target + '\n', encoding='utf-8')
+            self.assertEqual(rt.resolve_base(), target)
+            git.assert_not_called()
+
+    def test_premerge_keeps_explicit_base_overrides(self):
+        with patch.dict(rt.os.environ, {'RATCHET_BASE_REF': 'pinned'}), patch.object(rt, '_git') as git:
+            git.return_value.returncode = 0
+            self.assertEqual(rt.resolve_base('override'), 'override')
+            self.assertEqual(rt.resolve_base(), 'pinned')
+
     def test_growth_blocks(self):
         base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
         cur = {'c': {'crate': 'c', 'lines': 120, 'islands': 1}}

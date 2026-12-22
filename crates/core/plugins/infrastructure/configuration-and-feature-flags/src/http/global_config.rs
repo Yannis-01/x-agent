@@ -1,7 +1,10 @@
 //! v1 和 v2 共用全局配置适配器。普通设置由 Settings 引擎写入，默认模型由
 //! 模型选择器按调用身份保存。两者没有共同的事务，不能在一个请求中混写。
 
-use crate::{UserGlobalSettings, settings::document};
+use crate::{
+    UserGlobalSettings,
+    settings::{GlobalView, catalog::is_config_context, document},
+};
 use agent_plugin_http::{ApiError, ApiErrorCode, DeclaredRoute, HttpRegistrar, Method};
 use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
@@ -18,7 +21,7 @@ use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal}
 use core_wire::{requests::config::ConfigPatch, responses::config::ConfigInfo};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use serde_json::{Map, Value};
-use std::{io, sync::Arc};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 pub(crate) const PATH: &str = "/api/v2/global/config";
 const V1_PATH: &str = "/api/v1/global/config";
@@ -66,13 +69,12 @@ pub(crate) fn register(
                   body: Body| {
                 let state = Arc::clone(&state);
                 async move {
+                    let principal = authorize(
+                        principal.map(|Extension(principal)| principal),
+                        resident.is_some(),
+                    )?;
                     state
-                        .respond(
-                            principal.map(|Extension(principal)| principal),
-                            resident.is_some(),
-                            headers,
-                            writing.then_some(body),
-                        )
+                        .respond(principal, headers, writing.then_some(body))
                         .await
                 }
             },
@@ -84,16 +86,14 @@ pub(crate) fn register(
 impl GlobalConfig {
     async fn respond(
         &self,
-        principal: Option<RequestPrincipal>,
-        resident: bool,
+        principal: RequestPrincipal,
         headers: HeaderMap,
         body: Option<Body>,
     ) -> Result<Response, Response> {
-        let principal = authorize(principal, resident)?;
         let mut preference = Preference::Read;
         let mut settings_patch = None;
         if let Some(body) = body {
-            let patch = read_config_patch(&headers, body).await?;
+            let patch = decode_patch(&headers, body, true).await?;
             if let Some(model) = patch.get("model") {
                 if patch.len() != 1 {
                     return Err(invalid_request());
@@ -101,9 +101,6 @@ impl GlobalConfig {
                 preference =
                     Preference::Set(parse_model(model.as_str().ok_or_else(invalid_request)?)?);
             } else {
-                if !matches!(principal, RequestPrincipal::Launcher) {
-                    return Err(scope_insufficient());
-                }
                 if patch.contains_key("provider") {
                     return Err(invalid_request());
                 }
@@ -122,20 +119,25 @@ impl GlobalConfig {
                 .map_err(settings_error)?;
             (project_document(document)?, model)
         } else {
-            let view = project_document(self.settings.read().await.map_err(settings_error)?)?;
+            let view =
+                project_document(self.settings.read_desktop().await.map_err(settings_error)?)?;
             let model = self.model_preference(principal, preference).await?;
             (view, model)
         };
         if let Some(model) = model {
             // 桌面选模器把写入回执解码为 provider/model，普通读写分别返回这两个字段。
             if model_receipt {
-                view.model = Some(match model.provider_id {
+                let name = match model.provider_id {
                     Some(provider_id) => format!("{provider_id}/{}", model.model_id),
                     None => model.model_id,
-                });
+                };
+                view.insert("model".into(), Value::String(name));
             } else {
-                view.provider = Some(model.provider_id.unwrap_or_default());
-                view.model = Some(model.model_id);
+                view.insert(
+                    "provider".into(),
+                    Value::String(model.provider_id.unwrap_or_default()),
+                );
+                view.insert("model".into(), Value::String(model.model_id));
             }
         }
         Ok(([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response())
@@ -203,6 +205,10 @@ pub(crate) async fn read_config_patch(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<Document, Response> {
+    decode_patch(headers, body, false).await
+}
+
+async fn decode_patch(headers: &HeaderMap, body: Body, global: bool) -> Result<Document, Response> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
@@ -231,23 +237,24 @@ pub(crate) async fn read_config_patch(
     // SDK 类型校验已声明字段。设置解析器另行检查重复键并保留原始数字及插件扩展。
     agent_plugin_http::Json::<ConfigPatch>::decode(&bytes, "config.invalid_request")
         .map_err(IntoResponse::into_response)?;
-    let document =
+    let mut document =
         document::parse_flag(std::str::from_utf8(&bytes).map_err(|_| invalid_request())?)
             .map_err(|_| invalid_request())?;
-    if document.is_empty()
-        || document.keys().any(|key| {
-            matches!(
-                key.as_str(),
-                "scope"
-                    | "patch"
-                    | "directory"
-                    | "workspace"
-                    | "sessionID"
-                    | "sessionId"
-                    | "session_id"
-            )
-        })
+    // The desktop client attaches the current session to this global toggle.
+    // It is request context only and must never become a saved setting.
+    if global
+        && document.len() == 2
+        && document
+            .get("showThinkingSummaries")
+            .is_some_and(|v| v.is_boolean())
+        && document
+            .get("sessionID")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| !id.trim().is_empty())
     {
+        document.remove("sessionID");
+    }
+    if document.is_empty() || document.keys().any(|key| is_config_context(key)) {
         return Err(invalid_request());
     }
     if bytes.len() > MODEL_LIMIT && document.contains_key("model") {
@@ -403,8 +410,16 @@ fn take_policy<T: serde::de::DeserializeOwned>(
     serde_json::from_value(fields.remove(key)?).ok()
 }
 
-fn project_document(document: Document) -> Result<ConfigInfo, Response> {
-    project_config(serde_json::to_value(document).map_err(|_| unavailable())?)
+pub(crate) fn project_document(view: GlobalView) -> Result<BTreeMap<String, Value>, Response> {
+    let registered =
+        project_config(serde_json::to_value(view.registered).map_err(|_| unavailable())?)?;
+    let mut fields: BTreeMap<String, Value> =
+        serde_json::from_value(serde_json::to_value(registered).map_err(|_| unavailable())?)
+            .map_err(|_| unavailable())?;
+    for (key, value) in view.extensions {
+        fields.insert(key, serde_json::to_value(value).map_err(|_| unavailable())?);
+    }
+    Ok(fields)
 }
 
 pub(crate) fn project_config(mut view: Value) -> Result<ConfigInfo, Response> {

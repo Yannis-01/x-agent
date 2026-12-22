@@ -20,6 +20,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const BUILTIN_OWNER: &str = "__builtin_cac_json__";
 
+/// Request routing and session context are never settings.
+pub(crate) fn is_config_context(key: &str) -> bool {
+    matches!(
+        key,
+        "scope" | "patch" | "directory" | "workspace" | "sessionID" | "sessionId" | "session_id"
+    )
+}
+
 #[derive(Clone, Debug)]
 struct Entry {
     owner: String,
@@ -371,6 +379,19 @@ impl FieldCatalog {
             .values()
             .find(|e| e.path == key || below(&e.path, key))
             .map(|e| e.family)
+    }
+
+    /// Only unclaimed top-level names in user settings can be passed through.
+    /// A physical alias, even for a hidden child, reserves its entire disk root.
+    pub(in crate::settings) fn global_extension(&self, key: &str) -> bool {
+        !key.contains('.')
+            && check_path(key).is_ok()
+            && !is_config_context(key)
+            && !matches!(key, "$schema" | "model" | "provider")
+            && !self
+                .entries
+                .values()
+                .any(|entry| top_segment(&entry.path) == key || top_segment(&entry.storage) == key)
     }
 
     pub fn partition_mutation(

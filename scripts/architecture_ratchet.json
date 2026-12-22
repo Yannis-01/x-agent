@@ -377,8 +377,9 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
-      "lines": 11246,
-      "islands": 5
+      "lines": 11354,
+      "islands": 5,
+      "baseline_review": "!870 全局配置在现有写入事务中分流未登记字段，隔离已登记路径与存储别名，查询、回执和通知共用投影。生产代码净增 108 行，不新增模块或服务依赖。"
     },
     {
       "crate": "crates/core/plugins/infrastructure/core-primitives",
