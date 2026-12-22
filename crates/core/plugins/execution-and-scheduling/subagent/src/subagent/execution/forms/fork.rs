@@ -273,6 +273,10 @@ impl ForkExecution {
                 });
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the parent session status could not be read before the fork",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     code = error.code(),
@@ -317,6 +321,10 @@ impl ForkExecution {
             .await
             .map_err(|error| crate::error::fork_error(&plan.parent_session_id, error))?;
         if outcome.parent_session_id != plan.parent_session_id {
+            agent_telemetry::event!(
+                Error,
+                "the session fork returned a mismatched parent session"
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
                 expected = %plan.parent_session_id,
@@ -400,6 +408,10 @@ impl ForkExecution {
             Ok(receipt) => receipt,
             // 分叉能力在场、登记却反悔：不回退同步（分叉已经发生），按真实失败报出（裁决 39）。
             Err(TaskError::Unavailable) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind"
@@ -468,6 +480,10 @@ impl ForkExecution {
             lease: lease.clone(),
         }) {
             progress.forget(&child_session_id);
+            agent_telemetry::event!(
+                Warn,
+                "the accepted inherited run could not be tracked by the activations table",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,
@@ -530,6 +546,10 @@ impl ForkExecution {
             lease,
         }) {
             progress.forget(&child_session_id);
+            agent_telemetry::event!(
+                Warn,
+                "the accepted silent fork could not be tracked by the activations table",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,

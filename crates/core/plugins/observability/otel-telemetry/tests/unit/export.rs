@@ -2,7 +2,7 @@ use super::*;
 use crate::{Config, config::Source};
 
 fn trace_destination(config: Config) -> Destination {
-    let Source::Explicit(target) = config.0 else {
+    let Source::Explicit(target) = config.source else {
         panic!()
     };
     Routes::build(vec![*target]).traces.unwrap()

@@ -248,6 +248,10 @@ impl SubagentExecution for BackgroundExecution {
                     Ok(receipt) => receipt,
                     // 可用性检查已经放行，登记才反悔：按真实失败报出，不回退同步（裁决 37）。
                     Err(TaskError::Unavailable) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the task runtime refused a registration it had reported as available",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             "the task runtime refused a registration it had reported as available"
@@ -279,6 +283,10 @@ impl SubagentExecution for BackgroundExecution {
                 SubagentForm::Background,
             );
             let Some(output) = receipt.output else {
+                agent_telemetry::event!(
+                    Warn,
+                    "the task runtime registered a background task without an output file",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     "the task runtime registered a background task without an output file"
@@ -342,6 +350,10 @@ impl SubagentExecution for BackgroundExecution {
                 lease,
             }) {
                 self.progress.forget(&session_id);
+                agent_telemetry::event!(
+                    Warn,
+                    "the accepted background run could not be tracked by the activations table",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %plan.agent_id,

@@ -314,6 +314,11 @@ impl Session {
                 .load_init(&summary.session_id)
                 .await
                 .unwrap_or_else(|error| {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_init_unavailable",
+                        session_id = summary.session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = summary.session_id.as_str(),
@@ -706,6 +711,11 @@ impl Session {
                 }
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),

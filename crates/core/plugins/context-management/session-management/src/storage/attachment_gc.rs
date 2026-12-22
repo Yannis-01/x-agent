@@ -143,6 +143,7 @@ impl SqliteStore {
         })?;
         if cancelled_jobs > 0 {
             // 事务已提交，只记录受影响行数。
+            agent_telemetry::event!(Debug, "duplicate_pending_attachment_gc_jobs_cancelled");
             tracing::debug!(
                 target: LOG_TARGET,
                 attachment_gc_jobs = cancelled_jobs,

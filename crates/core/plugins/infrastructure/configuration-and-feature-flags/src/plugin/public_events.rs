@@ -7,7 +7,7 @@
 //! 账本单条上限）时退回空补丁刷新通知，与旧路径同口径。
 use crate::{
     UserGlobalSettings,
-    http::global_config::project_config,
+    http::global_config::project_document,
     plugin::config_envelope,
     settings::{
         SettingsEngine,
@@ -15,11 +15,12 @@ use crate::{
     },
 };
 use agent_runtime_contracts::TurnAdmissionScope;
-use configuration_and_feature_flags_contracts::settings::Document;
 use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext};
 use core_contracts::ModelRef;
 use core_domain_events::EventEnvelope;
-use core_runtime_services::public_events::{EventDelivery, EventMapping, PublicEventMappingService};
+use core_runtime_services::public_events::{
+    EventDelivery, EventMapping, PublicEventMappingService,
+};
 use core_wire::events::global::EventGlobalConfigUpdatedProperties as Properties;
 use model_access_contracts::ModelSelectionBackend;
 use serde_json::Value;
@@ -78,6 +79,7 @@ pub(super) fn mount(
                 Ok(Ok(Some(properties))) => properties,
                 Ok(Ok(None)) => continue,
                 _ => {
+                    agent_telemetry::event!(Warn, "Global configuration projection failed");
                     tracing::warn!("Global configuration projection failed");
                     request_refresh(&ctx).await;
                     continue;
@@ -114,16 +116,12 @@ async fn request_refresh(ctx: &PluginRunContext) {
         .await
         .is_err()
     {
+        agent_telemetry::event!(Warn, "Global configuration refresh notification failed");
         tracing::warn!("Global configuration refresh notification failed");
     }
 }
 
 type Fields = BTreeMap<String, Value>;
-
-fn fields(document: Document) -> Result<Fields, ()> {
-    let view = project_config(serde_json::to_value(document).map_err(|_| ())?).map_err(|_| ())?;
-    serde_json::from_value(serde_json::to_value(view).map_err(|_| ())?).map_err(|_| ())
-}
 
 fn difference(before: &Fields, after: &Fields) -> Fields {
     let mut patch: Fields = after
@@ -144,8 +142,8 @@ fn project(
 ) -> Result<Option<Properties>, ()> {
     let (mut info, patch, preference) = match engine.project_change(change).map_err(|_| ())? {
         Projection::Settings { before, after } => {
-            let info = fields(after)?;
-            let patch = difference(&fields(before)?, &info);
+            let info = project_document(after).map_err(|_| ())?;
+            let patch = difference(&project_document(before).map_err(|_| ())?, &info);
             if patch.is_empty() {
                 return Ok(None);
             }
@@ -164,7 +162,7 @@ fn project(
         } => {
             let value = preference.as_ref().map(model_reference).unwrap_or_default();
             (
-                fields(settings)?,
+                project_document(settings).map_err(|_| ())?,
                 Fields::from([("model".into(), Value::String(value))]),
                 preference,
             )

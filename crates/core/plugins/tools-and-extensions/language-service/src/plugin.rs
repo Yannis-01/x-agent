@@ -70,6 +70,7 @@ impl Plugin for LanguageServicePlugin {
     ) -> Result<(), Self::ApplyError> {
         let enabled = enabled_builtin_plugins(&context, &config.directory).await;
         let servers = builtin_servers(&enabled);
+        agent_telemetry::event!(Info, "language service routes built");
         tracing::info!(
             target: crate::LOG_TARGET,
             enabled_plugins = enabled.len(),
@@ -89,6 +90,7 @@ impl Plugin for LanguageServicePlugin {
         context
             .provide(Arc::new(LanguageServiceSlot(host.clone())))
             .map_err(|error| {
+                agent_telemetry::event!(Error, "the language service cannot be published");
                 tracing::error!(%error, "the language service cannot be published");
                 LanguageServicePluginError::Assembly("the service cannot be published".to_owned())
             })?;
@@ -135,6 +137,10 @@ async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -
     let service = match context.service_snapshot::<PluginManagementService>() {
         Ok(service) => service,
         Err(_) => {
+            agent_telemetry::event!(
+                Info,
+                "language service host found no plugin management service",
+            );
             tracing::info!(
                 target: crate::LOG_TARGET,
                 "language service host found no plugin management service"
@@ -151,6 +157,7 @@ async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -
     match service.list(Some(directory), &filter).await {
         Ok(plugins) => plugins.into_iter().map(|plugin| plugin.name).collect(),
         Err(error) => {
+            agent_telemetry::event!(Info, "language service host could not list enabled plugins");
             tracing::info!(target: crate::LOG_TARGET, error = ?error, "language service host could not list enabled plugins");
             Vec::new()
         }
@@ -218,6 +225,7 @@ impl StatusSink for CordisStatusSink {
             properties,
         );
         if let Err(error) = self.context.emit::<LspUpdatedEvent>(event) {
+            agent_telemetry::event!(Debug, "the language service status could not be reported");
             tracing::debug!(%error, "the language service status could not be reported");
         }
     }

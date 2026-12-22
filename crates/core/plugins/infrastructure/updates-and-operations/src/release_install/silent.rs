@@ -64,6 +64,7 @@ impl ReleaseInstall {
         if let Err(error) = std::fs::remove_file(self.updates.join(JUST_STAGED))
             && error.kind() != io::ErrorKind::NotFound
         {
+            agent_telemetry::event!(Warn, "could not remove obsolete silent update marker");
             tracing::warn!(target: "codeagent_updates", kind = ?error.kind(), "could not remove obsolete silent update marker");
         }
     }

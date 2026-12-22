@@ -27,6 +27,7 @@ pub fn field_registration() -> Registration {
 /// Register fields when the configuration module is present.
 pub fn register_fields(registry: &ConfigSchemaRegistry) {
     if let Err(error) = registry.register_fields(field_registration()) {
+        agent_telemetry::event!(Warn, "memory_workspace_settings_registration_failed");
         warn!(error = %error, "memory_workspace_settings_registration_failed");
     }
 }

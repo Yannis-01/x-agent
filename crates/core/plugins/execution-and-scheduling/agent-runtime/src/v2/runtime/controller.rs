@@ -535,6 +535,11 @@ async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result
         })?;
     // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
     prepared.map(|_| ()).map_err(|error| {
+        agent_telemetry::event!(
+            Warn,
+            "session_context_load_failed",
+            session_id = session_id.as_str(),
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             session_id = session_id.as_str(),

@@ -76,6 +76,7 @@ pub async fn read_settings(provider: &SettingsProvider) -> Option<FileBackupSett
     let layer = match provider.read_user().await {
         Ok(layer) => layer,
         Err(_) => {
+            agent_telemetry::event!(Warn, "file_backup_settings_read_failed");
             tracing::warn!(target: LOG_TARGET, "file_backup_settings_read_failed");
             return None;
         }

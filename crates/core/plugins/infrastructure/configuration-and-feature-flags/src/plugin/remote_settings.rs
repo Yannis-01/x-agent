@@ -30,6 +30,7 @@ pub(super) fn mount(ctx: &PluginRunContext) -> std::io::Result<()> {
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "A remote settings change listener failed");
                 tracing::warn!("A remote settings change listener failed");
             }
         }

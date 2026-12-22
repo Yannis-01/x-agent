@@ -92,7 +92,9 @@ pub(super) fn in_call_owner<F: Future>(
     owner: Arc<()>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    agent_observation::inherit_context(CURRENT_OWNER.scope(CurrentOwner { host, owner }, future))
+    agent_telemetry::Scope::current().during(agent_observation::inherit_context(
+        CURRENT_OWNER.scope(CurrentOwner { host, owner }, future),
+    ))
 }
 pub(super) struct RegistrationAdmission<'a> {
     pub(super) host: &'a HostInner,

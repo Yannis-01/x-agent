@@ -54,11 +54,14 @@ impl ExtensionTools {
                 workspace,
             ) {
                 Ok(registration) => registrations.push(registration),
-                Err(error) => tracing::warn!(
-                    target: LOG_TARGET,
-                    error = %error,
-                    "extension custom tool registration skipped"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(Warn, "extension custom tool registration skipped");
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        error = %error,
+                        "extension custom tool registration skipped"
+                    )
+                },
             }
         }
         Self {
@@ -308,6 +311,7 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
         match runtime.unregister(registration) {
             Ok(true) => {
                 if let Err(error) = runtime.drain_registration(registration).await {
+                    agent_telemetry::event!(Warn, "extension custom tool drain failed");
                     tracing::warn!(
                         target: LOG_TARGET,
                         tool = %registration.name().as_str(),
@@ -316,17 +320,26 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
                     );
                 }
             }
-            Ok(false) => tracing::warn!(
-                target: LOG_TARGET,
-                tool = %registration.name().as_str(),
-                "extension custom tool registration was already absent"
-            ),
-            Err(error) => tracing::warn!(
-                target: LOG_TARGET,
-                tool = %registration.name().as_str(),
-                error = %error,
-                "extension custom tool unregister failed"
-            ),
+            Ok(false) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "extension custom tool registration was already absent",
+                );
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    tool = %registration.name().as_str(),
+                    "extension custom tool registration was already absent"
+                )
+            },
+            Err(error) => {
+                agent_telemetry::event!(Warn, "extension custom tool unregister failed");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    tool = %registration.name().as_str(),
+                    error = %error,
+                    "extension custom tool unregister failed"
+                )
+            },
         }
     }
 }

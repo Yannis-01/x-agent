@@ -13,6 +13,7 @@
 "source_components" = ["agent-identity"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
 
 [ "dependencies"."axum" ]
 "version" = "0.8"

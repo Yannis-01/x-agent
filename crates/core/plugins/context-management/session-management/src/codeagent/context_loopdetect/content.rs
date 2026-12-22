@@ -260,6 +260,7 @@ impl ContentDetector {
             Ok(None) => None,
             Err(_) => {
                 // 对应源码的 try/catch：检测异常按未检测处理，流式继续。
+                agent_telemetry::event!(Warn, "content_loop_detection_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     layer = layer.as_str(),

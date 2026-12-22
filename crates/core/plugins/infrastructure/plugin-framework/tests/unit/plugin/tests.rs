@@ -1,4 +1,4 @@
-use super::{BuiltinRuntime, BuiltinRuntimeHealth};
+use super::{BuiltinLoadError, BuiltinRuntime, BuiltinRuntimeHealth};
 use cordis_plugin_sdk::{
     Event, EventRouting, FiberState, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, Service,
@@ -207,6 +207,43 @@ async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
     runtime.shutdown().await.unwrap();
 }
 
+fn load_error(error: &io::Error) -> &BuiltinLoadError {
+    error.get_ref().unwrap().downcast_ref().unwrap()
+}
+
+#[tokio::test]
+async fn activation_diagnostics_keep_typed_causes_and_do_not_render_plugin_text() {
+    use cordis_plugin_sdk::sdk::FunctionPlugin;
+    let mut runtime = BuiltinRuntime::new();
+    let plugin = FunctionPlugin::new("other", |_: PluginRunContext, _: Arc<()>| async {
+        Err::<(), _>("private-plugin-value".parse::<u32>().unwrap_err())
+    });
+    let error = runtime
+        .mount(PluginId::from("other"), plugin, ())
+        .await
+        .unwrap_err();
+    let detail = load_error(&error);
+    assert_eq!(detail.code(), "cordis.activate");
+    let cause = std::error::Error::source(detail).unwrap();
+    assert!(cause.source().unwrap().is::<std::num::ParseIntError>());
+    assert!(!format!("{error} {error:?}").contains(&cause.to_string()));
+
+    let empty = FunctionPlugin::new("", |_: PluginRunContext, _: Arc<()>| async {
+        Ok::<_, Infallible>(())
+    });
+    let error = runtime
+        .mount(PluginId::from("empty"), empty, ())
+        .await
+        .unwrap_err();
+    assert_eq!(load_error(&error).code(), "cordis.prepare");
+    assert!(
+        std::error::Error::source(load_error(&error))
+            .unwrap()
+            .is::<cordis_plugin_sdk::PreparationError<cordis_plugin_sdk::CallbackError>>()
+    );
+    runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn failed_initial_mount_is_reported_and_rolled_back_before_retry() {
     let mut runtime = BuiltinRuntime::new();
@@ -219,10 +256,16 @@ async fn failed_initial_mount_is_reported_and_rolled_back_before_retry() {
         )
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("测试发布后 apply 失败"),
-        "{error}"
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    let detail = load_error(&error);
+    assert_eq!(detail.code(), "cordis.activate");
+    assert!(matches!(detail, BuiltinLoadError::Activation { .. }));
+    let cause = std::error::Error::source(detail).unwrap();
+    assert_eq!(
+        cause.downcast_ref::<io::Error>().unwrap().to_string(),
+        "测试发布后 apply 失败"
     );
+    assert!(!format!("{error} {error:?}").contains("测试发布后 apply 失败"));
     assert!(runtime.service::<Counter>().is_err());
     assert_eq!(runtime.settled_state(&id).await.unwrap(), None);
     let tree = runtime

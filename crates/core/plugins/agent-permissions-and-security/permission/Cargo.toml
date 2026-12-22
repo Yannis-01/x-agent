@@ -12,6 +12,7 @@ logical_plugins = ["permission"]
 source_components = ["agent-permission"]
 
 [dependencies]
+agent-telemetry.workspace = true
 environment-management-contracts = { workspace = true }
 
 [ "dependencies"."cordis-plugin-sdk" ]

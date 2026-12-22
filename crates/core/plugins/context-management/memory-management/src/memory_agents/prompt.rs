@@ -178,6 +178,7 @@ pub(crate) fn spawn_background_maintenance(memory_dir: PathBuf) {
         .name("agent-memory-maintenance".into())
         .spawn(move || {
             if let Err(error) = ensure_memory_dir(&memory_dir) {
+                agent_telemetry::event!(Warn, "agent_memory_maintenance_dir_create_failed");
                 warn!(
                     error = error.kind(),
                     "agent_memory_maintenance_dir_create_failed"
@@ -185,6 +186,7 @@ pub(crate) fn spawn_background_maintenance(memory_dir: PathBuf) {
                 return;
             }
             if let Err(error) = validate_memory_index(&memory_dir) {
+                agent_telemetry::event!(Warn, "agent_memory_maintenance_index_validate_failed");
                 warn!(
                     error = error.kind(),
                     "agent_memory_maintenance_index_validate_failed"
@@ -192,6 +194,7 @@ pub(crate) fn spawn_background_maintenance(memory_dir: PathBuf) {
             }
         });
     if let Err(error) = result {
+        agent_telemetry::event!(Warn, "agent_memory_maintenance_thread_spawn_failed");
         warn!(
             error = ?error.kind(),
             "agent_memory_maintenance_thread_spawn_failed"

@@ -34,10 +34,14 @@ TEST_MODULE_NAMES = {"support", "tests", "test_support", "fixtures"}
 BOILERPLATE_MODULES = {"descriptor"}
 USE_CRATE = re.compile(r"\buse\s+crate::\s*([A-Za-z_]\w*)", re.MULTILINE)
 USE_CRATE_BRACE = re.compile(r"\buse\s+crate::\s*\{([^}]*)\}", re.MULTILINE)
-# `pub use a::X;` / `pub use a::{X, Y as Z};` -- explicit re-exports. Each
-# re-exported item name (after `as`) is a root-visible type owned by module `a`.
-ROOT_REEXPORT = re.compile(r"^\s*pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::([^;]+);", re.MULTILINE)
-ROOT_GLOB = re.compile(r"^\s*pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::\*", re.MULTILINE)
+# Root-scope `pub use` only: the item must start at column 0 (rustfmt keeps
+# top-level items unindented), so a `pub use` inside an inline `mod {}` block is
+# not mistaken for a crate-root re-export (MR868-008). Each explicit re-export
+# records its *source module* for pub_fanout regardless of whether the exported
+# name resolves to a single identifier (MR868-007); the item name (after `as`)
+# is additionally recorded as a root-visible type owned by that module.
+ROOT_REEXPORT = re.compile(r"^pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::([^;]+);", re.MULTILINE)
+ROOT_GLOB = re.compile(r"^pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::\*", re.MULTILINE)
 PUB_TYPE = re.compile(r"^\s*pub(?:\([^)]*\))?\s+(?:struct|enum|trait|type)\s+([A-Za-z_]\w*)", re.MULTILINE)
 TYPE_REF = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\b")
 
@@ -76,7 +80,9 @@ def analyze_crate(crate, root=None):
     glob_modules = set()
     if root_file.is_file():
         root_text = strip_non_code(root_file.read_text(encoding="utf-8-sig"))
+        root_fanout_modules = set()
         for module, items in ROOT_REEXPORT.findall(root_text):
+            root_fanout_modules.add(module)
             if items.strip() == "*":
                 glob_modules.add(module)
                 continue
@@ -92,6 +98,8 @@ def analyze_crate(crate, root=None):
                 if name.isidentifier():
                     root_type_owner.setdefault(name, module)
         glob_modules.update(ROOT_GLOB.findall(root_text))
+    else:
+        root_fanout_modules = set()
     # map each file to its top-level module
     file_mod = {}
     mod_types = defaultdict(set)      # top module -> pub types it defines
@@ -183,7 +191,7 @@ def analyze_crate(crate, root=None):
     # public surface fan-out: how many distinct top-level modules the crate root
     # re-exports from (explicit items + globs). A wide fan-out means the root is a
     # grab-bag facade; unlike line counts it cannot be improved by deleting comments.
-    pub_fanout = len({owner for owner in root_type_owner.values()} | glob_modules)
+    pub_fanout = len(root_fanout_modules | glob_modules)
     return {
         "crate": name,
         "lines": lines,

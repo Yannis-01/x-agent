@@ -149,6 +149,10 @@ async fn read_metadata(
         Ok(Some(metadata)) => Some(metadata),
         Ok(None) => None,
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "the subagent metadata of a child session could not be read; the session is skipped",
+            );
             tracing::warn!(
                 agent_id = %location.agent_id,
                 code = error.code(),
@@ -173,6 +177,10 @@ fn resolve_parent_id<'a>(
         .as_ref()
         .or(listed.info.parent_id.as_ref())?;
     if recorded != parent_session_id {
+        agent_telemetry::event!(
+            Warn,
+            "the subagent metadata names a different parent session; the session is skipped",
+        );
         tracing::warn!(
             agent_id = %listed.info.id,
             "the subagent metadata names a different parent session; the session is skipped"
@@ -199,6 +207,11 @@ async fn first_prompt(generation: &Generation, session_id: &SessionId) -> Option
         Ok(Ok(snapshot)) => snapshot,
         // 上游错误正文可能带本机路径与文件片段，这里只记"读不到这个事实"。
         Ok(Err(_)) | Err(_) => {
+            agent_telemetry::event!(
+                Warn,
+                "the session metadata of a child session could not be read; firstPrompt is omitted",
+                session_id = &log_session_id,
+            );
             tracing::warn!(
                 session_id = %log_session_id,
                 "the session metadata of a child session could not be read; firstPrompt is omitted"

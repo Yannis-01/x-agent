@@ -720,6 +720,7 @@ impl CommandCatalog {
                     }
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "command provider skipped");
                     tracing::warn!(provider_id = id, error = %error, "command provider skipped");
                 }
             }
@@ -747,6 +748,7 @@ impl CommandCatalog {
                     }
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "command provider skipped");
                     tracing::warn!(provider_id = id, error = %error, "command provider skipped");
                 }
             }
@@ -985,6 +987,7 @@ impl CommandCatalogBackend for CommandCatalog {
                     skipped.extend(scan.skipped);
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "command provider skipped");
                     tracing::warn!(provider_id = id, error = %error, "command provider skipped");
                     skipped.push((format!("{} source", provider.scope()), error.to_string()));
                 }
@@ -1153,6 +1156,7 @@ fn walk(
             Err(error) => {
                 // 不记录完整路径：它包含用户主目录或项目位置。作用域加上文件名
                 // 足以定位是哪一项出了问题。
+                agent_telemetry::event!(Warn, "command entry skipped");
                 tracing::warn!(
                     scope = %scope,
                     entry = ?path.file_name().and_then(|name| name.to_str()),
@@ -1198,6 +1202,7 @@ fn walk(
         match load_command(&path, &name, scope, max_file_bytes) {
             Ok(command) => commands.push(command),
             Err(error) => {
+                agent_telemetry::event!(Warn, "command skipped");
                 tracing::warn!(
                     scope = %scope,
                     name = %name,
@@ -1305,6 +1310,7 @@ fn load_command(
     // 自动补全的参数提示取决于正文中的占位符，所以在加载时推导一次。
     fields.hints = placeholder_hints(&frontmatter.body, &fields);
     for issue in &report.issues {
+        agent_telemetry::event!(Warn, "command field ignored");
         tracing::warn!(
             scope = %scope,
             name = %name,

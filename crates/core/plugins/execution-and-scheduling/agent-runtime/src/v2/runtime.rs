@@ -67,6 +67,11 @@ static NEXT_RUNTIME: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(initi
 ///
 /// 属性只放标识与稳定原因，不放提示词、模型响应、工具参数、文件内容或本机路径。
 pub(super) fn session_unavailable(session_id: &SessionId, reason: &'static str) -> AgentError {
+    agent_telemetry::event!(
+        Warn,
+        "session_unavailable",
+        session_id = session_id.as_str()
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         session_id = session_id.as_str(),
@@ -85,6 +90,11 @@ pub(super) fn session_unavailable_caused(
     reason: &'static str,
     error: &dyn std::fmt::Debug,
 ) -> AgentError {
+    agent_telemetry::event!(
+        Warn,
+        "session_unavailable",
+        session_id = session_id.as_str()
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         session_id = session_id.as_str(),
@@ -162,6 +172,11 @@ where
                 let session_id = envelope.session_id();
                 async move {
                     if let Err(error) = closed.dispose(&session_id).await {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_closed_runtime_instance_dispose_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             session_id = session_id.as_str(),

@@ -11,6 +11,7 @@ logical_plugins = ["hook_management"]
 source_components = ["codeagent-declarative-hooks"]
 
 [dependencies]
+agent-telemetry.workspace = true
 core-wire = { workspace = true }
 environment-management-contracts = { workspace = true }
 configuration-and-feature-flags-contracts = { workspace = true }

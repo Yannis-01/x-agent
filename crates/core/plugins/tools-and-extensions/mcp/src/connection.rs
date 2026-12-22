@@ -141,6 +141,7 @@ impl ClientHandler for ClientEvents {
         if let Err(error) = self.events.send(ServerEvent::ToolsChanged {
             server: self.server.clone(),
         }) {
+            agent_telemetry::event!(Debug, "the MCP registry is no longer listening");
             tracing::debug!(error = %error, "the MCP registry is no longer listening");
         }
     }
@@ -393,8 +394,10 @@ impl Connection {
         tokio::spawn(async move {
             let reason = running.waiting().await;
             cleanup.finish().await;
+            agent_telemetry::event!(Debug, "an MCP connection ended");
             tracing::debug!(?reason, "an MCP connection ended");
             if let Err(error) = events.send(ServerEvent::Closed { server, generation }) {
+                agent_telemetry::event!(Debug, "the MCP registry is no longer listening");
                 tracing::debug!(error = %error, "the MCP registry is no longer listening");
             }
         });

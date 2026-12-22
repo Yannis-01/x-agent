@@ -191,6 +191,11 @@ pub(crate) async fn model_permit(
             }
             other => {
                 // 未预期的恢复阶段说明台账与运行时对同一 Run 的判断不一致，不能按可继续执行处理。
+                agent_telemetry::event!(
+                    Warn,
+                    "session_unavailable",
+                    session_id = input.session_id.as_str(),
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = input.session_id.as_str(),

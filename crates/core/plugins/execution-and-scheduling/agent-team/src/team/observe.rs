@@ -15,6 +15,7 @@ pub(crate) fn creation_finished(
     duration_ms: u64,
     member_count: usize,
 ) {
+    agent_telemetry::event!(Info, "team creation finished");
     tracing::info!(
         target: crate::LOG_TARGET,
         team_name,
@@ -33,6 +34,7 @@ pub(crate) fn round_registered(
     duration_ms: u64,
     error_code: Option<&str>,
 ) {
+    agent_telemetry::event!(Info, "member round registered");
     tracing::info!(
         target: crate::LOG_TARGET,
         team_name,
@@ -52,6 +54,7 @@ pub(crate) fn approval_wait_finished(
     outcome: &'static str,
     duration_ms: u64,
 ) {
+    agent_telemetry::event!(Info, "approval wait finished");
     tracing::info!(
         target: crate::LOG_TARGET,
         team_name,
@@ -70,6 +73,7 @@ pub(crate) fn member_declared_lost(
     phase: MemberPhase,
     idle_ms: Option<u64>,
 ) {
+    agent_telemetry::event!(Warn, "member declared lost");
     tracing::warn!(
         target: crate::LOG_TARGET,
         team_name,
@@ -87,6 +91,7 @@ pub(crate) fn recovery_finished(
     duration_ms: u64,
     orphan_count: usize,
 ) {
+    agent_telemetry::event!(Info, "team recovery finished");
     tracing::info!(
         target: crate::LOG_TARGET,
         team_name,
@@ -99,6 +104,7 @@ pub(crate) fn recovery_finished(
 
 /// 团队存储操作失败。
 pub(crate) fn storage_operation_failed(operation: &'static str, error_code: &str) {
+    agent_telemetry::event!(Warn, "team storage operation failed");
     tracing::warn!(
         target: crate::LOG_TARGET,
         operation,

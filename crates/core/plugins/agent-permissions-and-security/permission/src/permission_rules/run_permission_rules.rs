@@ -37,6 +37,7 @@ impl ApplyRunRules {
                     Ok(spec) => Some(spec),
                     Err(_) => {
                         *skipped += 1;
+                        agent_telemetry::event!(Warn, "run_permission_rule_skipped");
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             error_type = "invalid_rule",

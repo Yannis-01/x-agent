@@ -25,6 +25,7 @@ pub fn config_home() -> PathBuf {
     if let Some(home) = std::env::var_os(home_key) {
         return PathBuf::from(home).join(CONFIG_HOME_DIR_NAME);
     }
+    agent_telemetry::event!(Warn, "session_config_home_unavailable");
     tracing::warn!(
         target: LOG_TARGET,
         fallback = "current_dir",

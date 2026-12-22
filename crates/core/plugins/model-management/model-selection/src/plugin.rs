@@ -780,6 +780,7 @@ impl Selection {
             }
             .await;
             if result.is_err() {
+                agent_telemetry::event!(Warn, "failed to initialize session model");
                 tracing::warn!("failed to initialize session model");
             }
         });

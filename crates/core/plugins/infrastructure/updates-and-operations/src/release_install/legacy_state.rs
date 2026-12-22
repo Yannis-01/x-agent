@@ -114,6 +114,7 @@ impl ReleaseInstall {
         if let Some(previous) = previous.filter(|previous| *previous != binding)
             && let Err(error) = previous.remove_projection()
         {
+            agent_telemetry::event!(Warn, "former legacy update status cleanup deferred");
             tracing::warn!(kind = ?error.kind(), "former legacy update status cleanup deferred");
         }
         Ok(())
@@ -138,6 +139,7 @@ impl ReleaseInstall {
 
     pub(super) fn refresh_legacy_state(&self, status: &Status) {
         if let Err(error) = self.publish_legacy_state(status) {
+            agent_telemetry::event!(Warn, "legacy update status publication deferred");
             tracing::warn!(kind = ?error.kind(), "legacy update status publication deferred");
         }
     }
@@ -164,6 +166,7 @@ impl ReleaseInstall {
             binding.remove_projection()
         })();
         if let Err(error) = result {
+            agent_telemetry::event!(Warn, "legacy update status cleanup deferred");
             tracing::warn!(kind = ?error.kind(), "legacy update status cleanup deferred");
         }
     }

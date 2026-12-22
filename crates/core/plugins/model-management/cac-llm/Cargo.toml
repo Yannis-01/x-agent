@@ -9,6 +9,7 @@ plugin_id = "cac_llm"
 logical_plugins = ["cac_llm"]
 
 [dependencies]
+agent-telemetry.workspace = true
 chrono = "0.4"
 configuration-and-feature-flags-contracts = { workspace = true }
 core-domain-events = { workspace = true }

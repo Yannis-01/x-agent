@@ -28,15 +28,15 @@ require_cordis_access
 # for AgentDesign (Cargo's [cargo-git] cache only covers Cordis/Contracts), so a
 # failed checkout degrades to a loud warning instead of a build failure. Set
 # REQUIRE_DESIGN_ROOT=1 once the platform provisions access to make it blocking.
-if design_root="$(python3 -B scripts/checkout_design.py 2>"${TMPDIR:-/tmp}"/design-checkout.err)"; then
+# stderr is inherited directly (no shared temp file) so concurrent builds
+# cannot overwrite each other's diagnostics.
+if design_root="$(python3 -B scripts/checkout_design.py)"; then
     export CODEAGENT_DESIGN_ROOT="${design_root}"
 elif [[ "${REQUIRE_DESIGN_ROOT:-0}" == "1" ]]; then
     echo "✖ 无法检出 scripts/design.lock 锁定的 AgentDesign 提交（REQUIRE_DESIGN_ROOT=1）" >&2
-    cat "${TMPDIR:-/tmp}"/design-checkout.err >&2
     exit 1
 else
-    echo "⚠ 设计仓检出失败，design-authority 与 spec-traceability 门禁将跳过规格漂移检查：" >&2
-    sed 's/^/    /' "${TMPDIR:-/tmp}"/design-checkout.err >&2
+    echo "⚠ 设计仓检出失败，design-authority 与 spec-traceability 门禁将跳过规格漂移检查。" >&2
     echo "  平台为 AgentDesign 配置凭据后设置 REQUIRE_DESIGN_ROOT=1 以恢复阻断。" >&2
 fi
 
@@ -67,6 +67,7 @@ python3 -B scripts/check_sbom_provenance.py --report tmp/ci/sbom-report.json
 # 门禁脚本自身的单测（GitCode 也跑，避免只跑脚本不跑夹具）。
 python3 -B -m unittest discover -s scripts/tests -p test_spec_test_traceability.py
 python3 -B -m unittest discover -s scripts/tests -p test_architecture_constraints.py
+python3 -B -m unittest discover -s scripts/tests -p test_architecture_ratchet.py
 python3 -B -m unittest discover -s scripts/tests -p test_check_architecture_principles.py
 python3 -B scripts/check_spec_test_traceability.py --report tmp/ci/spec-trace-report.json
 # 产品定义（蓝区/绿区）声明与自检。

@@ -423,36 +423,66 @@ async fn settle_wait_error(run: &TrackedRun, error: AgentError) {
     let code = error.code();
     let path = settle(run, Settled::not_awaited()).await;
     match path {
-        SettlePath::Reported | SettlePath::MissingRecord => tracing::warn!(
-            target: crate::LOG_TARGET,
-            agent_id = %run.agent_id,
-            code,
-            "the background run could not be awaited; the task is settled as failed"
-        ),
-        SettlePath::Terminated => tracing::warn!(
-            target: crate::LOG_TARGET,
-            agent_id = %run.agent_id,
-            code,
-            "the background run could not be awaited; the claimed termination stands and the task is left to the stop path"
-        ),
-        SettlePath::AlreadyTerminal => tracing::warn!(
-            target: crate::LOG_TARGET,
-            agent_id = %run.agent_id,
-            code,
-            "the background run could not be awaited; the dispatch record was already settled"
-        ),
-        SettlePath::Stale => tracing::warn!(
-            target: crate::LOG_TARGET,
-            agent_id = %run.agent_id,
-            code,
-            "the background run could not be awaited; the report belongs to a previous run that was resumed"
-        ),
-        SettlePath::Unreadable => tracing::warn!(
-            target: crate::LOG_TARGET,
-            agent_id = %run.agent_id,
-            code,
-            "the background run could not be awaited and its dispatch record could not be read; the task is left unsettled"
-        ),
+        SettlePath::Reported | SettlePath::MissingRecord => {
+            agent_telemetry::event!(
+                Warn,
+                "the background run could not be awaited; the task is settled as failed",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %run.agent_id,
+                code,
+                "the background run could not be awaited; the task is settled as failed"
+            )
+        }
+        SettlePath::Terminated => {
+            agent_telemetry::event!(
+                Warn,
+                "the background run could not be awaited; the claimed termination stands and the task is left to the stop path",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %run.agent_id,
+                code,
+                "the background run could not be awaited; the claimed termination stands and the task is left to the stop path"
+            )
+        }
+        SettlePath::AlreadyTerminal => {
+            agent_telemetry::event!(
+                Warn,
+                "the background run could not be awaited; the dispatch record was already settled",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %run.agent_id,
+                code,
+                "the background run could not be awaited; the dispatch record was already settled"
+            )
+        }
+        SettlePath::Stale => {
+            agent_telemetry::event!(
+                Warn,
+                "the background run could not be awaited; the report belongs to a previous run that was resumed",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %run.agent_id,
+                code,
+                "the background run could not be awaited; the report belongs to a previous run that was resumed"
+            )
+        }
+        SettlePath::Unreadable => {
+            agent_telemetry::event!(
+                Warn,
+                "the background run could not be awaited and its dispatch record could not be read; the task is left unsettled",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %run.agent_id,
+                code,
+                "the background run could not be awaited and its dispatch record could not be read; the task is left unsettled"
+            )
+        }
     }
 }
 
@@ -531,6 +561,10 @@ pub(crate) async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 报告不属于记录的当前运行：续命已经把同一条记录重新打开，这份报告是上一次的迟到结论；
         // 工作副本归新运行使用，不能在这里收尾。
         Ok(crate::subagent::BackgroundSettlement::Stale) => {
+            agent_telemetry::event!(
+                Warn,
+                "a stale background report arrived for a run that was resumed; the record keeps the current run",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %run.agent_id,
@@ -540,6 +574,10 @@ pub(crate) async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         }
         // 记录确实不在台账里：记录侧已无对象可写，但任务不能因此悬着，仍按报告结算任务端口。
         Err(SubagentError::AgentNotFound { .. }) => {
+            agent_telemetry::event!(
+                Warn,
+                "the dispatch record of the settled background run is missing from the ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %run.agent_id,
@@ -553,6 +591,10 @@ pub(crate) async fn settle(run: &TrackedRun, settled: Settled) -> SettlePath {
         // 读不出来不等于收场：不写记录、也不结算任务，把结论留给别的路径（重启投影、宿主关闭）。
         // 工作副本同理不收尾：运行可能仍在推进。
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "the dispatch record of the settled background run could not be read; the task is left unsettled",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %run.agent_id,
@@ -583,6 +625,10 @@ fn finish_task(run: &TrackedRun, settled: &Settled) {
         usage: settled.usage.clone(),
     };
     if run.task_runtime.finish(&run.handle, result).is_err() {
+        agent_telemetry::event!(
+            Warn,
+            "the settled background task could not be written to the task registry",
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             agent_id = %run.agent_id,
@@ -668,6 +714,10 @@ impl Settled {
 
 /// 记一条“监控被代次退出取消”的诊断：只带代理标识，不带会话标识与提交标识。
 fn warn_generation_cancelled(agent_id: &AgentId) {
+    agent_telemetry::event!(
+        Warn,
+        "a background run monitor was cancelled by the generation exit before the run settled",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         agent_id = %agent_id,
@@ -677,6 +727,10 @@ fn warn_generation_cancelled(agent_id: &AgentId) {
 
 /// 记一条“监控被本表关闭取消”的诊断：与代次退出分开记，因为来路不同。
 fn warn_table_cancelled(agent_id: &AgentId) {
+    agent_telemetry::event!(
+        Warn,
+        "a background run monitor was cancelled by the table drain before the run settled",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         agent_id = %agent_id,
@@ -689,6 +743,7 @@ fn warn_table_cancelled(agent_id: &AgentId) {
 /// 恐慌已经由运行时上报，这里只补“监控任务不在了”这个事实；取消是正常路径，因此措辞保持中性。
 fn warn_unclean(joined: &Result<(), tokio::task::JoinError>) {
     if let Err(error) = joined {
+        agent_telemetry::event!(Warn, "a background run monitor did not finish cleanly");
         tracing::warn!(
             target: crate::LOG_TARGET,
             cancelled = error.is_cancelled(),

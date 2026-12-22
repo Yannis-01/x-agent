@@ -44,6 +44,7 @@ impl GuidanceInjector {
             .append_message(session_id, message, None)
             .await
         {
+            agent_telemetry::event!(Warn, "dtb_guidance_write_failed", session_id = &session_id);
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

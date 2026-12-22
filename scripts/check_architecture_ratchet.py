@@ -61,7 +61,10 @@ def measure(root=None):
 
 
 def _git(*args, check=True):
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=check)
+    # Git emits UTF-8 (paths, file contents); the platform default codec (GBK on
+    # Windows CI runners) would turn undecodable output into None.
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, encoding="utf-8",
+                          errors="replace", check=check)
 
 
 def resolve_base(explicit=None):
@@ -77,15 +80,23 @@ def resolve_base(explicit=None):
     for ref in (explicit, os.environ.get("RATCHET_BASE_REF")):
         if ref and _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
             return ref
-    merge_head = ROOT / ".git" / "MERGE_HEAD"
-    if not merge_head.is_file():
-        # worktrees keep their git dir in a file; resolve through git itself
-        top = _git("rev-parse", "--git-dir", check=False)
-        if top.returncode == 0:
-            merge_head = Path(top.stdout.strip()) / "MERGE_HEAD"
-    if merge_head.is_file():
+    # Absolute git dir: a relative ".git" would be resolved against the test or
+    # caller's cwd instead of the repository (MR868-005).
+    top = _git("rev-parse", "--absolute-git-dir", check=False)
+    merge_head = Path(top.stdout.strip()) / "MERGE_HEAD" if top.returncode == 0 else None
+    if merge_head and merge_head.is_file():
         sha = merge_head.read_text(encoding="utf-8").strip()
         if sha:
+            # Jenkins checks out the *target* and merges CI_HEAD_SHA with
+            # --no-commit, so in a merge_request build MERGE_HEAD is the PR
+            # itself and HEAD is the target we must compare against
+            # (rit-cac/AgentCore!870). A local "merge master into my branch"
+            # has the opposite orientation and keeps using MERGE_HEAD.
+            if os.environ.get("CI_EVENT") == "merge_request" and sha == os.environ.get("CI_HEAD_SHA"):
+                target = _git("rev-parse", "--verify", "HEAD", check=False)
+                if target.returncode:
+                    raise ValueError("cannot resolve the pre-merge target HEAD")
+                return target.stdout.strip()
             return sha
     if _git("rev-parse", "--verify", "--quiet", "origin/master^{commit}", check=False).returncode != 0:
         return None
@@ -133,23 +144,31 @@ def base_debt(current, baseline, reviewed=None, blocking=False):
     rule = "stale-baseline-floor" if blocking else "base-debt"
     for crate, seen in sorted(reviewed.items()):
         entry = base.get(crate)
+        now = current.get(crate)
+        # When blocking, only debt that still exists in the merge result counts.
+        # A change that shrank the crate (or deleted it together with its
+        # baseline entry) has already paid the debt and must not be told to
+        # restore the old numbers (MR868-011).
+        effective = now if (blocking and now is not None) else seen
         if entry is None:
+            if blocking and now is None:
+                continue  # deleted by this change; nothing to register
             notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: crate exists on base but is not registered in the "
-                                     f"frozen baseline ({seen['lines']} lines); register it in this change"})
+                                     f"frozen baseline ({effective['lines']} lines); register it in this change"})
             continue
-        if seen["lines"] > entry["lines"]:
-            hint = (f"; align baseline to {seen['lines']}" if blocking else
+        if effective["lines"] > entry["lines"]:
+            hint = (f"; align baseline to {effective['lines']}" if blocking else
                     "; tracked by the master push gate, not attributed to this change")
             notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: base already {seen['lines']} lines > frozen baseline "
-                                     f"{entry['lines']} (+{seen['lines'] - entry['lines']}){hint}"})
-        if seen.get("islands", 1) > entry.get("islands", 1):
+                                     f"{entry['lines']} (+{effective['lines'] - entry['lines']}){hint}"})
+        if effective.get("islands", 1) > entry.get("islands", 1):
             notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: base already {seen['islands']} islands > baseline "
                                      f"{entry.get('islands', 1)}"
                                      + ("; align baseline" if blocking else "; tracked by the master push gate")})
-        if entry.get("pub_fanout") is not None and seen.get("pub_fanout", 0) > entry["pub_fanout"]:
+        if entry.get("pub_fanout") is not None and effective.get("pub_fanout", 0) > entry["pub_fanout"]:
             notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: base already pub_fanout {seen['pub_fanout']} > baseline "
                                      f"{entry['pub_fanout']}"
@@ -157,13 +176,22 @@ def base_debt(current, baseline, reviewed=None, blocking=False):
     return notes
 
 
-def baseline_edited(base_ref):
-    """True when this change (HEAD vs base_ref) touches the baseline or snapshot."""
+def baseline_edited(base_ref, baseline):
+    """True when the baseline the gate actually reads differs from the base ref.
+
+    Compares content, not commits: in a pre-merge workspace the baseline edits can
+    live only in the index or work tree, and `git diff base...HEAD` would miss
+    them (MR868-012). `baseline` is the parsed list main() is about to use.
+    """
     if not base_ref:
         return False
-    out = _git("diff", "--name-only", f"{base_ref}...HEAD", "--",
-               str(BASELINE_PATH.relative_to(ROOT)), check=False)
-    return out.returncode == 0 and bool(out.stdout.strip())
+    shown = _git("show", f"{base_ref}:{BASELINE_PATH.relative_to(ROOT).as_posix()}", check=False)
+    if shown.returncode != 0:
+        return True  # base has no baseline file at all -> this change introduces/edits it
+    try:
+        return json.loads(shown.stdout)["crates"] != baseline
+    except (ValueError, KeyError):
+        return True
 
 
 def check(current, baseline, reviewed=None):
@@ -218,6 +246,14 @@ def check(current, baseline, reviewed=None):
             continue
         findings.append({"rule": "unregistered-crate", "crate": crate,
                          "message": f"{crate}: new crate must be registered in the ratchet baseline"})
+    # A crate registered without pub_fanout would be exempt from the fan-out
+    # ratchet forever (MR868-013). Only legacy entries present on the base ref
+    # may lack the field.
+    for crate, entry in sorted(base.items()):
+        if entry.get("pub_fanout") is None and crate not in reviewed:
+            findings.append({"rule": "missing-fanout-baseline", "crate": crate,
+                             "message": f"{crate}: newly registered crate must declare pub_fanout "
+                                        f"(current measurement {current.get(crate, {}).get('pub_fanout', 0)})"})
     return findings
 
 
@@ -306,7 +342,7 @@ def main(argv=None):
         print(f"Architecture snapshot written: {len(current)} crates -> {SNAPSHOT_PATH.name}")
         return 0
     findings = check(current, baseline, reviewed)
-    blocking_debt = reviewed is not None and baseline_edited(base_ref)
+    blocking_debt = reviewed is not None and baseline_edited(base_ref, baseline)
     debt = base_debt(current, baseline, reviewed, blocking=blocking_debt) if reviewed is not None else []
     findings.extend(debt) if blocking_debt else None
     moves, trend_error = [], None

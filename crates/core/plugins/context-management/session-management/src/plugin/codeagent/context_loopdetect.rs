@@ -274,6 +274,11 @@ async fn prepare_retry_turn(
     if let Ok(view) = session.api.get_session_messages(session_id, None) {
         for message in detector.pending_tool_results(session_id, &view.messages) {
             if let Err(error) = session.api.append_message(session_id, message, None).await {
+                agent_telemetry::event!(
+                    Warn,
+                    "loop_skipped_tool_result_write_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: crate::codeagent::context_loopdetect::LOG_TARGET,
                     session_id = %session_id,

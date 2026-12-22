@@ -413,6 +413,11 @@ impl MediaStore {
         }
         drop(guard);
         if let Err(error) = self.enforce_space() {
+            agent_telemetry::event!(
+                Warn,
+                "session_media_space_enforcement_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -512,6 +517,11 @@ impl MediaStore {
             .remove(&path.path);
         self.cache.lock().unwrap_or_else(poisoned).remove(&new_path);
         if let Err(error) = self.enforce_space() {
+            agent_telemetry::event!(
+                Warn,
+                "session_media_space_enforcement_failed",
+                session_id = path.session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = path.session_id.as_str(),

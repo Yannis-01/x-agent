@@ -342,6 +342,7 @@ impl WalGeneration {
         }
         if let Some((kind, name)) = removal_failure {
             // 采集按周期运转，删除权限持续不可用时每次轮转都会失败：持续状态只记 DEBUG。
+            agent_telemetry::event!(Debug, "superseded_wal_segment_not_removed");
             tracing::debug!(
                 target: LOG_TARGET,
                 wal_segment = name.as_deref().unwrap_or("unavailable"),

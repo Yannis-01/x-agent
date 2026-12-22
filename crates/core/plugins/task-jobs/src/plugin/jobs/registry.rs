@@ -469,6 +469,11 @@ impl Shared {
             None => "none",
         };
         if status == JobStatus::Completed {
+            agent_telemetry::event!(
+                Debug,
+                "background_task_settled",
+                session_id = record.spec().owner.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 task_id = record.id().as_str(),
@@ -477,6 +482,11 @@ impl Shared {
                 "background_task_settled"
             );
         } else {
+            agent_telemetry::event!(
+                Warn,
+                "background_task_settled",
+                session_id = record.spec().owner.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 task_id = record.id().as_str(),
@@ -661,6 +671,11 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             cancellation: cancellation.clone(),
             process: registration,
         }) {
+            agent_telemetry::event!(
+                Warn,
+                "background_task_start_failed",
+                session_id = record.spec().owner.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 task_id = id.as_str(),
@@ -687,6 +702,11 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         }
         self.state.emit_started(&record);
         Self::supervise(self.shared(), &record);
+        agent_telemetry::event!(
+            Debug,
+            "background_task_started",
+            session_id = record.spec().owner.as_str(),
+        );
         tracing::debug!(
             target: LOG_TARGET,
             task_id = id.as_str(),
@@ -708,6 +728,11 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             drop(status);
             // 转后台只改形态：登记时已经发过 `task.started`，这里不重复发。
             record.status_waiters.send_replace(JobStatus::Running);
+            agent_telemetry::event!(
+                Debug,
+                "background_task_promoted",
+                session_id = record.spec().owner.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 task_id = id.as_str(),
@@ -749,6 +774,11 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if let Err(error) = progress.validate_attributes() {
             // The rejection text names the offending attribute key, which is
             // supplied by the tool; log the category only.
+            agent_telemetry::event!(
+                Warn,
+                "task_progress_rejected",
+                session_id = record.spec().owner.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 task_id = record.id().as_str(),
@@ -829,6 +859,11 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             StopCause::User => "user",
             StopCause::System => "system",
         };
+        agent_telemetry::event!(
+            Info,
+            "background_task_stop_requested",
+            session_id = record.spec().owner.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             task_id = id.as_str(),
@@ -907,6 +942,11 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             jobs.by_owner.get(owner).cloned().unwrap_or_default()
         };
         if !ids.is_empty() {
+            agent_telemetry::event!(
+                Info,
+                "background_session_cleaned",
+                session_id = owner.as_str(),
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = owner.as_str(),

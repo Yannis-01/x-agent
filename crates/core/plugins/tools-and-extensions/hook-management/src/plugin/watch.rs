@@ -193,6 +193,7 @@ pub(super) fn register(
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
                     tracing::warn!("hook.notification_delivery_failed");
                 }
                 worker_engine.0.hook_contexts.record(

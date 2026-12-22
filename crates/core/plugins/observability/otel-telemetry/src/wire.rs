@@ -24,19 +24,29 @@ pub(crate) fn text(key: &str, value: &str) -> KeyValue {
     attr(key, Value::StringValue(value.into()))
 }
 
-fn count(key: &str, value: u64) -> KeyValue {
+pub(crate) fn count(key: &str, value: u64) -> KeyValue {
     attr(
         key,
         Value::IntValue(i64::try_from(value).unwrap_or(i64::MAX)),
     )
 }
 
-fn nanos(time: SystemTime) -> u64 {
+pub(crate) fn nanos(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && !value.starts_with('/')
+        && !value.contains("..")
+        && !value.contains(":/")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
 }
 
 fn random_id<const N: usize>() -> Vec<u8> {
@@ -101,6 +111,10 @@ impl OpenSpan {
             ..Default::default()
         };
         Self { span, root_session }
+    }
+
+    pub(crate) fn as_span(&self) -> &Span {
+        &self.span
     }
 
     /// Called only at admission, before any content is attached.

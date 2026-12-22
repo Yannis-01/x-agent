@@ -87,6 +87,7 @@ impl Plugin for ExtensionSidecarPlugin {
             config.workspace.clone(),
         ));
         if let Err(error) = activation::install(&context, activation.clone()) {
+            agent_telemetry::event!(Error, "extension unit activation setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension unit activation setup failed");
             return Err(error);
         }
@@ -105,6 +106,7 @@ impl Plugin for ExtensionSidecarPlugin {
                 .register_extension_service(Arc::clone(&service))
                 .await
         {
+            agent_telemetry::event!(Warn, "plugin management refused the extension service");
             tracing::warn!(
                 target: LOG_TARGET,
                 error = %error,
@@ -116,31 +118,37 @@ impl Plugin for ExtensionSidecarPlugin {
         if let Err(error) =
             hooks::install_tool_before(&context, &config.bridge, config.scope.clone()).await
         {
+            agent_telemetry::event!(Error, "extension sidecar tool-before setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-before setup failed");
             return Err(error);
         }
         if let Err(error) =
             hooks::install_tool_after(&context, &config.bridge, config.scope.clone()).await
         {
+            agent_telemetry::event!(Error, "extension sidecar tool-after setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar tool-after setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_permission_ask(&context, &config.bridge).await {
+            agent_telemetry::event!(Error, "extension sidecar permission setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar permission setup failed");
             return Err(error);
         }
         let event_task = match hooks::install_event_notify(&context, &config.bridge) {
             Ok(task) => Some(task),
             Err(error) => {
+                agent_telemetry::event!(Error, "extension sidecar event setup failed");
                 tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar event setup failed");
                 return Err(error);
             }
         };
         if let Err(error) = install_active_session(&context, &config.bridge, &config.workspace) {
+            agent_telemetry::event!(Error, "extension sidecar active session setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar active session setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_model_request(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar model request setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model request setup failed");
             return Err(error);
         }
@@ -148,42 +156,52 @@ impl Plugin for ExtensionSidecarPlugin {
         if let Err(error) =
             hooks::install_subagent_lifecycle(&context, &config.bridge, agent_index.clone())
         {
+            agent_telemetry::event!(Error, "extension sidecar subagent lifecycle setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar subagent lifecycle setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_model_response(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar model response setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar model response setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_loop_llm_request(&context, &config.bridge, agent_index) {
+            agent_telemetry::event!(Error, "extension sidecar loop llm request setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar loop llm request setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_compacting(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar compact setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_compaction_autocontinue(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar compact autocontinue setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar compact autocontinue setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_info(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar session info setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session info setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_session_restore(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar session restore setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar session restore setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_command_execute(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar command execute setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command execute setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_command_definitions(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar command definitions setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar command definitions setup failed");
             return Err(error);
         }
         if let Err(error) = hooks::install_shell_env(&context, &config.bridge) {
+            agent_telemetry::event!(Error, "extension sidecar shell env setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar shell env setup failed");
             return Err(error);
         }
@@ -202,6 +220,7 @@ impl Plugin for ExtensionSidecarPlugin {
                 grants: config.legacy_grants.clone(),
             },
         ) {
+            agent_telemetry::event!(Error, "extension sidecar reload setup failed");
             tracing::error!(target: LOG_TARGET, error = ?error, "extension sidecar reload setup failed");
             return Err(error);
         }
@@ -242,6 +261,7 @@ fn install_active_session(
                 async move {
                     let active = active_for_workspace(changed.active.as_ref(), workspace.as_ref());
                     if let Err(error) = bridge.set_active(active).await {
+                        agent_telemetry::event!(Warn, "active_session_notify_failed");
                         tracing::warn!(
                             target: LOG_TARGET,
                             error = ?error,
@@ -254,6 +274,7 @@ fn install_active_session(
                         cwd: active.cwd.to_string_lossy().into_owned(),
                     });
                     if let Err(error) = bridge.set_extension_active(unfiltered).await {
+                        agent_telemetry::event!(Warn, "active_session_notify_failed");
                         tracing::warn!(
                             target: LOG_TARGET,
                             error = ?error,

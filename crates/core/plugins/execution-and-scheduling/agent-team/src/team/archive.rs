@@ -333,6 +333,10 @@ impl ArchiveLayer {
                 continue;
             }
             let Some(team_name) = entry.name.to_str() else {
+                agent_telemetry::event!(
+                    Warn,
+                    "a team directory whose name is not UTF-8 was skipped",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,"a team directory whose name is not UTF-8 was skipped");
                 continue;
@@ -340,6 +344,10 @@ impl ArchiveLayer {
             // 目录名是磁盘上的既有数据，可能是任何东西；`manifest_path` 的断言只覆盖本进程自己
             // 拼的名字，所以这里先按同一条规则跳过怪名字，读路径不会因为别人写的目录名而 panic。
             if !is_single_segment(team_name) {
+                agent_telemetry::event!(
+                    Warn,
+                    "a team directory whose name is not one path segment was skipped",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     team_name,
@@ -577,6 +585,10 @@ fn directory_error(error: &std::io::Error) -> AgentTeamError {
 
 /// 记录一次"单份档案被跳过"的诊断：只带团队名与稳定错误码，不带路径。
 fn warn_skipped(team_name: &str, error: &AgentTeamError) {
+    agent_telemetry::event!(
+        Warn,
+        "a team archive was skipped while listing the teams root"
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         team_name,

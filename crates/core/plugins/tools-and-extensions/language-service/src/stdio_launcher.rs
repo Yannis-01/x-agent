@@ -169,9 +169,17 @@ impl ServerProcess for StreamingServerProcess {
                 .is_err()
             {
                 if process.terminate().await.is_err() {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a language server process could not be terminated",
+                    );
                     tracing::warn!("a language server process could not be terminated");
                 }
                 if let Err(error) = process.wait().await {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the exit of a language server process cannot be confirmed",
+                    );
                     tracing::warn!(error = ?error, "the exit of a language server process cannot be confirmed");
                 }
             }

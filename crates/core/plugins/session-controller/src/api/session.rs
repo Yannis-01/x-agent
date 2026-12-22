@@ -263,6 +263,7 @@ async fn create(
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "session_creation_cleanup_failed");
                 tracing::warn!("session_creation_cleanup_failed");
             }
             return Err(model_selection_unavailable());
@@ -319,6 +320,7 @@ pub(super) async fn dispatch_info_get_waterfall(
     {
         Ok(body) => body,
         Err(error) => {
+            agent_telemetry::event!(Warn, "session_create_info_get_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_session_controller",
                 error = ?error,

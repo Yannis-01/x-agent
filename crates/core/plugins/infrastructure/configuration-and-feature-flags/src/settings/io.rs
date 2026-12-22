@@ -7,6 +7,16 @@ use std::{sync::Arc, time::Duration};
 
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Only the global settings adapter can supply unregistered user fields.
+/// Keep its preflight catalog through both writes, including alias resolution.
+pub(super) enum WriteScope {
+    Registered(Option<String>),
+    Global {
+        catalog: Arc<super::FieldCatalog>,
+        extensions: Document,
+    },
+}
+
 impl Record {
     pub(super) fn layer_baseline(disk: Disk) -> Self {
         Self {
@@ -144,7 +154,7 @@ impl SettingsEngine {
             change.source,
             settings,
             cac,
-            owner,
+            WriteScope::Registered(owner),
             change.mutation,
             Some(change.hash),
         )
@@ -159,8 +169,15 @@ impl SettingsEngine {
         mutation: SettingsMutation,
     ) -> Result<WriteResult, SettingsError> {
         let (settings, cac) = self.target_files(workspace, source)?;
-        self.commit_layer_files(source, settings, cac, owner, mutation, None)
-            .await
+        self.commit_layer_files(
+            source,
+            settings,
+            cac,
+            WriteScope::Registered(owner),
+            mutation,
+            None,
+        )
+        .await
     }
 
     pub(super) async fn commit_layer_files(
@@ -168,7 +185,7 @@ impl SettingsEngine {
         source: WritableSource,
         settings: FileLayer,
         cac: Option<FileLayer>,
-        owner: Option<String>,
+        scope: WriteScope,
         mutation: SettingsMutation,
         expected_hash: Option<LayerHash>,
     ) -> Result<WriteResult, SettingsError> {
@@ -181,8 +198,17 @@ impl SettingsEngine {
             }
         }
 
-        let catalog = self.state().catalog.clone();
-        let (settings_mut, cac_mut) = catalog.partition_mutation(&mutation)?;
+        let (catalog, owner, extensions) = match scope {
+            WriteScope::Registered(owner) => (self.state().catalog.clone(), owner, Document::new()),
+            WriteScope::Global {
+                catalog,
+                extensions,
+            } => (catalog, None, extensions),
+        };
+        let (mut settings_mut, cac_mut) = catalog.partition_mutation(&mutation)?;
+        if !extensions.is_empty() && settings_mut.is_none() {
+            settings_mut = Some(SettingsMutation::Patch(Document::new()));
+        }
         if let Some(edit) = &cac_mut
             && cac.is_none()
         {
@@ -206,6 +232,7 @@ impl SettingsEngine {
             cac,
             catalog,
             owner,
+            extensions,
             expected_hash,
         };
         blocking(move || {
@@ -249,6 +276,7 @@ struct LayerWrite {
     cac: Option<FileLayer>,
     catalog: Arc<super::catalog::FieldCatalog>,
     owner: Option<String>,
+    extensions: Document,
     expected_hash: Option<LayerHash>,
 }
 
@@ -271,6 +299,11 @@ impl LayerWrite {
         }
 
         let state = self.engine.state();
+        if !self.extensions.is_empty() && !Arc::ptr_eq(&state.catalog, &self.catalog) {
+            return Err(SettingsError::SourceBusy(
+                "settings registrations changed during the edit".into(),
+            ));
+        }
         state.check_settings_baseline(&self.settings, settings_hash)?;
         let Some(file) = &self.cac else { return Ok(()) };
         let record = if self.source == WritableSource::User {
@@ -374,7 +407,8 @@ impl LayerWrite {
                 )
             }),
         };
-        if settings_edit.is_none_or(removes_only)
+        if self.extensions.values().all(|v| v.is_null())
+            && settings_edit.is_none_or(removes_only)
             && cac_edit.is_none_or(removes_only)
             && self.settings.target.read()?.is_none()
             && self
@@ -425,7 +459,16 @@ impl LayerWrite {
                 changed: false,
             });
         };
-        let draft = self.draft(lock.document(), edit)?;
+        let mut draft = self.draft(lock.document(), edit)?;
+        // Each unregistered value is opaque. Do not perform layer merging,
+        // array deduplication or field projection inside it.
+        for (key, value) in &self.extensions {
+            if value.is_null() {
+                draft.remove(key);
+            } else {
+                draft.insert(key.clone(), value.clone());
+            }
+        }
         if let Some(edit) = cac_edit {
             // Reject malformed edits to either file before making either change.
             self.draft(cac_doc.as_ref(), edit)?;

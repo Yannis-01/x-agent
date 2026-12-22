@@ -36,6 +36,7 @@ pub(super) fn register(
         return Ok(());
     };
     let Ok(handle) = service.api.register_section(section(engine)) else {
+        agent_telemetry::event!(Warn, "working_directories_section_not_registered");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = "section_registration_failed",
@@ -48,6 +49,7 @@ pub(super) fn register(
             "permission-working-directories-section",
             move || async move {
                 if let Err(error) = service.api.unregister_section(handle) {
+                    agent_telemetry::event!(Warn, "working_directories_section_unregister_failed");
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         error = ?error,

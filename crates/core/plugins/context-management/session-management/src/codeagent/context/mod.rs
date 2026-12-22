@@ -374,6 +374,7 @@ impl Inner {
             Err(error) => {
                 // 计量服务缺席（未挂本 crate 的 context_token_meter 适配器）：分类按 0 记录并留痕。
                 if !METER_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                    agent_telemetry::event!(Debug, "context_token_meter_absent");
                     tracing::debug!(
                         target: LOG_TARGET,
                         error = ?error,
@@ -416,6 +417,7 @@ impl Inner {
             Err(error) => {
                 // 工具目录缺席（未挂 tool-runtime）：按空清单组装并记一次 debug。
                 if !TOOL_CATALOG_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                    agent_telemetry::event!(Debug, "tool_catalog_absent", session_id = &session_id);
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = %session_id,
@@ -429,6 +431,7 @@ impl Inner {
         match catalog.api.list_tools(session_id, agent, model).await {
             Ok(tools) => tools,
             Err(error) => {
+                agent_telemetry::event!(Warn, "tool_catalog_unavailable", session_id = &session_id);
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -445,6 +448,7 @@ impl Inner {
         match self.session.api.get_cwd(session_id) {
             Ok(path) => Some(path.to_string_lossy().into_owned()),
             Err(error) => {
+                agent_telemetry::event!(Warn, "session_cwd_unavailable", session_id = &session_id);
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -540,6 +544,11 @@ impl ContextApi for Context {
             self.inner.tool_phase.end(session_id);
             // 上下文已释放：提示词分段缓存同样失效，失败只记日志、不回滚删除。
             if let Err(error) = self.inner.prompt.api.invalidate_sections(session_id) {
+                agent_telemetry::event!(
+                    Warn,
+                    "prompt_sections_invalidate_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -743,6 +752,7 @@ fn log_meter_error(event: &'static str, session_id: &SessionId, error: impl std:
     if METER_ERROR_LOGGED.swap(true, Ordering::Relaxed) {
         return;
     }
+    agent_telemetry::event!(Debug, "context_meter_failed", session_id = &session_id);
     tracing::debug!(
         target: LOG_TARGET,
         session_id = %session_id,

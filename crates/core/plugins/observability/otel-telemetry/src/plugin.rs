@@ -1,4 +1,5 @@
-//! Cordis lifetime and notification-only registration.
+//! Lifetime of the Cordis observers and optional diagnostic receiver.
+mod business;
 mod events;
 mod factory;
 mod settings;
@@ -56,8 +57,15 @@ impl Plugin for OtelTelemetryPlugin {
         }
         let (tx, rx) = mpsc::channel(4096);
         let diagnostics = Arc::new(Diagnostics::default());
-        events::subscribe(&ctx, tx, diagnostics.clone(), routes.traces.is_some())
-            .map_err(std::io::Error::other)?;
+        events::subscribe(
+            &ctx,
+            tx.clone(),
+            diagnostics.clone(),
+            routes.traces.is_some(),
+        )
+        .map_err(std::io::Error::other)?;
+        let subscription = (config.business_logs && routes.logs.is_some())
+            .then(|| business::subscribe(tx, diagnostics.clone()));
         let (stop, shutdown) = oneshot::channel();
         // A Cordis task is cancelled on retirement, before it can flush. Instead, own the
         // task with a bounded deferred cleanup and abort even if cleanup itself is cancelled.
@@ -69,6 +77,7 @@ impl Plugin for OtelTelemetryPlugin {
             ReportOnDrop(diagnostics),
         )));
         ctx.defer("drain agent telemetry", move || async move {
+            drop(subscription);
             let _ = stop.send(());
             task.drain().await;
             Ok::<_, Infallible>(())

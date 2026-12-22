@@ -318,6 +318,7 @@ impl SessionWorktreeManager {
             .await
             .is_err()
         {
+            agent_telemetry::event!(Warn, "session_worktree_metadata_delete_failed");
             tracing::warn!(target: LOG_TARGET, "session_worktree_metadata_delete_failed");
         }
     }
@@ -358,6 +359,7 @@ impl SessionWorktreeManager {
             Ok(Some(stored)) => stored,
             Ok(None) => return,
             Err(_) => {
+                agent_telemetry::event!(Warn, "session_worktree_restore_metadata_failed");
                 tracing::warn!(target: LOG_TARGET, "session_worktree_restore_metadata_failed");
                 return;
             }
@@ -369,6 +371,7 @@ impl SessionWorktreeManager {
             &persisted.worktree_path
         };
         let Ok(previous) = self.switch_cwd(session_id, target) else {
+            agent_telemetry::event!(Warn, "session_worktree_restore_cwd_failed");
             tracing::warn!(target: LOG_TARGET, "session_worktree_restore_cwd_failed");
             return;
         };
@@ -586,6 +589,7 @@ impl SessionWorktreeManager {
             },
         );
 
+        agent_telemetry::event!(Info, "session entered worktree");
         tracing::info!(target: LOG_TARGET, "session entered worktree");
         Ok(WorktreeSession {
             persisted,
@@ -798,6 +802,7 @@ impl SessionWorktreeManager {
                         worktree_branch: Some(persisted.worktree_branch.clone()),
                     },
                 );
+                agent_telemetry::event!(Info, "session exited and removed worktree");
                 tracing::info!(target: LOG_TARGET, "session exited and removed worktree");
                 Ok(WorktreeExitResponse {
                     action: WorktreeExitAction::Remove,

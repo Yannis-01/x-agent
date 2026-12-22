@@ -210,6 +210,7 @@ pub(super) async fn session_info(root: &Context, item: &SessionResponse) -> Sess
     {
         Ok(body) => SessionInfoResponse::from_waterfall(session, &original, body),
         Err(error) => {
+            agent_telemetry::event!(Warn, "session_info_get_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = ?error,

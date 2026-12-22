@@ -84,16 +84,22 @@ impl ExecutorService {
             },
         );
         match &worker {
-            Ok(_) => tracing::info!(
-                target: crate::LOG_TARGET,
-                plugin_id = package.plugin().manifest.plugin_id.as_str(),
-                "sandbox_worker_launch_accepted"
-            ),
-            Err(error) => tracing::error!(
-                target: crate::LOG_TARGET,
-                error_type = worker_process_error_type(&error),
-                "sandbox_worker_launch_failed"
-            ),
+            Ok(_) => {
+                agent_telemetry::event!(Info, "sandbox_worker_launch_accepted");
+                tracing::info!(
+                    target: crate::LOG_TARGET,
+                    plugin_id = package.plugin().manifest.plugin_id.as_str(),
+                    "sandbox_worker_launch_accepted"
+                )
+            }
+            Err(error) => {
+                agent_telemetry::event!(Error, "sandbox_worker_launch_failed");
+                tracing::error!(
+                    target: crate::LOG_TARGET,
+                    error_type = worker_process_error_type(&error),
+                    "sandbox_worker_launch_failed"
+                )
+            }
         }
         let worker = worker?;
         launch.register(worker.termination());
@@ -129,6 +135,7 @@ impl ExecutorService {
             match worker.wait().await {
                 Ok(()) => stopped += 1,
                 Err(error) => {
+                    agent_telemetry::event!(Error, "sandbox_worker_stop_failed");
                     tracing::error!(
                         target: crate::LOG_TARGET,
                         error_type = error.kind().to_string(),
@@ -140,6 +147,7 @@ impl ExecutorService {
                 }
             }
         }
+        agent_telemetry::event!(Info, "sandbox_workers_stopped");
         tracing::info!(target: crate::LOG_TARGET, stopped, "sandbox_workers_stopped");
         result
     }

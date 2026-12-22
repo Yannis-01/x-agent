@@ -308,6 +308,10 @@ impl RecoveryLayer {
         let results = self.results();
         // 先分类、后终态（设计 D6）：盘上不会出现“Failed 但没有分类”的中间态。
         if let Err(error) = results.classify(agent_id, Some(error_type)).await {
+            agent_telemetry::event!(
+                Warn,
+                "the failed resume could not be classified in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -319,6 +323,10 @@ impl RecoveryLayer {
             .notify_terminal(agent_id, SubagentStatus::Failed, None)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the failed resume could not be settled in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -411,6 +419,10 @@ impl RecoveryLayer {
         if let Some(handle) = &handle
             && let Err(error) = results.attach_task(agent_id, handle.task_id.clone()).await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the resumed round task id could not be recorded in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -472,6 +484,10 @@ impl RecoveryLayer {
             .attach_submission(agent_id, receipt.submission_id.as_str())
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the resumed submission could not be recorded in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -562,6 +578,10 @@ impl RecoveryLayer {
                     )
                     .await
                 {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the resumed run could not be settled in the dispatch ledger",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %agent_id,
@@ -617,6 +637,10 @@ impl RecoveryLayer {
             }),
         };
         if let Err(error) = tracked {
+            agent_telemetry::event!(
+                Warn,
+                "the delivered wake-up run could not be tracked by the activations table; its terminal state is left to the next query",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,

@@ -293,6 +293,10 @@ impl MemberLedger {
     fn reap_finished(&mut self) {
         while let Some(joined) = self.tasks.try_join_next() {
             if let Err(error) = joined {
+                agent_telemetry::event!(
+                    Warn,
+                    "a finished member round monitor did not finish cleanly",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     cancelled = error.is_cancelled(),
@@ -313,6 +317,7 @@ impl MemberLedger {
 pub(crate) async fn join_rounds(mut tasks: JoinSet<()>) {
     while let Some(joined) = tasks.join_next().await {
         if let Err(error) = joined {
+            agent_telemetry::event!(Warn, "a member round monitor did not finish cleanly");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 cancelled = error.is_cancelled(),
@@ -382,6 +387,10 @@ pub(crate) fn stop_registered_task(
         return;
     };
     if let Err(error) = task_runtime.stop(task_id, origin) {
+        agent_telemetry::event!(
+            Warn,
+            "the task of an abandoned member round could not be stopped"
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             team_name,
@@ -397,6 +406,10 @@ pub(crate) fn stop_registered_task(
 /// 与代次/台账级取消分开记，是因为它们的来路不同：这一条只会在
 /// [`MemberLedger::cancel_member`] 之后出现（成员终止），前两条是整代或整本台账的关闭。
 fn warn_member_cancelled(round: &MemberRound) {
+    agent_telemetry::event!(
+        Warn,
+        "a member round was cancelled before it finished because its member is being terminated",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         team_name = %round.team_name,
@@ -410,6 +423,10 @@ fn warn_member_cancelled(round: &MemberRound) {
 /// 取消是正常路径（代次退出、成员终止），因此是 WARN 而不是 ERROR。措辞刻意只说"取消先于完成"，
 /// 不说"没有副作用"：取消落在结算开始之后时，档案与汇报可能只写了一部分（见模块文档）。
 fn warn_cancelled(round: &MemberRound) {
+    agent_telemetry::event!(
+        Warn,
+        "a member round was cancelled before it finished; a partially settled round is possible",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         team_name = %round.team_name,

@@ -805,6 +805,10 @@ fn parse_model_list(
         }
         if let Some(protocol) = protocol.filter(|protocol| entry.excludes(*protocol)) {
             if configured.contains(&entry.id) {
+                agent_telemetry::event!(
+                    Warn,
+                    "keeping a configured model that does not advertise the selected protocol",
+                );
                 tracing::warn!(
                     target: transport::HTTPS_MODEL_REQUEST_TARGET,
                     model_id = %entry.id,

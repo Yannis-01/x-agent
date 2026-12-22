@@ -9,6 +9,7 @@ plugin_id = "acp_integration"
 logical_plugins = ["acp_integration"]
 
 [dependencies]
+agent-telemetry.workspace = true
 environment-management-contracts.workspace = true
 cordis-plugin-sdk.workspace = true
 core-contracts.workspace = true

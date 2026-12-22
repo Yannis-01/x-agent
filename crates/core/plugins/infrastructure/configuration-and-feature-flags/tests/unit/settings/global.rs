@@ -157,7 +157,7 @@ async fn a_rejected_cold_global_patch_leaves_files_untouched() {
             .update_global(&workspace, patch.clone())
             .await
             .unwrap(),
-        patch
+        doc(json!({"model":"after","theme":"dark","unknown":19}))
     );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(settings).unwrap()).unwrap(),

@@ -122,6 +122,7 @@ impl SessionDeletionFence {
             Ok(state) => state,
             Err(_) => {
                 // 中毒与正常拒绝不可区分时按保守拒绝返回；此处拿不到守卫，可直接记录。
+                agent_telemetry::event!(Error, "deletion_fence_lock_poisoned");
                 tracing::error!(
                     target: LOG_TARGET,
                     { error.type = "poisoned" },
@@ -138,6 +139,7 @@ impl SessionDeletionFence {
         drop(state);
         if result.is_none() {
             // 保留按周期重跑；被同一份墓碑持续挡住时每轮都会走到这里，持续状态只记 DEBUG。
+            agent_telemetry::event!(Debug, "retention_removal_skipped_by_deletion_fence");
             tracing::debug!(
                 target: LOG_TARGET,
                 fence_entries = fence_entries,

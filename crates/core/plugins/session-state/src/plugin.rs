@@ -78,6 +78,7 @@ impl Plugin for SessionStatePlugin {
         ctx.on(
             Listener::<SessionClosedEvent>::observer(move |_, envelope| {
                 if let Err(error) = closing.close(&envelope.session_id()) {
+                    agent_telemetry::event!(Warn, "关闭会话队列失败");
                     tracing::warn!(%error,"关闭会话队列失败");
                 }
                 async { Ok(()) }
@@ -89,6 +90,7 @@ impl Plugin for SessionStatePlugin {
         ctx.on(
             Listener::<SessionStateRestoredEvent>::observer(move |_, envelope| {
                 if let Err(error) = restoring.reopen(&envelope.session_id()) {
+                    agent_telemetry::event!(Warn, "会话队列仍被隔离");
                     tracing::warn!(%error,"会话队列仍被隔离");
                 }
                 async { Ok(()) }
@@ -150,6 +152,7 @@ fn publish(ctx: &PluginRunContext, notice: Notice) {
         Notice::Status(event) => ctx.emit::<SessionStatusChangedEvent>(event),
     };
     if let Err(error) = result {
+        agent_telemetry::event!(Warn, "会话队列通知投递失败");
         tracing::warn!(%error,"会话队列通知投递失败");
     }
 }

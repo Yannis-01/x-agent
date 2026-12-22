@@ -33,6 +33,7 @@ impl MemoryAgentsEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Warn, "memory_agents_delete_event_dispatch_failed");
             warn!("memory_agents_delete_event_dispatch_failed");
         }
     }
@@ -105,6 +106,10 @@ impl Plugin for MemoryAgentsPlugin {
                     context
                         .defer("memory-agents section", move || async move {
                             if let Err(error) = prompt.api.unregister_section(handle) {
+                                agent_telemetry::event!(
+                                    Warn,
+                                    "memory_agents_section_unregister_failed",
+                                );
                                 warn!(error = ?error, "memory_agents_section_unregister_failed");
                             }
                             Ok::<_, Infallible>(())
@@ -112,6 +117,7 @@ impl Plugin for MemoryAgentsPlugin {
                         .map_err(io::Error::other)?;
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "memory_agents_section_register_failed");
                     warn!(error = ?error, "memory_agents_section_register_failed");
                 }
             }

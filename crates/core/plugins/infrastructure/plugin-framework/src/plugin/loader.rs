@@ -1,20 +1,119 @@
 //! Prelinked business plugins share the host Loader's configuration tree.
 use cordis_plugin_sdk::{
-    Context, FiberHandle, Plugin, PluginRunContext, PreparedPlugin,
+    Context, FiberFailure, FiberHandle, FiberState, Plugin, PluginRunContext, PreparedPlugin,
     loader::{
-        ConfigNode, ModuleCatalog, ModuleError, ModuleExports, PluginModule, PreparedModule,
-        TreeLoader,
+        ConfigNode, ConfigTreeError, LiveEntrySnapshot, LiveLoader, ModuleCatalog, ModuleError,
+        ModuleExports, PluginModule, PreparedModule, TreeLoader,
     },
 };
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    io,
+    error::Error,
+    fmt, io,
     sync::{Arc, Mutex},
 };
 
 type Factory = Arc<dyn Fn() -> PreparedModule + Send + Sync>;
 type Register = Box<dyn Fn(&str, PluginModule) -> io::Result<()> + Send + Sync>;
+
+struct StartupFailures {
+    id: String,
+    live: LiveLoader,
+    causes: Mutex<Vec<(String, Arc<FiberFailure>)>>,
+}
+
+impl StartupFailures {
+    fn record(&self, entry: &LiveEntrySnapshot) -> Option<ModuleError> {
+        let fiber = entry
+            .fiber
+            .as_ref()
+            .filter(|fiber| fiber.state == FiberState::Failed)?;
+        let failure = fiber.failure.as_ref()?;
+        if entry.key.as_ref() != self.id || self.live.fiber(&self.id)?.id() != fiber.fiber_id {
+            return None;
+        }
+        // Cordis flattens the primary module error to text before appending
+        // rollback diagnostics. Carry the unique failed generation across that boundary.
+        let error = ModuleError::Configuration(format!(
+            "built-in activation failed [{:?}]",
+            failure.generation_id
+        ));
+        self.causes
+            .lock()
+            .unwrap()
+            .push((error.to_string(), failure.clone()));
+        Some(error)
+    }
+
+    fn classify(&self, tree: ConfigTreeError) -> BuiltinLoadError {
+        if let ConfigTreeError::Invalid(primary) = &tree
+            && let Some((_, failure)) = self
+                .causes
+                .lock()
+                .unwrap()
+                .drain(..)
+                .find(|(message, _)| primary.starts_with(message.as_str()))
+        {
+            return BuiltinLoadError::Activation { failure, tree };
+        }
+        BuiltinLoadError::Tree(tree)
+    }
+}
+
+/// 内置插件装配时的准备、激活和配置树错误，可从 [`io::Error::get_ref`] 取得。
+/// 仅覆盖 [`BuiltinLoader`] 及其宿主的装配路径，不改变外部模块或运行期业务错误。
+/// 按 [`Self::code`] 分组。对用户只展示 Display，原始错误链和配置树仅供受信宿主诊断。
+#[non_exhaustive]
+pub enum BuiltinLoadError {
+    Preparation(Box<dyn Error + Send + Sync>),
+    Activation {
+        failure: Arc<FiberFailure>,
+        tree: ConfigTreeError,
+    },
+    Tree(ConfigTreeError),
+}
+
+impl BuiltinLoadError {
+    /// 准备、激活和配置树错误分别使用 `cordis.prepare`、`cordis.activate` 和
+    /// `cordis.load`，不随插件类型或底层错误文本变化。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Preparation(_) => "cordis.prepare",
+            Self::Activation { .. } => "cordis.activate",
+            Self::Tree(_) => "cordis.load",
+        }
+    }
+}
+
+impl fmt::Display for BuiltinLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Preparation(_) => "内置插件准备失败",
+            Self::Activation { .. } => "内置插件激活失败",
+            Self::Tree(_) => "内置插件加载失败",
+        };
+        write!(f, "{message} ({})", self.code())
+    }
+}
+
+impl fmt::Debug for BuiltinLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BuiltinLoadError")
+            .field(&self.code())
+            .finish()
+    }
+}
+
+impl Error for BuiltinLoadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Preparation(error) => error.as_ref(),
+            Self::Activation { failure, .. } => failure.cause.as_ref(),
+            Self::Tree(error) => error,
+        })
+    }
+}
 
 /// Trusted host control for auxiliary entries in the same business-plugin tree.
 #[derive(Clone)]
@@ -127,28 +226,31 @@ impl BuiltinLoader {
         if let Some(entry) = self.live().get(id) {
             if entry
                 .fiber
-                .is_none_or(|fiber| fiber.state != cordis_plugin_sdk::FiberState::Disposed)
+                .is_none_or(|fiber| fiber.state != FiberState::Disposed)
             {
                 return Err(io::Error::other(format!(
                     "Loader entry already exists: {id}"
                 )));
             }
-            self.remove_locked(id).await?;
+            self.remove_locked(id)
+                .await
+                .map_err(|error| io::Error::other(BuiltinLoadError::Tree(error)))?;
         }
-        let startup_error: Arc<Mutex<Option<String>>> = Arc::default();
-        let diagnostic = startup_error.clone();
+        // Replaying the factory after this edit must not retain later failures.
+        let failures = Arc::new(StartupFailures {
+            id: id.to_owned(),
+            live: self.live(),
+            causes: Mutex::default(),
+        });
+        let diagnostic = Arc::downgrade(&failures);
         let factory: Factory = Arc::new(move || {
             let prepared = prepared.clone();
             let diagnostic = diagnostic.clone();
             PreparedModule::new(move |live, location, key, enabled| {
                 Box::pin(async move {
                     let entry = live.insert_at(location, key, prepared, enabled).await?;
-                    if let Some(failure) = entry
-                        .fiber
-                        .as_ref()
-                        .and_then(|fiber| fiber.failure.as_ref())
-                    {
-                        *diagnostic.lock().unwrap() = Some(failure.cause.to_string());
+                    if let Some(error) = diagnostic.upgrade().and_then(|slot| slot.record(&entry)) {
+                        return Err(error);
                     }
                     Ok(entry)
                 })
@@ -208,11 +310,7 @@ impl BuiltinLoader {
                 let rejected = self.inner.factories.lock().unwrap().remove(id);
                 drop(rejected);
             }
-            let cause = startup_error.lock().unwrap().take();
-            return Err(io::Error::other(match cause {
-                Some(cause) => format!("{error}: {cause}"),
-                None => error.to_string(),
-            }));
+            return Err(io::Error::other(failures.classify(error)));
         }
         self.fiber(id)
             .ok_or_else(|| io::Error::other("Loader did not publish a built-in Fiber"))
@@ -240,7 +338,7 @@ impl BuiltinLoader {
         tokio::spawn(async move {
             let _mutation = mutation;
             if matches(&host, &id) {
-                host.remove_locked(&id).await?;
+                host.remove_locked(&id).await.map_err(io::Error::other)?;
             }
             Ok(())
         })
@@ -248,15 +346,14 @@ impl BuiltinLoader {
         .map_err(io::Error::other)?
     }
 
-    async fn remove_locked(&self, id: &str) -> io::Result<()> {
+    async fn remove_locked(&self, id: &str) -> Result<(), ConfigTreeError> {
         if self.inner.tree.store(id).is_some()
             && !self.inner.closed.load(std::sync::atomic::Ordering::Acquire)
         {
             self.inner
                 .tree
                 .remove(self.inner.tree.snapshot().revision, id.into())
-                .await
-                .map_err(io::Error::other)?;
+                .await?;
         }
         let retired = self.inner.factories.lock().unwrap().remove(id);
         drop(retired);
@@ -340,3 +437,7 @@ impl Plugin for PrelinkedLoader {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/loader.rs"]
+mod tests;

@@ -16,6 +16,12 @@
       "pub_fanout": 0
     },
     {
+      "crate": "crates/common/agent-telemetry",
+      "lines": 351,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    {
       "crate": "crates/common/cli-framework",
       "lines": 831,
       "islands": 2,
@@ -103,7 +109,7 @@
       "crate": "crates/common/runtime-health",
       "lines": 638,
       "islands": 2,
-      "pub_fanout": 0
+      "pub_fanout": 1
     },
     {
       "crate": "crates/common/task-jobs-adapter",
@@ -196,7 +202,7 @@
       "crate": "crates/core/contracts/context-management-contracts",
       "lines": 10006,
       "islands": 4,
-      "pub_fanout": 8
+      "pub_fanout": 9
     },
     {
       "crate": "crates/core/contracts/core-assembly",
@@ -376,13 +382,13 @@
     },
     {
       "crate": "crates/core/plugins/agent-permissions-and-security/permission",
-      "lines": 9909,
+      "lines": 9975,
       "islands": 3,
       "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/agent-permissions-and-security/permission-approval",
-      "lines": 6126,
+      "lines": 6203,
       "islands": 1,
       "pub_fanout": 4
     },
@@ -396,17 +402,17 @@
       "crate": "crates/core/plugins/agent-permissions-and-security/security-checks",
       "lines": 207,
       "islands": 1,
-      "pub_fanout": 2
+      "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/context-management/memory-management",
-      "lines": 23371,
+      "lines": 23511,
       "islands": 2,
       "pub_fanout": 2
     },
     {
       "crate": "crates/core/plugins/context-management/session-management",
-      "lines": 100302,
+      "lines": 101959,
       "islands": 3,
       "migration": "开发视图 §14.4：存储引擎归 storage、产品特性外移、非会话表迁出",
       "baseline_review": "!762 preempt-cancel 会话 HTTP 契约对齐；2026-12-20 随 !705 同步 master 核准",
@@ -420,13 +426,13 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/agent-runtime",
-      "lines": 13009,
+      "lines": 13103,
       "islands": 4,
       "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/agent-team",
-      "lines": 13962,
+      "lines": 14260,
       "islands": 4,
       "pub_fanout": 4
     },
@@ -438,21 +444,22 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/execution-plans",
-      "lines": 645,
+      "lines": 659,
       "islands": 2,
       "pub_fanout": 2
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/subagent",
-      "lines": 11614,
+      "lines": 11913,
       "islands": 3,
       "pub_fanout": 4
     },
     {
       "crate": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
-      "lines": 11246,
+      "lines": 11374,
       "islands": 5,
-      "pub_fanout": 7
+      "baseline_review": "!870 全局配置在现有写入事务中分流未登记字段，隔离已登记路径与存储别名，查询、回执和通知共用投影。生产代码净增 108 行，不新增模块或服务依赖。",
+      "pub_fanout": 8
     },
     {
       "crate": "crates/core/plugins/infrastructure/core-primitives",
@@ -474,7 +481,7 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/fs",
-      "lines": 3579,
+      "lines": 3585,
       "islands": 1,
       "pub_fanout": 2
     },
@@ -492,7 +499,7 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/identity-and-credentials",
-      "lines": 3841,
+      "lines": 3846,
       "islands": 5,
       "pub_fanout": 6
     },
@@ -504,19 +511,19 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/plugin-framework",
-      "lines": 1192,
+      "lines": 1297,
       "islands": 1,
       "pub_fanout": 2
     },
     {
       "crate": "crates/core/plugins/infrastructure/runtime-diagnostics",
-      "lines": 558,
+      "lines": 561,
       "islands": 5,
       "pub_fanout": 2
     },
     {
       "crate": "crates/core/plugins/infrastructure/sandbox-isolation",
-      "lines": 9014,
+      "lines": 9025,
       "islands": 1,
       "pub_fanout": 2
     },
@@ -528,20 +535,20 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/updates-and-operations",
-      "lines": 16351,
+      "lines": 16376,
       "islands": 7,
       "migration": "开发视图 §14.1：运维/通知/凭据职责归位",
       "pub_fanout": 5
     },
     {
       "crate": "crates/core/plugins/infrastructure/workspace-management",
-      "lines": 3124,
+      "lines": 3134,
       "islands": 1,
       "pub_fanout": 4
     },
     {
       "crate": "crates/core/plugins/interfaces-and-services/acp-integration",
-      "lines": 2906,
+      "lines": 2907,
       "islands": 3,
       "pub_fanout": 2
     },
@@ -631,21 +638,21 @@
     },
     {
       "crate": "crates/core/plugins/interfaces-and-services/http-server",
-      "lines": 2017,
+      "lines": 2032,
       "islands": 3,
       "baseline_review": "acff985c0 回复中止错误映射；2026-12-20 随 !705 同步 master 核准",
-      "pub_fanout": 5
+      "pub_fanout": 6
     },
     {
       "crate": "crates/core/plugins/interfaces-and-services/sdk-integration",
-      "lines": 8596,
+      "lines": 8600,
       "islands": 2,
       "baseline_review": "acff985c0 回复中止错误映射（SDK 投递）；2026-12-20 随 !705 同步 master 核准",
       "pub_fanout": 2
     },
     {
       "crate": "crates/core/plugins/model-management/cac-llm",
-      "lines": 12785,
+      "lines": 12841,
       "islands": 2,
       "pub_fanout": 9
     },
@@ -657,7 +664,7 @@
     },
     {
       "crate": "crates/core/plugins/model-management/model-custom",
-      "lines": 7506,
+      "lines": 7525,
       "islands": 8,
       "pub_fanout": 13
     },
@@ -669,7 +676,7 @@
     },
     {
       "crate": "crates/core/plugins/model-management/model-selection",
-      "lines": 3020,
+      "lines": 3030,
       "islands": 1,
       "pub_fanout": 5
     },
@@ -687,32 +694,32 @@
     },
     {
       "crate": "crates/core/plugins/observability/otel-telemetry",
-      "lines": 4993,
+      "lines": 5318,
       "islands": 1,
       "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/session-controller",
-      "lines": 6287,
+      "lines": 6322,
       "islands": 3,
       "pub_fanout": 5
     },
     {
       "crate": "crates/core/plugins/session-state",
-      "lines": 1277,
+      "lines": 1281,
       "islands": 1,
       "baseline_review": "!762 由 Session State 统一发起工作撤销；2026-12-20 随 !705 同步 master 核准",
       "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/task-jobs",
-      "lines": 1778,
+      "lines": 1818,
       "islands": 2,
       "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
-      "lines": 4854,
+      "lines": 4921,
       "islands": 1,
       "pub_fanout": 2
     },
@@ -730,45 +737,45 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/hook-management",
-      "lines": 10505,
+      "lines": 10563,
       "islands": 9,
       "baseline_review": "!761 hook-output-reportable；2026-12-20 随 !705 同步 master 核准",
       "pub_fanout": 2
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/language-service",
-      "lines": 2118,
+      "lines": 2138,
       "islands": 2,
       "baseline_review": "927d7a64d / 8b4730531 workspaceSymbol 与 LSP 宿主修复；2026-12-20 随 !705 同步 master 核准",
       "pub_fanout": 3
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/mcp",
-      "lines": 7769,
+      "lines": 7849,
       "islands": 5,
       "pub_fanout": 5
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/plugin-management",
-      "lines": 6084,
+      "lines": 6119,
       "islands": 3,
       "pub_fanout": 8
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/skill-management",
-      "lines": 8957,
+      "lines": 9056,
       "islands": 11,
       "pub_fanout": 10
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/slash-command",
-      "lines": 1650,
+      "lines": 1656,
       "islands": 5,
       "pub_fanout": 6
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/subagent-management",
-      "lines": 3011,
+      "lines": 3024,
       "islands": 8,
       "pub_fanout": 5
     },
@@ -780,7 +787,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
-      "lines": 1228,
+      "lines": 1230,
       "islands": 3,
       "pub_fanout": 7
     },
@@ -805,7 +812,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-mcp-resources",
-      "lines": 1179,
+      "lines": 1180,
       "islands": 4,
       "pub_fanout": 5
     },
@@ -817,13 +824,13 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-runtime",
-      "lines": 11607,
+      "lines": 11635,
       "islands": 2,
       "pub_fanout": 4
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-shell",
-      "lines": 2639,
+      "lines": 2651,
       "islands": 1,
       "pub_fanout": 6
     },

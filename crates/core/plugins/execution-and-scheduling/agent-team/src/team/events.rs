@@ -180,6 +180,7 @@ impl TeamEventSink {
             )
             .await
         {
+            agent_telemetry::event!(Warn, "a teammate idle hook could not be dispatched");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 event = hook_management_contracts::services::TeammateIdleHook::NAME,
@@ -409,6 +410,7 @@ impl TeamEventSink {
             return;
         };
         if let Err(error) = context.emit::<E>(payload) {
+            agent_telemetry::event!(Warn, "a team event could not be emitted");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
