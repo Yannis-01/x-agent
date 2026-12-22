@@ -8,7 +8,7 @@
 //!
 //! 假件可 `Clone`，克隆共享同一份状态。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,14 +18,14 @@ use context_management_contracts::session::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkOptions, ForkOutcome, InsertMessageError,
     ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
-    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
-    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionContext,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use context_management_contracts::{BoxFuture, CancellationToken, SessionId};
 
 /// 会话消息替身：会话标识 → 消息列表。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FakeSession {
     /// 共享状态；克隆只复制这个 `Arc`。
     state: Arc<SessionState>,
@@ -33,6 +33,8 @@ pub struct FakeSession {
 
 #[derive(Default)]
 struct SessionState {
+    /// 已登记的会话。
+    sessions: Mutex<HashSet<SessionId>>,
     /// 每个会话的消息。
     messages: Mutex<HashMap<SessionId, Vec<Message>>>,
     /// 每个会话已经追加的条数；追加产生的修订号和消息标识从它得出。
@@ -43,12 +45,27 @@ struct SessionState {
     read_sessions: Mutex<Vec<SessionId>>,
     /// 为真时读取消息返回 `SessionError::Internal`：模拟会话服务读取出错。
     failing: AtomicBool,
+    /// 为真时会话存在性查询返回 `SessionError::Internal`：模拟会话登记后端出错。
+    failing_exists: AtomicBool,
     /// 读取消息的次数。
     read_count: AtomicUsize,
 }
 
+impl Default for FakeSession {
+    fn default() -> Self {
+        let mut sessions = HashSet::new();
+        sessions.insert("s".into());
+        Self {
+            state: Arc::new(SessionState {
+                sessions: Mutex::new(sessions),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
 impl FakeSession {
-    /// 构造一个没有任何消息的空替身。
+    /// 构造一个登记了默认会话 `s`、但没有任何消息的替身。
     pub fn new() -> Self {
         Self::default()
     }
@@ -61,6 +78,11 @@ impl FakeSession {
 
     /// 预置指定会话的消息。
     pub fn set_messages(&self, session: &SessionId, messages: Vec<Message>) {
+        self.state
+            .sessions
+            .lock()
+            .expect("the fake session lock is not poisoned")
+            .insert(session.clone());
         self.state
             .messages
             .lock()
@@ -111,6 +133,11 @@ impl FakeSession {
         self.state.failing.store(true, Ordering::SeqCst);
     }
 
+    /// 之后的会话存在性查询返回 `SessionError::Internal`。
+    pub fn fail_session_exists(&self) {
+        self.state.failing_exists.store(true, Ordering::SeqCst);
+    }
+
     /// 读取消息的次数。
     pub fn reads(&self) -> usize {
         self.state.read_count.load(Ordering::SeqCst)
@@ -159,11 +186,33 @@ impl context_management_contracts::session::session::SessionApi for FakeSession 
 
     fn open_session<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        session_id: &'a SessionId,
         _cwd: Option<std::path::PathBuf>,
         _parent_session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
-        Box::pin(async { Err(unsupported()) })
+        Box::pin(async move {
+            if self
+                .state
+                .sessions
+                .lock()
+                .expect("the fake session lock is not poisoned")
+                .contains(session_id)
+            {
+                Ok(SessionHandle {
+                    context: SessionContext {
+                        session_id: session_id.clone(),
+                        workspace: SessionDirectory::default(),
+                        original_cwd: std::path::PathBuf::new(),
+                        session_cwd: std::path::PathBuf::new(),
+                        session_project_dir: std::path::PathBuf::new(),
+                        parent_session_id: None,
+                    },
+                    generation: 1,
+                })
+            } else {
+                Err(SessionError::NotFound)
+            }
+        })
     }
 
     fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
@@ -260,6 +309,26 @@ impl context_management_contracts::session::session::SessionApi for FakeSession 
                 revision_id: format!("fake-{}", self.appended_count(session_id)),
             },
             messages,
+        })
+    }
+
+    /// 判断替身中是否登记了会话。
+    fn session_exists<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        Box::pin(async move {
+            if self.state.failing_exists.load(Ordering::SeqCst) {
+                return Err(SessionError::Internal(
+                    "the fake session existence lookup failed".to_owned(),
+                ));
+            }
+            Ok(self
+                .state
+                .sessions
+                .lock()
+                .expect("the fake session lock is not poisoned")
+                .contains(session_id))
         })
     }
 

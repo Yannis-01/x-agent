@@ -17,6 +17,8 @@ use std::sync::Arc;
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, StatusCode};
 use axum::{extract::Request, response::IntoResponse};
 use context_management_contracts::SessionId;
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::PluginRunContext;
 use core_wire::requests::session::{
     GoalActionRequest, GoalActionRequestAction, SessionGoalActionPath,
@@ -41,6 +43,7 @@ pub fn register(
     ctx: &PluginRunContext,
     http: &HttpRegistrar,
     service: Arc<GoalService>,
+    sessions: Arc<SessionService>,
 ) -> io::Result<()> {
     http.register(
         ctx,
@@ -49,6 +52,7 @@ pub fn register(
         move |Path(SessionGoalActionPath { session_id }): Path<SessionGoalActionPath>,
               request: Request| {
             let service = Arc::clone(&service);
+            let sessions = Arc::clone(&sessions);
             async move {
                 let Json(body) = Json::<GoalActionRequest>::from_request_with_error_code(
                     request,
@@ -57,6 +61,9 @@ pub fn register(
                 )
                 .await?;
                 let session_id = SessionId::from(session_id);
+                ensure_session_open(&sessions, &session_id)
+                    .await
+                    .map_err(IntoResponse::into_response)?;
                 handle(&service, &session_id, body)
                     .await
                     .map(Json)
@@ -64,6 +71,42 @@ pub fn register(
             }
         },
     )
+}
+
+/// 检查会话存在并恢复未登记的冷会话。
+///
+/// 会话资源不存在时使用统一的 `session.not_found` 错误。会话服务的其它失败属于服务端故障，
+/// 不能误报成资源不存在。
+async fn ensure_session_open(
+    sessions: &SessionService,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    let exists = sessions
+        .api
+        .session_exists(session_id)
+        .await
+        .map_err(session_error)?;
+    if !exists {
+        return Err(ApiError::not_found(
+            "session.not_found",
+            "session not found",
+        ));
+    }
+    sessions
+        .api
+        .open_session(session_id, None, None)
+        .await
+        .map_err(session_error)?;
+    Ok(())
+}
+
+/// 把会话服务错误映射为资源不存在或服务端故障。
+fn session_error(error: SessionError) -> ApiError {
+    if matches!(error, SessionError::NotFound) {
+        ApiError::not_found("session.not_found", "session not found")
+    } else {
+        ApiError::internal("session read failed").with_error_code("session.server_error")
+    }
 }
 
 /// 处理一次请求，返回操作之后的目标。
