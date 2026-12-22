@@ -195,16 +195,29 @@ pub async fn append(process: &Process, session_id: &SessionId, message: Message)
 
 /// 跑一轮对话并等到结束。
 pub async fn run_turn(process: &Process, session_id: &SessionId, prompt: &str) {
+    run_turn_with_model(process, session_id, prompt, None).await;
+}
+
+/// 跑一轮并等到结束。model 显式声明模型身份时，Runtime 会把它写进回复消息的
+/// modelId / providerId；未声明时与生产一致，由模型服务按会话解析。
+pub async fn run_turn_with_model(
+    process: &Process,
+    session_id: &SessionId,
+    prompt: &str,
+    model: Option<agent_runtime_contracts::execution_and_scheduling::ModelRef>,
+) {
     let runtime_service = process
         .root
         .service_snapshot::<AgentRuntimeService>()
         .expect("the agent runtime publishes its service");
+    let mut options = AgentOptions::new("a".into(), "assistant");
+    options.presenter.model = model;
     let receipt = runtime_service
         .api
         .run_agent(RunAgentRequest::new(
             session_id.clone(),
             Prompt::text(prompt),
-            AgentOptions::new("a".into(), "assistant"),
+            options,
         ))
         .await
         .expect("the run is accepted");

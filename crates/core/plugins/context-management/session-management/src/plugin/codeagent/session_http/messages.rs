@@ -457,7 +457,7 @@ fn assistant_parents<'a>(messages: &'a [Message]) -> HashMap<&'a str, &'a str> {
 fn merge_message_entries(entries: Vec<Value>) -> Vec<Value> {
     let mut positions: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<Value> = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for mut entry in entries {
         let id = entry["info"]["id"].as_str().unwrap_or_default().to_owned();
         match positions.get(&id).copied() {
             Some(position) => {
@@ -469,7 +469,15 @@ fn merge_message_entries(entries: Vec<Value>) -> Vec<Value> {
                     target.extend(extra.iter().cloned());
                 }
                 merged[position]["parts"] = parts;
-                merged[position]["info"] = entry["info"].clone();
+                // 早期分块可能只在首块记录模型身份，末块只记录用量和结束原因。
+                for field in ["modelID", "providerID"] {
+                    if entry["info"].get(field).is_none()
+                        && merged[position]["info"][field].is_string()
+                    {
+                        entry["info"][field] = merged[position]["info"][field].take();
+                    }
+                }
+                merged[position]["info"] = entry["info"].take();
                 merged[position]["info"]["time"]["created"] = created;
             }
             None => {
@@ -600,6 +608,17 @@ fn message_info(session_id: &str, message: &Message, parent_id: Option<&str>) ->
             if let Some(parent_id) = parent_id {
                 info["parentID"] = serde_json::json!(parent_id);
             }
+            // 转录把模型身份放在消息头 meta 里；线上结构要求出现在 info 上，缺失会导致历史回复丢失模型信息。
+            for (key, field) in [("modelId", "modelID"), ("providerId", "providerID")] {
+                if let Some(id) = head
+                    .meta
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    info[field] = serde_json::json!(id);
+                }
+            }
             if let Some(usage) = body.usage {
                 info["tokens"] = serde_json::json!({
                     "input": usage.input_tokens,
@@ -635,15 +654,25 @@ fn text_of(message: &Message) -> String {
         .join("\n")
 }
 
-/// 结束原因。API 出错按契约记 `error`，正常结束记 `completed`。
+/// 结束原因。API 出错与非成功终态按契约记 `error`，正常结束记 `completed`。
+///
+/// Runtime 会把中止、断流、失败和被重试取代的尝试分别写成 `cancelled` / `truncated` /
+/// `error:<类别>` / `abandoned`。这些也是"有 stopReason"，但不能投影成 `completed`：
+/// 否则 TUI 读历史时会把一次失败的回复显示成正常完成，等于在 wire 层再次丢失停止原因。
 fn finish_of(body: &ConversationMessage) -> Option<&'static str> {
     if body.is_api_error {
-        Some("error")
-    } else if body.stop_reason.is_some() {
-        Some("completed")
-    } else {
-        None
+        return Some("error");
     }
+    match body.stop_reason.as_deref() {
+        None => None,
+        Some(reason) if is_non_success_stop(reason) => Some("error"),
+        Some(_) => Some("completed"),
+    }
+}
+
+/// 判断落盘的停止原因是否表示"没有正常完成"。与 Runtime 写入侧的四个常量保持一致。
+fn is_non_success_stop(reason: &str) -> bool {
+    matches!(reason, "cancelled" | "truncated" | "abandoned") || reason.starts_with("error:")
 }
 
 /// 时间戳转毫秒（`core-wire` 用 `f64` 秒级 Unix 毫秒）。解析失败时用 0。

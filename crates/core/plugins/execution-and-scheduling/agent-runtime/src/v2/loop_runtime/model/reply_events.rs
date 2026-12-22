@@ -123,7 +123,9 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 当前这次模型回复的消息标识，写入会话时使用。
     ///
     /// 内容块完成分片到达时消息标识一定已经得到，因为发布器先于会话写入处理同一个分片。
-    pub(in crate::v2::loop_runtime) fn message_id(&self) -> &str {
+    /// 仅有终态的回复没有流头，第一次读取标识时先分配，之后补发的块事件沿用它。
+    pub(in crate::v2::loop_runtime) fn message_id(&mut self) -> &str {
+        self.ensure_message_id();
         &self.message_id
     }
 
@@ -392,7 +394,9 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 发布一个小块；`field` 说明它属于内容块的哪一部分。
     ///
     /// 公开分片由总线在接收侧监听同一事件并落盘，发布方不等待持久化结果。
-    async fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+    async fn emit_chunk(&mut self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+        // 无 Start / BlockStart 的流也必须先认定回复，展示钩子和增量沿用同一标识。
+        self.announce_started("");
         // MessageDisplay：文本增量展示前派发可等待变换；Some 替换展示文本。
         let display_delta = if field == ev::LlmChunkField::Text {
             self.plugin_ctx
