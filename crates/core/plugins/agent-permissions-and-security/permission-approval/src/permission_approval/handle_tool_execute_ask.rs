@@ -3,6 +3,7 @@
 //! 插件装配监听 tool.execute.ask，把事件里的调用资料转换成这里使用的请求，再交给本处理器。
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
+use codeagent_plugin_permission::permission_rules::parse_permission_rules::COMMAND_TOOLS;
 use core_contracts::AgentIdentity;
 use serde_json::{Value, json};
 use std::{
@@ -153,7 +154,8 @@ fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
 // TODO(始终允许的规则内容)：命令类工具按命令文本生成规则，其他工具按工具名生成；
 // 更精确的规则（例如按命令前缀）待确认后补充。
 fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan {
-    let matcher = if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+    let is_command_tool = COMMAND_TOOLS.contains(&request.tool_name.as_str());
+    let matcher = if is_command_tool {
         (
             "command_content",
             json!({ "tool": request.tool_name, "pattern": request.arguments.get("command").cloned().unwrap_or(Value::Null) }),
@@ -162,7 +164,7 @@ fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan
         ("tool_name_equals", json!({ "name": request.tool_name }))
     };
     let raw = match &request.arguments.get("command") {
-        Some(command) if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") => {
+        Some(command) if is_command_tool => {
             format!(
                 "{}({})",
                 request.tool_name,
@@ -208,7 +210,7 @@ fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
         .and_then(Value::as_str)
         .unwrap_or_default();
     // 危险标记只在创建时算一次，之后随记录持久化，列表和事件都读同一个结果。
-    let is_danger = (matches!(request.tool_name.as_str(), "Bash" | "PowerShell")).then(|| {
+    let is_danger = COMMAND_TOOLS.contains(&request.tool_name.as_str()).then(|| {
         super::danger_marking::is_dangerous_shell_ask(
             &request.tool_name,
             rule_content.as_deref(),
