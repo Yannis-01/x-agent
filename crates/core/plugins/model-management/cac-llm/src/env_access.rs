@@ -1,5 +1,6 @@
 use environment_management_contracts::Field;
 
+const MAX_OUTPUT_TOKENS: &str = "CODEAGENT3_MAX_OUTPUT_TOKENS";
 const REQUEST_LOG: &str = "CODEAGENT3_LLM_REQUEST_LOG";
 const DISABLE_EMPTY_RETRY: &str = "CODEAGENT3_DISABLE_STREAM_API_AUTO_RETRY";
 const EXTRA_BODY: &str = "CODEAGENT3_EXTRA_BODY";
@@ -11,6 +12,7 @@ const API_TIMEOUT: &str = "API_TIMEOUT_MS";
 environment_management_contracts::declare!(
     "cac_llm",
     Field::new(REQUEST_LOG),
+    Field::new(MAX_OUTPUT_TOKENS),
     Field::new(DISABLE_EMPTY_RETRY),
     Field::new(EXTRA_BODY).sensitive(),
     Field::new(EXTRA_METADATA).sensitive(),
@@ -18,6 +20,20 @@ environment_management_contracts::declare!(
     Field::new(STREAM_TOTAL),
     Field::new(API_TIMEOUT),
 );
+
+pub(crate) fn max_output_tokens() -> Option<u32> {
+    ENVIRONMENT
+        .var_os(MAX_OUTPUT_TOKENS)
+        .map(|value| parse_max_output_tokens(&value.to_string_lossy()))
+}
+
+fn parse_max_output_tokens(value: &str) -> u32 {
+    value
+        .trim()
+        .parse::<std::num::NonZeroU64>()
+        .map(|tokens| tokens.get().min(64_000) as u32)
+        .unwrap_or(32_000)
+}
 
 pub(crate) fn empty_retry_disabled() -> bool {
     ENVIRONMENT

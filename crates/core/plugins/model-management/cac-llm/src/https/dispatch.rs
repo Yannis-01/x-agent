@@ -274,7 +274,21 @@ impl HttpsModelProvider {
             call,
             remaining_tokens,
         };
-        hooked_stream(self.clone(), codec, source, context).0
+        let mut provider = self.clone();
+        if provider.history.is_some()
+            && !self.defaults.replay_reasoning.unwrap_or_else(|| {
+                self.extensions
+                    .as_ref()
+                    .is_none_or(|options| options.allow_environment)
+                    && super::reasoning_history::enabled(&self.model, || {
+                        self.hook_bus()
+                            .map_or(serde_json::Value::Null, |bus| bus.reasoning_models())
+                    })
+            })
+        {
+            provider.history = None;
+        }
+        hooked_stream(provider, codec, source, context).0
     }
 
     /// 为本次 HTTP 出站绑定凭据、计时和取消令牌，返回上游帧及解码上下文。

@@ -4,6 +4,7 @@ use crate::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cac_llm_contracts::services::RequestLog;
+use configuration_and_feature_flags_contracts::FeatureFlagSdk;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
     Service, ServiceRef,
@@ -89,6 +90,7 @@ impl Plugin for FixedCatalogRuntimePlugin {
     fn inject(&self, (): &()) -> InjectSpec {
         InjectSpec::none()
             .optional::<SessionProfiles>()
+            .optional::<FeatureFlagSdk>()
             .optional::<RequestLog>()
             .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
@@ -135,6 +137,7 @@ impl Plugin for LlmRuntimePlugin {
             .optional::<ModelSelector>()
             .optional::<TranscriptModelSelector>()
             .optional::<ModelCallDefaults>()
+            .optional::<FeatureFlagSdk>()
             .optional::<RequestLog>()
             .optional::<core_runtime_services::public_events::PublicEventMappingService>()
     }
@@ -171,7 +174,10 @@ async fn install_notifications(context: &PluginRunContext) -> io::Result<ModelNo
 
 /// 把本代次的 Cordis 根上下文登记为模型 hook 入口，退役时清除。
 fn install_hooks(context: &PluginRunContext) -> io::Result<()> {
-    let bus = crate::hooks::install(context.context().clone());
+    let bus = crate::hooks::install(
+        context.context().clone(),
+        context.get::<FeatureFlagSdk>().ok(),
+    );
     context
         .defer_sync("release model hooks", move || {
             crate::hooks::uninstall(&bus);

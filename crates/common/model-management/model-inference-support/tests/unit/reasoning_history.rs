@@ -52,3 +52,28 @@ fn replay_is_bound_to_adapter_owner_workspace_and_session() {
     }
     assert!(!history.contains(&context, "plan"));
 }
+
+#[test]
+fn environment_substrings_override_backend_even_when_empty() {
+    let model = "volcengine/DeepSeek-V4.1-Flash";
+    assert!(ENVIRONMENT.declared(MODELS));
+    for list in ["deepseek", "other, DEEPSEEK-v4.1-flash, ", model] {
+        assert!(matches_model(model, Some(list.as_ref()), || panic!(
+            "unexpected fallback"
+        )));
+    }
+    for list in ["", "  , ", "glm, qwen", "*", "other/deepseek"] {
+        assert!(!matches_model(
+            model,
+            Some(list.as_ref()),
+            || serde_json::json!("deepseek")
+        ));
+    }
+    assert!(matches_model(model, None, || serde_json::json!([
+        "glm", "DEEPSEEK"
+    ])));
+    assert!(matches_model(model, None, || serde_json::json!(
+        "glm, deepseek"
+    )));
+    assert!(!matches_model(model, None, || serde_json::Value::Null));
+}

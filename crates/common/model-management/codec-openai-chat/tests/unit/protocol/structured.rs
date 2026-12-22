@@ -772,4 +772,58 @@ fn chat_history_requires_tools_and_verified_unsigned_assistant_text() {
         encode_history(&call),
         json!({"role":"assistant","content":"answer","reasoning_content":"plan\n"})
     );
+
+    // 与现场相同的两轮 Read。当前轮的思考开关与历史回传互不影响。
+    call.tools[0].name = "Read".into();
+    call.messages.truncate(1);
+    for n in 1..=2 {
+        let id = format!("test_read_{n}");
+        call.messages.push(AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: format!("<think>plan{n}</think>visible{n}"),
+                    citations: None,
+                    cache_control: None,
+                },
+                ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    caller: None,
+                    input: json!({"file_path":"input.txt"}),
+                    cache_control: None,
+                },
+            ]),
+        });
+        call.messages.push(AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: Some(MessageContent::Text("21".into())),
+                is_error: Some(false),
+                cache_control: None,
+            }]),
+        });
+    }
+    for thinking in [true, false] {
+        for replay in [true, false] {
+            let req =
+                encode_with_history(&call, &context, ChatThinking::Qwen(thinking), |_| replay)
+                    .unwrap();
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["enable_thinking"], thinking);
+            for n in 1..=2usize {
+                let assistant = &body["messages"][2 * n - 1];
+                assert_eq!(assistant["content"], format!("visible{n}"));
+                assert_eq!(
+                    assistant.get("reasoning_content"),
+                    replay.then(|| json!(format!("plan{n}"))).as_ref()
+                );
+                assert_eq!(
+                    assistant["tool_calls"][0]["id"],
+                    body["messages"][2 * n]["tool_call_id"]
+                );
+            }
+        }
+    }
 }
