@@ -465,6 +465,18 @@ fn envelope_path_loop_detected_uses_the_camel_case_shape() {
 }
 
 #[test]
+fn loop_detection_keeps_explicit_null_when_detail_is_absent() {
+    let event = envelope_record(
+        "session-management/loop/detected",
+        json!({"message":"loop", "level":"error", "retry_count":2, "count":3}),
+    );
+    let (_, properties) = loop_detected(&event).unwrap().unwrap().into_parts();
+    assert_eq!(properties.get("detail"), Some(&Value::Null));
+    assert_eq!(properties["level"], "error");
+    assert_eq!(properties["retryCount"].as_u64(), Some(2));
+}
+
+#[test]
 fn legacy_records_pass_through_and_malformed_payloads_are_rejected() {
     // 旧闭包时代的记录不带来源，交回直通口径。
     let legacy = legacy_record("compact_boundary", json!({"sessionID": "session-7"}));
@@ -679,7 +691,7 @@ fn envelope_path_message_created_translates_to_the_wire_properties() {
     assert_eq!(info["id"], "u1");
     assert_eq!(info["sessionID"], "session-7");
     assert_eq!(info["role"], "user");
-    assert_eq!(info["parentID"], Value::Null);
+    assert_eq!(info.get("parentID"), Some(&Value::Null));
     assert_eq!(info["modelID"], "");
     assert_eq!(info["providerID"], "");
     assert_eq!(info["agent"], "");
@@ -706,6 +718,25 @@ fn message_created_carries_the_parent_message_tag() {
         .into_parts();
     assert_eq!(properties["info"]["parentID"], "u1");
     assert_eq!(properties["info"]["role"], "assistant");
+}
+
+#[test]
+fn user_message_updates_keep_the_parent_tag() {
+    let mut event = envelope_record(
+        "session-management/message/body-updated",
+        json!({
+            "message_id": "u1",
+            "uuid": "uuid-u1",
+            "message": user_message_json("u1", "你好"),
+        }),
+    );
+    event.meta.tags = Some(BTreeMap::from([(
+        message_facts_tags::PARENT_MESSAGE_ID.to_owned(),
+        "previous".to_owned(),
+    )]));
+    let (_, properties) = message_body_updated(&event).unwrap().unwrap().into_parts();
+    assert_eq!(properties["info"]["parentID"], "previous");
+    assert!(properties["info"].get("error").is_none());
 }
 
 #[test]
@@ -762,6 +793,7 @@ fn envelope_path_message_body_updated_translates_to_the_wire_properties() {
     assert_eq!(properties["sessionID"], "session-7");
     assert_eq!(properties["info"]["id"], "u1");
     assert_eq!(properties["info"]["role"], "user");
+    assert_eq!(properties["info"].get("parentID"), Some(&Value::Null));
 }
 
 #[test]

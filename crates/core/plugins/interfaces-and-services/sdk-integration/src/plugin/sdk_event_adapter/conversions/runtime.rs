@@ -13,8 +13,9 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::message::{
-    EventMessageCreatedProperties, EventMessagePartDeltaProperties,
-    EventMessagePartUpdatedProperties, Part,
+    AssistantMessageError, AssistantMessageFinish, EventMessageCreatedProperties,
+    EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties,
+    EventMessageUpdatedProperties, LiveMessageInfo, LiveMessageRole, LiveMessageTime, Part,
     ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType,
     ToolPart, ToolPartType, ToolState, ToolStateCompleted, ToolStateCompletedStatus,
     ToolStateCompletedTime, ToolStateError, ToolStateErrorStatus, ToolStateErrorTime,
@@ -321,6 +322,14 @@ fn unknown_session_error(payload: &ev::AgentCompleted) -> Option<UnknownError> {
     })
 }
 
+fn reply_mode(mode: String) -> String {
+    if mode.is_empty() {
+        "normal".into()
+    } else {
+        mode
+    }
+}
+
 /// `agent-runtime/loop.llm_reply_started` → `message.created` 的 `info`：助手消息的头，正文为空。
 ///
 /// 父消息是开始这一轮的用户输入或工具结果：发布方在构造信封前查好放进外层 meta 标签，
@@ -331,29 +340,25 @@ fn reply_started(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, Ss
     }
     let payload: ev::LlmReplyStarted = payload(event)?;
     let session_id = payload.session_id.to_string();
-    let info = serde_json::json!({
-        "id": payload.message_id,
-        "sessionID": session_id,
-        "role": "assistant",
-        "time": { "created": time_ms(event) },
-        "parentID": reply_parent(event),
-        "providerID": payload.provider_id,
-        "modelID": payload.model_id,
-        "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
-    });
-    // 没有父消息时旧帧保留 parentID: null，SDK 的可选字段会被省略。
-    if info["parentID"].is_string() {
-        return AdaptedEvent::new(EventMessageCreatedProperties {
+    AdaptedEvent::new(EventMessageCreatedProperties {
+        session_id: session_id.clone(),
+        info: LiveMessageInfo {
+            id: payload.message_id,
             session_id,
-            info: serde_json::from_value(info).map_err(|_| SseOutputError::ConversionFailed)?,
-        })
-        .map(Some);
-    }
-    let properties = serde_json::json!({ "sessionID": session_id, "info": info });
-    Ok(Some(AdaptedEvent::from_parts(
-        "message.created",
-        properties,
-    )))
+            role: LiveMessageRole::Assistant,
+            time: LiveMessageTime::Created {
+                created: time_ms(event),
+            },
+            parent_id: reply_parent(event),
+            provider_id: payload.provider_id,
+            model_id: payload.model_id,
+            mode: Some(reply_mode(payload.mode)),
+            agent: None,
+            finish: None,
+            error: None,
+        },
+    })
+    .map(Some)
 }
 
 /// `agent-runtime/loop.llm_reply_completed` → 回复被放弃或失败时的 `message.updated`。
@@ -366,36 +371,44 @@ fn reply_completed(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, 
     }
     let payload: ev::LlmReplyCompleted = payload(event)?;
     let error = if reply_aborted(event) && payload.outcome != ev::LlmReplyOutcome::Completed {
-        serde_json::json!({
-            "message": "Request was aborted.",
-            "code": "MessageAbortedError_001",
-        })
+        AssistantMessageError {
+            message: "Request was aborted.".into(),
+            code: Some("MessageAbortedError_001".into()),
+            details: None,
+        }
     } else {
         let message = match &payload.outcome {
             ev::LlmReplyOutcome::Completed => return Err(SseOutputError::InvalidEnvelope),
             ev::LlmReplyOutcome::Abandoned { reason } => reason.clone(),
             ev::LlmReplyOutcome::Failed { error } => error.clone(),
         };
-        serde_json::json!({ "message": message })
+        AssistantMessageError {
+            message,
+            code: None,
+            details: None,
+        }
     };
     let session_id = payload.session_id.to_string();
-    let info = serde_json::json!({
-        "id": payload.message_id,
-        "sessionID": session_id,
-        "role": "assistant",
-        "time": { "created": payload.created_at_ms, "completed": time_ms(event) },
-        "parentID": reply_parent(event),
-        "providerID": payload.provider_id,
-        "modelID": payload.model_id,
-        "mode": if payload.mode.is_empty() { "normal" } else { payload.mode.as_str() },
-        "finish": "failed",
-        "error": error,
-    });
-    let properties = serde_json::json!({ "sessionID": session_id, "info": info });
-    Ok(Some(AdaptedEvent::from_parts(
-        "message.updated",
-        properties,
-    )))
+    AdaptedEvent::new(EventMessageUpdatedProperties {
+        session_id: session_id.clone(),
+        info: LiveMessageInfo {
+            id: payload.message_id,
+            session_id,
+            role: LiveMessageRole::Assistant,
+            time: LiveMessageTime::Completed {
+                created: payload.created_at_ms,
+                completed: time_ms(event),
+            },
+            parent_id: reply_parent(event),
+            provider_id: payload.provider_id,
+            model_id: payload.model_id,
+            mode: Some(reply_mode(payload.mode)),
+            agent: None,
+            finish: Some(AssistantMessageFinish::Failed),
+            error: Some(error),
+        },
+    })
+    .map(Some)
 }
 
 /// `agent-runtime/queue.snapshot` → `session.queued_command_snapshot`：排队区全量快照，按受理顺序。
@@ -478,7 +491,6 @@ fn text<'a>(source: &'a Map<String, Value>, key: &str) -> Result<&'a str, SseOut
         .and_then(Value::as_str)
         .ok_or(SseOutputError::InvalidEnvelope)
 }
-
 
 /// `message.part.updated` 的载荷：内容块的完整状态。
 fn part_updated(

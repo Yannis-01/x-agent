@@ -9,6 +9,10 @@
 
 use super::{AdaptedEvent, EventAdapter};
 use core_contracts::sse_event::PublicEventEnvelope;
+use core_wire::events::SdkEventProperties;
+use core_wire::events::task::{
+    EventTaskNotificationProperties, EventTaskProgressProperties, EventTaskStartedProperties,
+};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
 use serde_json::{Map, Value};
 
@@ -32,20 +36,20 @@ const STARTED_ONLY_ATTRIBUTES: [&str; 1] = ["parent_agent_id"];
 
 /// SDK 的 `task.started`：公开载荷去掉路由与内部属性，父会话身份注入外层字段。
 fn started(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
-    translate(event, false)
+    translate::<EventTaskStartedProperties>(event, false)
 }
 
 /// SDK 的 `task.progress`：与 `task.started` 同一口径的裁剪。
 fn progress(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
-    translate(event, false)
+    translate::<EventTaskProgressProperties>(event, false)
 }
 
 /// SDK 的 `task.notification`：终态事件额外剥掉 started-only 属性。
 fn notification(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputError> {
-    translate(event, true)
+    translate::<EventTaskNotificationProperties>(event, true)
 }
 
-fn translate(
+fn translate<T: SdkEventProperties + serde::de::DeserializeOwned>(
     event: &PublicEventEnvelope,
     terminal: bool,
 ) -> Result<Option<AdaptedEvent>, SseOutputError> {
@@ -80,10 +84,9 @@ fn translate(
     if let Some(parent) = parent {
         properties.insert("parentSessionID".into(), Value::String(parent));
     }
-    Ok(Some(AdaptedEvent::from_parts(
-        event.r#type.clone(),
-        Value::Object(properties),
-    )))
+    let properties = serde_json::from_value::<T>(Value::Object(properties))
+        .map_err(|_| SseOutputError::ConversionFailed)?;
+    AdaptedEvent::new(properties).map(Some)
 }
 
 #[cfg(test)]

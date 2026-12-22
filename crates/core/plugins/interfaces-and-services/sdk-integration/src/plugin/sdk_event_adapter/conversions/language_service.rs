@@ -10,7 +10,7 @@ use super::{AdaptedEvent, EventAdapter};
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::lsp::{EventLspUpdatedProperties, EventLspUpdatedPropertiesStatus};
 use sdk_integration_contracts::services::sse_output::SseOutputError;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 pub(super) const ADAPTERS: &[(&str, EventAdapter)] = &[("lsp.updated", updated)];
 
@@ -35,19 +35,16 @@ fn updated(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutpu
             .clone(),
     )
     .map_err(|_| SseOutputError::ConversionFailed)?;
-    match source.get("error") {
-        Some(Value::String(error)) => AdaptedEvent::new(EventLspUpdatedProperties {
-            status,
-            error: Some(error.clone()),
-        })
-        .map(Some),
-        // SDK 会省略 None，旧客户端需要显式的 null。
-        None | Some(Value::Null) => Ok(Some(AdaptedEvent::from_parts(
-            "lsp.updated",
-            json!({"status": status, "error": null}),
-        ))),
-        Some(_) => Err(SseOutputError::ConversionFailed),
-    }
+    let error = match source.get("error") {
+        Some(Value::String(error)) => Some(error.clone()),
+        None | Some(Value::Null) => None,
+        Some(_) => return Err(SseOutputError::ConversionFailed),
+    };
+    AdaptedEvent::new(EventLspUpdatedProperties {
+        status,
+        error: Some(error),
+    })
+    .map(Some)
 }
 
 #[cfg(test)]

@@ -137,26 +137,30 @@ fn envelope_path_notification_drops_started_only_and_internal_attributes() {
             "parentSessionID": "parent-1",
         })
     );
-    // 终态载荷剥完仍能被 SDK 契约类型严格解析（严格解析不带父会话注入的
-    // `parentSessionID`，与旧闭包投影的载荷同形）。
-    let mut without_parent = notification_properties();
-    without_parent
-        .as_object_mut()
-        .unwrap()
-        .remove("_jobs_parent_session_id");
-    let event = envelope_record("task.notification", without_parent);
-    let (_, properties) = notification(&event)
-        .unwrap()
-        .expect("envelope-path properties are converted")
-        .into_parts();
     let parsed: core_wire::events::task::EventTaskNotificationProperties =
         serde_json::from_value(properties).unwrap();
     assert_eq!(
         parsed.status,
         core_wire::events::task::EventTaskNotificationPropertiesStatus::Completed
     );
+    assert_eq!(parsed.parent_session_id.as_deref(), Some("parent-1"));
     assert_eq!(parsed.agent_type.as_deref(), Some("general-purpose"));
     assert_eq!(parsed.foreground, Some(false));
+}
+
+#[test]
+fn task_frames_keep_resume_and_tool_extensions() {
+    let mut input = started_properties();
+    input["is_resume"] = json!(false);
+    input["custom"] = json!({"items":[1, null], "flag": true});
+    input
+        .as_object_mut()
+        .unwrap()
+        .remove("_jobs_parent_session_id");
+    let event = envelope_record("task.started", input.clone());
+    let (_, properties) = started(&event).unwrap().unwrap().into_parts();
+    input.as_object_mut().unwrap().remove("_jobs_acknowledged");
+    assert_eq!(properties, input);
 }
 
 /// 没有父会话的信封记录不注入 `parentSessionID`，其余键原样保留。
@@ -240,8 +244,8 @@ fn wire_frames_match_the_envelope_and_legacy_paths() {
         "parent_agent_id": "lead",
     });
     let legacy = legacy_record("task.started", legacy_payload);
-    let frame = data::convert(&legacy, "journal:2", Some("parent-1"), false, Some(started))
-        .unwrap();
+    let frame =
+        data::convert(&legacy, "journal:2", Some("parent-1"), false, Some(started)).unwrap();
     assert_eq!(
         frame.data["properties"],
         json!({
