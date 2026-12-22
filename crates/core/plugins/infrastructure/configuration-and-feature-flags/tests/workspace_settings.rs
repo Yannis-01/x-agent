@@ -515,6 +515,7 @@ async fn split_global_update_reports_second_file_conflict_and_preserves_private_
                 [
                     FieldSpec::string("theme").in_cac_json(),
                     FieldSpec::string("model"),
+                    FieldSpec::integer("privateUser").private(),
                 ],
             )
             .with_validator("ui", |_, _| vec![]),
