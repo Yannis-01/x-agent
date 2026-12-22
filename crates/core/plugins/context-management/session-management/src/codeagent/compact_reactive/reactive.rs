@@ -743,7 +743,7 @@ impl CompactReactive {
     }
 
     fn publish_started(&self, session_id: &SessionId, operation_id: &str) {
-        if let Err(error) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
@@ -763,7 +763,7 @@ impl CompactReactive {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?error,
+                "error.type" = "publish",
                 "compact_reactive_started_publish_failed"
             );
         }
@@ -771,7 +771,7 @@ impl CompactReactive {
 
     /// 发布摘要增量：成功时把整段摘要作为一条 delta 发送。
     fn publish_delta(&self, session_id: &SessionId, operation_id: &str, text: &str) {
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
@@ -791,7 +791,7 @@ impl CompactReactive {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compact_reactive_delta_publish_failed"
             );
         }
@@ -811,7 +811,7 @@ impl CompactReactive {
         if let Some(text) = &summary_text {
             self.publish_delta(session_id, operation_id, text);
         }
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -838,7 +838,7 @@ impl CompactReactive {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compact_reactive_ended_publish_failed"
             );
         }

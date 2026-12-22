@@ -43,7 +43,7 @@ pub async fn run_periodic(media: SessionMedia, interval: Duration) {
             agent_telemetry::event!(Warn, "session_media_space_enforcement_failed");
             tracing::warn!(
                 target: "codeagent_session_media",
-                error_kind = ?error,
+                { "error.type" = crate::diagnostics::media_error_type(&error) },
                 "session_media_space_enforcement_failed"
             );
         }

@@ -130,7 +130,7 @@ async fn translate(
                 session_id = session_id.as_str(),
                 backend_kind = %slot.kind(),
                 duration_ms,
-                error.type = transcript_error_type(error),
+                "error.type" = crate::diagnostics::transcript_error_type(error),
                 "transcript_compat_translation_failed"
             );
             return Err(error.clone());
@@ -150,16 +150,6 @@ async fn translate(
         return Ok(Some(Arc::clone(slot)));
     }
     Ok(None)
-}
-
-fn transcript_error_type(error: &TranscriptError) -> &'static str {
-    match error {
-        TranscriptError::StaleRevision { .. } => "stale_revision",
-        TranscriptError::DeleteFenced { .. } => "delete_fenced",
-        TranscriptError::BackendUnavailable { .. } => "backend_unavailable",
-        TranscriptError::IoError { .. } => "io",
-        TranscriptError::BackendError { .. } => "backend",
-    }
 }
 
 fn translation_environment(

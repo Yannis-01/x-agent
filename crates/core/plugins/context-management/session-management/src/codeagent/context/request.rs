@@ -172,17 +172,18 @@ impl Inner {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = crate::diagnostics::session_error_type(&error),
                 "assembled_attachment_collect_failed"
             );
             Vec::new()
         });
         for attachment in collected {
-            if let Err(error) = self
+            if self
                 .session
                 .api
                 .append_message(session_id, Message::Attachment(attachment), None)
                 .await
+                .is_err()
             {
                 agent_telemetry::event!(
                     Warn,
@@ -192,7 +193,7 @@ impl Inner {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "message_write",
                     "assembled_attachment_write_failed"
                 );
             }
@@ -346,7 +347,7 @@ impl Inner {
                     target: LOG_TARGET,
                     session_id = %session_id,
                     model_id = %model.model_id,
-                    error.type = "service_unavailable",
+                    "error.type" = "service_unavailable",
                     "static_attachment_sections_dropped"
                 );
             }
@@ -366,7 +367,7 @@ impl Inner {
         let attachments = service
             .api
             .static_attachments(&context)
-            .unwrap_or_else(|error| {
+            .unwrap_or_else(|_| {
                 agent_telemetry::event!(
                     Warn,
                     "static_attachment_sections_failed",
@@ -375,7 +376,7 @@ impl Inner {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "static_attachment",
                     "static_attachment_sections_failed"
                 );
                 Vec::new()
@@ -509,11 +510,11 @@ fn adapter_message(
         Message::Attachment(body) | Message::Extension(body) => {
             return match attachments.serialize_attachment(body) {
                 Ok(message) => Some(message),
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(Debug, "attachment_not_sent_to_model");
                     tracing::debug!(
                         target: LOG_TARGET,
-                        error = ?error,
+                        { "error.type" = "attachment_serialization" },
                         "attachment_not_sent_to_model"
                     );
                     None

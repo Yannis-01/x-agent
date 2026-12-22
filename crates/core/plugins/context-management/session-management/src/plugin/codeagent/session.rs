@@ -312,7 +312,7 @@ impl Plugin for SessionPlugin {
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = SessionService::NAME,
-                error.type = "service_unavailable",
+                "error.type" = "service_unavailable",
                 "session_http_endpoints_not_registered"
             );
         }
@@ -330,15 +330,19 @@ struct CordisEventSink {
 }
 
 impl CordisEventSink {
+    fn log_emit_failure<E: Event>() {
+        agent_telemetry::event!(Warn, "session_event_emit_failed");
+        tracing::warn!(
+            target: LOG_TARGET,
+            event = E::NAME,
+            "error.type" = "publish",
+            "session_event_emit_failed"
+        );
+    }
+
     fn emit<E: Event>(&self, payload: E::Args) {
-        if let Err(error) = self.ctx.emit::<E>(payload) {
-            agent_telemetry::event!(Warn, "session_event_emit_failed");
-            tracing::warn!(
-                target: LOG_TARGET,
-                event = E::NAME,
-                error = %error,
-                "session_event_emit_failed"
-            );
+        if self.ctx.emit::<E>(payload).is_err() {
+            Self::log_emit_failure::<E>();
         }
     }
 }
@@ -385,14 +389,13 @@ impl SessionEventSink for CordisEventSink {
             let envelope = public_envelope_for::<SessionCreatedEvent, _>(session_id, payload);
             // 登记显示事实（目录、创建时刻、请求标题），供之后的关闭/删除通知带出。
             session_facts::record_created(&self.facts, &envelope);
-            if let Err(error) = self.ctx.parallel::<SessionCreatedEvent>(envelope).await {
-                agent_telemetry::event!(Warn, "session_event_emit_failed");
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    event = SessionCreatedEvent::NAME,
-                    error = %error,
-                    "session_event_emit_failed"
-                );
+            if self
+                .ctx
+                .parallel::<SessionCreatedEvent>(envelope)
+                .await
+                .is_err()
+            {
+                Self::log_emit_failure::<SessionCreatedEvent>();
             }
         })
     }
@@ -407,18 +410,13 @@ impl SessionEventSink for CordisEventSink {
             // 订阅方失败只记 warn，不外溢到恢复结果。恢复不产生对外通知，信封保持对内可见。
             let envelope = envelope_for::<SessionStateRestoredEvent, _>(session_id, payload);
             session_facts::record_restored(&self.facts, &envelope);
-            if let Err(error) = self
+            if self
                 .ctx
                 .parallel::<SessionStateRestoredEvent>(envelope)
                 .await
+                .is_err()
             {
-                agent_telemetry::event!(Warn, "session_event_emit_failed");
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    event = SessionStateRestoredEvent::NAME,
-                    error = %error,
-                    "session_event_emit_failed"
-                );
+                Self::log_emit_failure::<SessionStateRestoredEvent>();
             }
         })
     }
@@ -505,20 +503,15 @@ impl SessionEventSink for CordisEventSink {
             // 通知型事件没有决策：等全部订阅方执行完成再返回删除结果；失败只记 warn。
             // 删除通知构造完再丢弃显示缓存；真实 Scope 释放仍由业务负责。
             self.facts.remove(session_id.as_str());
-            if let Err(error) = self
+            if self
                 .ctx
                 .parallel::<SessionDeletedEvent>(public_envelope_for::<SessionDeletedEvent, _>(
                     session_id, payload,
                 ))
                 .await
+                .is_err()
             {
-                agent_telemetry::event!(Warn, "session_event_emit_failed");
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    event = SessionDeletedEvent::NAME,
-                    error = %error,
-                    "session_event_emit_failed"
-                );
+                Self::log_emit_failure::<SessionDeletedEvent>();
             }
         })
     }

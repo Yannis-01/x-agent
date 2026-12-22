@@ -18,7 +18,7 @@ pub fn capture_shutdown_snapshots(
         let result = (|| {
             let head = store
                 .event_head(&session)
-                .map_err(io::Error::other)?
+                .map_err(|error| ("event_head", io::Error::other(error)))?
                 .unwrap_or_default();
             let snapshot_id = format!("shutdown:{session}:{head}");
             capture
@@ -29,12 +29,20 @@ pub fn capture_shutdown_snapshots(
                     trigger: SnapshotTrigger::Shutdown,
                     created_at: &now,
                 })
-                .map_err(io::Error::other)?;
-            Ok::<_, io::Error>(())
+                .map_err(|error| {
+                    (
+                        crate::diagnostics::snapshot_error_type(error),
+                        io::Error::other(error),
+                    )
+                })
         })();
-        if let Err(error) = result {
+        if let Err((error_type, error)) = result {
             agent_telemetry::event!(Warn, "final session snapshot failed");
-            tracing::warn!(%error, "final session snapshot failed");
+            tracing::warn!(
+                session_id = session.as_str(),
+                "error.type" = error_type,
+                "final session snapshot failed"
+            );
             first_error.get_or_insert(error);
         }
     }

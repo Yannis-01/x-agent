@@ -296,13 +296,13 @@ async fn activate(
         cwd: response.info.directory,
     };
     active.set(Some(next.clone()));
-    if let Err(error) =
+    if let Err(_publish) =
         root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: Some(next) })
     {
         agent_telemetry::event!(Warn, "active_session_changed_publish_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = %error,
+            { "error.type" = "publish" },
             "active_session_changed_publish_failed"
         );
     }
@@ -354,13 +354,13 @@ fn clear_active_if_current(active: &ActiveSessionService, root: &Context, sessio
         return;
     }
     active.set(None);
-    if let Err(error) =
+    if let Err(_publish) =
         root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: None })
     {
         agent_telemetry::event!(Warn, "active_session_changed_publish_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = %error,
+            { "error.type" = "publish" },
             "active_session_changed_publish_failed"
         );
     }

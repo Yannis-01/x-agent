@@ -113,8 +113,7 @@ impl Segments {
                 agent_telemetry::event!(Warn, "message_segment_dir_unavailable");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    path = %dir.display(),
-                    error = %error,
+                    { "error.type" = crate::diagnostics::io_error_type(&error) },
                     "message_segment_dir_unavailable"
                 );
                 false
@@ -169,7 +168,7 @@ impl Segments {
                 tracing::warn!(
                     target: LOG_TARGET,
                     page_id,
-                    error = %error,
+                    "error.type" = crate::diagnostics::io_error_type(&error),
                     "message_segment_write_failed"
                 );
                 state.fallback.insert(page_id, Arc::new(bytes));

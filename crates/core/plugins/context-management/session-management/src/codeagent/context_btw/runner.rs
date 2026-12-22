@@ -170,20 +170,17 @@ impl ContextBtw {
 
     /// 组装旁路提问用的请求快照：会话当前模型 + 该修订的系统提示段、有效消息与工具清单。
     async fn request_context(&self, session_id: &SessionId) -> Result<RequestContext, BtwFailure> {
-        let contexts = self
-            .run
-            .service_snapshot::<ContextService>()
-            .map_err(|error| {
-                agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    reason = "context_service_absent",
-                    error = %error,
-                    "btw_skipped"
-                );
-                BtwFailure::SessionUnavailable
-            })?;
+        let contexts = self.run.service_snapshot::<ContextService>().map_err(|_| {
+            agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                reason = "context_service_absent",
+                "error.type" = "service_unavailable",
+                "btw_skipped"
+            );
+            BtwFailure::SessionUnavailable
+        })?;
         let handle = self.open_context(&contexts, session_id).await?;
         let Some(model) = session_model_or_transcript(&self.run.context().root(), session_id).await
         else {
@@ -211,7 +208,7 @@ impl ContextBtw {
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
                     reason = "request_context",
-                    error = ?error,
+                    "error.type" = "request_context",
                     "btw_skipped"
                 );
                 match error {
@@ -241,7 +238,7 @@ impl ContextBtw {
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
                     reason = "context_view",
-                    error = ?error,
+                    "error.type" = "context_view",
                     "btw_skipped"
                 );
                 return Err(match error {
@@ -271,7 +268,7 @@ impl ContextBtw {
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
                     reason = "session_open",
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "btw_skipped"
                 );
                 match error {
@@ -289,13 +286,13 @@ impl ContextBtw {
                 .ok()
                 .flatten()
                 .ok_or(BtwFailure::SessionUnavailable),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
                     reason = "context_restore",
-                    error = ?error,
+                    "error.type" = "context_restore",
                     "btw_skipped"
                 );
                 Err(BtwFailure::Btw(BtwError::NoResponse))

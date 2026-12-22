@@ -377,7 +377,7 @@ impl Session {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = target_session_id.as_str(),
-                ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "fork_custom_title_not_registered"
             );
         }

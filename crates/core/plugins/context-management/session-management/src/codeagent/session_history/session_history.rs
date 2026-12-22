@@ -181,7 +181,7 @@ impl SessionHistory {
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
                         service_key = %service_key,
-                        error = ?error,
+                        "error.type" = crate::diagnostics::history_error_type(&error),
                         "session_history_service_effects_query_failed"
                     );
                     continue;
@@ -295,7 +295,7 @@ impl SessionHistoryApi for SessionHistory {
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
                             service_key = %effect.service_key,
-                            error = ?error,
+                            "error.type" = crate::diagnostics::history_error_type(&error),
                             "session_history_rollback_failed"
                         );
                         report.skipped += 1;
@@ -354,7 +354,7 @@ impl SessionHistoryApi for SessionHistory {
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
                         service_key = %service_key,
-                        error = ?error,
+                        "error.type" = crate::diagnostics::history_error_type(&error),
                         "session_history_checkpoint_failed"
                     );
                 }

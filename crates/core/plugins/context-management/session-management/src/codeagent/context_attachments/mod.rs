@@ -4,7 +4,6 @@ mod static_sections;
 
 use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -74,6 +73,16 @@ pub enum SessionWriteError {
         actual: MessageRevision,
     },
     Internal(String),
+}
+
+impl SessionWriteError {
+    fn error_type(&self) -> &'static str {
+        match self {
+            Self::SessionNotFound => "session_not_found",
+            Self::StaleRevision { .. } => "stale_revision",
+            Self::Internal(_) => "internal",
+        }
+    }
 }
 
 impl From<SessionError> for SessionWriteError {
@@ -430,7 +439,7 @@ impl ContextAttachments {
                         target: LOG_TARGET,
                         session_id = %session_id,
                         written,
-                        error = ?error,
+                        "error.type" = error.error_type(),
                         "attachment_write_failed"
                     );
                     return Err(error);
@@ -470,7 +479,7 @@ impl ContextAttachments {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "attachment_messages_unavailable"
                 );
                 Vec::new()
@@ -526,7 +535,7 @@ impl ContextAttachments {
                     target: LOG_TARGET,
                     session_id = %session_id,
                     phase = ?phase,
-                    error = ?error,
+                    "error.type" = "dispatch",
                     "attachment_collect_dispatch_failed"
                 );
                 Err(SessionWriteError::Internal(format!(
@@ -565,7 +574,7 @@ impl ContextAttachments {
     }
 
     /// token 服务缺席或计量失败：静态段限流跳过，本次收集的静态段全部保留。
-    fn meter_unavailable(session_id: &SessionId, error: impl Debug) {
+    fn meter_unavailable(session_id: &SessionId, error_type: &'static str) {
         agent_telemetry::event!(
             Warn,
             "attachment_meter_unavailable",
@@ -574,7 +583,7 @@ impl ContextAttachments {
         tracing::warn!(
             target: LOG_TARGET,
             session_id = %session_id,
-            error = ?error,
+            "error.type" = error_type,
             "attachment_meter_unavailable"
         );
     }
@@ -590,8 +599,8 @@ impl ContextAttachments {
     ) -> (Option<u64>, Option<Arc<ContextTokenMeterService>>) {
         let meter = match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => meter,
-            Err(error) => {
-                Self::meter_unavailable(session_id, error);
+            Err(_) => {
+                Self::meter_unavailable(session_id, "service_unavailable");
                 return (None, None);
             }
         };
@@ -600,7 +609,7 @@ impl ContextAttachments {
             .get_effective_context_window_size(session_id, model)
         {
             Ok(limits) => (Some(limits.context_window), Some(meter)),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "attachment_context_window_unavailable",
@@ -609,7 +618,7 @@ impl ContextAttachments {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "context_window",
                     "attachment_context_window_unavailable"
                 );
                 (None, Some(meter))
@@ -670,7 +679,7 @@ impl ContextAttachmentsApi for ContextAttachments {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = error.error_type(),
                     "attachment_collect_failed"
                 );
                 SessionError::from(error)

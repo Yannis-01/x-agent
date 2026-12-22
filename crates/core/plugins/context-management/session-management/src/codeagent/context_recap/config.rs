@@ -194,7 +194,7 @@ async fn workspace_view(
 ) -> Option<WorkspaceConfigView> {
     let cwd = match session.api.get_cwd(session_id) {
         Ok(cwd) => cwd,
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(
                 Debug,
                 "recap_config_cwd_unavailable",
@@ -203,7 +203,7 @@ async fn workspace_view(
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = "session_cwd",
                 "recap_config_cwd_unavailable"
             );
             return None;
@@ -217,7 +217,7 @@ async fn workspace_view(
     };
     let workspace = match provider.bind_workspace(binding).await {
         Ok(workspace) => workspace,
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(
                 Debug,
                 "recap_config_workspace_unavailable",
@@ -226,7 +226,7 @@ async fn workspace_view(
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = "workspace",
                 "recap_config_workspace_unavailable"
             );
             return None;
@@ -234,7 +234,7 @@ async fn workspace_view(
     };
     let read = match provider.read_config(&workspace, None).await {
         Ok(read) => read,
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(
                 Debug,
                 "recap_config_unavailable",
@@ -243,7 +243,7 @@ async fn workspace_view(
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = "settings_read",
                 "recap_config_unavailable"
             );
             return None;

@@ -36,7 +36,7 @@ pub fn applied(session_id: &SessionId, result: &HistoryPruneResult) {
 /// 估算不可用：安全降级，消息原样发送。
 ///
 /// 错误文本来自计量服务，只放错误类别不放消息内容。
-pub fn estimate_failed(session_id: &SessionId, error: &str) {
+pub fn estimate_failed(session_id: &SessionId, error_type: &'static str) {
     agent_telemetry::event!(
         Warn,
         "history_prune_estimate_unavailable",
@@ -47,7 +47,7 @@ pub fn estimate_failed(session_id: &SessionId, error: &str) {
         event = "context.history_prune.noop",
         session_id = %session_id,
         reason = NoopReason::EstimateFailed.as_str(),
-        error = error,
+        "error.type" = error_type,
         "history_prune_estimate_unavailable"
     );
 }

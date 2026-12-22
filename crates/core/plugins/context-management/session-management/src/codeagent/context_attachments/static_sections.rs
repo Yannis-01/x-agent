@@ -22,7 +22,7 @@ impl ContextAttachments {
         sections
             .into_iter()
             .map(|(name, provider)| {
-                let attachments = provider(context).unwrap_or_else(|error| {
+                let attachments = provider(context).unwrap_or_else(|_| {
                     agent_telemetry::event!(
                         Warn,
                         "static_attachment_section_failed",
@@ -32,7 +32,7 @@ impl ContextAttachments {
                         target: LOG_TARGET,
                         session_id = %context.session_id,
                         section = %name,
-                        error = ?error,
+                        "error.type" = "attachment_provider",
                         "static_attachment_section_failed"
                     );
                     Vec::new()
@@ -64,8 +64,8 @@ impl ContextAttachments {
         };
         let mut static_tokens = match self.static_tokens(meter, session_id, model, sections) {
             Ok(tokens) => tokens,
-            Err(error) => {
-                Self::meter_unavailable(session_id, error);
+            Err(_) => {
+                Self::meter_unavailable(session_id, "token_estimate");
                 return;
             }
         };
@@ -108,8 +108,8 @@ impl ContextAttachments {
             );
             match self.static_tokens(meter, session_id, model, sections) {
                 Ok(tokens) => *static_tokens = tokens,
-                Err(error) => {
-                    Self::meter_unavailable(session_id, error);
+                Err(_) => {
+                    Self::meter_unavailable(session_id, "token_estimate");
                     break;
                 }
             }

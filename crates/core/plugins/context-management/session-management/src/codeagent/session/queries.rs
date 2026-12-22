@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
 use context_management_contracts::session::service::{SessionViewLog, SessionViewSlot};
-use context_management_contracts::session::session_meta::{MetaSnapshot, MetaValue};
+use context_management_contracts::session::session_meta::{MetaError, MetaSnapshot, MetaValue};
 use context_management_contracts::session::{
     CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, ParentType,
     SessionError, SessionInfo, SessionResponse, SessionTime,
@@ -301,7 +301,7 @@ impl Session {
             .unwrap_or_else(|error| {
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = crate::diagnostics::meta_error_type(&error) },
                     "session_meta_batch_read_failed"
                 );
                 HashMap::new()
@@ -327,7 +327,7 @@ impl Session {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = summary.session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "session_init_unavailable"
                 );
                 None
@@ -781,20 +781,24 @@ impl Session {
         match self.inner.meta.api.get_session_metas(session_id).await {
             Ok(snapshot) => session_metas_from_snapshot(snapshot),
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "session_meta_read_failed",
-                    session_id = session_id.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error = ?error,
-                    "session_meta_read_failed"
-                );
+                Self::log_meta_read_failure(session_id, &error);
                 SessionMetas::default()
             }
         }
+    }
+
+    pub(super) fn log_meta_read_failure(session_id: &SessionId, error: &MetaError) {
+        agent_telemetry::event!(
+            Warn,
+            "session_meta_read_failed",
+            session_id = session_id.as_str(),
+        );
+        tracing::warn!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "error.type" = crate::diagnostics::meta_error_type(error),
+            "session_meta_read_failed"
+        );
     }
 }
 

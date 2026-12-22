@@ -2,7 +2,6 @@
 //! 以及「取第一批不读整份文件」。
 
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,10 +17,6 @@ use super::{BackwardBatches, ForwardBatches, READ_BUFFER_BYTES, StreamPlan};
 
 fn session() -> SessionId {
     SessionId::from("stream-session")
-}
-
-fn path() -> PathBuf {
-    PathBuf::from("transcript.jsonl")
 }
 
 /// 一条消息条目（默认 `type=user`）：`format` 只在首行给出，`revision` 模拟当前写入端。
@@ -50,7 +45,7 @@ fn plan(params: ReadStreamParams, chunk: ReadChunk) -> StreamPlan {
 }
 
 fn forward(bytes: &[u8], params: ReadStreamParams, chunk: ReadChunk) -> ForwardBatches<&[u8]> {
-    ForwardBatches::new(bytes, path(), session(), plan(params, chunk), false)
+    ForwardBatches::new(bytes, session(), plan(params, chunk), false)
 }
 
 fn backward(
@@ -62,7 +57,6 @@ fn backward(
     BackwardBatches::new(
         Cursor::new(bytes),
         len,
-        path(),
         session(),
         plan(params, chunk),
         false,
@@ -301,7 +295,6 @@ fn forward_does_not_read_the_whole_file_for_the_first_batch() {
     let reader = std::io::BufReader::with_capacity(64, counting);
     let mut stream = ForwardBatches::new(
         reader,
-        path(),
         session(),
         plan(ReadStreamParams::default(), ReadChunk::Single),
         false,

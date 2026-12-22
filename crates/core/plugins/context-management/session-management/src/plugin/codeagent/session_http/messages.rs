@@ -548,7 +548,7 @@ async fn display_messages(
             tracing::warn!(
                 target: "codeagent_session",
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::session_error_type(&error),
                 "session_display_messages_read_failed"
             );
             model_view

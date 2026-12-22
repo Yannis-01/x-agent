@@ -75,11 +75,11 @@ impl Plugin for ContextAttachmentsPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let attachments = Arc::new(ContextAttachments::new(session, context.clone()));
         // 自留项的序列化服务和其他提供方一样经登记接口登记，产出也走同一个收集事件。
-        if let Err(error) = attachments.register_self_retained_serializers() {
+        if attachments.register_self_retained_serializers().is_err() {
             agent_telemetry::event!(Error, "attachment_serializer_registration_failed");
             tracing::error!(
                 target: crate::codeagent::context_attachments::LOG_TARGET,
-                error = ?error,
+                { "error.type" = "serializer_registration" },
                 "attachment_serializer_registration_failed"
             );
             return Err(ContextAttachmentsPluginError::SerializerRegistration);
