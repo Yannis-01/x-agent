@@ -214,6 +214,32 @@ async fn concurrent_apps_start_share_detach_and_restart() {
 }
 
 #[tokio::test]
+async fn resident_picker_can_read_default_model_only_as_native_client() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let opts = codeagent_sdk::resident_client_options(options(&data))
+        .await
+        .unwrap();
+    let client = codeagent_sdk::v1::create_code_agent_client_fetch(opts)
+        .await
+        .unwrap();
+    let preference = || client.get("/preferences/default-model", None, None);
+    assert_eq!(preference().await.unwrap().status().as_u16(), 200);
+
+    // Browser requests cannot borrow the native exception with the same grant.
+    client
+        .interceptors()
+        .request
+        .r#use(std::sync::Arc::new(|mut req| {
+            req.headers_mut()
+                .insert("sec-fetch-mode", "cors".parse().unwrap());
+            Ok(req)
+        }));
+    assert_eq!(preference().await.unwrap().status().as_u16(), 403);
+}
+
+#[tokio::test]
 async fn resident_catalog_and_session_selection_share_only_the_trusted_project() {
     use codeagent_sdk::types::responses::config::ProviderConfigProvidersResult;
     use serde_json::{from_value, json};
