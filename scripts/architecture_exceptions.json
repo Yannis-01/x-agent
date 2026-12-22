@@ -195,18 +195,6 @@
       "hits": 12
     },
     {
-      "key": "domain-purity:weak-digest:crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs",
-      "design_ref": "开发视图 §14.4 / A-CORE-12（参数绑定摘要改用 sha2）",
-      "gap": "approval binding digest uses non-cryptographic DefaultHasher: crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs (1 hits)",
-      "hits": 1
-    },
-    {
-      "key": "domain-purity:tool-name-rules:crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs",
-      "design_ref": "开发视图 §14.4 / A-CORE-12（按工具元数据匹配规则）",
-      "gap": "approval rules hardcode Bash/PowerShell tool names: crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs (2 hits)",
-      "hits": 2
-    },
-    {
       "key": "layer-edge:crates/core/plugins/tools-and-extensions/skill-management->crates/core/plugins/tools-and-extensions/tool-runtime",
       "design_ref": "开发视图 §7（工具安装器/发现服务协议暂存 tool-runtime，待契约下沉）",
       "gap": "crates\\core\\plugins\\tools-and-extensions\\skill-management (plugin) -> crates\\core\\plugins\\tools-and-extensions\\tool-runtime (plugin) via codeagent-plugin-tool-runtime"

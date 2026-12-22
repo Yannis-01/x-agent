@@ -5,12 +5,8 @@ use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
 use core_contracts::AgentIdentity;
 use serde_json::{Value, json};
-use std::{
-    future::Future,
-    hash::{Hash, Hasher},
-    pin::Pin,
-    sync::Arc,
-};
+use sha2::{Digest, Sha256};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 /// 工具运行时发起询问时提供的、本处理器需要的资料。
 #[derive(Clone, Debug)]
@@ -131,21 +127,13 @@ impl HandleToolExecuteAsk {
 
 // 根据调用标识、工具名和参数计算绑定摘要，用于识别同一个操作的重复请求。
 fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
-    let mut digest = [0u8; 32];
-    let mut text = String::new();
-    text.push_str(&request.call_id);
-    text.push('\u{0}');
-    text.push_str(&request.tool_name);
-    text.push('\u{0}');
-    // 参数序列化失败时按空参数处理，不影响审批流程。
-    text.push_str(&request.arguments.to_string());
-    for (index, slot) in digest.iter_mut().enumerate() {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (index as u64).hash(&mut hasher);
-        text.hash(&mut hasher);
-        *slot = u8::try_from(hasher.finish() % 256).unwrap_or(0);
-    }
-    digest
+    let mut hasher = Sha256::new();
+    hasher.update(request.call_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(request.tool_name.as_bytes());
+    hasher.update([0]);
+    hasher.update(request.arguments.to_string().as_bytes());
+    hasher.finalize().into()
 }
 
 /// 工具询问默认的“始终允许”计划：把这次调用的允许规则写入项目本地配置（localSettings）。
@@ -153,7 +141,8 @@ fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
 // TODO(始终允许的规则内容)：命令类工具按命令文本生成规则，其他工具按工具名生成；
 // 更精确的规则（例如按命令前缀）待确认后补充。
 fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan {
-    let matcher = if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+    let is_command_tool = request.arguments.get("command").is_some();
+    let matcher = if is_command_tool {
         (
             "command_content",
             json!({ "tool": request.tool_name, "pattern": request.arguments.get("command").cloned().unwrap_or(Value::Null) }),
@@ -162,7 +151,7 @@ fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan
         ("tool_name_equals", json!({ "name": request.tool_name }))
     };
     let raw = match &request.arguments.get("command") {
-        Some(command) if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") => {
+        Some(command) if is_command_tool => {
             format!(
                 "{}({})",
                 request.tool_name,
@@ -429,9 +418,7 @@ pub fn handle_tool_ask(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> Pin<Box<dyn Future<Output = Option<tool_execution_contracts::AskResolution>> + Send>> {
     let handled = handle_tool_ask_with_feedback(handler, request);
-    Box::pin(async move {
-        handled.await.map(|(resolution, _)| resolution)
-    })
+    Box::pin(async move { handled.await.map(|(resolution, _)| resolution) })
 }
 
 /// 与 [handle_tool_ask] 相同，但同时返回用户批准时附带的反馈。
@@ -440,12 +427,8 @@ pub fn handle_tool_ask_with_feedback(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> Pin<
     Box<
-        dyn Future<
-                Output = Option<(
-                    tool_execution_contracts::AskResolution,
-                    Option<String>,
-                )>,
-            > + Send,
+        dyn Future<Output = Option<(tool_execution_contracts::AskResolution, Option<String>)>>
+            + Send,
     >,
 > {
     match handler.route(tool_request(request)) {
