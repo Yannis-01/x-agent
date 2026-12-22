@@ -60,9 +60,11 @@ def resolve_base(explicit=None):
     """Return the ref whose measurement is already reviewed, or None.
 
     Priority: --base argument, RATCHET_BASE_REF, MERGE_HEAD (an in-progress
-    pre-merge checkout), then origin/master when it is an ancestor of HEAD.
-    A missing or unrelated ref yields None so local runs keep the strict
-    single-snapshot behaviour.
+    pre-merge checkout), then origin/master only when HEAD is a *feature branch*
+    that already contains it (merge-base == origin/master != HEAD). A checkout of
+    master itself never resolves a base, so the master-push build always runs the
+    strict single-snapshot mode and is what blocks on master's own ratchet debt.
+    A missing or unrelated ref yields None for the same reason.
     """
     for ref in (explicit, os.environ.get("RATCHET_BASE_REF")):
         if ref and _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
@@ -77,8 +79,13 @@ def resolve_base(explicit=None):
         sha = merge_head.read_text(encoding="utf-8").strip()
         if sha:
             return sha
-    if (_git("rev-parse", "--verify", "--quiet", "origin/master^{commit}", check=False).returncode == 0
-            and _git("merge-base", "--is-ancestor", "origin/master", "HEAD", check=False).returncode == 0):
+    if _git("rev-parse", "--verify", "--quiet", "origin/master^{commit}", check=False).returncode != 0:
+        return None
+    head = _git("rev-parse", "HEAD").stdout.strip()
+    merge_base = _git("merge-base", "origin/master", "HEAD", check=False)
+    # HEAD must be strictly ahead of origin/master: a master checkout (HEAD ==
+    # merge-base) stays strict, otherwise master's own debt would be excused.
+    if merge_base.returncode == 0 and merge_base.stdout.strip() != head:
         return "origin/master"
     return None
 

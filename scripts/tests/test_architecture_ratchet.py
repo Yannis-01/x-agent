@@ -1,5 +1,6 @@
-import importlib.util, json, tempfile, unittest
+import importlib.util, json, os, subprocess, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 spec = importlib.util.spec_from_file_location('ratchet', 'scripts/check_architecture_ratchet.py')
 rt = importlib.util.module_from_spec(spec); spec.loader.exec_module(rt)
 
@@ -97,6 +98,49 @@ class Ratchet(unittest.TestCase):
         reviewed = {'c': {'lines': 100, 'islands': 3}}
         debt = rt.base_debt({}, base, reviewed)
         self.assertTrue(any('islands' in d['message'] for d in debt), debt)
+
+    def _repo(self, directory):
+        """Tiny git repo with a master branch; returns its path."""
+        repo = Path(directory)
+        def git(*a):
+            return subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        git("init", "-q", "-b", "master")
+        git("config", "user.email", "t@t"); git("config", "user.name", "t")
+        (repo / "f").write_text("1"); git("add", "f"); git("commit", "-q", "-m", "base")
+        git("update-ref", "refs/remotes/origin/master", git("rev-parse", "HEAD"))
+        return repo, git
+
+    def test_resolve_base_is_none_on_master_checkout(self):
+        # HEAD == origin/master: a master push build must stay strict
+        with tempfile.TemporaryDirectory() as d:
+            repo, git = self._repo(d)
+            with mock.patch.object(rt, "ROOT", repo):
+                self.assertIsNone(rt.resolve_base())
+
+    def test_resolve_base_picks_origin_master_on_feature_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, git = self._repo(d)
+            git("checkout", "-q", "-b", "feature")
+            (repo / "f").write_text("2"); git("add", "f"); git("commit", "-q", "-m", "pr")
+            with mock.patch.object(rt, "ROOT", repo):
+                self.assertEqual(rt.resolve_base(), "origin/master")
+
+    def test_resolve_base_prefers_merge_head_when_merging(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, git = self._repo(d)
+            git("checkout", "-q", "-b", "feature")
+            (repo / "f").write_text("2"); git("add", "f"); git("commit", "-q", "-m", "pr")
+            target = git("rev-parse", "origin/master")
+            git_dir = Path(git("rev-parse", "--absolute-git-dir"))
+            (git_dir / "MERGE_HEAD").write_text(target + "\n")
+            with mock.patch.object(rt, "ROOT", repo):
+                self.assertEqual(rt.resolve_base(), target)
+
+    def test_resolve_base_explicit_arg_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, git = self._repo(d)
+            with mock.patch.object(rt, "ROOT", repo):
+                self.assertEqual(rt.resolve_base("HEAD"), "HEAD")
 
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
