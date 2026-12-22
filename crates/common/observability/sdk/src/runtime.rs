@@ -300,6 +300,7 @@ impl Context {
             ("operation_id", ids.operation_id.as_ref()),
             ("turn_id", ids.turn_id.as_ref()),
             ("agent_id", ids.agent_id.as_ref()),
+            ("journey_id", ids.journey_id.as_ref()),
         ] {
             if let Some(value) = value {
                 attributes.push(KeyValue::new(key, value.clone()));
