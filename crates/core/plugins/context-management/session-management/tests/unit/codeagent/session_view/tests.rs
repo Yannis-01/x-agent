@@ -35,10 +35,7 @@ fn response(metadata: Value) -> SessionResponse {
 fn session_json_reports_the_permission_mode_saved_in_the_session_metadata() {
     let saved = session_json(&response(serde_json::json!({ "permission_mode": "plan" })));
     assert_eq!(saved["permission_mode"], serde_json::json!("plan"));
-    assert_eq!(
-        saved["metadata"]["permission_mode"],
-        serde_json::json!("plan")
-    );
+    assert_eq!(saved["metadata"], serde_json::json!({}));
 
     let fresh = session_json(&response(serde_json::json!({ "other": 1 })));
     assert!(fresh.get("permission_mode").is_none());
@@ -49,21 +46,36 @@ fn session_json_reports_the_permission_mode_saved_in_the_session_metadata() {
 
 /// SDV for a plugin mode outside the contract.
 /// # Brief
-/// A mode that is not one of the contract's values stays in `metadata` only, so that clients parsing
-/// the contract enum still accept the response.
+/// A mode that is not one of the contract's values is omitted so that clients parsing the contract
+/// enum still accept the response.
 #[test]
 fn session_json_leaves_a_mode_outside_the_contract_in_the_metadata() {
     let value = session_json(&response(
         serde_json::json!({ "permission_mode": "custom-mode" }),
     ));
     assert!(value.get("permission_mode").is_none());
-    assert_eq!(
-        value["metadata"]["permission_mode"],
-        serde_json::json!("custom-mode")
-    );
+    assert_eq!(value["metadata"], serde_json::json!({}));
 
     let not_text = session_json(&response(serde_json::json!({ "permission_mode": 3 })));
     assert!(not_text.get("permission_mode").is_none());
+}
+
+/// SDV for the user metadata field of a session projection.
+/// # Brief
+/// Only the `session:metadata` JSON object is flattened into the response `metadata`; other
+/// internal metadata keys stay out of it.
+#[test]
+fn session_json_flattens_only_the_user_metadata() {
+    let value = session_json(&response(serde_json::json!({
+        "permission_mode": "plan",
+        "git_branch": "main",
+        "metadata": { "desktop_session_id": "desktop-1", "count": 2 }
+    })));
+    assert_eq!(
+        value["metadata"],
+        serde_json::json!({ "desktop_session_id": "desktop-1", "count": 2 })
+    );
+    assert_eq!(value["permission_mode"], serde_json::json!("plan"));
 }
 
 /// SDV for the optional session fields: absent values are omitted instead of serialized as explicit

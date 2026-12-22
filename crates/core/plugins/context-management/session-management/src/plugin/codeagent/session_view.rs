@@ -7,6 +7,7 @@
 use agent_plugin_http::ApiError;
 use context_management_contracts::session::service::SessionInfoGetEvent;
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::session_meta::SESSION_METADATA_FIELD;
 use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::{session_slug, validate_session_id};
@@ -112,7 +113,7 @@ pub(super) fn session_projection(item: &SessionResponse) -> SessionProjection {
         project_id: item.info.project_id.clone(),
         version: item.info.version.clone().unwrap_or_default(),
         title: item.title.clone().unwrap_or_default(),
-        metadata: Some(item.metadata.clone().into_iter().collect()),
+        metadata: Some(response_metadata(item)),
         time: SessionTime {
             created: time.created.unwrap_or_default() as f64,
             updated: time.updated.map(|ms| ms as f64),
@@ -150,6 +151,16 @@ pub(super) fn session_projection(item: &SessionResponse) -> SessionProjection {
         session,
         file_size: item.file_size,
         message_count: item.message_count,
+    }
+}
+
+/// HTTP Session 对象的 `metadata`：只输出用户 metadata 的 JSON 对象，内部插件字段不从这里输出。
+fn response_metadata(item: &SessionResponse) -> std::collections::BTreeMap<String, serde_json::Value> {
+    match item.metadata.get(SESSION_METADATA_FIELD) {
+        Some(serde_json::Value::Object(fields)) => {
+            fields.iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+        }
+        _ => Default::default(),
     }
 }
 

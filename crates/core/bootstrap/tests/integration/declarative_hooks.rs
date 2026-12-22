@@ -1070,7 +1070,7 @@ async fn bootstrap_pre_tool_use_hook_rewrites_executed_tool_input() {
     let running = start_rewrite().await;
     let result = invoke_rewrite(&running.tool_runtime, running.access.clone()).await;
     // 会话按契约字段名 `permission_mode` 创建；工具调用触发权限判定后，生效的模式保存在会话
-    // 元数据里，会话详情的 `metadata` 可以读到它。
+    // 会话详情的顶层字段可以读到它。
     let (status, session) = request(
         running.address,
         "GET",
@@ -1092,7 +1092,7 @@ async fn bootstrap_pre_tool_use_hook_rewrites_executed_tool_input() {
     );
     assert_eq!(status, 200, "{session}");
     assert_eq!(
-        session["metadata"]["permission_mode"],
+        session["permission_mode"],
         json!("bypassPermissions"),
         "the mode sent to session.create under the contract field name must take effect"
     );

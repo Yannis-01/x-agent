@@ -3,29 +3,32 @@
 //!
 //! 有写入路径的字段：
 //! - V2 专用的 `model` 单独提交，经模型选择服务设置或恢复默认模型；
+//! - `metadata`：经 session-meta 把请求对象按顶层键 assign 进 `session:metadata` JSON 对象；
 //! - `title`（rename）：经 `session-meta-title` 写成用户命名（`TitleSource::User`），沿用它的
 //!   占位标题与门控规则，响应里的标题是写入后的实际显示值；
 //! - `permission_mode`：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效模式；
 //! - `tag`：经 `session-meta-tag` 写入或移除（显式 `null` 表示移除），校验规则归该插件；
 //! - `time.archived`：经 `session-archive` 归档（有值）或取消归档（`null` 或缺省）。
 //!
-//! `metadata` 与 `permission` 尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的
-//! 成功响应。
+//! `permission` 尚无写入路径，带该字段的请求按无效请求拒绝，不返回未生效的成功响应。
 //! 宿主负责鉴权。持久切模还要求启动器或本机常驻客户端身份。
 //!
-//! 同时带多个字段时，先确认每个字段所属的服务都可用，再按权限模式 → 标题 → 标签 → 归档的
+//! 同时带多个字段时，先确认每个字段所属的服务都可用，再按权限模式 → 元数据 → 标题 → 标签 → 归档的
 //! 顺序提交：排在前面的字段失败时后面的字段还没写。反向（后面的字段已写、更早的写入随后
 //! 失败）不会发生，但前面已写的字段在后续失败时仍然生效，此时响应是错误，客户端按失败重试即可。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use axum::Extension;
+use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::service::{
     SessionArchiveService, SessionMetaTagService,
 };
 use context_management_contracts::session::session_archive::ArchiveError;
-use context_management_contracts::session::session_meta::MetaError;
+use context_management_contracts::session::session_meta::{
+    MetaError, SESSION_METADATA_FIELD, SESSION_METADATA_PLUGIN, SetSessionMetaParams,
+};
 use context_management_contracts::session::session_meta_title::TitleSource;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
@@ -111,7 +114,7 @@ async fn update(
     session_id: &str,
     request: SessionUpdateBody,
 ) -> Result<super::session::SessionProjection, ApiError> {
-    if request.metadata.is_some() || request.permission.is_some() {
+    if request.permission.is_some() {
         return Err(invalid_request("session update field is not supported"));
     }
     let id = SessionId::from(session_id.to_owned());
@@ -127,6 +130,11 @@ async fn update(
         context
             .get::<SessionMetaTagService>()
             .map_err(|_| ApiError::internal("tag service is unavailable"))?;
+    }
+    if request.metadata.is_some() {
+        context
+            .get::<SessionMetaService>()
+            .map_err(|_| ApiError::internal("metadata service is unavailable"))?;
     }
     // `time` 存在即经过归档通道：`archived` 有值是归档，为 `null` 或缺省是取消归档。
     let archived = request
@@ -144,11 +152,14 @@ async fn update(
             .get::<SessionPermissionModeSwitchService>()
             .map_err(|_| ApiError::internal("permission service is unavailable"))?;
     }
-    // 权限模式先提交：它失败时标题还没写。
+    // 权限模式先提交：它失败时元数据与标题还没写。
     let mode = match request.permission_mode {
         Some(mode) => Some(switch_permission_mode(context, &id, &mode).await?),
         None => None,
     };
+    if let Some(metadata) = request.metadata.as_ref() {
+        assign_metadata(context, &id, metadata).await?;
+    }
     if let Some(title) = request.title.as_deref() {
         rename_title(context, &id, title).await?;
     }
@@ -170,6 +181,61 @@ async fn update(
         }
     }
     Ok(response)
+}
+
+/// 把请求里的 metadata 顶层键 assign 进 `session:metadata` JSON 对象。
+async fn assign_metadata(
+    context: &cordis_plugin_sdk::Context,
+    session_id: &SessionId,
+    patch: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<(), ApiError> {
+    let service = context
+        .get::<SessionMetaService>()
+        .map_err(|_| ApiError::internal("metadata service is unavailable"))?;
+    let lookup = session_id.clone();
+    let current = service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .get_session_meta(&lookup, SESSION_METADATA_PLUGIN, SESSION_METADATA_FIELD)
+                .await
+        })
+        .await
+        .map_err(|_| ApiError::internal("metadata service is unavailable"))?
+        .map_err(|_| ApiError::internal("metadata could not be read"))?;
+    let mut fields = match current {
+        Some(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    for (key, value) in patch {
+        fields.insert(key.clone(), value.clone());
+    }
+    let params = SetSessionMetaParams {
+        session_id: session_id.clone(),
+        plugin_name: SESSION_METADATA_PLUGIN.to_owned(),
+        name: SESSION_METADATA_FIELD.to_owned(),
+        value: serde_json::Value::Object(fields),
+        operation_id: None,
+        expected_revision: None,
+        expected_metadata_projection_revision: None,
+    };
+    service
+        .call_async(
+            move |service, _| async move { service.api.set_session_meta_detached(params).await },
+        )
+        .await
+        .map_err(|_| ApiError::internal("metadata service is unavailable"))?
+        .map_err(metadata_error)?;
+    Ok(())
+}
+
+/// metadata 写入失败：门控拒绝与会话未激活属于请求问题，其余按写入失败处理。
+fn metadata_error(error: MetaError) -> ApiError {
+    match error {
+        MetaError::Rejected { reason, .. } => invalid_request(&reason),
+        MetaError::NotActive { .. } => invalid_request("session is not active"),
+        _ => ApiError::internal("metadata was not applied"),
+    }
 }
 
 /// 经 `session-meta-title` 把标题写成用户命名。

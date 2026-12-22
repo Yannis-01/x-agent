@@ -870,7 +870,7 @@ fn session_response(session_id: &SessionId, directory: std::path::PathBuf) -> Se
     let rich = session_id.as_str() == RICH_SESSION;
     let mut metadata = serde_json::Map::new();
     if rich {
-        metadata.insert("meta".to_owned(), serde_json::json!("value"));
+        metadata.insert("metadata".to_owned(), serde_json::json!({"meta": "value"}));
     }
     SessionResponse {
         info: SessionInfo {
@@ -1003,14 +1003,29 @@ async fn start_with_catalog(definitions: Vec<AgentDefinition>) -> Host {
 struct FakeSessionMetas {
     /// `(plugin_name, name)` 到当前值的快照。
     snapshot: MetaSnapshot,
+    /// 收到的写入参数。
+    writes: Arc<std::sync::Mutex<Vec<SetSessionMetaParams>>>,
 }
 
 impl SessionMetaApi for FakeSessionMetas {
     fn set_session_meta<'a>(
         &'a self,
-        _params: SetSessionMetaParams,
+        params: SetSessionMetaParams,
     ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
-        unreachable!("session.children never writes session metadata")
+        self.writes
+            .lock()
+            .expect("writes lock")
+            .push(params.clone());
+        Box::pin(async move {
+            Ok(MetaReceipt {
+                session_id: params.session_id,
+                transcript_revision: 1,
+                metadata_projection_revision: 1,
+                projection_version: 1,
+                changed_entries: Vec::new(),
+                effective_snapshot: MetaSnapshot::default(),
+            })
+        })
     }
 
     fn get_session_meta<'a>(
@@ -1938,7 +1953,7 @@ async fn session_update_is_served_on_both_versions() {
         .send(
             axum::http::Method::PATCH,
             &format!("/api/v2/session/{SESSION}"),
-            r#"{"metadata":{"k":"v"}}"#,
+            r#"{"permission":[]}"#,
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2093,12 +2108,54 @@ async fn session_update_reports_tag_rejections_as_invalid_requests() {
     }
 }
 
+/// `session.update` 的 `metadata` 按顶层键 assign 进 `session:metadata` JSON 对象。
+#[tokio::test]
+async fn session_update_assigns_metadata_into_the_session_metadata_object() {
+    let mut snapshot = MetaSnapshot::default();
+    snapshot.insert(
+        ("session".to_owned(), "metadata".to_owned()),
+        serde_json::json!({"keep": 1, "replace": "old"}),
+    );
+    let metas = FakeSessionMetas {
+        snapshot,
+        ..FakeSessionMetas::default()
+    };
+    let writes = Arc::clone(&metas.writes);
+    let host = start_with_children(
+        NoSessions::default(),
+        metas,
+        FakeSubagentMetadata::default(),
+    )
+    .await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::PATCH,
+            &format!("/api/v2/session/{KNOWN}"),
+            r#"{"metadata":{"new":2,"replace":"new"}}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let writes = writes.lock().expect("writes lock");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].plugin_name, "session");
+    assert_eq!(writes[0].name, "metadata");
+    assert_eq!(
+        writes[0].value,
+        serde_json::json!({"keep": 1, "replace": "new", "new": 2})
+    );
+}
+
 /// 标签服务或归档服务没有挂载时，带对应字段的请求不能报告成功。
 #[tokio::test]
 async fn session_update_fails_when_a_field_service_is_unavailable() {
     let host = start().await;
     host.mount().await;
-    for body in [r#"{"tag":"foo"}"#, r#"{"time":{"archived":1}}"#] {
+    for body in [
+        r#"{"tag":"foo"}"#,
+        r#"{"time":{"archived":1}}"#,
+        r#"{"metadata":{"k":"v"}}"#,
+    ] {
         let response = host
             .send(
                 axum::http::Method::PATCH,
@@ -3029,7 +3086,10 @@ async fn children_lists_subagent_sessions_on_both_versions() {
     );
     let host = start_with_children(
         sessions,
-        FakeSessionMetas { snapshot },
+        FakeSessionMetas {
+            snapshot,
+            ..FakeSessionMetas::default()
+        },
         FakeSubagentMetadata::default().with(CHILDREN_PARENT, child, completed_metadata()),
     )
     .await;

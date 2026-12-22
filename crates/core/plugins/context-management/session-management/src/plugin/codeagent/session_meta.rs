@@ -182,13 +182,24 @@ impl Plugin for SessionMetaPlugin {
             },
         )
         .options(ListenerOptions::global()))?;
-        // 会话对象的元数据支撑字段：会话端点在返回前派发 `post/session/get`，这里就地补齐
-        // `firstPrompt` / `customTitle` / `gitBranch`。字段表与取值口径在
+        // 会话对象的元数据支撑字段：会话端点在返回前派发 `post/session/get`，这里从 session-meta
+        // 读取内部快照并补齐 `firstPrompt` / `customTitle` / `gitBranch`。字段表与取值口径在
         // `codeagent::session_meta::session_info`。
+        let info_meta = meta.clone();
         ctx.on(Listener::<SessionInfoGetEvent>::around(
-            |_ctx, mut body: serde_json::Value, next| {
+            move |_ctx, mut body: serde_json::Value, next| {
+                let info_meta = info_meta.clone();
                 Box::pin(async move {
-                    crate::codeagent::session_meta::session_info::fill_session_info(&mut body);
+                    if let Some(id) = body.get("id").and_then(serde_json::Value::as_str) {
+                        let session_id = SessionId::from(id.to_owned());
+                        if let Ok(snapshot) = info_meta.snapshot(&session_id).await {
+                            let metadata =
+                                crate::codeagent::session_meta::flatten_by_name(snapshot);
+                            crate::codeagent::session_meta::session_info::fill_session_info(
+                                &mut body, &metadata,
+                            );
+                        }
+                    }
                     next.run(body).await
                 })
             },

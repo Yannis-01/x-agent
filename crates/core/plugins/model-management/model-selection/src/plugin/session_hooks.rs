@@ -122,23 +122,15 @@ pub(super) fn mount(
 // Use the existing snapshot when present. On a first read, let the selector
 // confirm the session and persist the current default.
 async fn response_model(reader: &Selection, body: &mut Value) -> Option<ModelRef> {
-    use crate::session_model_selection::decode_model;
-    if let Some(value) = body.pointer("/metadata/current_model") {
-        return decode_model(value.clone()).ok();
-    }
     let routes = match model_route_principal()? {
         RequestPrincipal::Launcher => None,
         RequestPrincipal::Device { owner_id } => Some(ModelRouteScope::new(owner_id, None)),
     };
     let id = SessionId::from(body.get("id")?.as_str()?);
-    reader
+    let model = reader
         .select(&id, routes, SessionModelRequest::Read)
         .await
         .ok()?;
-    let session = reader.transcript().ok()?.session(&id).await.ok()?;
-    let value = session.value().await.ok()??;
-    let model = decode_model(value.clone()).ok()?;
-    body["metadata"]["current_model"] = value;
     Some(model)
 }
 
