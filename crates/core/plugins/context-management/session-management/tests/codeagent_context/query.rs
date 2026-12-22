@@ -123,6 +123,50 @@ async fn context_query_without_subscribers_returns_the_plain_body() {
     assert_eq!(second, body);
 }
 
+/// 不存在的会话：200 默认上下文，不打开/创建会话，也不产生上下文句柄。
+#[tokio::test]
+async fn context_query_unknown_session_returns_inactive_default_without_side_effects() {
+    let routes = support::http::RecordedRoutes::default();
+    let fake = Arc::new(support::FakeSession::new());
+    let (_runtime, root, _context) = mounted_with_setup(fake, FakePrompt::new("SYS"), {
+        let routes = routes.clone();
+        move |root| async move {
+            root.plugin(support::http::FakeHttpPlugin { routes }, ())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    let missing = "non-existent-session-id-12345";
+    let path = format!("/api/v2/session/{missing}/context?directory=%2Ftmp");
+    let (status, body) = call(&routes, &path).await;
+    assert_eq!(status, 200, "unexpected response: {body}");
+    assert_eq!(body["session_id"], missing);
+    assert_eq!(body["summary"], "Session not active");
+    assert!(body["token_budget"].is_object(), "{body}");
+    assert_eq!(body["token_budget"]["used"], 0, "{body}");
+    assert_eq!(body["token_budget"]["available"], 0, "{body}");
+    assert_eq!(body["token_budget"]["percentage"], 0, "{body}");
+    assert_eq!(body["attachments"], json!([]));
+    assert!(body.get("error").is_none(), "{body}");
+    assert_eq!(
+        body.as_object().map(serde_json::Map::len),
+        Some(4_usize),
+        "其他字段应缺省: {body}"
+    );
+    let sessions = root
+        .service_snapshot::<SessionService>()
+        .expect("SessionService should be published");
+    assert!(
+        !sessions
+            .api
+            .session_exists(&SessionId::from(missing))
+            .await
+            .expect("session existence query"),
+        "查询上下文不应物化会话"
+    );
+}
+
 #[tokio::test]
 async fn context_query_carries_the_session_summary_and_attachments() {
     let routes = support::http::RecordedRoutes::default();
