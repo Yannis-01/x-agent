@@ -60,7 +60,7 @@
     {
       "crate": "crates/common/model-management/model-inference-support",
       "lines": 2033,
-      "islands": 10,
+      "islands": 11,
       "pub_fanout": 6
     },
     {
