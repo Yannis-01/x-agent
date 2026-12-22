@@ -12,8 +12,10 @@
 //! - 可空字符串（`customTitle` / `gitBranch`）：`String` 与 `null` 都是合法取值，`null` 表示
 //!   "确定没有"（用户清空了命名、目录不是 git 仓库），键照常输出。
 
+use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::session_meta_gitbranch::GIT_BRANCH;
 use serde_json::Value;
+use std::collections::HashMap;
 
 use crate::codeagent::session::queries::{META_CUSTOM_TITLE, META_FIRST_PROMPT};
 
@@ -57,21 +59,16 @@ const PROJECTIONS: &[Projection] = &[
 
 /// 把元数据支撑字段写进会话响应体。
 ///
-/// 响应体里没有 `metadata` 对象（例如调用方只投影了一部分字段）时不做任何事；元数据里没有某个
-/// 键时该字段保持缺席，避免把"从未写入"写成"确定没有"。
-pub fn fill_session_info(body: &mut Value) {
-    let fields = {
-        let Some(metadata) = body.get("metadata").and_then(Value::as_object) else {
-            return;
-        };
-        PROJECTIONS
-            .iter()
-            .filter_map(|projection| {
-                let value = metadata.get(projection.metadata)?;
-                projected(projection.shape, value).map(|value| (projection.wire, value))
-            })
-            .collect::<Vec<_>>()
-    };
+/// `metadata` 是会话的内部元数据快照（按字段名展开），不是响应里只承载用户 metadata 的字段。
+/// 元数据里没有某个键时该字段保持缺席，避免把"从未写入"写成"确定没有"。
+pub fn fill_session_info(body: &mut Value, metadata: &HashMap<String, MetaValue>) {
+    let fields = PROJECTIONS
+        .iter()
+        .filter_map(|projection| {
+            let value = metadata.get(projection.metadata)?;
+            projected(projection.shape, value).map(|value| (projection.wire, value))
+        })
+        .collect::<Vec<_>>();
     for (wire, value) in fields {
         body[wire] = value;
     }

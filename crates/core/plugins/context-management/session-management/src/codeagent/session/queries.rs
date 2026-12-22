@@ -802,14 +802,25 @@ impl Session {
     }
 }
 
-fn session_metas_from_snapshot(snapshot: MetaSnapshot) -> SessionMetas {
+fn session_metas_from_snapshot(mut snapshot: MetaSnapshot) -> SessionMetas {
     let team = snapshot
         .keys()
         .any(|(plugin, _)| is_team_meta_plugin(plugin));
-    SessionMetas {
-        by_name: crate::codeagent::session_meta::flatten_by_name(snapshot),
-        team,
+    // 响应里的 `metadata` 只承载用户 metadata（`(session, metadata)` 的 JSON 对象）；
+    // 其它插件字段留在内部快照，不得借由同名字段混入这个槽位。
+    let user_metadata = snapshot.remove(&(
+        crate::codeagent::session_meta::SESSION_METADATA_PLUGIN.to_owned(),
+        crate::codeagent::session_meta::SESSION_METADATA_FIELD.to_owned(),
+    ));
+    let mut by_name = crate::codeagent::session_meta::flatten_by_name(snapshot);
+    by_name.remove(crate::codeagent::session_meta::SESSION_METADATA_FIELD);
+    if let Some(value) = user_metadata.filter(Value::is_object) {
+        by_name.insert(
+            crate::codeagent::session_meta::SESSION_METADATA_FIELD.to_owned(),
+            value,
+        );
     }
+    SessionMetas { by_name, team }
 }
 
 /// 会话元数据读取结果：按字段名展开的投影，外加列表过滤要用的归属标记。

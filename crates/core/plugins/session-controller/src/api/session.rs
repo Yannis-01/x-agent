@@ -9,6 +9,7 @@
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Query, StatusCode};
 use axum::Extension;
 use context_management_contracts::session::service::{SessionInfoGetEvent, SessionService};
+use context_management_contracts::session::session_meta::SESSION_METADATA_FIELD;
 use context_management_contracts::session::{
     CreateSessionParams, ParentType, SessionError, SessionResponse,
 };
@@ -416,6 +417,7 @@ pub(super) struct SessionProjection {
 }
 
 pub(super) fn session_projection(detail: SessionResponse) -> SessionProjection {
+    let metadata = Some(response_metadata(&detail));
     let time = detail.info.time;
     let file_size = detail.file_size;
     let message_count = detail.message_count;
@@ -438,7 +440,7 @@ pub(super) fn session_projection(detail: SessionResponse) -> SessionProjection {
         agent: None,
         model: None,
         version: detail.info.version.unwrap_or_default(),
-        metadata: Some(detail.metadata.into_iter().collect()),
+        metadata,
         time: SessionTime {
             created: time
                 .created
@@ -471,6 +473,19 @@ pub(super) fn session_projection(detail: SessionResponse) -> SessionProjection {
         file_size,
         message_count,
         custom_mode: None,
+    }
+}
+
+/// HTTP Session 对象的 `metadata`：只输出用户 metadata 的 JSON 对象，内部插件字段不从这里输出。
+pub(super) fn response_metadata(
+    item: &SessionResponse,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    match item.metadata.get(SESSION_METADATA_FIELD) {
+        Some(serde_json::Value::Object(fields)) => fields
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => Default::default(),
     }
 }
 

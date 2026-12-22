@@ -41,10 +41,9 @@ pub use events::MetaEventPort;
 pub use session_meta::{MetaCheckpoint, SessionMeta};
 pub use store::{MetaRow, MetaStore, SqliteMetaStore};
 
-/// 创建会话请求 `metadata` 的通用写入方插件名。
-///
-/// 按字段名排序展开时位于各业务插件名前，系统写入的同名字段优先于创建请求里的通用元数据。
-pub const SESSION_METADATA_PLUGIN: &str = "session";
+pub use context_management_contracts::session::session_meta::{
+    SESSION_METADATA_FIELD, SESSION_METADATA_PLUGIN,
+};
 
 /// 把 `(plugin_name, name)` 快照按字段名展开：写入方名按字典序展开，同名时后者覆盖前者。
 ///

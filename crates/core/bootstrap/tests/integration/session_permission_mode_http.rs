@@ -1,6 +1,6 @@
 //! `session.get` 的权限模式黑盒验证：创建时指定的模式、切换后的模式，以及重启内核之后的模式，
 //! 都通过真实回环 HTTP 的 `GET /api/v1|v2/session/{id}` 查询，并且落在 `core-wire` 的顶层
-//! `permission_mode` 字段上（`metadata.permission_mode` 同时保留）。
+//! `permission_mode` 字段上（内部元数据不进入响应 `metadata`）。
 //!
 //! 权限模式由权限插件写进会话元数据；会话的顶层字段是投影，不是另一份事实。因此这三个场景同时
 //! 覆盖「权限插件写入元数据」「会话投影镜像顶层字段」和「转录重放后的查询」三段链路。
@@ -122,11 +122,10 @@ async fn a_session_created_with_a_permission_mode_reports_it_on_get() {
     )
     .await;
     assert_eq!(status, 200, "{fetched}");
-    // 字段位置：顶层 `permission_mode` 是契约字段；`metadata` 里的同名键是事实来源，两者一致。
+    // 顶层 `permission_mode` 是契约字段；内部元数据不进入响应 `metadata`。
     assert_eq!(top_level_mode(&fetched), Some("plan"), "{fetched}");
-    assert_eq!(
-        fetched["metadata"]["permission_mode"],
-        json!("plan"),
+    assert!(
+        fetched["metadata"].get("permission_mode").is_none(),
         "{fetched}"
     );
 
@@ -171,9 +170,8 @@ async fn switching_the_permission_mode_after_creation_is_reported_on_get() {
     .await;
     assert_eq!(status, 200, "{fetched}");
     assert_eq!(top_level_mode(&fetched), Some("acceptEdits"), "{fetched}");
-    assert_eq!(
-        fetched["metadata"]["permission_mode"],
-        json!("acceptEdits"),
+    assert!(
+        fetched["metadata"].get("permission_mode").is_none(),
         "{fetched}"
     );
 
@@ -212,9 +210,8 @@ async fn the_permission_mode_survives_a_restart() {
     .await;
     assert_eq!(status, 200, "{fetched}");
     assert_eq!(top_level_mode(&fetched), Some("plan"), "{fetched}");
-    assert_eq!(
-        fetched["metadata"]["permission_mode"],
-        json!("plan"),
+    assert!(
+        fetched["metadata"].get("permission_mode").is_none(),
         "{fetched}"
     );
 

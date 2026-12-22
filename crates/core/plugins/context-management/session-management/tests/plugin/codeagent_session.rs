@@ -335,22 +335,19 @@ async fn create_request_metadata_is_persisted_and_returned() {
         .context
         .session_id;
     let session = service.api.get_session(&sid).await.unwrap();
-    assert_eq!(
-        session.metadata.get("desktop_session_id"),
-        Some(&json!("desktop-1"))
-    );
-    assert_eq!(
-        session.metadata.get("desktop_workspace_path"),
-        Some(&json!("C:/work"))
-    );
-    assert_eq!(session.metadata.get("count"), Some(&json!(2)));
-    assert_eq!(session.metadata.get("nested"), Some(&json!({"flag": true})));
+    let expected = json!({
+        "desktop_session_id": "desktop-1",
+        "desktop_workspace_path": "C:/work",
+        "count": 2,
+        "nested": {"flag": true}
+    });
+    assert_eq!(session.metadata.get("metadata"), Some(&expected));
     assert_eq!(
         meta.api
-            .get_session_meta(&sid, SESSION_METADATA_PLUGIN, "desktop_session_id")
+            .get_session_meta(&sid, SESSION_METADATA_PLUGIN, "metadata")
             .await
             .unwrap(),
-        Some(json!("desktop-1"))
+        Some(expected)
     );
     service.api.close_session(&sid, None).await.unwrap();
     for fiber in fibers.into_iter().rev() {
