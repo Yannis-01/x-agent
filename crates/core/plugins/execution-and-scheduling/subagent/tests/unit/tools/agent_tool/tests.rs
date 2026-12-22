@@ -85,9 +85,9 @@ fn ut_a_type_mismatch_is_rewritten_to_a_value_free_sentence() {
     );
 }
 
-/// 输出描述器的三个分支：有正文、只有任务编号、两者都没有。
+/// 输出描述器：正文先给出 `agent_id`，再按“有正文优先、否则任务编号、否则固定说明”选择内容。
 #[test]
-fn ut_describe_output_prefers_content_then_the_task_id() {
+fn ut_describe_output_carries_the_agent_id_and_prefers_content() {
     let with_content = describe_output(&ToolRawOutput::new(json!({
         "agent_id": "agent-1",
         "form": "sync",
@@ -95,7 +95,10 @@ fn ut_describe_output_prefers_content_then_the_task_id() {
         "task_id": Value::Null
     })))
     .expect("a produced value always describes");
-    assert_eq!(with_content.content, "done");
+    assert_eq!(
+        with_content.content,
+        "the subagent's agent_id is agent-1\ndone"
+    );
     assert_eq!(
         with_content
             .structured
@@ -115,7 +118,8 @@ fn ut_describe_output_prefers_content_then_the_task_id() {
     .expect("a produced value always describes");
     assert_eq!(
         with_task.content,
-        "the subagent runs in the background as task task-1"
+        "the subagent's agent_id is agent-2\n\
+         the subagent runs in the background as task task-1"
     );
 
     let without_output = describe_output(&ToolRawOutput::new(json!({
@@ -127,7 +131,8 @@ fn ut_describe_output_prefers_content_then_the_task_id() {
     .expect("a produced value always describes");
     assert_eq!(
         without_output.content,
-        "the subagent finished without producing any output"
+        "the subagent's agent_id is agent-3\n\
+         the subagent finished without producing any output"
     );
 }
 

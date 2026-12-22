@@ -40,9 +40,6 @@ pub struct DispatchInput {
     /// 这是唯一的形态请求入口：[`RunMode::Fork`] 请求可跟踪的继承型 fork，
     /// [`RunMode::SilentFork`] 请求静默 fork。两者都不再看 [`Self::agent_type`]。
     pub run_mode: Option<RunMode>,
-    /// 注册名：派发时登记的展示名，只用于列表与诊断，**不参与投递路由**——投递按
-    /// [`Self::agent_id`] 定位（同一父会话内唯一）。
-    pub register_name: Option<String>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
     /// 调用方显式指定的模型；`None` 表示沿用定义里的模型。

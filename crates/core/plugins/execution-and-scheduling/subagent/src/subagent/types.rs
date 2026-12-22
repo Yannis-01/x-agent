@@ -105,7 +105,7 @@ pub struct DispatchPlan {
     pub cwd: Option<PathBuf>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
-    /// 派发请求的原始输入，执行层据此构造任务说明与注册名。
+    /// 派发请求的原始输入，执行层据此构造任务说明。
     pub input: DispatchInput,
 }
 
