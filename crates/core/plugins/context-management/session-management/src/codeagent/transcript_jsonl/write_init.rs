@@ -51,6 +51,10 @@ pub(super) struct WriteStamp {
 }
 
 impl WriteStamp {
+    pub(super) fn new(size: u64, mtime: Option<SystemTime>) -> Self {
+        Self { size, mtime }
+    }
+
     pub(super) fn of(path: &Path) -> Option<Self> {
         fs::metadata(path).ok().map(|metadata| Self {
             size: metadata.len(),
