@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use context_management_contracts::session::{ParentType, service::SessionService};
 use cordis_plugin_sdk::{PluginRunContext, ResourceError, Service};
+use core_contracts::SessionId;
 use tool_execution_contracts::{
     ScopeKey, ToolCatalog, ToolRegistration, ToolRegistrationOptions, ToolRegistrationOwner,
     ToolRuntimeService, ToolSourceId,
@@ -22,6 +24,8 @@ pub enum WorkflowMountError {
     RouteRegistration,
     /// 代次任务登记失败。
     Resource,
+    /// 工具可见性监听器登记失败。
+    Visibility,
 }
 
 impl std::fmt::Display for WorkflowMountError {
@@ -36,6 +40,9 @@ impl std::fmt::Display for WorkflowMountError {
             Self::Resource => {
                 formatter.write_str("the workflow cleanup task could not be registered")
             }
+            Self::Visibility => {
+                formatter.write_str("the workflow tool visibility could not be mounted")
+            }
         }
     }
 }
@@ -49,6 +56,33 @@ pub struct WorkflowConfig {
     pub config_home: PathBuf,
     /// 当前项目根（项目级脚本与产物净化键）。
     pub project_root: PathBuf,
+}
+
+/// 会话服务驱动的子代理判定端口。
+struct SessionSubagentGuard {
+    /// 会话服务。
+    session: Arc<SessionService>,
+}
+
+impl crate::workflow::api::tool::SubagentGuard for SessionSubagentGuard {
+    fn is_subagent<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let session_id = SessionId::new(session_id);
+            let response = self
+                .session
+                .api
+                .get_session(&session_id)
+                .await
+                .map_err(|_| "session lookup failed".to_owned())?;
+            Ok(matches!(
+                response.info.parent_type,
+                Some(ParentType::Parent)
+            ))
+        })
+    }
 }
 
 /// 装配 Workflow：端口在位时注册工具与路由。
@@ -75,6 +109,8 @@ pub async fn mount(
         tracing::warn!("the subagent service is absent; the workflow tool and routes are skipped");
         return Ok(());
     };
+    crate::workflow::api::tool::mount_visibility(context)
+        .map_err(|_| WorkflowMountError::Visibility)?;
     let layout = WorkspaceLayout::new(&config.config_home, &config.project_root);
     let registrar = Arc::new(TaskJobsRegistrar::new(Arc::clone(jobs.registry())));
     let dispatcher = Arc::new(SubagentDispatcher::new(
@@ -90,7 +126,12 @@ pub async fn mount(
         Quota::default(),
         None,
     ));
-    let registration = register_tool(tool_runtime, scope, Arc::clone(&service))?;
+    let guard: Option<Arc<dyn crate::workflow::api::tool::SubagentGuard>> =
+        optional::<SessionService>(context).map(|session| {
+            Arc::new(SessionSubagentGuard { session })
+                as Arc<dyn crate::workflow::api::tool::SubagentGuard>
+        });
+    let registration = register_tool(tool_runtime, scope, Arc::clone(&service), guard)?;
     if let Ok(http_server) =
         context.service_snapshot::<core_runtime_services::http_server::HttpServerService>()
     {
@@ -119,10 +160,11 @@ fn register_tool(
     runtime: &ToolRuntimeService,
     scope: &ScopeKey,
     service: Arc<crate::workflow::api::service::WorkflowService>,
+    guard: Option<Arc<dyn crate::workflow::api::tool::SubagentGuard>>,
 ) -> Result<ToolRegistration, WorkflowMountError> {
     let source =
         ToolSourceId::new(crate::PLUGIN_ID).map_err(|_| WorkflowMountError::ToolRegistration)?;
-    let definition = crate::workflow::api::tool::definition(service)
+    let definition = crate::workflow::api::tool::definition_with_guard(service, guard)
         .map_err(|_| WorkflowMountError::ToolRegistration)?;
     let options = ToolRegistrationOptions::new(ToolRegistrationOwner::new(), source);
     runtime

@@ -31,7 +31,7 @@ use axum::{
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::skill::{SkillGetPath, SkillGetQuery, SkillGetQueryScope};
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
-use extension_management_contracts::extensions::SkillDetail;
+use extension_management_contracts::extensions::{SkillDetail, SkillDetailQuery};
 use extension_management_contracts::requests::skill::{
     SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillExistsQuery,
     SkillListQuery, SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
@@ -324,8 +324,7 @@ pub(crate) fn register(
                     match query {
                         Ok(Query(query)) => exists(&checking, &headers, &request, &query),
                         // SDK 要求 id 必填，缺失时仍返回原有的技能字段错误。
-                        Err(_) if Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
-                            .is_ok_and(|params| !params.contains_key("id")) => required("id"),
+                        Err(_) if missing_id(&uri) => required("id"),
                         Err(response) => response,
                     }
                 }
@@ -414,15 +413,23 @@ pub(crate) fn register(
         Method::GET,
         "/api/v1/skill/detail",
         move |principal: Option<Extension<RequestPrincipal>>,
-              headers: HeaderMap,
               request: RequestDirectory,
-              query: Query<SkillDetailQueryParams>| {
+              Query(location): Query<DetailDirectory>,
+              uri: axum::http::Uri,
+              query: Result<Query<SkillDetailQuery>, Response>| {
             let detail_v1 = Arc::clone(&detail_v1);
             async move {
+                // 旧入口缺少 id 时仍以空字符串查询，保留目录服务的错误响应。
+                let query = match query {
+                    Ok(Query(query)) => query,
+                    Err(_) if missing_id(&uri) => SkillDetailQuery { id: String::new() },
+                    Err(response) => return response,
+                };
                 if let Err(response) = authorize(principal) {
                     return response;
                 }
-                detail(&detail_v1, &headers, &request, &query.0).await
+                let directory = directory(location.directory.as_deref(), &request);
+                detail(&detail_v1, &query, &directory).await
             }
         },
     )?;
@@ -610,21 +617,21 @@ async fn detail_v2(
 }
 
 #[derive(serde::Deserialize)]
-pub(crate) struct SkillDetailQueryParams {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub directory: Option<String>,
+struct DetailDirectory {
+    directory: Option<String>,
+}
+
+fn missing_id(uri: &axum::http::Uri) -> bool {
+    Query::<std::collections::HashMap<String, String>>::try_from_uri(uri)
+        .is_ok_and(|params| !params.contains_key("id"))
 }
 
 async fn detail(
     service: &SkillCatalogService,
-    _headers: &HeaderMap,
-    request: &RequestDirectory,
-    query: &SkillDetailQueryParams,
+    query: &SkillDetailQuery,
+    directory: &std::path::Path,
 ) -> Response {
-    let directory = directory(query.directory.as_deref(), request);
-    let skill = match service.get_at(&query.id, Some(&directory)) {
+    let skill = match service.get_at(&query.id, Some(directory)) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };

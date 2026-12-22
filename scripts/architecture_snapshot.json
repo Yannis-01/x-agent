@@ -37,7 +37,7 @@
       "pub_fanout": 4
     },
     "crates/common/model-management/codec-openai-chat": {
-      "lines": 1563,
+      "lines": 1577,
       "islands": 1,
       "pub_fanout": 3
     },
@@ -47,8 +47,8 @@
       "pub_fanout": 1
     },
     "crates/common/model-management/model-inference-support": {
-      "lines": 1925,
-      "islands": 10,
+      "lines": 2033,
+      "islands": 11,
       "pub_fanout": 6
     },
     "crates/common/observability/codegen": {
@@ -332,7 +332,7 @@
       "pub_fanout": 2
     },
     "crates/core/plugins/context-management/session-management": {
-      "lines": 100181,
+      "lines": 100302,
       "islands": 3,
       "pub_fanout": 4
     },
@@ -527,7 +527,7 @@
       "pub_fanout": 2
     },
     "crates/core/plugins/model-management/cac-llm": {
-      "lines": 12757,
+      "lines": 12785,
       "islands": 2,
       "pub_fanout": 9
     },
@@ -542,7 +542,7 @@
       "pub_fanout": 13
     },
     "crates/core/plugins/model-management/model-providers": {
-      "lines": 972,
+      "lines": 981,
       "islands": 3,
       "pub_fanout": 3
     },
@@ -567,7 +567,7 @@
       "pub_fanout": 3
     },
     "crates/core/plugins/session-controller": {
-      "lines": 6274,
+      "lines": 6287,
       "islands": 3,
       "pub_fanout": 5
     },
@@ -597,7 +597,7 @@
       "pub_fanout": 15
     },
     "crates/core/plugins/tools-and-extensions/hook-management": {
-      "lines": 10447,
+      "lines": 10505,
       "islands": 9,
       "pub_fanout": 2
     },
@@ -612,12 +612,12 @@
       "pub_fanout": 5
     },
     "crates/core/plugins/tools-and-extensions/plugin-management": {
-      "lines": 6065,
+      "lines": 6080,
       "islands": 2,
       "pub_fanout": 8
     },
     "crates/core/plugins/tools-and-extensions/skill-management": {
-      "lines": 8950,
+      "lines": 8957,
       "islands": 7,
       "pub_fanout": 10
     },
