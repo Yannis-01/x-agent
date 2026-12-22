@@ -183,6 +183,51 @@ fn rejects_non_synchronous_results() {
 }
 
 #[test]
+fn structured_content_is_parsed_when_schema_is_requested() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let fake = FakeSubagent::new(Some(r#"{"summary":"ok","items":[]}"#), false);
+    let dispatcher = adapter(fake, &runtime);
+    let value = dispatcher
+        .dispatch(AgentRequest {
+            prompt: "do it".to_owned(),
+            options: json!({ "schema": { "type": "object", "required": ["summary"] } }),
+            caller: caller(),
+        })
+        .expect("structured dispatch");
+    assert_eq!(value, json!({ "summary": "ok", "items": [] }));
+}
+
+#[test]
+fn non_json_structured_content_fails() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let fake = FakeSubagent::new(Some("not json"), false);
+    let dispatcher = adapter(fake, &runtime);
+    let error = dispatcher
+        .dispatch(AgentRequest {
+            prompt: "do it".to_owned(),
+            options: json!({ "schema": { "type": "object" } }),
+            caller: caller(),
+        })
+        .expect_err("invalid structured content");
+    assert!(error.contains("structured JSON"));
+}
+
+#[test]
+fn empty_structured_content_fails() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let fake = FakeSubagent::new(None, false);
+    let dispatcher = adapter(fake, &runtime);
+    let error = dispatcher
+        .dispatch(AgentRequest {
+            prompt: "do it".to_owned(),
+            options: json!({ "schema": { "type": "object" } }),
+            caller: caller(),
+        })
+        .expect_err("no structured content");
+    assert!(error.contains("no structured content"));
+}
+
+#[test]
 fn empty_content_becomes_null() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let fake = FakeSubagent::new(None, false);

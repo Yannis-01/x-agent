@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codeagent_plugin_execution_plans::workflow::api::service::WorkflowService;
-use codeagent_plugin_execution_plans::workflow::api::tool::{WORKFLOW_TOOL, run, run_with_caller};
+use codeagent_plugin_execution_plans::workflow::api::tool::{
+    SubagentGuard, WORKFLOW_TOOL, run, run_checked, run_with_caller,
+};
 use codeagent_plugin_execution_plans::workflow::execution::admission::Quota;
 use codeagent_plugin_execution_plans::workflow::execution::sandbox::{
     AgentDispatcher, AgentRequest, CallerIdentity,
@@ -15,6 +17,7 @@ use codeagent_plugin_execution_plans::workflow::execution::sandbox::{
 use codeagent_plugin_execution_plans::workflow::runs::acceptance::{
     RegistrationRequest, RunEventSink, TaskRegistrar,
 };
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use workflow_contracts::{DiscoveryRoot, WorkflowSource};
 
@@ -201,6 +204,83 @@ fn tool_propagates_the_caller_to_subagent_dispatch() {
         seen.as_ref()
             .is_some_and(|seen| seen.session_id == "session-3" && seen.agent_id == "main-3")
     }));
+}
+
+#[test]
+fn subagent_sessions_hide_the_workflow_tool() {
+    use codeagent_plugin_execution_plans::workflow::api::tool::workflow_tool_visible;
+    assert!(workflow_tool_visible("main"));
+    assert!(!workflow_tool_visible("subagent"));
+}
+
+/// 测试用的子代理判定端口。
+struct FakeGuard {
+    subagent: Result<bool, String>,
+}
+
+impl SubagentGuard for FakeGuard {
+    fn is_subagent<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        let result = self.subagent.clone();
+        Box::pin(async move { result })
+    }
+}
+
+#[test]
+fn subagent_callers_are_denied_before_running() {
+    let dir = TempDir::new();
+    let service = service(dir.path());
+    let caller = CallerIdentity::new("session-1", "main-1");
+    let guard = FakeGuard { subagent: Ok(true) };
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let failure = runtime
+        .block_on(run_checked(
+            &service,
+            &json!({ "script": format!("{META}return 1") }),
+            Some(&caller),
+            Some(&guard),
+        ))
+        .expect_err("subagent caller must be denied");
+    assert_eq!(failure.code, "workflow_nested_not_allowed");
+}
+
+#[test]
+fn main_callers_run_when_the_guard_says_no() {
+    let dir = TempDir::new();
+    let service = service(dir.path());
+    let caller = CallerIdentity::new("session-1", "main-1");
+    let guard = FakeGuard {
+        subagent: Ok(false),
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let value = runtime
+        .block_on(run_checked(
+            &service,
+            &json!({ "script": format!("{META}return 1") }),
+            Some(&caller),
+            Some(&guard),
+        ))
+        .expect("main caller runs");
+    assert_eq!(value["status"], "completed");
+}
+
+#[test]
+fn unresolvable_callers_are_denied() {
+    let dir = TempDir::new();
+    let service = service(dir.path());
+    let caller = CallerIdentity::new("session-1", "main-1");
+    let guard = FakeGuard {
+        subagent: Err("session unavailable".to_owned()),
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let failure = runtime
+        .block_on(run_checked(
+            &service,
+            &json!({ "script": format!("{META}return 1") }),
+            Some(&caller),
+            Some(&guard),
+        ))
+        .expect_err("unresolved caller must be denied");
+    assert_eq!(failure.code, "workflow_caller_unresolved");
 }
 
 #[test]
