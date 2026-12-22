@@ -44,6 +44,8 @@ impl std::ops::Deref for AcceptedInput {
 
 /// 首项与插队输入共用的受理快照。
 pub(in crate::v2) struct PromptData {
+    /// 受理时冻结的提交上下文。仅成为 Run 首项时使用，不随插队覆盖活动 Run。
+    pub incoming: Option<agent_observation::Incoming>,
     /// 受理来源，仅由可信入口赋值。
     pub source: WorkSource,
     /// 实际生效的配置，不能被后续请求覆盖。

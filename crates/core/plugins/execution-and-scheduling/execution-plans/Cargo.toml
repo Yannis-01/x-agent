@@ -107,3 +107,7 @@ path = "../workflow/tests/workflow_tool.rs"
 [[test]]
 name = "workflow_views"
 path = "../workflow/tests/workflow_views.rs"
+
+[[test]]
+name = "workflow_builtin"
+path = "../workflow/tests/workflow_builtin.rs"

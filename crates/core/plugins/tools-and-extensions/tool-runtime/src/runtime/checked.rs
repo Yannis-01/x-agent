@@ -483,7 +483,7 @@ impl ToolGateway for CheckedToolRuntime {
     ) -> ToolPreparationFuture<'a> {
         let context = match self.resolve_context(call.clone(), context) {
             Ok(context) => context,
-            Err(error) => return Box::pin(async move { Err(error) }),
+            Err(error) => return super::observation::refused(call, error),
         };
         if let Err(error) = self.precheck(
             observability_service_contracts::OperationKind::ToolCall,
@@ -491,7 +491,7 @@ impl ToolGateway for CheckedToolRuntime {
                 .validate_policy(context.access())
                 .map_err(ToolRuntimeError::from),
         ) {
-            return Box::pin(async move { Err(error) });
+            return super::observation::refused(call, error);
         }
         if let Err(error) = self.check_call(&call.name, context.access()) {
             return Box::pin(async move {
@@ -546,7 +546,7 @@ impl ToolGateway for CheckedToolRuntime {
                 .validate_policy(context.access())
                 .map_err(ToolRuntimeError::from),
         ) {
-            return Box::pin(async move { Err(error) });
+            return super::observation::refused(call, error);
         }
         self.backend.reject(call, context, error)
     }

@@ -340,7 +340,7 @@
     },
     {
       "crate": "crates/core/plugins/context-management/session-management",
-      "lines": 99048,
+      "lines": 100302,
       "islands": 3,
       "migration": "开发视图 §14.4：存储引擎归 storage、产品特性外移、非会话表迁出",
       "baseline_review": "!762 preempt-cancel 会话 HTTP 契约对齐；2026-12-20 随 !705 同步 master 核准"
@@ -377,8 +377,9 @@
     },
     {
       "crate": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
-      "lines": 11246,
-      "islands": 5
+      "lines": 11354,
+      "islands": 5,
+      "baseline_review": "!870 全局配置在现有写入事务中分流未登记字段，隔离已登记路径与存储别名，查询、回执和通知共用投影。生产代码净增 108 行，不新增模块或服务依赖。"
     },
     {
       "crate": "crates/core/plugins/infrastructure/core-primitives",
@@ -580,7 +581,7 @@
     },
     {
       "crate": "crates/core/plugins/session-controller",
-      "lines": 6218,
+      "lines": 6287,
       "islands": 3
     },
     {
@@ -611,7 +612,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/hook-management",
-      "lines": 10447,
+      "lines": 10505,
       "islands": 9,
       "baseline_review": "!761 hook-output-reportable；2026-12-20 随 !705 同步 master 核准"
     },
@@ -633,7 +634,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/skill-management",
-      "lines": 8952,
+      "lines": 8957,
       "islands": 11
     },
     {

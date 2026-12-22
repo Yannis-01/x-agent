@@ -56,6 +56,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             || (claim.is_some()
                 && core_runtime_services::recovery::is_notification(submission_id.as_str()));
         let data = Arc::new(PromptData {
+            incoming: agent_observation::incoming(),
             source: if is_mute {
                 WorkSource::Internal
             } else {
@@ -121,6 +122,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             };
             (
                 Arc::new(PromptData {
+                    incoming: None,
                     source: WorkSource::Internal,
                     options,
                     submission_id: submission_id.clone(),

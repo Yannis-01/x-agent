@@ -11,6 +11,7 @@ logical_plugins = ["hook_management"]
 source_components = ["codeagent-declarative-hooks"]
 
 [dependencies]
+core-wire = { workspace = true }
 environment-management-contracts = { workspace = true }
 configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
@@ -57,7 +58,6 @@ agent-event-journal = { path = "../../../../common/event-journal" }
 codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
 codeagent-plugin-fs = { path = "../../infrastructure/fs" }
 codeagent-plugin-local-subprocess-executor = { path = "../../infrastructure/local-subprocess-executor" }
-core-wire = { workspace = true }
 codeagent-plugin-plugin-framework = { path = "../../infrastructure/plugin-framework" }
 codeagent-plugin-sdk-integration = { path = "../../interfaces-and-services/sdk-integration" }
 tempfile = "3"

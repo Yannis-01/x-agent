@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use workflow_contracts::{DiscoveryRoot, WorkflowScript};
+use workflow_contracts::{DiscoveryRoot, WorkflowScript, WorkflowSource};
 
 use crate::workflow::api::views::{self, RunDetail, RunSummary, TemplateView};
 use crate::workflow::discovery::discover;
@@ -90,6 +90,10 @@ impl WorkflowService {
         sub_workflows: Option<Arc<dyn SubWorkflowRunner>>,
     ) -> Self {
         let directory = directory.into();
+        let mut roots = roots;
+        if let Some(directory) = crate::workflow::builtin::materialize() {
+            roots.insert(0, DiscoveryRoot::new(WorkflowSource::Bundled, directory));
+        }
         let sub_workflows = sub_workflows.or_else(|| {
             Some(Arc::new(
                 crate::workflow::execution::nested::FileSubWorkflowRunner::new(

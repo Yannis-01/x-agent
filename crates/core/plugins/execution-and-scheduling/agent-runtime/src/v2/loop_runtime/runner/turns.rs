@@ -5,6 +5,7 @@ use crate::v2::loop_runtime::{
     DefaultLoopHandle, LoopContext, LoopEngine, LoopLifecycleStage, LoopStage,
     session::settlement::InputWrite,
 };
+use crate::v2::observation::{Observation, outcome_name};
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, LoopOutcome};
 
 impl LoopEngine {
@@ -51,18 +52,19 @@ impl LoopEngine {
             if !handle.try_open_turn(ctx) {
                 break;
             }
-            // 上一轮结束后监听器请求的通知在下一轮开始前写入。走到这里说明这一轮确实会开始：
-            // 设置通知的那一轮是最后一轮时，没有下一轮，通知不写入。
-            self.append_notice(ctx).await;
-            self.run_turn(ctx).await;
-            let check = self.check_turn_end(ctx);
-            let decision = match check {
-                TurnCheck::Decided(decision) => decision,
-                TurnCheck::Ask { fails } => self.settle_turn_by_continuation(ctx, fails).await,
-            };
-            // 以失败结束的运行统一在这里登记，无论失败来自哪一条判定。
-            if decision == TurnDecision::Stop(LoopOutcome::Failed) {
-                ctx.control.stop.lock().unwrap().fail();
+            let turn = Observation::turn(
+                ctx.input.session_id.as_str(),
+                ctx.run_id().as_str(),
+                ctx.turn().summary.turn_id.as_str(),
+            );
+            // 整轮在同一 future 作用域内轮询，包括模型流、并行工具和续推裁决。
+            let context = turn.as_ref().map(Observation::context);
+            let decision = agent_observation::in_turn(context, self.drive_turn(ctx)).await;
+            if let Some(turn) = turn {
+                turn.finish(match &decision {
+                    TurnDecision::NextTurn => "continued",
+                    TurnDecision::Stop(outcome) => outcome_name(outcome),
+                });
             }
             ctx.release_turn();
             match decision {
@@ -71,5 +73,19 @@ impl LoopEngine {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    /// 只有确实开轮才写入上一轮留下的通知；轮末扩展也属于本轮。
+    async fn drive_turn(&self, ctx: &mut LoopContext) -> TurnDecision {
+        self.append_notice(ctx).await;
+        self.run_turn(ctx).await;
+        let decision = match self.check_turn_end(ctx) {
+            TurnCheck::Decided(decision) => decision,
+            TurnCheck::Ask { fails } => self.settle_turn_by_continuation(ctx, fails).await,
+        };
+        if decision == TurnDecision::Stop(LoopOutcome::Failed) {
+            ctx.control.stop.lock().unwrap().fail();
+        }
+        decision
     }
 }

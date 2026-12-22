@@ -494,7 +494,12 @@ where
                 };
                 Ok((agent_instance, receipt))
             });
-        future.shared()
+        // 创建者、Join 请求和后台任务都可能轮询它；不能借用轮询者的提交上下文。
+        let creation =
+            agent_observation::with_incoming_context(agent_observation::incoming(), future);
+        agent_observation::inherit_context(creation)
+            .boxed()
+            .shared()
     }
 
     /// 只返回已发布实例，创建阶段的快照不可见。

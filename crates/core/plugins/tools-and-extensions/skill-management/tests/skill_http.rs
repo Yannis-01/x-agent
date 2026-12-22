@@ -144,6 +144,41 @@ async fn skill_list_requires_a_principal_on_both_versions() {
 }
 
 #[tokio::test]
+async fn skill_detail_preserves_directory_and_missing_id() {
+    let (_runtime, router, user, _project) = start().await;
+    write_skill(user.path(), "demo", "demo content");
+    let mut missing = None;
+    for query in [
+        "directory=.",
+        "id=&directory=.",
+        "id=demo&directory=.&extra=x",
+        "id=demo&id=other",
+        "id=demo&directory=a&directory=b",
+    ] {
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/skill/detail?{query}"),
+            Some(RequestPrincipal::Launcher),
+            None,
+        )
+        .await;
+        match query {
+            "directory=." => {
+                assert!(status.is_client_error());
+                missing = Some((status, body));
+            }
+            "id=&directory=." => assert_eq!(Some((status, body)), missing),
+            "id=demo&directory=.&extra=x" => {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["info"]["name"], "demo");
+            }
+            _ => assert_eq!(status, StatusCode::BAD_REQUEST),
+        }
+    }
+}
+
+#[tokio::test]
 async fn skill_detail_keeps_the_v1_and_v2_shapes() {
     let (_runtime, router, user, _project) = start().await;
     write_skill(user.path(), "deep", &"line\n".repeat(120));

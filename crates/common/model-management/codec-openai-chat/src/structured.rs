@@ -128,6 +128,20 @@ pub(super) fn encode_with_history(
         {
             return Err(ErrorCategory::Validation.into());
         }
+        if message.role == Role::Assistant
+            && let Some((thinking, visible)) = text
+                .as_deref()
+                .and_then(agent_model_inference_support::reasoning_history::leading_think)
+        {
+            if history.is_empty()
+                && !call.tools.is_empty()
+                && !thinking.is_empty()
+                && verified(thinking)
+            {
+                history.push_str(thinking);
+            }
+            text = Some(visible.to_owned());
+        }
         let has_results = !results.is_empty();
         messages.extend(results);
         let mut message = if !tools.is_empty() {
