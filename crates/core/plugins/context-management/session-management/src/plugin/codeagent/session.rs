@@ -43,6 +43,7 @@ use context_management_contracts::session::session_revert::events::MessageRemove
 use context_management_contracts::session::{
     Message, MessageBlock, MessageExt, SessionApi, SessionError,
 };
+use context_management_contracts::transcript::list_facts::TranscriptListFactsService;
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
@@ -205,6 +206,7 @@ impl Plugin for SessionPlugin {
             .optional::<EventScopesService>()
             .optional::<PublicEventMappingService>()
             .optional::<SqliteStore>()
+            .optional::<TranscriptListFactsService>()
     }
 
     async fn apply(
@@ -261,7 +263,8 @@ impl Plugin for SessionPlugin {
             }),
             config.clone(),
             (*pending).clone(),
-        );
+        )
+        .with_list_facts(ctx.service_snapshot::<TranscriptListFactsService>().ok());
         session.cleanup_swap_root();
 
         ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;

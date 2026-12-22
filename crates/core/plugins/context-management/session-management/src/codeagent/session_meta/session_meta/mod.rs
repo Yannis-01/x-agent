@@ -639,6 +639,13 @@ impl SessionMetaApi for SessionMeta {
         Box::pin(self.snapshot(session_id))
     }
 
+    fn get_session_metas_cached_batch<'a>(
+        &'a self,
+        sessions: &'a [(SessionId, Revision)],
+    ) -> BoxFuture<'a, Result<HashMap<SessionId, MetaSnapshot>, MetaError>> {
+        Box::pin(self.cached_batch(sessions))
+    }
+
     fn delete_session_meta_key<'a>(
         &'a self,
         params: DeleteSessionMetaParams,
