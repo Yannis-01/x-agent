@@ -45,7 +45,6 @@ impl SubagentForkExecutor {
             task_prompt: append_extraction_marker(&request.prompt, &marker),
             agent_type: None,
             run_mode: Some(run_mode),
-            register_name: None,
             isolation: None,
             model: None,
             permission_mode: None,

@@ -1,7 +1,8 @@
 //! `SendMessage` 工具：给既有子代理投递一条纯文本消息。
 //!
-//! 入参是 `{ recipient, message }`（拒绝未知字段）。收件人按**子代理标识**定位（定义名与注册名
-//! 都不是唯一地址，同一类型的子代理可以重名）；调用方从 `Agent` 工具的返回值里拿到的就是标识。
+//! 入参是 `{ recipient, message }`（拒绝未知字段）。收件人按**子代理标识**定位（定义名、
+//! 展示名与任务描述都不是唯一地址，同一类型的子代理可以重名）；调用方从 `Agent` 工具的返回
+//! 值里拿到的就是标识。
 //! 运行中的子代理把消息排队到下一轮，已收场的子代理被这条消息唤醒开新一轮。
 //!
 //! 注册形态（2026-12-16 拆分）：本工具归 `subagent` 插件并**恒注册**——派发与消息是本插件的
@@ -27,10 +28,16 @@ use crate::tools::{
     SEND_MESSAGE_TOOL, denied, denied_error, parse_arguments, tool_caller, tool_name,
 };
 
-const DESCRIPTION: &str = "Send a plain-text message to a subagent you dispatched earlier, addressed by its id. A running subagent queues the message for its next round; a finished one is woken up with it.";
+const DESCRIPTION: &str = "Send a plain-text message to a subagent you dispatched earlier, addressed by the agent_id returned by the Agent tool. A running subagent queues the message for its next round; a finished one is woken up with it.";
 
 /// `SendMessage` 接受的字段：只写字段名，不引用取值。
 const EXPECTED_FIELDS: &str = "the recipient and the message";
+
+/// 收件人不在调用方派发台账时的固定拒绝句。
+///
+/// 最常见的原因是模型把 `Agent` 的展示名或任务描述当成了投递地址；`recipient` 必须是
+/// `Agent` 工具返回的 `agent_id`。
+const UNKNOWN_RECIPIENT_REASON: &str = "the subagent was not found; recipient must be the agent_id returned by the Agent tool, not a name or description";
 
 /// `SendMessage` 的输入。
 ///
@@ -89,8 +96,16 @@ fn input_schema() -> Value {
         "additionalProperties": false,
         "required": ["recipient", "message"],
         "properties": {
-            "recipient": {"type": "string", "minLength": 1},
-            "message": {"type": "string", "minLength": 1}
+            "recipient": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The subagent's agent_id returned by the Agent tool; not its name or description."
+            },
+            "message": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The plain-text message to deliver."
+            }
         }
     })
 }
@@ -109,8 +124,9 @@ async fn execute(
 
 /// 子代理路径：在调用方会话的派发台账里按**子代理标识**定位收件人，再把输入交给端口。
 ///
-/// 只认标识：定义名/注册名都不是唯一地址（同一类型的子代理可以重名），投给"某个 reviewer"
-/// 表达不了"刚才那个 reviewer"。调用方从 `Agent` 工具的返回值里拿到的就是标识。
+/// 只认标识：定义名、展示名与任务描述都不是唯一地址（同一类型的子代理可以重名），投给
+/// "某个 reviewer" 表达不了"刚才那个 reviewer"。调用方从 `Agent` 工具的返回值里拿到的就是
+/// 标识。
 ///
 /// 失败约定：台账读取失败按端口错误码拒绝；标识不在该父会话的台账里返回 `agent_not_found`；
 /// 端口拒绝（`Pending` 记录、运行时不受理）同样按错误码拒绝。
@@ -127,7 +143,10 @@ async fn deliver_to_subagent(
         .iter()
         .find(|task| task.agent_id.as_str() == input.recipient)
     else {
-        return Ok(denied("agent_not_found"));
+        return Ok(ToolBodyOutput::Denied {
+            reason: UNKNOWN_RECIPIENT_REASON.to_owned(),
+            code: Some("agent_not_found".to_owned()),
+        });
     };
     match subagent
         .send_message(&caller.session_id, &task.agent_id, &input.message)

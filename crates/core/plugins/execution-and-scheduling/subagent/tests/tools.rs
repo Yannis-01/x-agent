@@ -143,11 +143,21 @@ fn the_agent_schema_rejects_unknown_fields_and_a_missing_prompt() {
                 "prompt": "y",
                 "subagent_type": "reviewer",
                 "run_in_background": true,
-                "inherit_context": false,
-                "name": "reviewer-1"
+                "inherit_context": false
             }))
             .is_ok(),
         "every optional field is accepted with its declared type"
+    );
+    // 已删除的展示名参数不再是入参：它从来没有读者，留着只会让模型以为能给它起名字。
+    assert!(
+        definition
+            .validate_input(&json!({
+                "description": "x",
+                "prompt": "y",
+                "name": "reviewer-1"
+            }))
+            .is_err(),
+        "the removed display-name field is rejected as an unknown field"
     );
     // 拆分（2026-12-16）：团队字段不再属于本工具，旧式团队调用在 schema 校验即被拒。
     assert!(
@@ -184,7 +194,6 @@ fn the_agent_schema_document_pins_the_required_fields() {
         vec![
             "description",
             "inherit_context",
-            "name",
             "prompt",
             "run_in_background",
             "subagent_type",
@@ -470,7 +479,11 @@ async fn the_send_message_tool_denies_an_unknown_subagent() {
         panic!("a name that resolves to nothing is denied");
     };
     assert_eq!(code.as_deref(), Some("agent_not_found"));
-    assert_eq!(reason, "the subagent was not found");
+    assert_eq!(
+        reason,
+        "the subagent was not found; recipient must be the agent_id returned by the Agent tool, \
+         not a name or description"
+    );
 }
 
 #[tokio::test]
