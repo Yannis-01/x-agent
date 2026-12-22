@@ -1,7 +1,7 @@
 //! `Agent` 工具：派发一个子代理。
 //!
 //! 入参是 `{ description, prompt }` 必填加可选路由字段（`subagent_type`、`run_in_background`、
-//! `inherit_context`、`name`；拒绝未知字段）。执行体把请求交给 [`Subagent::dispatch`] 端口，载荷
+//! `inherit_context`；拒绝未知字段）。执行体把请求交给 [`Subagent::dispatch`] 端口，载荷
 //! `{"agent_id", "form", "content", "task_id"}`。派发路由、门控、执行形态与结果结算都在
 //! [`Subagent`] 内部；工具不判断、不降级。
 //!
@@ -34,7 +34,7 @@ use tool_execution_contracts::{
 
 use crate::tools::{AGENT_TOOL, denied_error, parse_arguments, tool_caller, tool_name};
 
-const DESCRIPTION: &str = "Launch a subagent to work on a task in its own session. The subagent reports back when it finishes; set run_in_background for work that may outlive the current turn.";
+const DESCRIPTION: &str = "Launch a subagent to work on a task in its own session. The subagent reports back when it finishes; set run_in_background for work that may outlive the current turn. The result includes the subagent's agent_id, which SendMessage uses for follow-up messages.";
 
 /// 入参解析失败时的字段集合说明：只引用字段名，不引用取值。
 const EXPECTED_FIELDS: &str = "description, prompt and the optional routing fields";
@@ -59,11 +59,6 @@ pub struct AgentToolInput {
     ///
     /// 继承型强制后台：宿主给不出后台能力时整次派发被拒绝，而不是降级同步。
     pub inherit_context: Option<bool>,
-    /// 注册名：派发时登记的展示名，只用于列表与诊断。
-    ///
-    /// **不是投递地址**：同一类型的子代理可以重名，投递按 `agent_id` 定位（见
-    /// [`crate::tools::message_tool`]）。
-    pub name: Option<String>,
 }
 
 /// 解析并校验工具入参。
@@ -105,7 +100,7 @@ pub fn definition(subagent: Arc<dyn Subagent>) -> Result<ToolDefinition, ToolRun
     .with_validate_input(Arc::new(|arguments| parse(arguments).map(|_| ()))))
 }
 
-/// 工具的输入 schema：两个必填字段 + 四个可选路由字段，并且拒绝未声明的字段。
+/// 工具的输入 schema：两个必填字段 + 三个可选路由字段，并且拒绝未声明的字段。
 fn input_schema() -> Value {
     json!({
         "type": "object",
@@ -116,8 +111,7 @@ fn input_schema() -> Value {
             "prompt": {"type": "string", "minLength": 1},
             "subagent_type": {"type": "string", "minLength": 1},
             "run_in_background": {"type": "boolean"},
-            "inherit_context": {"type": "boolean"},
-            "name": {"type": "string", "minLength": 1}
+            "inherit_context": {"type": "boolean"}
         }
     })
 }
@@ -161,7 +155,6 @@ async fn dispatch(
         task_prompt: input.prompt,
         agent_type: input.subagent_type,
         run_mode,
-        register_name: input.name,
         isolation: None,
         // 工具面冻结：模型不能显式指定模型、权限模式、工作目录、轮次上限、静默 fork，
         // 这些覆盖只对内部调用方开放（见 `DispatchInput` 的字段文档）。
@@ -239,17 +232,23 @@ fn dispatch_payload(result: &DispatchResult) -> Value {
 
 /// 把载荷物化成模型可读的一段文本，同时保留结构化值。
 ///
-/// 同步形态给正文；后台/继承型给一句说明加任务编号（父级后续按编号查询）；没有正文也没有任务
-/// 的同步运行（“无输出”）给一句固定说明。描述器不改写载荷本身。
+/// 模型只看得到这段正文，看不到 structured 里的 `agent_id`；因此正文先给出 `agent_id`，
+/// 再给结果正文或后台/无输出说明。后续 `SendMessage` 的 `recipient` 必须用这里的
+/// `agent_id`，不能用展示名或任务描述。
 fn describe_output(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
     let value = raw.value();
-    let content = match value.get("content").and_then(Value::as_str) {
+    let agent_id = value
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let body = match value.get("content").and_then(Value::as_str) {
         Some(content) => content.to_owned(),
         None => match value.get("task_id").and_then(Value::as_str) {
             Some(task_id) => format!("the subagent runs in the background as task {task_id}"),
             None => "the subagent finished without producing any output".to_owned(),
         },
     };
+    let content = format!("the subagent's agent_id is {agent_id}\n{body}");
     Ok(ToolResult {
         content,
         structured: Some(value.clone()),

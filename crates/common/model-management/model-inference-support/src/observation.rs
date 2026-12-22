@@ -10,6 +10,9 @@ use std::{
     time::Instant,
 };
 
+/// 模型请求摘要和流式等待告警使用同一个日志目标。
+pub const MODEL_API_CALL_LOG_TARGET: &str = "codeagent_model_management";
+
 /// 最近一次请求尝试在协议层记录的观测数据。
 #[derive(Clone, Default)]
 pub struct WireObservation {

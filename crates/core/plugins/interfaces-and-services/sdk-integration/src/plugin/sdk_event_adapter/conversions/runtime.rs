@@ -266,7 +266,7 @@ fn session_error_properties(
     if payload.outcome == LoopOutcome::Completed {
         return None;
     }
-    let (error, result, field_final) = if payload.abort_requested {
+    let (error, result, field_final, retry) = if payload.abort_requested {
         (
             EventSessionErrorPropertiesError::MessageAbortedError(MessageAbortedError {
                 name: MessageAbortedErrorName::MessageAbortedError,
@@ -277,12 +277,26 @@ fn session_error_properties(
             }),
             EventSessionErrorPropertiesResult::Aborted,
             None,
+            None,
+        )
+    } else if payload.outcome == LoopOutcome::Failed
+        && let Some(connection_error) = payload
+            .errors
+            .last()
+            .and_then(super::model::terminal_connection_error)
+    {
+        (
+            connection_error,
+            EventSessionErrorPropertiesResult::Error,
+            Some(true),
+            Some(false),
         )
     } else {
         (
             EventSessionErrorPropertiesError::UnknownError(unknown_session_error(payload)?),
             EventSessionErrorPropertiesResult::Error,
             Some(true),
+            None,
         )
     };
 
@@ -290,7 +304,7 @@ fn session_error_properties(
         session_id: Some(payload.identity.session_id.to_string()),
         error: Some(error),
         result: Some(result),
-        retry: None,
+        retry,
         attempt: None,
         max_retries: None,
         field_final,

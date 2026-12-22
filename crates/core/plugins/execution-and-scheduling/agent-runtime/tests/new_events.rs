@@ -7,8 +7,11 @@ mod support;
 mod tool_services;
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, Prompt, RunAgentRequest};
-use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    AgentRuntimeService, LoopContinuationInput, LoopLifecycleHook, LoopPhaseHook, LoopStage,
+    LoopStageNotification,
+};
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{Event as _, InjectSpec, Listener, ListenerOptions, Runtime, ServiceLease};
@@ -252,6 +255,22 @@ async fn mount_journal(host: &Runtime, session_id: &str, journal: Journal) {
                         .unwrap();
                     )*};
                 }
+                macro_rules! waterfall {
+                    ($event:ty, $input:ty, $detail:expr) => {{
+                        let sink = journal.clone();
+                        ctx.on::<$event>(Listener::around(move |_, args: $input, next| {
+                            let detail: String = $detail(&args);
+                            sink.lock().unwrap().push(format!("{}|{}", <$event>::NAME, detail));
+                            Box::pin(async move { next.run(args).await })
+                        }).options(ListenerOptions::global())).unwrap();
+                    }};
+                }
+                waterfall!(ev::LoopPromptWaterfall, ev::LoopPromptArgs, |_| String::new());
+                waterfall!(ev::LoopLifecycleWaterfall, LoopLifecycleHook, |h: &LoopLifecycleHook| format!("{:?}", h.stage));
+                waterfall!(ev::LoopPhaseWaterfall, LoopPhaseHook, |h: &LoopPhaseHook| format!("{:?}:{:?}", h.phase, h.result));
+                waterfall!(ev::LoopLlmRequestPreWaterfall, ev::LoopLlmRequestPreArgs, |_| String::new());
+                waterfall!(ev::MessageDisplayWaterfall, ev::MessageDisplayInput, |h: &ev::MessageDisplayInput| h.delta.clone());
+                waterfall!(ev::LoopContinuationWaterfall, LoopContinuationInput, |_| String::new());
                 listen!(
                     ev::AgentCreatedEvent => |_| String::new(),
                     ev::AgentStartedEvent => |_| String::new(),
@@ -264,7 +283,13 @@ async fn mount_journal(host: &Runtime, session_id: &str, journal: Journal) {
                     ev::AgentStatusChangedEvent => |_| String::new(),
                     ev::LoopStartedEvent => |_| String::new(),
                     ev::LoopAbortingEvent => |_| String::new(),
-                    ev::LoopStageEvent => |_| String::new(),
+                    ev::LoopStageEvent => |p: &LoopStageNotification| match &p.stage {
+                        LoopStage::Before(phase) => format!("Before:{phase:?}"),
+                        LoopStage::After { phase, result, .. } => format!("After:{phase:?}:{result:?}"),
+                        LoopStage::Finalized { succeeded, .. } => format!("Finalized:{succeeded}"),
+                        LoopStage::LoopEnd { outcome, .. } => format!("LoopEnd:{outcome:?}"),
+                        stage => format!("{stage:?}"),
+                    },
                     ev::ContextAssemblyStartedEvent => |_| String::new(),
                     ev::ContextAssemblyCompletedEvent => |_| String::new(),
                     ev::LlmReplyStartedEvent => |_| String::new(),
@@ -539,16 +564,70 @@ async fn failed_model_stream_publishes_a_failed_reply_completion() {
     drop(host);
 
     let recorded = journal.lock().unwrap().clone();
-    assert!(
-        recorded
-            .iter()
-            .any(|entry| entry == "agent-runtime/loop.llm_reply_completed|Failed"),
-        "{recorded:?}"
+    let endings: Vec<_> = recorded
+        .iter()
+        .map(String::as_str)
+        .filter(|entry| {
+            entry.starts_with("agent-runtime/loop.llm_reply_completed|")
+                || entry.starts_with("agent-runtime/loop.stage|Finalized:")
+                || entry.starts_with("agent-runtime/loop.stage|LoopEnd:")
+                || entry.starts_with("agent-runtime/agent.completed|")
+        })
+        .collect();
+    assert_eq!(
+        endings,
+        [
+            "agent-runtime/loop.llm_reply_completed|Failed",
+            "agent-runtime/loop.stage|Finalized:false",
+            "agent-runtime/loop.stage|LoopEnd:Failed",
+            "agent-runtime/agent.completed|Failed",
+        ]
     );
-    assert!(
-        recorded
-            .iter()
-            .any(|entry| entry.starts_with("agent-runtime/agent.completed|Failed")),
-        "{recorded:?}"
+}
+
+#[tokio::test]
+async fn text_reply_preserves_loop_event_and_hook_order() {
+    let journal = Journal::default();
+    let (_host, runtime) = runtime_with_journal(text_answer_model(), journal.clone(), None).await;
+    submit(&runtime).await;
+    let recorded = journal.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        [
+            "agent-runtime/agent.created|",
+            "agent-runtime/agent.started|",
+            "agent-runtime/loop.started|",
+            "agent-runtime/loop.prompt|",
+            "agent-runtime/loop.lifecycle|BeforeLoopStart",
+            "agent-runtime/loop.stage|LoopStart",
+            "agent-runtime/loop.lifecycle|BeforeTurnStart",
+            "agent-runtime/loop.stage|TurnStart",
+            "agent-runtime/loop.phase|ContextAssembly:None",
+            "agent-runtime/loop.stage|Before:ContextAssembly",
+            "agent-runtime/loop.context_assembly_started|",
+            "agent-runtime/loop.context_assembly_completed|",
+            "agent-runtime/loop.phase|ContextAssembly:Some(Completed)",
+            "agent-runtime/loop.stage|After:ContextAssembly:Completed",
+            "agent-runtime/loop.phase|ModelRequest:None",
+            "agent-runtime/loop.stage|Before:ModelRequest",
+            "agent-runtime/loop.llm_request_pre_waterfall|",
+            "agent-runtime/loop.llm_reply_started|",
+            "agent-runtime/loop.llm_block_received|",
+            "agent-runtime/message.display|done",
+            "agent-runtime/loop.llm_chunk_received|",
+            "agent-runtime/loop.llm_block_received|",
+            "agent-runtime/loop.llm_reply_completed|Completed",
+            "agent-runtime/loop.phase|ModelRequest:Some(Completed)",
+            "agent-runtime/loop.stage|After:ModelRequest:Completed",
+            "agent-runtime/loop.stage|After:ToolExecution:NotExecuted",
+            "agent-runtime/loop.stage|TurnEnd",
+            "agent-runtime/loop.lifecycle|AfterTurnEnd",
+            "agent-runtime/loop.stage|Finalized:true",
+            "agent-runtime/loop.continuation|",
+            "agent-runtime/loop.lifecycle|BeforeLoopEnd",
+            "agent-runtime/loop.stage|LoopEnd:Completed",
+            "agent-runtime/agent.completed|Completed",
+            "agent-runtime/agent.status_changed|",
+        ]
     );
 }

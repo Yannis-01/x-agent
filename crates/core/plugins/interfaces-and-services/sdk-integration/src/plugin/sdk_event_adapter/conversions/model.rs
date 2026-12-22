@@ -1,5 +1,6 @@
 //! 将公开模型事实转换为 SDK 契约。会话标识只信任已绑定的外层。
 use super::{AdaptedEvent, EventAdapter};
+use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopError, LoopErrorReason};
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::model::{
     EventModelCatalogEmptyProperties, EventModelPermissionLostProperties,
@@ -9,8 +10,9 @@ use core_wire::events::{
     catalog::EventCatalogModelUpdatedProperties,
     providers::EventProvidersRefreshedProperties,
     session::{
-        EventSessionErrorProperties, EventSessionErrorPropertiesError,
-        EventSessionErrorPropertiesResult, UnknownError, UnknownErrorData, UnknownErrorName,
+        ConnectionError, ConnectionErrorData, ConnectionErrorName, EventSessionErrorProperties,
+        EventSessionErrorPropertiesError, EventSessionErrorPropertiesResult, UnknownError,
+        UnknownErrorData, UnknownErrorName,
     },
     streaming::EventStreamingFallbackProperties,
 };
@@ -151,6 +153,43 @@ pub(super) fn streaming_fallback(event: &PublicEventEnvelope) -> Converted {
         message,
     })
     .map(Some)
+}
+
+/// 仅匹配最后一次模型请求的公开错误码，不按自由文本或失败大类推断。
+pub(super) fn terminal_connection_error(
+    error: &LoopError,
+) -> Option<EventSessionErrorPropertiesError> {
+    if error.phase != ErrorPhase::ModelRequest {
+        return None;
+    }
+    let (error_code, code, message) = match (&error.reason, error.message.as_str()) {
+        (LoopErrorReason::Transient, code)
+            if code == core_contracts::ErrorCategory::Timeout.code() =>
+        {
+            (
+                Some("ConnectionError_001".into()),
+                "api_timeout",
+                "Request timed out",
+            )
+        }
+        (LoopErrorReason::HandlerFailed, "unexpected_eof") => (
+            None,
+            "unexpected_eof",
+            "Connection closed before the model finished responding",
+        ),
+        _ => return None,
+    };
+    Some(EventSessionErrorPropertiesError::ConnectionError(
+        ConnectionError {
+            name: ConnectionErrorName::ConnectionError,
+            error_code,
+            data: ConnectionErrorData {
+                code: Some(code.into()),
+                message: message.into(),
+                provider_id: None,
+            },
+        },
+    ))
 }
 
 pub(super) fn session_retry(event: &PublicEventEnvelope) -> Converted {

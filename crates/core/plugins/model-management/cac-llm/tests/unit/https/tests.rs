@@ -1456,12 +1456,10 @@ fn http_failure_normalization_preserves_status_and_only_recognized_details() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
+async fn stream_idle_deadline_resets_on_body_chunks_across_codecs() {
     const CHAT_HEADER: &str = "data: {\"id\":\"message\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
-    const CHAT_FINISH_AND_USAGE: &str = concat!(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
-    );
+    const CHAT_REASONING: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n";
     const CHAT_TEXT: &str =
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
     const CHAT_TERMINAL: &str = concat!(
@@ -1485,13 +1483,13 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
             "owner".into(),
         )
     };
-    let first_content = Duration::from_millis(35);
+    let header_timeout = Duration::from_millis(35);
     let read_idle = Duration::from_millis(20);
     for (protocol, header, metadata, text, terminal) in [
         (
             HttpsModelProtocol::OpenAiChat,
             CHAT_HEADER,
-            CHAT_FINISH_AND_USAGE,
+            CHAT_REASONING,
             CHAT_TEXT,
             CHAT_TERMINAL,
         ),
@@ -1543,7 +1541,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                         body_frames(
                             timed_sse(frames),
                             context,
-                            SseTimers::from_durations(first_content, read_idle),
+                            SseTimers::from_durations(header_timeout, read_idle),
                             codec.has_model_content,
                         )
                         .map(|item| {
@@ -1564,19 +1562,19 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
         ])
         .collect::<Vec<_>>()
         .await;
-        assert!(matches!(timed_out.as_slice(), [
-            Ok(Chunk::Start(_)),
-            Ok(Chunk::Finish(Err(failure))),
-        ] if failure.to_public_error().code == "timeout"));
+        assert!(
+            matches!(timed_out.last(), Some(Ok(Chunk::Finish(Err(failure))))
+            if failure.diagnostics().and_then(|d| d.cause) == Some(core_contracts::ModelFailureCause::StreamIdleTimeout))
+        );
         let elapsed = started.elapsed();
-        assert!(elapsed >= first_content && elapsed < Duration::from_millis(50));
+        assert_eq!(elapsed, Duration::from_millis(40) + read_idle);
 
         let started = tokio::time::Instant::now();
         let completed = decode([
             (0, header),
+            (10, HEARTBEAT),
+            (10, HEARTBEAT),
             (10, text),
-            (10, HEARTBEAT),
-            (10, HEARTBEAT),
             (10, terminal),
         ])
         .collect::<Vec<_>>()
@@ -1585,7 +1583,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
             matches!(completed.last(), Some(Ok(Chunk::Finish(Ok(reply))))
             if matches!(reply.content.as_slice(), [model_access_contracts::inference::ContentBlock::Text { text, .. }] if text == "Hello"))
         );
-        assert!(started.elapsed() > first_content);
+        assert!(started.elapsed() > header_timeout);
         if protocol == HttpsModelProtocol::OpenAiChat {
             let thinking = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n";
             let completed = decode([

@@ -21,13 +21,21 @@ use std::{
 mod tests;
 
 const DEFAULT_RETRIES: u32 = 10;
+const STREAM_RETRIES: u32 = 5;
 
 type AttemptStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
 
 enum AttemptItem {
     Header,
+    Delta,
     Visible,
-    Terminal(Option<ErrorCategory>),
+    Terminal(Option<RetryReason>),
+}
+
+#[derive(Clone, Copy)]
+struct RetryReason {
+    category: ErrorCategory,
+    stream_interrupted: bool,
 }
 
 pub(super) struct RetryAdapter {
@@ -103,15 +111,14 @@ impl RetryAdapter {
                     result
                         .as_ref()
                         .err()
-                        .filter(|error| {
-                            error.usage.is_none()
-                                && retryable(
-                                    error.category,
-                                    error.upstream_status(),
-                                    error.diagnostics(),
-                                )
-                        })
-                        .map(|error| error.category),
+                        .filter(|error| error.usage.is_none())
+                        .and_then(|error| {
+                            retry_reason(
+                                error.category,
+                                error.upstream_status(),
+                                error.diagnostics(),
+                            )
+                        }),
                 ),
                 _ => AttemptItem::Visible,
             },
@@ -120,7 +127,7 @@ impl RetryAdapter {
         .expect("legacy stream construction is infallible")
     }
 
-    /// Retry before publishing content. Hold the header until the attempt becomes visible.
+    /// 只有支持尝试边界的结构化流允许在增量后恢复；完成块和用量禁止重放。
     fn retry_stream<'a, T: Send + 'a>(
         &self,
         mut context: CallContext,
@@ -159,12 +166,14 @@ impl RetryAdapter {
             loop {
                 let mut header = None;
                 let mut visible = false;
+                let mut committed = false;
                 let (terminal, retry_reason) = loop {
                     match source.next().await {
                         Some(chunk) => match classify(&chunk) {
                             AttemptItem::Header if !visible && header.is_none() => header = Some(chunk),
                             AttemptItem::Terminal(reason) => break (chunk, reason),
-                            _ => {
+                            item => {
+                                committed |= !matches!(item, AttemptItem::Delta);
                                 if let Some(header) = header.take() {
                                     yield header;
                                 }
@@ -175,8 +184,13 @@ impl RetryAdapter {
                         None => break (terminal_error(ErrorCategory::Validation), None),
                     }
                 };
-                let may_retry = retry_reason.is_some() && !visible
-                    && budget.can_replay() && context.model_route_still_current();
+                let retries = budget.attempt() - 1;
+                // 流中断复用物理尝试预算，不能延长调用方的绝对截止时间。
+                let interrupted = retry_reason.is_some_and(|r| r.stream_interrupted);
+                let retry_limit = if interrupted { max_retries.min(STREAM_RETRIES) } else { max_retries };
+                let may_retry = retry_reason.is_some() && retries < retry_limit
+                    && !committed && (interrupted || (!visible && budget.can_replay()))
+                    && context.model_route_still_current();
                 drop(source);
                 if !may_retry {
                     if let Some(header) = header {
@@ -185,20 +199,19 @@ impl RetryAdapter {
                     yield terminal;
                     return;
                 }
-                let retries = budget.attempt() - 1;
                 let wait = retry_after.get().copied().unwrap_or_else(|| backoff(retries));
                 let Some(next) = Instant::now().checked_add(wait).filter(|next| *next < context.deadline) else {
                     yield terminal;
                     return;
                 };
-                if let Some(error_category) = retry_reason.filter(|_| !context.is_cancelled()) {
+                if let Some(RetryReason { category: error_category, .. }) = retry_reason.filter(|_| !context.is_cancelled()) {
                     observe_attempt(AttemptEvent::RetryScheduled(
                         cac_llm_contracts::request_log::RetryDecision {
-                            retry_number: retries + 1, max_retries, delay: wait, error_category,
+                            retry_number: retries + 1, max_retries: retry_limit, delay: wait, error_category,
                         },
                     ));
                 }
-                if retry_reason == Some(ErrorCategory::Timeout) {
+                if retry_reason.is_some_and(|r| r.category == ErrorCategory::Timeout) {
                     observe_attempt(AttemptEvent::RetryTimeout);
                 }
                 while Instant::now() < next && !context.is_cancelled() && context.model_route_still_current() {
@@ -329,6 +342,10 @@ impl ModelAdapter for RetryAdapter {
             move |context| inner.stream_structured(call.clone(), context, limit),
             |chunk| match chunk {
                 Chunk::Start(_) => AttemptItem::Header,
+                Chunk::BlockStart { .. }
+                | Chunk::TextDelta { .. }
+                | Chunk::ReasoningDelta { .. }
+                | Chunk::ToolCallDelta { .. } => AttemptItem::Delta,
                 Chunk::Finish(result) => AttemptItem::Terminal(
                     result
                         .as_ref()
@@ -338,9 +355,10 @@ impl ModelAdapter for RetryAdapter {
                                 && error.retry_advice != Some(false)
                                 && !error.switch_requested
                                 && error.recovery_hint.is_none()
-                                && retryable(error.category, error.status_code, error.diagnostics())
                         })
-                        .map(|error| error.category),
+                        .and_then(|error| {
+                            retry_reason(error.category, error.status_code, error.diagnostics())
+                        }),
                 ),
                 _ => AttemptItem::Visible,
             },
@@ -357,37 +375,49 @@ impl ModelAdapter for RetryAdapter {
     }
 }
 
-fn retryable(
+fn retry_reason(
     category: ErrorCategory,
     status: Option<u16>,
     diagnostics: Option<&core_contracts::ModelFailureDiagnostics>,
-) -> bool {
-    use core_contracts::ModelFailureCause as Cause;
-    // Unavailable 还包含永久错误（如 404）、证书和协议失败，不能按大类重放。
-    if !matches!(
+) -> Option<RetryReason> {
+    use core_contracts::{ModelFailureCause as Cause, ModelFailureStage as Stage};
+    let cause = diagnostics.and_then(|d| d.cause);
+    let stream_interrupted = status.is_none_or(|code| (200..300).contains(&code))
+        && match category {
+            ErrorCategory::Timeout => matches!(
+                cause,
+                Some(Cause::FirstTokenTimeout | Cause::StreamIdleTimeout)
+            ),
+            ErrorCategory::Unavailable => {
+                cause == Some(Cause::UnexpectedEof)
+                    && diagnostics.and_then(|d| d.stage) == Some(Stage::ResponseBody)
+            }
+            _ => false,
+        };
+    // 仅明确的流中断允许丢弃未完成的增量。其他瞬态失败仍限于输出前恢复。
+    let transient = matches!(
         category,
-        ErrorCategory::RateLimited | ErrorCategory::Unavailable | ErrorCategory::Timeout
-    ) {
-        return false;
-    }
-    match status {
-        Some(408 | 429 | 500 | 502 | 503 | 504 | 529) => true,
+        ErrorCategory::RateLimited | ErrorCategory::Unavailable
+    ) && match status {
+        Some(429 | 500 | 502 | 503 | 529) => true,
         Some(code) if !(200..300).contains(&code) => false,
         _ => {
-            matches!(
-                category,
-                ErrorCategory::Timeout | ErrorCategory::RateLimited
-            ) || matches!(
-                diagnostics.and_then(|d| d.cause),
-                Some(
-                    Cause::ConnectionReset
-                        | Cause::ConnectionRefused
-                        | Cause::ConnectionAborted
-                        | Cause::BrokenPipe
+            category == ErrorCategory::RateLimited
+                || matches!(
+                    cause,
+                    Some(
+                        Cause::ConnectionReset
+                            | Cause::ConnectionRefused
+                            | Cause::ConnectionAborted
+                            | Cause::BrokenPipe
+                    )
                 )
-            )
         }
-    }
+    };
+    (stream_interrupted || transient).then_some(RetryReason {
+        category,
+        stream_interrupted,
+    })
 }
 
 fn backoff(attempt: u32) -> Duration {

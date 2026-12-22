@@ -339,6 +339,7 @@ impl HttpsModelProvider {
         });
         let timers = attempt_timers(
             context.deadline.saturating_duration_since(Instant::now()),
+            encoded.streaming,
             crate::env_access::timeouts(encoded.streaming),
         );
         let signal = signal.clone();
@@ -492,6 +493,10 @@ fn hooked_stream(
                 while let Some(mut chunk) = agent_model_inference_support::with_provider_mapper(
                     provider.error_mapper.clone(), chunks.next(),
                 ).await {
+                    // 外层重新开流时局部 attempt 从 1 开始，消费方按物理尝试号清空未完成的增量。
+                    if let Chunk::Start(header) = &mut chunk {
+                        header.attempt_id = physical_attempt;
+                    }
                     if let Some(history) = &provider.history
                         && matches!(&source, AttemptSource::Structured { call, .. } if call.purpose == CallPurpose::Primary)
                         && let Chunk::Finish(Ok(reply)) = &chunk

@@ -136,6 +136,94 @@ async fn releases_upstream_frames_before_completed_block_or_failed_finish() {
     }
 }
 
+fn gateway_with_tail(tail: &str, mode: UsageMode) -> ModelChunkStream<'static> {
+    let base = GATEWAY_REPLY.replace(&format!(",\"usage\":{MATCHING_USAGE}"), "");
+    let body = format!("{base}data: {tail}\n\ndata: [DONE]\n\n");
+    chunks(Full::new(Bytes::from(body)), &[], test_context(), mode)
+}
+
+#[tokio::test]
+async fn gateway_accepts_only_empty_usage_placeholders_after_finish() {
+    for choice in [
+        r#"{"index":0,"delta":{},"finish_reason":null}"#,
+        r#"{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":null,"tool_calls":[]}}"#,
+        r#"{"index":0,"delta":null}"#,
+        r#"{"index":0}"#,
+    ] {
+        let tail = format!(r#"{{"choices":[{choice}],"usage":{MATCHING_USAGE}}}"#);
+        let output = gateway_with_tail(&tail, UsageMode::GatewayFinal)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(output.as_slice(), [
+            ModelChunk::Start(_),
+            ModelChunk::TextDelta { text, .. },
+            ModelChunk::BlockCompleted { .. },
+            ModelChunk::Finish(Ok(reply)),
+        ] if text == "hello" && reply.usage.input_tokens == 91 && reply.usage.output_tokens == 17));
+        let strict = gateway_with_tail(&tail, UsageMode::Strict)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(strict.last(), Some(ModelChunk::Finish(Err(e))) if e.public_code()=="protocol")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_never_discards_late_output_or_conflicting_receipts() {
+    for choices in [
+        r#"[{"index":0,"delta":{"content":"late"}}]"#,
+        r#"[{"index":0,"delta":{"reasoning":"late"}}]"#,
+        r#"[{"index":0,"delta":{"reasoning_details":[{}]}}]"#,
+        r#"[{"index":0,"delta":{"refusal":"late"}}]"#,
+        r#"[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]"#,
+        r#"[{"index":0,"delta":{"function_call":{}}}]"#,
+        r#"[{"index":0,"delta":{"role":"user"}}]"#,
+        r#"[{"index":0,"delta":{},"finish_reason":"stop"}]"#,
+        r#"[{"index":1,"delta":{}}]"#,
+        r#"[{"index":0},{"index":0}]"#,
+        r#"[{"index":0,"message":{"content":"late"}}]"#,
+    ] {
+        let tail = format!(r#"{{"choices":{choices},"usage":{MATCHING_USAGE}}}"#);
+        let stream = gateway_with_tail(&tail, UsageMode::GatewayFinal)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(stream.last(), Some(ModelChunk::Finish(Err(e))) if e.public_code()=="protocol")
+        );
+    }
+    for tail in [
+        r#"{"choices":[{"index":0,"delta":{}}]}"#,
+        r#"{"choices":[{"index":0}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":4}}"#,
+    ] {
+        let stream = gateway_with_tail(tail, UsageMode::GatewayFinal)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(stream.last(), Some(ModelChunk::Finish(Err(e))) if e.public_code()=="protocol")
+        );
+    }
+    for (receipt, valid) in [
+        (MATCHING_USAGE, true),
+        (r#"{"prompt_tokens":1,"completion_tokens":2}"#, false),
+    ] {
+        let body = format!(
+            "{GATEWAY_REPLY}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}}}}],\"usage\":{receipt}}}\n\ndata: [DONE]\n\n"
+        );
+        let stream = chunks(
+            Full::new(Bytes::from(body)),
+            &[],
+            test_context(),
+            UsageMode::GatewayFinal,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            matches!(stream.last(), Some(ModelChunk::Finish(result)) if result.is_ok() == valid)
+        );
+    }
+}
+
 fn gateway_output(extra_usage: &str, mode: UsageMode) -> ModelChunkStream<'static> {
     let body = format!(
         "{}data: {{\"choices\":[],\"usage\":{extra_usage}}}\n\ndata: [DONE]\n\n",

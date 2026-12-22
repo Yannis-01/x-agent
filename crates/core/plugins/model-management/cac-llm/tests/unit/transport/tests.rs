@@ -66,16 +66,25 @@ fn certificate_errors_keep_the_public_network_failure_contract() {
 #[test]
 fn attempt_timers_are_bounded_by_the_callers_remaining_budget() {
     let secs = Duration::from_secs;
-    let defaults = attempt_timers(secs(3600), (None, None));
-    assert_eq!(defaults.first_token, secs(480));
-    assert_eq!(defaults.stream_idle, secs(480));
-    assert_eq!(defaults.end_to_end, secs(1800));
-    let custom = attempt_timers(secs(900), (Some(secs(20)), Some(secs(650))));
+    let defaults = attempt_timers(secs(3600), true, (None, None));
+    assert_eq!(defaults.first_token, secs(300));
+    assert_eq!(defaults.stream_idle, secs(300));
+    assert_eq!(defaults.end_to_end, secs(3600));
+    assert_eq!(defaults.connect, secs(1800));
+    assert_eq!(
+        attempt_timers(secs(3600), false, (None, None)).end_to_end,
+        secs(1800)
+    );
+    assert_eq!(
+        attempt_timers(secs(3600), true, (None, Some(secs(2100)))).end_to_end,
+        secs(2100)
+    );
+    let custom = attempt_timers(secs(900), true, (Some(secs(20)), Some(secs(650))));
     assert_eq!(custom.first_token, secs(20));
     assert_eq!(custom.stream_idle, secs(20));
     assert_eq!(custom.end_to_end, secs(650));
     for limit in [secs(0), secs(8)] {
-        let capped = attempt_timers(limit, (None, Some(secs(3000))));
+        let capped = attempt_timers(limit, true, (None, Some(secs(3000))));
         assert_eq!(
             capped,
             TimerSet {

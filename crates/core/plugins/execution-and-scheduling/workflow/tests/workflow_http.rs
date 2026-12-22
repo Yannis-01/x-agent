@@ -525,14 +525,14 @@ async fn registered_workflow_paths_reach_the_service_with_camel_case_captures() 
     let results = [
         post_json(
             &router,
-            "/workflow/unknown/run",
+            "/api/v2/workflow/unknown/run",
             json!({"session_id": "s1"}),
         )
         .await,
-        get(&router, "/workflow/missing").await,
-        post(&router, "/workflow/missing/abort").await,
-        post(&router, "/workflow/missing/agents/a/skip").await,
-        post(&router, "/workflow/missing/agents/a/retry").await,
+        get(&router, "/api/v2/workflow/missing").await,
+        post(&router, "/api/v2/workflow/missing/abort").await,
+        post(&router, "/api/v2/workflow/missing/agents/a/skip").await,
+        post(&router, "/api/v2/workflow/missing/agents/a/retry").await,
     ];
     for (status, body) in results {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
