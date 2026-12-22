@@ -13,6 +13,7 @@ use context_management_contracts::{session_slug, validate_session_id};
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
+use core_wire::responses::session::{Session as WireSession, SessionParentType, SessionTime};
 use permission_contracts::PERMISSION_MODE_META_NAME;
 
 /// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
@@ -81,77 +82,77 @@ pub(super) async fn ensure_session_open(
     Ok(())
 }
 
-/// 会话当前生效的权限模式，取自会话元数据。
-///
-/// 模式由权限插件保存：它在首次建立会话的权限记录和每次切换时，把生效的模式写进会话元数据的
-/// [`PERMISSION_MODE_META_NAME`]。会话条目里记录的模式只在创建时写入，切换后不更新，不能作为
-/// 来源。这里不向权限插件查询：那需要会话插件依赖权限插件，权限插件就绪时会话路由会被重启。
-/// 元数据里还没有记录（会话刚建立且尚未做过权限判定），或模式不是契约里的已知模式时为 `None`。
-fn metadata_permission_mode(item: &SessionResponse) -> Option<&str> {
-    item.metadata
-        .get(PERMISSION_MODE_META_NAME)?
-        .as_str()
-        .filter(|mode| is_known_permission_mode(mode))
+/// SDK 将两个计数声明为 f64。沿用整数输出，避免小数后缀及大整数精度损失。
+#[derive(serde::Serialize)]
+pub(super) struct SessionProjection {
+    #[serde(flatten)]
+    session: WireSession,
+    #[serde(rename = "fileSize", skip_serializing_if = "Option::is_none")]
+    file_size: Option<u64>,
+    #[serde(rename = "messageCount", skip_serializing_if = "Option::is_none")]
+    message_count: Option<u64>,
 }
 
-/// 契约的 `permission_mode` 是固定的枚举；插件里的自定义模式不在其中，输出它会让按契约
-/// 解析的调用方整条响应失败。
-fn is_known_permission_mode(mode: &str) -> bool {
-    serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode)).is_ok()
+pub(super) fn session_projection(item: &SessionResponse) -> SessionProjection {
+    let time = &item.info.time;
+    // 权限切换后以元数据为准。自定义模式只保留在 metadata，避免 SDK 枚举解析失败。
+    let permission_mode = item
+        .metadata
+        .get(PERMISSION_MODE_META_NAME)
+        .and_then(|v| v.as_str())
+        .and_then(|mode| {
+            serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode)).ok()
+        });
+    let session = WireSession {
+        id: item.info.id.to_string(),
+        slug: session_slug(item.info.id.as_str()),
+        directory: item.info.directory.to_string_lossy().into_owned(),
+        project_id: item.info.project_id.clone(),
+        version: item.info.version.clone().unwrap_or_default(),
+        title: item.title.clone().unwrap_or_default(),
+        metadata: Some(item.metadata.clone().into_iter().collect()),
+        time: SessionTime {
+            created: time.created.unwrap_or_default() as f64,
+            updated: time.updated.map(|ms| ms as f64),
+            archived: time.archived.as_deref().and_then(|ms| ms.parse().ok()),
+            compacting: None,
+        },
+        tag: item.tag.clone().map(Some),
+        parent_id: item.info.parent_id.as_ref().map(ToString::to_string),
+        parent_type: item.info.parent_type.map(|kind| match kind {
+            ParentType::Root => SessionParentType::Root,
+            ParentType::ForkRoot => SessionParentType::ForkRoot,
+            ParentType::Parent => SessionParentType::Parent,
+        }),
+        permission_mode,
+        workspace_id: None,
+        path: None,
+        summary: None,
+        cost: None,
+        tokens: None,
+        share: None,
+        agent: None,
+        model: None,
+        permission: None,
+        revert: None,
+        first_prompt: None,
+        custom_title: None,
+        git_branch: None,
+        status: None,
+        active_prompt_id: None,
+        active_message_id: None,
+        file_size: None,
+        message_count: None,
+    };
+    SessionProjection {
+        session,
+        file_size: item.file_size,
+        message_count: item.message_count,
+    }
 }
 
 pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
-    let time = &item.info.time;
-    let mut time_json = serde_json::json!({
-        "created": time.created.map(|millis| millis as f64).unwrap_or_default(),
-    });
-    if let Some(updated) = time.updated {
-        time_json["updated"] = serde_json::json!(updated as f64);
-    }
-    // 归档时间是转录的修改时间（epoch 毫秒）；未归档时省略，契约不输出 null。
-    if let Some(archived) = time
-        .archived
-        .as_deref()
-        .and_then(|millis| millis.parse::<f64>().ok())
-    {
-        time_json["archived"] = serde_json::json!(archived);
-    }
-    let mut value = serde_json::json!({
-        "id": item.info.id.to_string(),
-        // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
-        "slug": session_slug(item.info.id.as_str()),
-        "directory": item.info.directory.to_string_lossy(),
-        "projectID": item.info.project_id,
-        "version": item.info.version.clone().unwrap_or_default(),
-        "time": time_json,
-        // 契约的 title 是必填字符串。
-        "title": item.title.clone().unwrap_or_default(),
-        "metadata": item.metadata,
-    });
-    // 可选字段没有值时省略：契约用 `present` 解析，显式 null 会被当成类型错误。
-    if let Some(tag) = item.tag.as_ref() {
-        value["tag"] = serde_json::json!(tag);
-    }
-    if let Some(file_size) = item.file_size {
-        value["fileSize"] = serde_json::json!(file_size);
-    }
-    if let Some(message_count) = item.message_count {
-        value["messageCount"] = serde_json::json!(message_count);
-    }
-    // 契约用 `present` 解析可选字段，null 会被当成类型错误；没有父会话时省略这个键。
-    if let Some(parent) = item.info.parent_id.as_ref() {
-        value["parentID"] = serde_json::json!(parent.to_string());
-    }
-    // 形态：只有「转录在父会话目录的 `subagents/` 下」才断言 `parent`。没有记录时省略这个键
-    // （契约的可选字段用 `present` 解析，`null` 会被当成类型错误）。
-    if let Some(parent_type) = item.info.parent_type {
-        value["parentType"] = serde_json::json!(parent_type_name(parent_type));
-    }
-    // 契约的可选字段 `permission_mode`：取不到生效的模式时省略这个键。
-    if let Some(mode) = metadata_permission_mode(item) {
-        value["permission_mode"] = serde_json::json!(mode);
-    }
-    value
+    serde_json::json!(session_projection(item))
 }
 
 /// 派发 `post/session/get` waterfall：订阅方（会话元数据、用量、选模、生态兼容等领域）在会话对象上
@@ -184,12 +185,3 @@ pub(super) async fn dispatch_info_get_waterfall(
 #[cfg(test)]
 #[path = "../../../tests/unit/codeagent/session_view/tests.rs"]
 mod tests;
-
-/// 父子关系形态的线上取值。
-fn parent_type_name(parent_type: ParentType) -> &'static str {
-    match parent_type {
-        ParentType::Root => "root",
-        ParentType::ForkRoot => "fork_root",
-        ParentType::Parent => "parent",
-    }
-}

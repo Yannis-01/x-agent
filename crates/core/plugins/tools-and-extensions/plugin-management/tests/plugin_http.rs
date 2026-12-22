@@ -219,26 +219,33 @@ async fn the_launcher_reads_and_writes_plugin_management() {
 
 #[tokio::test]
 async fn enabling_a_builtin_keeps_the_scope_and_empty_reverse_dependents() {
-    let fixture = start_with_settings(true).await;
-    let (status, body) = request(
-        &fixture.router,
-        Method::POST,
-        "/api/v2/plugin/enable",
-        Some(RequestPrincipal::Launcher),
-        Some(json!({"pluginId":"gopls-lsp@builtin", "enabled":true})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "success": true,
-            "message": "gopls-lsp@builtin enabled at user scope",
-            "pluginId": "gopls-lsp@builtin",
-            "scope": "user",
-            "reverseDependents": []
-        })
-    );
+    for request_body in [
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true}),
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true,"directory":null}),
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true,"scope":"project","workspace":"demo"}),
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true,"scope":"legacy","workspace":null}),
+    ] {
+        let fixture = start_with_settings(true).await;
+        let (status, body) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/v2/plugin/enable",
+            Some(RequestPrincipal::Launcher),
+            Some(request_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "success": true,
+                "message": "gopls-lsp@builtin enabled at user scope",
+                "pluginId": "gopls-lsp@builtin",
+                "scope": "user",
+                "reverseDependents": []
+            })
+        );
+    }
 }
 
 #[tokio::test]

@@ -76,3 +76,20 @@ fn session_json_omits_absent_optional_fields() {
     assert_eq!(parsed.file_size, None);
     assert_eq!(parsed.message_count, None);
 }
+
+#[test]
+fn session_list_preserves_integer_counts_and_optional_fields() {
+    let mut item = response(serde_json::json!({}));
+    item.file_size = Some(9_007_199_254_740_993);
+    item.message_count = Some(0);
+    item.tag = Some("tag".into());
+    item.info.parent_type = Some(ParentType::ForkRoot);
+    let value = serde_json::json!([session_projection(&item)]);
+    assert_eq!(value[0]["fileSize"].as_u64(), item.file_size);
+    assert_eq!(value[0]["messageCount"].as_u64(), Some(0));
+    assert_eq!(value[0]["tag"], "tag");
+    assert_eq!(value[0]["parentType"], "fork_root");
+    assert!(value[0].get("parentID").is_none());
+    assert!(value[0].get("permission_mode").is_none());
+    serde_json::from_value::<core_wire::responses::session::SessionListResponse200>(value).unwrap();
+}
