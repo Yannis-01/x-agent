@@ -266,6 +266,19 @@ class Generator:
             self.paths[name] = f"crate::{home[0]}::{home[1]}::{rust_name}"
 
     def recursive_refs(self):
+        # Box breaks recursive struct layout, but Rust must expand type aliases
+        # even behind Box. Reject chains made entirely of top-level references.
+        aliases = {name: ref_name(schema) for name, schema in self.schemas.items()
+                   if isinstance(schema, dict) and "$ref" in schema}
+        while aliases:
+            current = next(iter(aliases))
+            chain = set()
+            while current in aliases:
+                chain.add(current)
+                current = aliases.pop(current)
+            if current in chain:
+                raise ValueError(f"Rust type alias cycle at OpenAPI component {current}")
+
         graph = {name: set(references(schema)) for name, schema in self.schemas.items()}
         result = set()
         for name, neighbors in graph.items():

@@ -275,6 +275,14 @@ fn reply_stream<const N: usize>(data: [&str; N]) -> AdapterChunkStream {
 }
 
 fn stream_with_tags<const N: usize>(data: [&str; N], tags: bool) -> AdapterChunkStream {
+    stream_with_mode(data, tags, UsageMode::Strict)
+}
+
+fn stream_with_mode<const N: usize>(
+    data: [&str; N],
+    tags: bool,
+    mode: UsageMode,
+) -> AdapterChunkStream {
     use model_access_contracts::inference::Frame;
 
     let frames = FrameStream {
@@ -301,9 +309,39 @@ fn stream_with_tags<const N: usize>(data: [&str; N], tags: bool) -> AdapterChunk
         wire_frames(frames),
         header,
         CancellationToken::new(),
-        UsageMode::Strict,
+        mode,
         tags,
     )
+}
+
+#[tokio::test]
+async fn gateway_tail_preserves_tool_action_and_waits_for_done() {
+    let tool = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"echo","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+    let tail =
+        r#"{"choices":[{"index":0,"delta":{}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    let events = stream_with_mode([tool, tail, tail, "[DONE]"], false, UsageMode::GatewayFinal)
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Ok(Chunk::Usage(_))))
+            .count(),
+        1
+    );
+    assert!(matches!(events.last(), Some(Ok(Chunk::Finish(Ok(reply))))
+        if reply.finish == StopReason::ToolUse && reply.content.len() == 1
+        && reply.usage.input_tokens == 7 && reply.usage.output_tokens == 3));
+
+    let truncated = stream_with_mode([tool, tail], false, UsageMode::GatewayFinal)
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(truncated.last(), Some(Ok(Chunk::Finish(Err(_))))));
+    assert!(
+        !truncated
+            .iter()
+            .any(|e| matches!(e, Ok(Chunk::BlockCompleted { .. })))
+    );
 }
 
 #[tokio::test]

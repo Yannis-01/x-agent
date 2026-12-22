@@ -24,6 +24,11 @@ jobs:
         run: bash .ci/check-core.sh
       - name: 准备 Rust 格式化工具
         run: command -v rustfmt >/dev/null || rustup component add rustfmt
+      # PR 的统一构建可能在导出契约时就编译旧客户端，先检查复用的生成物。
+      - name: 检查预生成的 Rust 客户端类型
+        "on": [merge_request]
+        run: python3 -B scripts/ensure_rust_sdk.py
+        log: ensure-rust-sdk.log
       - name: Export OpenAPI contracts
         if: exists('crates/core/contracts/core-openapi/Cargo.toml')
         run: python3 -B scripts/export_openapi.py
