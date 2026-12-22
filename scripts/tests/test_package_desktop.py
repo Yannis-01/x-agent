@@ -178,3 +178,87 @@ class DesktopBuildEnvironmentTests(unittest.TestCase):
         gitattributes = (repo_root / ".gitattributes").read_text(encoding="utf-8")
         self.assertIn("/.ci/zig-toolchain/* text eol=lf", gitattributes)
 
+
+
+FAKE_CARGO = r"""
+import json, os, sys
+from pathlib import Path
+counter = Path(os.environ["FAKE_CARGO_COUNTER"])
+attempt = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(attempt))
+if attempt <= int(os.environ["FAKE_CARGO_RACES"]):
+    sys.stderr.write("Error: Failed to setup clang-cl symlink\n")
+    sys.stderr.write("    failed to remove file `clang-cl`: No such file or directory (os error 2)\n")
+    sys.exit(1)
+if os.environ.get("FAKE_CARGO_FAIL"):
+    sys.stderr.write("error[E0425]: cannot find value\n")
+    print(json.dumps({"reason": "build-finished", "success": False}))
+    sys.exit(101)
+exe = os.path.abspath("codeagent.exe")
+print(json.dumps({"reason": "compiler-artifact", "executable": exe,
+                  "package_id": "path+file:///w/core#codeagent-core@1.0.0",
+                  "target": {"name": "codeagent", "kind": ["bin"]}}))
+print(json.dumps({"reason": "build-finished", "success": True}))
+"""
+
+
+class XwinSetupRaceRetryTests(unittest.TestCase):
+    """Parallel cargo-xwin tracks race on the shared clang-cl symlink; compile_product retries it."""
+
+    def run_compile(self, races, *, backend=("xwin", "build"), fail=False):
+        import tempfile
+
+        common = sys.modules[desktop.compile_product.__module__]
+        real_popen = common.subprocess.Popen
+        with tempfile.TemporaryDirectory() as root:
+            workdir = Path(root)
+            env = {**os.environ, "FAKE_CARGO_COUNTER": str(workdir / "count"), "FAKE_CARGO_RACES": str(races)}
+            if fail:
+                env["FAKE_CARGO_FAIL"] = "1"
+
+            def fake_popen(command, **kwargs):
+                return real_popen([sys.executable, "-c", FAKE_CARGO], **kwargs)
+
+            with (
+                patch.object(common.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(common.time, "sleep") as sleep,
+            ):
+                try:
+                    result = common.compile_product(
+                        workdir, "stable", backend, "x86_64-pc-windows-msvc",
+                        {"codeagent": "codeagent-core"}, env, workdir / "target",
+                    )
+                    error = None
+                except common.ReleaseError as exc:
+                    result, error = None, exc
+            attempts = int((workdir / "count").read_text())
+        return result, error, attempts, sleep.call_count
+
+    def test_retries_xwin_symlink_race_until_success(self):
+        result, error, attempts, sleeps = self.run_compile(races=2)
+        self.assertIsNone(error)
+        self.assertEqual(list(result), ["codeagent"])
+        self.assertEqual((attempts, sleeps), (3, 2))
+
+    def test_gives_up_after_bounded_attempts(self):
+        common = sys.modules[desktop.compile_product.__module__]
+        _, error, attempts, _ = self.run_compile(races=99)
+        self.assertIsInstance(error, common.XwinSetupRace)
+        self.assertEqual(attempts, common.XWIN_SETUP_ATTEMPTS)
+
+    def test_real_compile_errors_are_not_retried(self):
+        common = sys.modules[desktop.compile_product.__module__]
+        _, error, attempts, sleeps = self.run_compile(races=0, fail=True)
+        self.assertIsInstance(error, common.ReleaseError)
+        self.assertNotIsInstance(error, common.XwinSetupRace)
+        self.assertEqual((attempts, sleeps), (1, 0))
+
+    def test_non_xwin_backends_never_retry(self):
+        common = sys.modules[desktop.compile_product.__module__]
+        _, error, attempts, sleeps = self.run_compile(races=1, backend=("zigbuild",))
+        self.assertIsInstance(error, common.XwinSetupRace)
+        self.assertEqual((attempts, sleeps), (1, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
