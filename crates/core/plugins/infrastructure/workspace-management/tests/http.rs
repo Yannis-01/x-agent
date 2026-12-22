@@ -193,8 +193,24 @@ async fn invalid_workspace_requests_yield_the_error_envelope() {
         None,
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"]["error_code"], "workspace.invalid_request");
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "workspace.not_found");
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // WORKSPACES-014 所用的不存在标识：格式同样不合法，仍应按不存在处理。
+    let (status, body) = send(
+        &harness,
+        axum::http::Method::GET,
+        "/api/v1/workspaces/ws-smoke-nonexistent-0000",
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "workspace.not_found");
+    assert_eq!(body["error"]["code"], "not_found");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("not found"), "{message}");
+    assert!(!body.to_string().contains("ws-smoke-nonexistent-0000"));
 
     for query in ["limit=0", "limit=-1", "limit=abc"] {
         let (status, body) = send(
@@ -428,8 +444,8 @@ async fn trust_by_directory_reports_risks_and_persists_consent() {
         None,
     )
     .await;
-    // V1 没有信任接口：这个路径按“标识为 trust 的 Workspace”处理，返回标识不合法。
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    // V1 没有信任接口：这个路径按“标识为 trust 的 Workspace”处理，返回不存在。
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 fn root_file(root: &std::path::Path, relative: &str) -> String {
