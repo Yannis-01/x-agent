@@ -34,8 +34,10 @@ use std::io;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::validate_session_id;
 use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::ServiceRef;
 use core_contracts::SessionId;
 use core_wire::requests::session::{SessionSideQuestionBody, SessionSideQuestionPath};
 use core_wire::responses::session::{
@@ -59,10 +61,12 @@ pub(super) fn register(
     btw: ContextBtw,
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, SIDE_QUESTION_V2_PATH, {
+        let sessions = ctx.get::<SessionService>().ok();
         move |Path(SessionSideQuestionPath { session_id }): Path<SessionSideQuestionPath>,
               Json(body): Json<SessionSideQuestionBody>| {
             let btw = btw.clone();
-            async move { post(btw, session_id, body).await }
+            let sessions = sessions.clone();
+            async move { post(btw, sessions, session_id, body).await }
         }
     })
 }
@@ -70,6 +74,7 @@ pub(super) fn register(
 /// 处理一次旁路提问：校验 → 装配并调用 → 按失败类型映射响应。
 async fn post(
     btw: ContextBtw,
+    sessions: Option<ServiceRef<SessionService>>,
     session_id: String,
     body: SessionSideQuestionBody,
 ) -> Result<Json<SideQuestionResponse>, ApiError> {
@@ -84,6 +89,19 @@ async fn post(
             "question must not be empty",
             &[],
         ));
+    }
+    // 先确认会话存在再执行预处理：未知会话返回 404，不递增 btwUseCount、不清缓存。
+    let Some(sessions) = sessions else {
+        return Err(session_unavailable());
+    };
+    let sid = id.clone();
+    let exists = sessions
+        .call_async(move |service, _| async move { service.api.session_exists(&sid).await })
+        .await
+        .map_err(|_| ApiError::internal("session read failed"))?
+        .map_err(|_| ApiError::internal("session read failed"))?;
+    if !exists {
+        return Err(session_unavailable());
     }
     // 命令预处理在进入旁路执行前调用（设计 3.1.6.6 + AR-BTW-06/07）：清本会话的
     // `sideQuestionCache`、递增 `btwUseCount`。空问题在上面已按参数非法拦下，不计入使用次数。

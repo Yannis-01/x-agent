@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use context_management_contracts::CancellationToken;
+use context_management_contracts::session::SessionError;
 use context_management_contracts::session::{Message, MessageBlock};
 use context_management_contracts::transcript::EntryType;
 use context_management_contracts::transcript::transcript::{
@@ -195,15 +196,22 @@ impl SessionExport {
         &self,
         request: &ExportRequest,
     ) -> Result<(TranscriptTarget, ReadParams, PathBuf), ExportError> {
-        let exists = self
-            .transcript
-            .api
-            .session_exists(&request.session_id)
-            .await
-            .map_err(|error| match error {
-                TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
-                other => ExportError::Transcript(other),
-            })?;
+        let exists = match &self.sessions {
+            Some(sessions) => sessions
+                .api
+                .session_exists(&request.session_id)
+                .await
+                .map_err(|error| export_session_error(error, &request.session_id))?,
+            None => self
+                .transcript
+                .api
+                .session_exists(&request.session_id)
+                .await
+                .map_err(|error| match error {
+                    TranscriptError::BackendUnavailable { .. } => ExportError::NotFound,
+                    other => ExportError::Transcript(other),
+                })?,
+        };
         if !exists {
             return Err(ExportError::NotFound);
         }
@@ -543,6 +551,21 @@ fn recorded_directory(init: Option<&InitInfo>) -> Result<PathBuf, ExportError> {
 
 fn write_error(error: std::io::Error) -> ExportError {
     ExportError::Write(error.kind().to_string())
+}
+
+/// 导出前的会话存在性查询失败：不存在与后端不可用按未找到处理，其余保留为转录失败。
+fn export_session_error(error: SessionError, session_id: &SessionId) -> ExportError {
+    match error {
+        SessionError::NotFound => ExportError::NotFound,
+        SessionError::Transcript(TranscriptError::BackendUnavailable { .. }) => {
+            ExportError::NotFound
+        }
+        SessionError::Transcript(error) => ExportError::Transcript(error),
+        other => ExportError::Transcript(TranscriptError::BackendError {
+            session_id: session_id.as_str().to_owned(),
+            reason: format!("{other:?}"),
+        }),
+    }
 }
 
 /// 条目顶层标记的子代理 ID。

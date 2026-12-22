@@ -36,6 +36,8 @@ struct FakeTranscript {
     main: Vec<EntryRecord>,
     agents: HashMap<String, Vec<EntryRecord>>,
     unavailable: bool,
+    /// 覆盖转录层存在性回答；用于确认导出优先使用 `SessionApi::session_exists`。
+    exists_override: Option<bool>,
     reads: Arc<Mutex<Vec<ReadCall>>>,
 }
 
@@ -152,7 +154,7 @@ impl TranscriptApi for FakeTranscript {
                     session_id: session_id.as_str().to_owned(),
                 });
             }
-            Ok(!self.main.is_empty())
+            Ok(self.exists_override.unwrap_or(!self.main.is_empty()))
         })
     }
 }
@@ -345,6 +347,31 @@ async fn export_reports_not_found_without_a_transcript_or_messages() {
         ));
     }
     assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+/// 已登记会话以 `SessionApi::session_exists` 为准，不被转录层的存在性回答误判。
+#[tokio::test]
+async fn export_uses_the_session_service_presence_for_registered_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = support::FakeSession::new();
+    let session_id = SessionId::from(SESSION);
+    fake.register(&session_id);
+    let (transcript_service, _reads) = exporter(FakeTranscript {
+        main: vec![message_record(1_u64, "m1", "Export me", json!({}))],
+        exists_override: Some(false),
+        ..Default::default()
+    });
+    let export = transcript_service.with_sessions(Arc::new(SessionService {
+        api: Box::new(fake),
+    }));
+
+    let receipt = export
+        .export(request(Some(dir.path()), Some("registered")), None)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.message_count, 1_usize);
+    assert!(receipt.file_path.is_file());
 }
 
 #[tokio::test]

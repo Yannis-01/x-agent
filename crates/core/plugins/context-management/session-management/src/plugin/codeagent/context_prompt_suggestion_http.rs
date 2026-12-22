@@ -37,6 +37,7 @@ use context_management_contracts::validate_session_id;
 use core_contracts::SessionId;
 use core_wire::responses::session::SuggestionResponse;
 
+use super::super::session_view::ensure_session_present;
 use crate::codeagent::context_prompt_suggestion::is_suppressed_reason;
 
 /// 日志 target，与业务模块一致。
@@ -79,25 +80,7 @@ async fn suggest(
     // 会话不存在时直接 404：此前所有读取失败都被吞成 200 全 null，客户端无法区分「会话 ID
     // 写错」与「这轮没有建议」，还会白跑一次门控与模型调用。
     if let Some(sessions) = sessions.as_ref() {
-        let sid = id.clone();
-        let exists = sessions
-            .call_async(move |service, _| async move {
-                if !service.api.session_exists(&sid).await? {
-                    return Ok::<bool, context_management_contracts::session::SessionError>(false);
-                }
-                let _ = service.api.open_session(&sid, None, None).await;
-                Ok(true)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(true);
-        if !exists {
-            return Err(ApiError::not_found(
-                "session.not_found",
-                "session not found",
-            ));
-        }
+        ensure_session_present(sessions, &id).await?;
     }
     match service.api.suggest_next(&id, None).await {
         Ok(suggestion) => Ok(Json(SuggestionResponse {

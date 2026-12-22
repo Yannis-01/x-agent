@@ -21,7 +21,7 @@ use core_openapi::v2::session::{
     SessionMediaListResponse,
 };
 
-use super::super::session_view::check_session_id;
+use super::super::session_view::{check_session_id, ensure_session_present};
 use crate::codeagent::session_media::SessionMedia;
 use crate::codeagent::session_media::path::{media_type_name, parse_media_type};
 
@@ -68,7 +68,8 @@ pub(super) fn register(
 
 /// 会话不存在时返回 404：媒体是会话的附属资源，孤儿会话目录不能让列表看起来「存在但为空」。
 ///
-/// 会话服务缺席或判定失败时不拦（媒体存储自己的文件系统判据仍在），避免把服务故障变成 404。
+/// 会话服务缺席时退化为媒体存储自己的文件系统判据；服务在场时存在性查询失败按内部错误返回，
+/// 不能当作“存在”放行。
 async fn reject_absent_session(
     sessions: Option<&ServiceRef<SessionService>>,
     session_id: &SessionId,
@@ -76,26 +77,7 @@ async fn reject_absent_session(
     let Some(sessions) = sessions else {
         return Ok(());
     };
-    let sid = session_id.clone();
-    let exists = sessions
-        .call_async(move |service, _| async move {
-            if !service.api.session_exists(&sid).await? {
-                return Ok::<bool, context_management_contracts::session::SessionError>(false);
-            }
-            let _ = service.api.open_session(&sid, None, None).await;
-            Ok(true)
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(true);
-    if exists {
-        return Ok(());
-    }
-    Err(ApiError::not_found(
-        "session.not_found",
-        "session not found",
-    ))
+    ensure_session_present(sessions, session_id).await
 }
 
 async fn list_media(

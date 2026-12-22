@@ -193,6 +193,21 @@ async fn an_unregistered_session_is_not_found() {
     );
 }
 
+#[tokio::test]
+async fn a_session_existence_failure_is_an_internal_error() {
+    let session = Arc::new(FakeSession::new());
+    session.fail_session_exists();
+    let mounted = Mounted::start(Arc::clone(&session), Reply::Text("continue")).await;
+
+    let (status, body) = mounted.post(SESSION).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let text = String::from_utf8(body).unwrap_or_default();
+    assert!(
+        text.contains("\"error\""),
+        "存在性查询失败不得伪装成 200 空建议，实际：{text}"
+    );
+}
+
 /// 直接构造一个只有系统提示与用户消息的会话，确认过滤/空结果也走 200。
 #[tokio::test]
 async fn a_filtered_candidate_returns_two_hundred_with_all_null() {
