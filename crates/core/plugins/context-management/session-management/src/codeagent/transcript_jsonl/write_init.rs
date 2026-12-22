@@ -5,6 +5,7 @@
 //! 大转录下完整记录树是纯浪费（1 GB 转录约多占数 GB 内存和多花数十秒）。这里分块流式扫描，
 //! 现代行只读行首的 `type` / `uuid` / `revision`，不再为每行构造并保留整棵 `Value`。
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -15,7 +16,7 @@ use context_management_contracts::transcript::transcript::{EntryRecord, EntryTyp
 use serde_json::Value;
 
 use super::format::{
-    BranchHead, RecordKind, UUID, branch_head, entry_message_count, format_version,
+    BranchHead, RecordKind, RevisionSource, UUID, branch_head, entry_message_count, format_version,
     parse_record_with_revision_source, record_kind,
 };
 use super::identity::IdentityState;
@@ -139,6 +140,9 @@ fn scan_target_blocking(path: &Path, target: &str) -> Result<Option<Revision>, (
         collect_bloom: false,
         ..ScanState::default()
     };
+    if let Ok(bytes) = fs::read(path) {
+        collect_explicit_revisions(&bytes[..complete_len(&bytes)], &mut state);
+    }
     let failed = if size > STREAMING_THRESHOLD_BYTES {
         scan_streaming(&mut file, &mut state)
     } else {
@@ -193,6 +197,10 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
         bloom: UuidBloom::for_file_len(size),
         ..ScanState::default()
     };
+    // 第一遍只收集显式修订号；第二遍才分配位置编号（与读取路径两遍口径一致）。
+    if let Ok(bytes) = fs::read(path) {
+        collect_explicit_revisions(&bytes[..complete_len(&bytes)], &mut state);
+    }
     let read_failed = if size > STREAMING_THRESHOLD_BYTES {
         scan_streaming(&mut file, &mut state)
     } else {
@@ -301,20 +309,40 @@ struct ScanState {
     format: Option<u64>,
     branch: Option<BranchHead>,
     max_revision: Option<Revision>,
+    /// 行内显式修订号（磁盘事实）。位置编号必须避开它们，读取与写入两侧同口径。
+    explicit_revisions: BTreeSet<Revision>,
     identity: IdentityState,
+}
+
+/// 预扫一遍，收集所有行内显式修订号（磁盘事实）。
+///
+/// 位置编号必须避开**整份文件**的显式编号（包括后面记录的编号），与读取路径
+/// `load::ensure_fallback_revisions_are_unique` 同口径；只看此前记录会让补号与后一条
+/// 显式编号重号（MR906-016）。现代行走行首快扫，其余行回退完整解析只取修订号。
+fn collect_explicit_revisions(body: &[u8], state: &mut ScanState) {
+    for line in body.split(|byte| *byte == b'\n') {
+        let line = strip_cr(line);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let revision = match scan_modern_line(line) {
+            Some(scanned) => Some(scanned.revision),
+            None => parse_record_with_revision_source(line, 0)
+                .filter(|(_, source)| *source != RevisionSource::Fallback)
+                .map(|(record, _)| record.revision),
+        };
+        if let Some(revision) = revision {
+            state.explicit_revisions.insert(revision);
+        }
+    }
 }
 
 fn process_line(line: &[u8], state: &mut ScanState) {
     // 首条可解析记录必须完整解析（格式版本与分支指针只在第一条上），之后的现代行走行首快扫。
     if state.records > 0 {
         if let Some(scanned) = scan_modern_line(line) {
-            // 分支指针不占修订号：与读取路径（`load::normalize_branch_pointer`）同口径，
-            // 显式修订号和按位置推算的修订号都整体前移一位，读到的修订号与续号起点一致。
-            let revision = if state.first_is_branch {
-                scanned.revision.saturating_sub(1)
-            } else {
-                scanned.revision
-            };
+            // 显式修订号是磁盘事实，原样保留（分支指针只影响按位置推算的编号）。
+            let revision = scanned.revision;
             state.records += 1;
             state.message_count = state.message_count.saturating_add(scanned.message_count);
             state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
@@ -332,9 +360,20 @@ fn process_line(line: &[u8], state: &mut ScanState) {
             return;
         }
     }
-    // 与读取路径同口径：按位置推算的修订号不能与此前已读的显式修订号重号。
-    let fallback = state.records.max(state.max_revision.map_or(0, |max| max.saturating_add(1)));
-    let Some((record, _revision_source)) = parse_record_with_revision_source(line, fallback) else {
+    // 与读取路径同口径：
+    // * 位置编号（含分支指针的文件位置）先扣除指针位；
+    // * 再与“已读最大修订号 + 1”取较大值，并避开整份文件的显式编号；
+    // * 显式编号是磁盘事实，原样保留，不扣位（MR906-017）。
+    let positional = if state.first_is_branch {
+        state.records.saturating_sub(1)
+    } else {
+        state.records
+    };
+    let mut fallback = positional.max(state.max_revision.map_or(0, |max| max.saturating_add(1)));
+    while state.explicit_revisions.contains(&fallback) {
+        fallback = fallback.saturating_add(1);
+    }
+    let Some((record, revision_source)) = parse_record_with_revision_source(line, fallback) else {
         return;
     };
     let kind = record_kind(&record.entry);
@@ -346,10 +385,8 @@ fn process_line(line: &[u8], state: &mut ScanState) {
         if is_branch {
             revision = 0;
         }
-    } else if state.first_is_branch {
-        // 与 `load::normalize_branch_pointer` 一致：分支指针不占号，后续记录前移一位。
-        revision = revision.saturating_sub(1);
     }
+    let _ = revision_source;
     if state.branch.is_none() {
         state.branch = branch_head(&record.entry);
     }

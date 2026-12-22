@@ -298,9 +298,11 @@ fn branch_pointer_offsets_explicit_and_positional_revisions_alike() {
     assert_matches_loaded(&path);
     let loaded = load_from_disk(&path);
     let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
-    assert_eq!(revisions, vec![0, 0, 1, 2]);
+    // 显式编号 1、2 原样保留；分支指针只影响位置编号（索引 3 → 位置 2），
+    // 再与 max+1=3 取较大值 → 3。读到的编号与续号起点一致（MR906-017）。
+    assert_eq!(revisions, vec![0, 1, 2, 3]);
     let init = scan_blocking(&path);
-    assert_eq!(init.revision, 3);
+    assert_eq!(init.revision, 4);
     assert_eq!(init.branch.as_ref().map(|branch| branch.parent_revision), Some(1));
     let _ = std::fs::remove_file(path);
 }
@@ -320,8 +322,32 @@ fn positional_records_never_collide_with_prior_explicit_revisions() {
     assert_matches_loaded(&path);
     let loaded = load_from_disk(&path);
     let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
-    assert_eq!(revisions, vec![0, 0, 5, 6, 7]);
+    // 首条位置编号（init）与后一条显式编号 0 重号，补号为 1；显式编号 0、5 原样保留（MR906-016）。
+    assert_eq!(revisions, vec![1, 0, 5, 6, 7]);
     let init = scan_blocking(&path);
     assert_eq!(init.revision, 8);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn branch_gap_then_positional_keeps_explicit_and_advances_append_cursor() {
+    // MR906-017：分支文件里显式编号跳号（1、2 后接 9），再接无编号记录；
+    // 显式编号原样保留，位置编号只扣除指针位并与 max+1 取较大值，续号起点大于所有已落盘编号。
+    let lines = vec![
+        encode(json!({"type": "branch", "parentSessionId": "p", "parentRevision": 1, "format": 2})),
+        b"{\"type\":\"user\",\"uuid\":\"u-1\",\"revision\":1,\"message\":{\"content\":\"a\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-2\",\"revision\":2,\"message\":{\"content\":\"b\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-3\",\"revision\":9,\"message\":{\"content\":\"gap\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-4\",\"message\":{\"content\":\"positional\"}}\n".to_vec(),
+    ];
+    let path = write("branch-gap.jsonl", &lines);
+    assert_matches_loaded(&path);
+    let loaded = load_from_disk(&path);
+    let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
+    // 指针 0；显式 1、2、9 不扣位；位置编号 = max(索引 4 − 1 = 3, 9 + 1) = 10。
+    assert_eq!(revisions, vec![0, 1, 2, 9, 10]);
+    let init = scan_blocking(&path);
+    assert_eq!(init.revision, 11);
     let _ = std::fs::remove_file(path);
 }
