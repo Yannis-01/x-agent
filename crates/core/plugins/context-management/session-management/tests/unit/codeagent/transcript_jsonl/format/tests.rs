@@ -565,3 +565,48 @@ fn scan_line_type_prefix_matches_full_scan_for_common_shapes() {
     assert!(scan_line_type_prefix(br#"{"\u0074ype":"user"}"#).is_none());
     assert!(scan_line_type_prefix(b"not json").is_none());
 }
+
+#[test]
+fn parse_record_prefers_modern_revision_and_strips_both_internal_keys() {
+    let record = parse_record(
+        br#"{"type":"user","uuid":"u","_codeagentRevision":4,"revision":7,"msg_count":1}"#,
+        99,
+    )
+    .expect("record");
+    assert_eq!(record.revision, 7);
+    assert!(
+        !record
+            .entry
+            .as_object()
+            .unwrap()
+            .contains_key(INTERNAL_REVISION)
+    );
+    assert!(
+        !record
+            .entry
+            .as_object()
+            .unwrap()
+            .contains_key(LEGACY_INTERNAL_REVISION)
+    );
+    assert!(
+        !record
+            .entry
+            .as_object()
+            .unwrap()
+            .contains_key(INTERNAL_MESSAGE_COUNT)
+    );
+
+    let legacy = parse_record(
+        br#"{"type":"user","uuid":"u2","revision":null,"_codeagentRevision":8}"#,
+        99,
+    )
+    .expect("legacy record");
+    assert_eq!(legacy.revision, 8);
+}
+
+#[test]
+fn scan_line_tags_accepts_mixed_revision_keys() {
+    let tags = scan_line_tags(br#"{"type":"user","uuid":"u","_codeagentRevision":4,"revision":7}"#)
+        .expect("mixed revision line");
+    assert!(tags.has_inline_revision);
+}

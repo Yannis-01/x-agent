@@ -338,8 +338,13 @@ impl JsonlStore {
         let declared_format = rt.format_pending;
         if let Value::Object(fields) = &mut value {
             let revision_key = if rt.legacy_revision_key {
+                // Never leave the modern key in a legacy line: otherwise a
+                // re-read would prefer the caller-supplied value over the
+                // allocated revision and the receipt would disagree with disk.
+                fields.remove(INTERNAL_REVISION);
                 LEGACY_INTERNAL_REVISION
             } else {
+                fields.remove(LEGACY_INTERNAL_REVISION);
                 INTERNAL_REVISION
             };
             fields.insert(revision_key.to_owned(), Value::from(revision));

@@ -75,10 +75,7 @@ use context_management_contracts::transcript::{empty_entry_stream, error_entry_s
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 
-use super::format::{
-    FORMAT_VERSION, INTERNAL_REVISION, LEGACY_INTERNAL_REVISION, RecordKind, entry_message_count,
-    entry_type, record_kind,
-};
+use super::format::{FORMAT_VERSION, RecordKind, entry_message_count, entry_type, record_kind};
 use super::identity::IdentityState;
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
@@ -339,10 +336,6 @@ fn wrap_write_init_summary(
                                 .fold(max, Revision::max),
                         );
                         for record in &batch {
-                            this.legacy_revision_key |= record
-                                .entry
-                                .get(LEGACY_INTERNAL_REVISION)
-                                .is_some_and(|_| record.entry.get(INTERNAL_REVISION).is_none());
                             this.bloom.add_entry(&record.entry);
                         }
                     }
@@ -385,10 +378,10 @@ fn wrap_write_init_summary(
     Box::pin(SummaryStream {
         inner,
         store,
-        path,
+        path: path.clone(),
         stamp,
         format,
-        legacy_revision_key: false,
+        legacy_revision_key: super::write_init::detect_legacy_revision_key(&path),
         max_revision: None,
         message_count: 0,
         has_records: false,
@@ -1296,9 +1289,13 @@ impl JsonlStore {
                     .all(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
             {
                 self.remember_write_init(
-                    path,
+                    path.clone(),
                     stamp,
-                    super::write_init::from_records(&records, head.format),
+                    super::write_init::from_records(
+                        &records,
+                        head.format,
+                        super::write_init::detect_legacy_revision_key(&path),
+                    ),
                 );
             }
             Ok(records)

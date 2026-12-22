@@ -43,7 +43,8 @@ use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 
 use super::format::{
-    BranchHead, RecordKind, branch_head, format_version, parse_record, record_kind, split_lines,
+    BranchHead, RecordKind, RevisionSource, branch_head, format_version, parse_record,
+    parse_record_with_revision_source, record_kind, split_lines,
 };
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -353,13 +354,13 @@ pub(super) fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
             });
         }
     };
-    let (records, read_failed) = if size > STREAMING_THRESHOLD_BYTES {
+    let (records, read_failed, revision_sources) = if size > STREAMING_THRESHOLD_BYTES {
         read_streaming_checked(path)
     } else {
         read_whole_checked(path)
     };
     let mut records = records;
-    normalize_branch_pointer(&mut records);
+    normalize_branch_pointer(&mut records, &revision_sources);
     // 格式版本写在文件第一条条目上（普通会话是 init 条目，分支会话是基线指针）。
     let format = records
         .first()
@@ -376,18 +377,13 @@ pub(super) fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
 /// 分支基线指针不占修订号：按物理位置编号时把首条内容条目整体前移一位，与无指针的文件一致。
 ///
 /// 本后端写出的条目带行内修订号，不受影响；只有手写夹具等没有行内修订号的文件需要这一步。
-fn normalize_branch_pointer(records: &mut [EntryRecord]) {
+fn normalize_branch_pointer(records: &mut [EntryRecord], revision_sources: &[RevisionSource]) {
     if records.first().map(|record| record_kind(&record.entry)) != Some(Some(RecordKind::Branch)) {
         return;
     }
     records[0].revision = 0;
-    for record in records.iter_mut().skip(1) {
-        if record.entry.get(super::format::INTERNAL_REVISION).is_none()
-            && record
-                .entry
-                .get(super::format::LEGACY_INTERNAL_REVISION)
-                .is_none()
-        {
+    for (index, record) in records.iter_mut().enumerate().skip(1) {
+        if revision_sources.get(index).copied() == Some(RevisionSource::Fallback) {
             record.revision = record.revision.saturating_sub(1);
         }
     }
@@ -398,10 +394,12 @@ fn read_whole(path: &Path) -> Vec<EntryRecord> {
     read_whole_checked(path).0
 }
 
-fn read_whole_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
+fn read_whole_checked(path: &Path) -> (Vec<EntryRecord>, bool, Vec<RevisionSource>) {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return (Vec::new(), false),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return (Vec::new(), false, Vec::new());
+        }
         Err(error) => {
             agent_telemetry::event!(Warn, "transcript read failed; returning empty transcript");
             tracing::warn!(
@@ -409,16 +407,22 @@ fn read_whole_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
                 { "error.type" = diagnostics::io_error_type(&error) },
                 "transcript read failed; returning empty transcript"
             );
-            return (Vec::new(), true);
+            return (Vec::new(), true, Vec::new());
         }
     };
     let mut records = Vec::new();
+    let mut revision_sources = Vec::new();
     let mut line_no = FIRST_LINE;
-    let consumed = parse_complete_lines(&bytes, &mut records, &mut line_no);
+    let consumed = parse_complete_lines_with_sources(
+        &bytes,
+        &mut records,
+        &mut revision_sources,
+        &mut line_no,
+    );
     if consumed < bytes.len() {
         log_partial_tail(line_no, bytes.len() - consumed);
     }
-    (records, false)
+    (records, false, revision_sources)
 }
 
 #[cfg(test)]
@@ -426,10 +430,12 @@ fn read_streaming(path: &Path) -> Vec<EntryRecord> {
     read_streaming_checked(path).0
 }
 
-fn read_streaming_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
+fn read_streaming_checked(path: &Path) -> (Vec<EntryRecord>, bool, Vec<RevisionSource>) {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return (Vec::new(), false),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return (Vec::new(), false, Vec::new());
+        }
         Err(error) => {
             agent_telemetry::event!(Warn, "transcript open failed; returning empty transcript");
             tracing::warn!(
@@ -437,10 +443,11 @@ fn read_streaming_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
                 { "error.type" = diagnostics::io_error_type(&error) },
                 "transcript open failed; returning empty transcript"
             );
-            return (Vec::new(), true);
+            return (Vec::new(), true, Vec::new());
         }
     };
     let mut records = Vec::new();
+    let mut revision_sources = Vec::new();
     let mut carry: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     let mut line_no = FIRST_LINE;
@@ -459,30 +466,50 @@ fn read_streaming_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
                     { "error.type" = diagnostics::io_error_type(&error) },
                     "transcript read failed; keeping records parsed so far"
                 );
-                return (records, true);
+                return (records, true, revision_sources);
             }
         };
         let data = &chunk[..read];
         if carry.is_empty() {
             // 常见情形（上一块恰好以行尾结束）：直接在块上解析，不拷贝。
-            let consumed = parse_complete_lines(data, &mut records, &mut line_no);
+            let consumed = parse_complete_lines_with_sources(
+                data,
+                &mut records,
+                &mut revision_sources,
+                &mut line_no,
+            );
             carry.extend_from_slice(&data[consumed..]);
         } else {
             carry.extend_from_slice(data);
-            let consumed = parse_complete_lines(&carry, &mut records, &mut line_no);
+            let consumed = parse_complete_lines_with_sources(
+                &carry,
+                &mut records,
+                &mut revision_sources,
+                &mut line_no,
+            );
             carry.drain(..consumed);
         }
     }
     if !carry.is_empty() {
         log_partial_tail(line_no, carry.len());
     }
-    (records, false)
+    (records, false, revision_sources)
 }
 
 /// 解析 `buf` 中以 `\n` 结尾的完整行并追加到 `records`；行号从 `line_no` 起按物理行连续
 /// 编号（坏行也占号）并推进。返回这些完整行占用的字节数（到最后一个 `\n`，含）；其后的
 /// 字节是尚未完成的半行，留给调用方作为 carry。`buf` 没有 `\n` 时返回 0 且不解析。
 fn parse_complete_lines(buf: &[u8], records: &mut Vec<EntryRecord>, line_no: &mut usize) -> usize {
+    let mut revision_sources = Vec::new();
+    parse_complete_lines_with_sources(buf, records, &mut revision_sources, line_no)
+}
+
+fn parse_complete_lines_with_sources(
+    buf: &[u8],
+    records: &mut Vec<EntryRecord>,
+    revision_sources: &mut Vec<RevisionSource>,
+    line_no: &mut usize,
+) -> usize {
     let complete = match buf.iter().rposition(|&byte| byte == b'\n') {
         Some(newline) => newline + 1,
         None => return 0,
@@ -490,7 +517,7 @@ fn parse_complete_lines(buf: &[u8], records: &mut Vec<EntryRecord>, line_no: &mu
     // 以 `\n` 结尾的切片不含半行：第二个返回值恒为 false。
     let (lines, _) = split_lines(&buf[..complete]);
     for line in lines {
-        parse_line(records, line, *line_no);
+        parse_line(records, revision_sources, line, *line_no);
         *line_no += 1;
     }
     complete
@@ -498,9 +525,17 @@ fn parse_complete_lines(buf: &[u8], records: &mut Vec<EntryRecord>, line_no: &mu
 
 /// 解析一行并以"当前记录数"为 revision 追加；空行 / 损坏行 / 类别未知的行跳过并记 debug
 /// （含行号与字节数，不含行内容）。
-fn parse_line(records: &mut Vec<EntryRecord>, line: &[u8], line_no: usize) {
-    match parse_record(line, records.len() as Revision) {
-        Some(record) => records.push(record),
+fn parse_line(
+    records: &mut Vec<EntryRecord>,
+    revision_sources: &mut Vec<RevisionSource>,
+    line: &[u8],
+    line_no: usize,
+) {
+    match parse_record_with_revision_source(line, records.len() as Revision) {
+        Some((record, source)) => {
+            records.push(record);
+            revision_sources.push(source);
+        }
         None => {
             agent_telemetry::event!(
                 Debug,
