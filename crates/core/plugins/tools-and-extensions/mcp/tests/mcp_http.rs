@@ -278,6 +278,43 @@ async fn the_launcher_reads_and_manages_servers() {
     assert_eq!(removed["deleted"], true);
 }
 
+/// 问题 #141：已有同名服务器而不允许覆盖时返回 409，错误码是 `mcp.already_exists`，
+/// 说明文字指出 `isOverWrite` 为 false。
+#[tokio::test]
+async fn adding_the_same_name_without_overwrite_reports_already_exists() {
+    let fixture = start().await;
+    let (status, added) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/v2/mcp",
+        Some(RequestPrincipal::Launcher),
+        Some(config_body("demo")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+
+    let mut again = config_body("demo");
+    again["isOverWrite"] = json!(false);
+    let (status, body) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/v2/mcp",
+        Some(RequestPrincipal::Launcher),
+        Some(again),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "conflict", "{body}");
+    assert_eq!(body["error"]["error_code"], "mcp.already_exists", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already exists and isOverWrite is false"),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn device_tokens_read_and_write_with_the_old_semantics() {
     let fixture = start().await;

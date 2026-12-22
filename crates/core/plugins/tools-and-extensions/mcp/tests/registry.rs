@@ -850,7 +850,7 @@ async fn an_added_server_is_connected_and_a_missing_program_is_reported() {
             .any(|status| status.name == "added")
     );
 
-    // 覆盖成一台可以连接的服务器；不允许覆盖时报告冲突。
+    // 覆盖成一台可以连接的服务器；不允许覆盖时报告同名服务器已存在。
     let mut overwrite = request(
         "added",
         McpTransportConfig::Stdio {
@@ -863,7 +863,7 @@ async fn an_added_server_is_connected_and_a_missing_program_is_reported() {
     overwrite.overwrite = false;
     assert!(matches!(
         harness.mcp.add(overwrite).await.unwrap_err(),
-        McpError::Conflict(_)
+        McpError::AlreadyExists(_)
     ));
 
     let mut replacement = request("added", transport_of(&stdio_server::server_config()), true);
