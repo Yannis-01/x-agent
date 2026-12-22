@@ -15,7 +15,5 @@ pub const SESSION_ABORT: SdkContract = SdkContract::v2("session.abort")
         200,
         "SessionAbortResponse",
         "中止结果",
-        Schema::for_alias::<SessionAbortResponse200, _>(
-            core_wire::responses::prompt::SessionAbortResponseSchema,
-        ),
+        Schema::of::<SessionAbortResponse200>(),
     ));

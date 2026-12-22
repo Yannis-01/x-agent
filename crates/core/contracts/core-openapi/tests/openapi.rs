@@ -454,3 +454,19 @@ fn v2_session_model_selection_preserves_shared_query_contracts() {
         );
     }
 }
+
+#[test]
+fn session_abort_response_schema_is_not_self_referential() {
+    let document = export_openapi(Version::V2).unwrap();
+    let schema = &document["components"]["schemas"]["SessionAbortResponse"];
+    assert_eq!(schema["type"], "object");
+    assert!(schema.get("$ref").is_none());
+
+    let response_schema = &document["paths"]["/session/{sessionID}/abort"]["post"]["responses"][
+        "200"
+    ]["content"]["application/json"]["schema"];
+    assert_eq!(
+        response_schema["$ref"],
+        "#/components/schemas/SessionAbortResponse"
+    );
+}
