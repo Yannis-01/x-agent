@@ -44,11 +44,18 @@ CONTENT_RULES = (
 
 
 def production_dependency_names(manifest):
+    """Resolve dependency *package* names, not the manifest key.
+
+    Cargo lets a dependency be renamed: `db = { package = "sqlx", version = "0.8" }`
+    depends on sqlx while the key says `db`. Banned-dependency checks must look at
+    the resolved package name, otherwise a rename bypasses the rule.
+    """
     names = set()
     for table in [manifest, *manifest.get("target", {}).values()]:
         if isinstance(table, dict):
             for section in ("dependencies", "build-dependencies", "build_dependencies"):
-                names.update(table.get(section, {}))
+                for key, spec in table.get(section, {}).items():
+                    names.add(spec.get("package", key) if isinstance(spec, dict) else key)
     return names
 
 

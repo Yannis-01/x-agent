@@ -14,6 +14,22 @@ class ServiceDeps(unittest.TestCase):
         cur = {'p': {'require': [], 'optional': ['A', 'B']}}
         self.assertTrue(any(f['rule'] == 'new-optional-service' for f in sd.check(cur, base)))
 
+    def test_all_cordis_injection_variants_are_counted(self):
+        # require / require_in / require_configured all declare a required slot
+        for call in ("require", "require_in", "require_configured"):
+            self.assertEqual(sd.REQ.findall(f"ctx.{call}::<Svc>()"), ["Svc"], call)
+        # optional / optional_in / optional_configured all declare an optional slot
+        for call in ("optional", "optional_in", "optional_configured"):
+            self.assertEqual(sd.OPT.findall(f"ctx.{call}::<Svc>()"), ["Svc"], call)
+        # the two families must not cross-match
+        self.assertEqual(sd.REQ.findall("ctx.optional_in::<Svc>()"), [])
+        self.assertEqual(sd.OPT.findall("ctx.require_configured::<Svc>()"), [])
+
+    def test_require_in_alone_cannot_pass_with_empty_baseline(self):
+        src = "fn f(ctx: &Context) { ctx.require_in::<Other>(scope); ctx.optional_configured::<Opt>(cfg); }"
+        self.assertEqual(sd.REQ.findall(src), ["Other"])
+        self.assertEqual(sd.OPT.findall(src), ["Opt"])
+
     def test_shrink_passes(self):
         base = [{'plugin': 'p', 'require': ['A', 'B'], 'optional': ['C']}]
         cur = {'p': {'require': ['A'], 'optional': []}}

@@ -44,6 +44,38 @@ class Cohesion(unittest.TestCase):
             r = co.analyze_crate(crate)
             self.assertEqual(r['islands'], 1)
 
+    def test_explicit_reexport_mediation_connects(self):
+        # `pub use a::Shared;` (not a glob) must still make Shared a root type
+        # owned by a, so a module using `crate::Shared` is coupled to a.
+        with tempfile.TemporaryDirectory() as d:
+            crate = make_crate(d, 'c', {
+                'lib.rs': 'mod a;\nmod b;\npub use a::Shared;\n',
+                'a.rs': 'pub struct Shared;\n',
+                'b.rs': 'use crate::Shared;\nfn f(_: Shared) {}\n',
+            })
+            r = co.analyze_crate(crate)
+            self.assertEqual(r['islands'], 1, r)
+
+    def test_explicit_reexport_with_alias_and_braces_connects(self):
+        with tempfile.TemporaryDirectory() as d:
+            crate = make_crate(d, 'c', {
+                'lib.rs': 'mod a;\nmod b;\npub use a::{Shared as SharedHandle, Other};\n',
+                'a.rs': 'pub struct Shared;\npub struct Other;\n',
+                'b.rs': 'use crate::SharedHandle;\nfn f(_: SharedHandle) {}\n',
+            })
+            r = co.analyze_crate(crate)
+            self.assertEqual(r['islands'], 1, r)
+
+    def test_glob_reexport_still_connects_after_explicit_support(self):
+        with tempfile.TemporaryDirectory() as d:
+            crate = make_crate(d, 'c', {
+                'lib.rs': 'mod a;\nmod b;\npub use a::*;\n',
+                'a.rs': 'pub struct Shared;\n',
+                'b.rs': 'use crate::Shared;\nfn f(_: Shared) {}\n',
+            })
+            r = co.analyze_crate(crate)
+            self.assertEqual(r['islands'], 1, r)
+
     def test_test_modules_excluded(self):
         with tempfile.TemporaryDirectory() as d:
             crate = make_crate(d, 'c', {

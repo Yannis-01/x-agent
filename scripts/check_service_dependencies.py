@@ -25,8 +25,14 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINE_PATH = Path(__file__).resolve().parent / "service_dependencies.json"
 PLUGIN_ROOT = ROOT / "crates/core/plugins"
 
-REQ = re.compile(r"\.require::<\s*([A-Za-z_][\w:]*)\s*>")
-OPT = re.compile(r"\.optional::<\s*([A-Za-z_][\w:]*)\s*>")
+# Cordis exposes four injection entry points; `require_in` / `optional_in` take
+# an extra context argument, `*_configured` take a config value. All of them are
+# dependency declarations and must be counted, otherwise a plugin could declare
+# every dependency through the uncounted variant and pass with an empty baseline.
+REQ = re.compile(
+    r"\.(?:require|require_in|require_configured)::<\s*([A-Za-z_][\w:]*)\s*>")
+OPT = re.compile(
+    r"\.(?:optional|optional_in|optional_configured)::<\s*([A-Za-z_][\w:]*)\s*>")
 
 
 def strip_comments(text):

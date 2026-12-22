@@ -65,13 +65,20 @@ def layer_of(location):
 
 
 def production_edges(root):
-    """(source, target, dep-name) for every production path/git dependency."""
+    """(source, target, dep-name) for every production path/git dependency.
+
+    `root` and every Cargo-reported member path are resolved to their real path
+    first: on macOS a checkout under /var is reported by cargo as /private/var,
+    and an unresolved root would make `relative_to` / `is_relative_to` skip every
+    in-repo dependency.
+    """
+    root = root.resolve()
     inherited = tomllib.loads(
         (root / "Cargo.toml").read_text(encoding="utf-8-sig")
     )["workspace"].get("dependencies", {})
     edges = []
     for member, _targets in PB.workspace_members(root):
-        location = member.relative_to(root)
+        location = member.resolve().relative_to(root)
         manifest = tomllib.loads((member / "Cargo.toml").read_text(encoding="utf-8-sig"))
         for table, production in PB.dependency_tables(manifest):
             if not production:

@@ -34,7 +34,9 @@ TEST_MODULE_NAMES = {"support", "tests", "test_support", "fixtures"}
 BOILERPLATE_MODULES = {"descriptor"}
 USE_CRATE = re.compile(r"\buse\s+crate::\s*([A-Za-z_]\w*)", re.MULTILINE)
 USE_CRATE_BRACE = re.compile(r"\buse\s+crate::\s*\{([^}]*)\}", re.MULTILINE)
-ROOT_REEXPORT = re.compile(r"^\s*pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::", re.MULTILINE)
+# `pub use a::X;` / `pub use a::{X, Y as Z};` -- explicit re-exports. Each
+# re-exported item name (after `as`) is a root-visible type owned by module `a`.
+ROOT_REEXPORT = re.compile(r"^\s*pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::([^;]+);", re.MULTILINE)
 ROOT_GLOB = re.compile(r"^\s*pub\s+use\s+(?:crate::)?([A-Za-z_]\w*)::\*", re.MULTILINE)
 PUB_TYPE = re.compile(r"^\s*pub(?:\([^)]*\))?\s+(?:struct|enum|trait|type)\s+([A-Za-z_]\w*)", re.MULTILINE)
 TYPE_REF = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\b")
@@ -72,8 +74,21 @@ def analyze_crate(crate):
     glob_modules = set()
     if root_file.is_file():
         root_text = strip_non_code(root_file.read_text(encoding="utf-8-sig"))
-        for m in ROOT_REEXPORT.findall(root_text):
-            root_type_owner[m] = m
+        for module, items in ROOT_REEXPORT.findall(root_text):
+            if items.strip() == "*":
+                glob_modules.add(module)
+                continue
+            inner = items.strip()
+            if inner.startswith("{") and inner.endswith("}"):
+                inner = inner[1:-1]
+            for item in inner.split(","):
+                item = item.strip()
+                if not item or item == "*":
+                    continue
+                # `X as Y` exports Y; the defining module stays the owner.
+                name = item.split(" as ")[-1].strip()
+                if name.isidentifier():
+                    root_type_owner.setdefault(name, module)
         glob_modules.update(ROOT_GLOB.findall(root_text))
     # map each file to its top-level module
     file_mod = {}
@@ -109,6 +124,10 @@ def analyze_crate(crate):
     # indirect coupling through root-re-exported types: two modules using the
     # same root type are connected even without a direct module-to-module use.
     root_type_users = defaultdict(set)
+    # the defining module is a user of its own root-visible type, so a single
+    # consumer is coupled to the definer (alias re-exports included).
+    for t, owner in root_type_owner.items():
+        root_type_users[t].add(owner)
     for p, top in file_mod.items():
         text = strip_non_code(p.read_text(encoding="utf-8-sig"))
         for t in set(TYPE_REF.findall(text)):

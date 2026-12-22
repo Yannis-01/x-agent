@@ -56,6 +56,21 @@ class LayerMatrix(unittest.TestCase):
             self.assertIn("layer-edge:crates/core/plugins/tools-and-extensions/tool-fs->crates/core/plugins/tools-and-extensions/tool-runtime", keys)
             self.assertTrue(active)
 
+    def test_unresolved_root_still_sees_in_repo_path_dependencies(self):
+        # A caller passing an unresolved root (e.g. through a symlink or `..`)
+        # must not make every in-repo dependency look external. Reproduce by
+        # feeding a path that only differs from the real one by a `..` hop.
+        with tempfile.TemporaryDirectory() as directory:
+            root = fixture_workspace(directory, {
+                "crates/core/plugins/tools-and-extensions/tool-fs": ("plugin", {"codeagent-plugin-tool-runtime": "../tool-runtime"}),
+                "crates/core/plugins/tools-and-extensions/tool-runtime": ("plugin", {}),
+            })
+            unresolved = root / "crates" / ".."
+            self.assertNotEqual(unresolved.resolve(), unresolved)  # genuinely non-canonical
+            edges = AC.production_edges(unresolved)
+            targets = {t.as_posix() for _, t, _ in edges}
+            self.assertIn("crates/core/plugins/tools-and-extensions/tool-runtime", targets, edges)
+
     def test_registered_gap_passes_and_stale_registration_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = fixture_workspace(directory, {
@@ -116,6 +131,17 @@ class DomainPurity(unittest.TestCase):
             self.assertEqual(len(hit), 1)
             self.assertTrue(hit[0]["file"].endswith("src/brand.rs"))
             self.assertEqual(hit[0]["hits"], 1)
+
+    def test_renamed_dependency_package_is_resolved_for_banned_check(self):
+        # `db = { package = "sqlx" }` depends on sqlx even though the key says db
+        manifest = {"dependencies": {"db": {"package": "sqlx", "version": "0.8"},
+                                     "rusqlite": "0.31",
+                                     "tokio": {"version": "1"}}}
+        names = DP.production_dependency_names(manifest)
+        self.assertIn("sqlx", names)
+        self.assertIn("rusqlite", names)
+        self.assertIn("tokio", names)
+        self.assertNotIn("db", names)
 
     def test_weak_digest_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
