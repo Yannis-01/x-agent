@@ -64,6 +64,32 @@ def measure(root=None):
             for k, v in decl.items()}
 
 
+def base_debt(current, baseline, reviewed=None):
+    """Declarations the base ref already carries beyond the frozen baseline.
+
+    Reported as notes, not findings: they are master's debt and stay visible on
+    every PR build; the strict master-push build is what blocks on them.
+    """
+    notes = []
+    reviewed = reviewed or {}
+    base = {e["plugin"]: e for e in baseline}
+    for pid, seen in sorted(reviewed.items()):
+        entry = base.get(pid)
+        if entry is None:
+            if seen["require"] or seen["optional"]:
+                notes.append({"rule": "base-debt", "plugin": pid,
+                              "message": f"{pid}: plugin declares services on base but is not registered in the "
+                                         f"frozen baseline; master must register it"})
+            continue
+        extra_req = sorted(set(seen["require"]) - set(entry["require"]))
+        extra_opt = sorted(set(seen["optional"]) - set(entry["optional"]))
+        if extra_req or extra_opt:
+            notes.append({"rule": "base-debt", "plugin": pid,
+                          "message": f"{pid}: base already declares beyond baseline "
+                                     f"(required {extra_req}, optional {extra_opt}); tracked by the master push gate"})
+    return notes
+
+
 def check(current, baseline, reviewed=None):
     """`reviewed` is the declaration set already accepted on the base ref (see
     check_architecture_ratchet.resolve_base); dependencies master already carries
@@ -126,13 +152,18 @@ def main(argv=None):
         print(f"service-deps error: {error}", file=sys.stderr)
         return 2
     findings = check(current, baseline, reviewed)
+    debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
+    for n in debt:
+        print(f"[note:{n['rule']}] {n['message']}")
     scope = f", base {base_ref}" if reviewed is not None else ""
-    print(f"Service dependencies: {len(current)} plugins measured, {len(findings)} findings{scope}")
+    print(f"Service dependencies: {len(current)} plugins measured, {len(findings)} findings, "
+          f"{len(debt)} base-debt notes{scope}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps({"measured": len(current), "findings": findings,
+                                           "base_debt": debt,
                                            "base": base_ref if reviewed is not None else None},
                                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return int(bool(findings))

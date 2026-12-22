@@ -50,6 +50,20 @@ class ServiceDeps(unittest.TestCase):
         self.assertEqual(sd.check(cur, [], {'new': {'require': ['A'], 'optional': []}}), [])
         self.assertTrue(any(f['rule'] == 'unregistered-service-decl' for f in sd.check(cur, [], {})))
 
+    def test_base_debt_reports_master_declarations_without_blocking(self):
+        base = [{'plugin': 'p', 'require': ['A'], 'optional': []}]
+        cur = {'p': {'require': ['A', 'B'], 'optional': []}}
+        reviewed = {'p': {'require': ['A', 'B'], 'optional': []}}
+        self.assertEqual(sd.check(cur, base, reviewed), [])
+        debt = sd.base_debt(cur, base, reviewed)
+        self.assertEqual(len(debt), 1, debt)
+        self.assertIn("['B']", debt[0]['message'])
+
+    def test_base_debt_empty_when_within_baseline(self):
+        base = [{'plugin': 'p', 'require': ['A'], 'optional': []}]
+        reviewed = {'p': {'require': ['A'], 'optional': []}}
+        self.assertEqual(sd.base_debt({}, base, reviewed), [])
+
     def test_shrink_passes(self):
         base = [{'plugin': 'p', 'require': ['A', 'B'], 'optional': ['C']}]
         cur = {'p': {'require': ['A'], 'optional': []}}

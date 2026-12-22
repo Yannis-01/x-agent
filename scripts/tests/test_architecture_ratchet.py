@@ -72,6 +72,32 @@ class Ratchet(unittest.TestCase):
         cur = {'c': {'crate': 'c', 'lines': 101, 'islands': 1}}
         self.assertTrue(any(x['rule'] == 'size-growth' for x in rt.check(cur, base)))
 
+    def test_base_debt_reports_master_growth_without_blocking(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 130, 'islands': 1}}
+        reviewed = {'c': {'lines': 130, 'islands': 1}}
+        self.assertEqual(rt.check(cur, base, reviewed), [])          # does not block
+        debt = rt.base_debt(cur, base, reviewed)
+        self.assertEqual(len(debt), 1, debt)
+        self.assertEqual(debt[0]['rule'], 'base-debt')
+        self.assertIn('+30', debt[0]['message'])
+
+    def test_base_debt_is_empty_when_master_within_baseline(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        reviewed = {'c': {'lines': 100, 'islands': 1}}
+        self.assertEqual(rt.base_debt({}, base, reviewed), [])
+
+    def test_base_debt_reports_unregistered_crate_on_base(self):
+        reviewed = {'ghost': {'lines': 10, 'islands': 1}}
+        debt = rt.base_debt({}, [], reviewed)
+        self.assertTrue(any(d['crate'] == 'ghost' and 'not registered' in d['message'] for d in debt), debt)
+
+    def test_base_debt_reports_island_debt(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 2}]
+        reviewed = {'c': {'lines': 100, 'islands': 3}}
+        debt = rt.base_debt({}, base, reviewed)
+        self.assertTrue(any('islands' in d['message'] for d in debt), debt)
+
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
         cur = {'c': {'crate': 'c', 'lines': 9000, 'islands': 1}}

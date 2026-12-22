@@ -14,7 +14,10 @@ PR's responsibility. With --base <ref> (or RATCHET_BASE_REF, or an origin/master
 that is an ancestor of HEAD) the script measures the same crates at <ref> and
 treats max(frozen baseline, measured at base) as the reviewed floor. The PR is
 then only blocked for growth beyond what master already has. New crates are still
-required to be registered by whichever change introduced them.
+required to be registered by whichever change introduced them. Debt that master
+itself carries above the frozen baseline is reported as `[note:base-debt]` (not a
+finding, does not block) so it stays visible on every PR build instead of being
+silently absorbed; the strict master-push build is what blocks on it.
 
 Exit codes: 0 = within baseline, 1 = growth/stale violation, 2 = source error.
 """
@@ -94,6 +97,35 @@ def measure_at(ref):
                            cwd=ROOT, capture_output=True)
 
 
+def base_debt(current, baseline, reviewed=None):
+    """Growth the base ref already carries above the frozen baseline.
+
+    Returned separately from check(): these are not violations of *this* change,
+    but they must stay visible so master's own ratchet debt is not hidden by the
+    base-relative mode. The strict (no base) master-push build is what blocks.
+    """
+    notes = []
+    reviewed = reviewed or {}
+    base = {e["crate"]: e for e in baseline}
+    for crate, seen in sorted(reviewed.items()):
+        entry = base.get(crate)
+        if entry is None:
+            notes.append({"rule": "base-debt", "crate": crate,
+                          "message": f"{crate}: crate exists on base but is not registered in the "
+                                     f"frozen baseline ({seen['lines']} lines); master must register it"})
+            continue
+        if seen["lines"] > entry["lines"]:
+            notes.append({"rule": "base-debt", "crate": crate,
+                          "message": f"{crate}: base already {seen['lines']} lines > frozen baseline "
+                                     f"{entry['lines']} (+{seen['lines'] - entry['lines']}); tracked by the "
+                                     f"master push gate, not attributed to this change"})
+        if seen.get("islands", 1) > entry.get("islands", 1):
+            notes.append({"rule": "base-debt", "crate": crate,
+                          "message": f"{crate}: base already {seen['islands']} islands > baseline "
+                                     f"{entry.get('islands', 1)}; tracked by the master push gate"})
+    return notes
+
+
 def check(current, baseline, reviewed=None):
     """`reviewed` maps crate -> {"lines", "islands"} already accepted on the base
     ref; growth up to that floor is not attributed to the current change."""
@@ -156,14 +188,19 @@ def main(argv=None):
         print(f"ratchet error: {error}", file=sys.stderr)
         return 2
     findings = check(current, baseline, reviewed)
+    debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
+    for n in debt:
+        print(f"[note:{n['rule']}] {n['message']}")
     scope = f", base {base_ref}" if reviewed is not None else ""
-    print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings{scope}")
+    print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings, "
+          f"{len(debt)} base-debt notes{scope}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(
-            {"measured": len(current), "findings": findings, "base": base_ref if reviewed is not None else None},
+            {"measured": len(current), "findings": findings, "base_debt": debt,
+             "base": base_ref if reviewed is not None else None},
             ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return int(bool(findings))
 
