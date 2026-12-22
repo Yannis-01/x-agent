@@ -39,7 +39,7 @@ use core_contracts::{
 use fs_contracts::FileSystemService;
 use permission_contracts::{
     DecisionRewriteCall, DecisionRewriteValue, PermissionDecisionRewriteEvent,
-    PermissionDecisionRewriteRequest,
+    PermissionDecisionRewriteRequest, PermissionExemptRegistration, PermissionExemptToolsService,
 };
 use serde_json::{Value, json};
 use subagent_contracts::SubagentMetadataService;
@@ -122,6 +122,8 @@ struct PluginHarness {
     fiber: Option<FiberHandle>,
     /// 挂载时用的工具运行时服务句柄：用例用它按真实路径调用工具。
     tool_runtime: Option<Arc<ToolRuntimeService>>,
+    /// 可选的权限豁免登记表替身：记录插件登记了哪些工具。
+    exempt: Option<support::cordis::RecordingExemptRegistry>,
 }
 
 /// 任务注册表的挂载形状。
@@ -171,7 +173,13 @@ impl PluginHarness {
             context: None,
             fiber: None,
             tool_runtime: None,
+            exempt: None,
         }
+    }
+
+    /// 在挂载前指定豁免登记表替身；`mount` 会把它发布成服务。
+    fn with_exempt_registry(&mut self, registry: support::cordis::RecordingExemptRegistry) {
+        self.exempt = Some(registry);
     }
 
     /// 挂载替身服务与被测插件；返回插件的代次句柄。
@@ -241,6 +249,9 @@ impl PluginHarness {
         }
         // 被测插件。子代理元数据与派发台账的落点都由会话服务回答父会话数据目录，配置里没有
         // 它们的路径字段。
+        if let Some(registry) = &self.exempt {
+            mount_service(&context, registry.service()).await?;
+        }
         let config = SubagentConfig {
             tool_authority: Arc::clone(&self.authority),
             gates: GateSettings::from_pairs(&[]),
@@ -543,6 +554,39 @@ async fn mounting_publishes_both_slots_and_registers_both_tools() {
     );
 
     harness.dispose().await;
+}
+
+/// 派发与投递是本插件的自身能力：装配时向权限豁免登记表登记两个工具，退役时注销。
+#[tokio::test]
+async fn registers_both_tools_as_permission_exempt_and_unregisters_on_retire() {
+    use support::cordis::ExemptCall;
+
+    let mut harness = PluginHarness::new();
+    let registry = support::cordis::RecordingExemptRegistry::default();
+    harness.with_exempt_registry(registry.clone());
+    harness.mount().await.expect("the assembly succeeds");
+
+    assert_eq!(
+        registry.recorded(),
+        vec![ExemptCall::Register {
+            source: codeagent_plugin_subagent::PLUGIN_ID.to_owned(),
+            tools: Some(vec!["Agent".to_owned(), "SendMessage".to_owned()]),
+        }],
+        "exactly the two dispatch tools are exempt, registered under the plugin's own source"
+    );
+
+    harness.dispose().await;
+    assert_eq!(
+        registry.recorded(),
+        vec![
+            ExemptCall::Register {
+                source: codeagent_plugin_subagent::PLUGIN_ID.to_owned(),
+                tools: Some(vec!["Agent".to_owned(), "SendMessage".to_owned()]),
+            },
+            ExemptCall::Unregister,
+        ],
+        "the exemption is withdrawn together with the tools"
+    );
 }
 
 #[tokio::test]

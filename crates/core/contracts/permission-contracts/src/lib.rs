@@ -13,6 +13,7 @@ pub mod events;
 pub mod pending_asks;
 pub mod plan_mode_exit;
 pub mod rule_editing;
+pub mod tool_exempt;
 
 pub use ask_extras::{PermissionAskExtrasArgs, PermissionRequestWillAsk};
 pub use decision_rewrite::{
@@ -24,6 +25,9 @@ pub use pending_asks::{
     CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
 };
 pub use plan_mode_exit::{PlanModeExitDecision, PlanModeExitEvent, PlanModeExitRequest};
+pub use tool_exempt::{
+    ManagePermissionExemptTools, PermissionExemptRegistration, PermissionExemptToolsService,
+};
 pub use rule_editing::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DecisionVote, DeletePermissionRuleRequest,
     EditPermissionRules, EditPermissionRulesService, ListPermissionRulesQuery, PermissionError,

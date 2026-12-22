@@ -16,6 +16,67 @@ use std::sync::Arc;
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 
+/// Records what a plugin registered with the permission exempt registry.
+#[derive(Clone, Default)]
+pub struct RecordingExemptRegistry {
+    /// Every registry interaction, in order.
+    pub calls: Arc<std::sync::Mutex<Vec<ExemptCall>>>,
+}
+
+/// One recorded exempt-registry interaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExemptCall {
+    /// A registration with the given source and tool names.
+    Register { source: String, tools: Option<Vec<String>> },
+    /// An unregistration.
+    Unregister,
+}
+
+struct ExemptRecorder(RecordingExemptRegistry);
+
+impl permission_contracts::ManagePermissionExemptTools for ExemptRecorder {
+    fn register(
+        &self,
+        source: tool_execution_contracts::ToolSourceId,
+        tools: Option<Vec<tool_execution_contracts::ToolName>>,
+    ) -> permission_contracts::PermissionExemptRegistration {
+        self.0.calls.lock().unwrap().push(ExemptCall::Register {
+            source: source.as_str().to_owned(),
+            tools: tools.map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| tool.as_str().to_owned())
+                    .collect()
+            }),
+        });
+        permission_contracts::PermissionExemptRegistration::new()
+    }
+    fn unregister(&self, _registration: &permission_contracts::PermissionExemptRegistration) {
+        self.0.calls.lock().unwrap().push(ExemptCall::Unregister);
+    }
+    fn is_exempt(
+        &self,
+        _source: &tool_execution_contracts::ToolSourceId,
+        _name: &tool_execution_contracts::ToolName,
+    ) -> bool {
+        false
+    }
+}
+
+impl RecordingExemptRegistry {
+    /// The published service slot wrapping this recorder.
+    pub fn service(&self) -> Arc<permission_contracts::PermissionExemptToolsService> {
+        Arc::new(permission_contracts::PermissionExemptToolsService::new(Arc::new(
+            ExemptRecorder(self.clone()),
+        )))
+    }
+
+    /// A snapshot of the recorded interactions.
+    pub fn recorded(&self) -> Vec<ExemptCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
 /// 发布一个已构造服务的插件。
 pub struct Provides<S: Service> {
     /// 要发布的服务实例。
