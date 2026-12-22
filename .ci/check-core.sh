@@ -31,8 +31,11 @@ python3 -B scripts/check_architecture_principles.py --report tmp/ci/arch-gate-re
 python3 -B scripts/check_architecture_constraints.py --report tmp/ci/arch-constraints-report.json
 # 通用领域纯净性（开发视图 §13/§14.4、A-CORE-10/12）。
 python3 -B scripts/check_domain_purity.py --report tmp/ci/domain-purity-report.json
-# 规模与内聚棘轮：crate 行数/孤岛数只减不增，增长须评审；新 crate 须登记。
+# 规模与内聚棘轮：度量报告（不阻断）。增长、岛数、fanout、未登记均以 [note:...] 输出并写入报告；
+# 需要阻断时本地加 --enforce。
 # 预合并工作区（存在 MERGE_HEAD）下，目标分支已带来的增长/登记视为已受审，只拦截本 PR 新增部分。
+# 每次运行同时输出相对 scripts/architecture_snapshot.json 的 [trend] 增减（仅提示，不影响退出码），
+# 让基线余量内的增长也可见；主干上用 --snapshot 刷新快照并提交。
 python3 -B scripts/check_architecture_ratchet.py --report tmp/ci/arch-ratchet-report.json
 # 跨插件 Service 依赖棘轮（逻辑视图 插件依赖关系）：新增必需/可选依赖须评审。
 python3 -B scripts/check_service_dependencies.py --report tmp/ci/service-deps-report.json

@@ -1,0 +1,715 @@
+{
+  "_comment": "Per-crate measurement snapshot for trend reporting. Refresh with `python scripts/check_architecture_ratchet.py --snapshot` on master and commit; informational only, the ratchet baseline is the gate.",
+  "crates": {
+    "crates/common/agent-core-embedded": {
+      "lines": 50,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/common/agent-core-kernel": {
+      "lines": 3295,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/common/agent-telemetry": {
+      "lines": 351,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/common/cli-framework": {
+      "lines": 831,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/common/cmdline-host": {
+      "lines": 56,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/common/event-journal": {
+      "lines": 1346,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/common/extension-assets": {
+      "lines": 2449,
+      "islands": 4,
+      "pub_fanout": 5
+    },
+    "crates/common/local-credentials": {
+      "lines": 1122,
+      "islands": 4,
+      "pub_fanout": 4
+    },
+    "crates/common/model-management/codec-openai-chat": {
+      "lines": 1577,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/common/model-management/codec-openai-responses": {
+      "lines": 1313,
+      "islands": 2,
+      "pub_fanout": 1
+    },
+    "crates/common/model-management/model-inference-support": {
+      "lines": 2033,
+      "islands": 11,
+      "pub_fanout": 6
+    },
+    "crates/common/observability/codegen": {
+      "lines": 416,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/common/observability/sdk": {
+      "lines": 1510,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/common/plugin-http": {
+      "lines": 1124,
+      "islands": 2,
+      "pub_fanout": 6
+    },
+    "crates/common/plugin-package": {
+      "lines": 1119,
+      "islands": 3,
+      "pub_fanout": 5
+    },
+    "crates/common/run-store-sqlite": {
+      "lines": 3948,
+      "islands": 4,
+      "pub_fanout": 1
+    },
+    "crates/common/runtime-activity": {
+      "lines": 148,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/common/runtime-health": {
+      "lines": 638,
+      "islands": 2,
+      "pub_fanout": 1
+    },
+    "crates/common/task-jobs-adapter": {
+      "lines": 391,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/compatibility/external-wire": {
+      "lines": 202,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/compatibility/plugin-host-manager": {
+      "lines": 4977,
+      "islands": 1,
+      "pub_fanout": 7
+    },
+    "crates/core/bootstrap": {
+      "lines": 172,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/bootstrap-agent-kernel": {
+      "lines": 7015,
+      "islands": 6,
+      "pub_fanout": 0
+    },
+    "crates/core/bootstrap-backup": {
+      "lines": 2003,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/bootstrap-cli": {
+      "lines": 7080,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/core/bootstrap-plan": {
+      "lines": 1044,
+      "islands": 2,
+      "pub_fanout": 5
+    },
+    "crates/core/bootstrap-recovery": {
+      "lines": 2966,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/bootstrap-runtime": {
+      "lines": 41579,
+      "islands": 3,
+      "pub_fanout": 13
+    },
+    "crates/core/bootstrap-transport": {
+      "lines": 452,
+      "islands": 7,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/agent-team-contracts": {
+      "lines": 1827,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/cac-llm-contracts": {
+      "lines": 1046,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/cmdline-contracts": {
+      "lines": 815,
+      "islands": 4,
+      "pub_fanout": 5
+    },
+    "crates/core/contracts/context-management-contracts": {
+      "lines": 10049,
+      "islands": 2,
+      "pub_fanout": 9
+    },
+    "crates/core/contracts/core-assembly": {
+      "lines": 323,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/core-openapi": {
+      "lines": 6544,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/core-plugin-catalog": {
+      "lines": 630,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/core-runtime-services": {
+      "lines": 3203,
+      "islands": 12,
+      "pub_fanout": 2
+    },
+    "crates/core/contracts/debug-sessions-contracts": {
+      "lines": 24,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/extension-management-contracts": {
+      "lines": 2602,
+      "islands": 4,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/git-contracts": {
+      "lines": 638,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/goal-contracts": {
+      "lines": 92,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/core/contracts/hook-management-contracts": {
+      "lines": 1376,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/language-service-contracts": {
+      "lines": 343,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/mcp-contracts": {
+      "lines": 1432,
+      "islands": 2,
+      "pub_fanout": 7
+    },
+    "crates/core/contracts/model-providers-contracts": {
+      "lines": 1091,
+      "islands": 4,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/model-selection-contracts": {
+      "lines": 425,
+      "islands": 5,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/permission-contracts": {
+      "lines": 1322,
+      "islands": 7,
+      "pub_fanout": 7
+    },
+    "crates/core/contracts/plugin-management-contracts": {
+      "lines": 1107,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/contracts/sandbox-execution-contracts": {
+      "lines": 531,
+      "islands": 1,
+      "pub_fanout": 5
+    },
+    "crates/core/contracts/session-state-contracts": {
+      "lines": 566,
+      "islands": 2,
+      "pub_fanout": 5
+    },
+    "crates/core/contracts/shell-contracts": {
+      "lines": 291,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/contracts/skill-command-contracts": {
+      "lines": 3329,
+      "islands": 7,
+      "pub_fanout": 10
+    },
+    "crates/core/contracts/subagent-contracts": {
+      "lines": 1673,
+      "islands": 2,
+      "pub_fanout": 5
+    },
+    "crates/core/contracts/subagent-management-contracts": {
+      "lines": 1101,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/contracts/subprocess-contracts": {
+      "lines": 363,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/contracts/task-list-contracts": {
+      "lines": 308,
+      "islands": 2,
+      "pub_fanout": 4
+    },
+    "crates/core/contracts/tool-deferred-discovery-contracts": {
+      "lines": 119,
+      "islands": 1,
+      "pub_fanout": 1
+    },
+    "crates/core/contracts/updates-and-operations-contracts": {
+      "lines": 491,
+      "islands": 3,
+      "pub_fanout": 0
+    },
+    "crates/core/contracts/web-contracts": {
+      "lines": 523,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/contracts/workflow-contracts": {
+      "lines": 100,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/core/model-management/model-selection-storage": {
+      "lines": 425,
+      "islands": 1,
+      "pub_fanout": 0
+    },
+    "crates/core/plugins/agent-permissions-and-security/authorization-and-approval": {
+      "lines": 4189,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/agent-permissions-and-security/permission": {
+      "lines": 9975,
+      "islands": 3,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/agent-permissions-and-security/permission-approval": {
+      "lines": 6203,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/agent-permissions-and-security/sandbox-orchestration": {
+      "lines": 1575,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/agent-permissions-and-security/security-checks": {
+      "lines": 207,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/context-management/memory-management": {
+      "lines": 23511,
+      "islands": 2,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/context-management/session-management": {
+      "lines": 102481,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/execution-and-scheduling/agent-kernel": {
+      "lines": 3054,
+      "islands": 2,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/execution-and-scheduling/agent-runtime": {
+      "lines": 13103,
+      "islands": 3,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/execution-and-scheduling/agent-team": {
+      "lines": 14260,
+      "islands": 4,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/execution-and-scheduling/background-jobs": {
+      "lines": 797,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/execution-and-scheduling/execution-plans": {
+      "lines": 659,
+      "islands": 2,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/execution-and-scheduling/subagent": {
+      "lines": 11913,
+      "islands": 3,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/infrastructure/configuration-and-feature-flags": {
+      "lines": 11374,
+      "islands": 3,
+      "pub_fanout": 8
+    },
+    "crates/core/plugins/infrastructure/core-primitives": {
+      "lines": 158,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/debug-sessions": {
+      "lines": 106,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/environment-management": {
+      "lines": 1022,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/infrastructure/fs": {
+      "lines": 3585,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/git": {
+      "lines": 2543,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/hypershell": {
+      "lines": 2403,
+      "islands": 3,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/identity-and-credentials": {
+      "lines": 3846,
+      "islands": 4,
+      "pub_fanout": 6
+    },
+    "crates/core/plugins/infrastructure/local-subprocess-executor": {
+      "lines": 3667,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/infrastructure/plugin-framework": {
+      "lines": 1297,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/runtime-diagnostics": {
+      "lines": 561,
+      "islands": 5,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/sandbox-isolation": {
+      "lines": 9025,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/infrastructure/storage": {
+      "lines": 4516,
+      "islands": 2,
+      "pub_fanout": 6
+    },
+    "crates/core/plugins/infrastructure/updates-and-operations": {
+      "lines": 16376,
+      "islands": 7,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/infrastructure/workspace-management": {
+      "lines": 3134,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/interfaces-and-services/acp-integration": {
+      "lines": 2907,
+      "islands": 3,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/interfaces-and-services/cli-agent-commands": {
+      "lines": 403,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-command-commands": {
+      "lines": 389,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-flag-commands": {
+      "lines": 378,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-headless-commands": {
+      "lines": 1056,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-integration": {
+      "lines": 111,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/interfaces-and-services/cli-mcp-commands": {
+      "lines": 464,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-model-commands": {
+      "lines": 333,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-plugin-commands": {
+      "lines": 989,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/interfaces-and-services/cli-serve-commands": {
+      "lines": 379,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-session-commands": {
+      "lines": 384,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-skill-commands": {
+      "lines": 411,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/cli-system-commands": {
+      "lines": 199,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/interfaces-and-services/cli-tui-commands": {
+      "lines": 568,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/interfaces-and-services/cli-update-commands": {
+      "lines": 338,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/interfaces-and-services/http-server": {
+      "lines": 2032,
+      "islands": 1,
+      "pub_fanout": 6
+    },
+    "crates/core/plugins/interfaces-and-services/sdk-integration": {
+      "lines": 8600,
+      "islands": 2,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/model-management/cac-llm": {
+      "lines": 12841,
+      "islands": 2,
+      "pub_fanout": 9
+    },
+    "crates/core/plugins/model-management/model-access": {
+      "lines": 114,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/model-management/model-custom": {
+      "lines": 7525,
+      "islands": 2,
+      "pub_fanout": 13
+    },
+    "crates/core/plugins/model-management/model-providers": {
+      "lines": 981,
+      "islands": 3,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/model-management/model-selection": {
+      "lines": 3030,
+      "islands": 1,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/observability/lightweight-memory-monitor": {
+      "lines": 2181,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/observability/observability-service": {
+      "lines": 1740,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/observability/otel-telemetry": {
+      "lines": 5391,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/session-controller": {
+      "lines": 6322,
+      "islands": 3,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/session-state": {
+      "lines": 1281,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/task-jobs": {
+      "lines": 1818,
+      "islands": 2,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/tools-and-extensions/ecosystem-compatibility": {
+      "lines": 4921,
+      "islands": 1,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/tools-and-extensions/extension-context": {
+      "lines": 1529,
+      "islands": 2,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/tools-and-extensions/extension-management": {
+      "lines": 4772,
+      "islands": 8,
+      "pub_fanout": 15
+    },
+    "crates/core/plugins/tools-and-extensions/hook-management": {
+      "lines": 10563,
+      "islands": 9,
+      "pub_fanout": 2
+    },
+    "crates/core/plugins/tools-and-extensions/language-service": {
+      "lines": 2138,
+      "islands": 2,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/tools-and-extensions/mcp": {
+      "lines": 7849,
+      "islands": 4,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/tools-and-extensions/plugin-management": {
+      "lines": 6119,
+      "islands": 2,
+      "pub_fanout": 8
+    },
+    "crates/core/plugins/tools-and-extensions/skill-management": {
+      "lines": 9056,
+      "islands": 7,
+      "pub_fanout": 10
+    },
+    "crates/core/plugins/tools-and-extensions/slash-command": {
+      "lines": 1656,
+      "islands": 2,
+      "pub_fanout": 6
+    },
+    "crates/core/plugins/tools-and-extensions/subagent-management": {
+      "lines": 3024,
+      "islands": 7,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/tools-and-extensions/tool-ask-user": {
+      "lines": 2568,
+      "islands": 2,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/tools-and-extensions/tool-deferred-discovery": {
+      "lines": 1230,
+      "islands": 3,
+      "pub_fanout": 7
+    },
+    "crates/core/plugins/tools-and-extensions/tool-fs": {
+      "lines": 2668,
+      "islands": 2,
+      "pub_fanout": 7
+    },
+    "crates/core/plugins/tools-and-extensions/tool-fs-search": {
+      "lines": 2310,
+      "islands": 1,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/tools-and-extensions/tool-lsp": {
+      "lines": 1088,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/tools-and-extensions/tool-mcp-resources": {
+      "lines": 1180,
+      "islands": 4,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/tools-and-extensions/tool-notebook": {
+      "lines": 1069,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/tools-and-extensions/tool-runtime": {
+      "lines": 11635,
+      "islands": 2,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/tools-and-extensions/tool-shell": {
+      "lines": 2651,
+      "islands": 1,
+      "pub_fanout": 6
+    },
+    "crates/core/plugins/tools-and-extensions/tool-task": {
+      "lines": 543,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/tools-and-extensions/tool-task-list": {
+      "lines": 2358,
+      "islands": 3,
+      "pub_fanout": 6
+    },
+    "crates/core/plugins/tools-and-extensions/tool-web": {
+      "lines": 960,
+      "islands": 2,
+      "pub_fanout": 5
+    },
+    "crates/core/plugins/tools-and-extensions/tool-worktree": {
+      "lines": 490,
+      "islands": 1,
+      "pub_fanout": 3
+    },
+    "crates/core/plugins/tools-and-extensions/web-fetch-http": {
+      "lines": 503,
+      "islands": 1,
+      "pub_fanout": 4
+    },
+    "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud": {
+      "lines": 719,
+      "islands": 1,
+      "pub_fanout": 4
+    }
+  }
+}
