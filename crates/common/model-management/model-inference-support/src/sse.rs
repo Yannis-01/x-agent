@@ -325,6 +325,11 @@ where
                     crate::observation::record_sse_frame(waiting_for_content && body.saw_content);
                     Some((Ok(frame), Some((body, context))))
                 }
+                // A successful HTTP EOF can still cut an SSE line or event in half.
+                Ok(None) if body.decoder.has_pending_event() => Some((
+                    Err(crate::observation::Truncation::MissingTerminal.failure()),
+                    None,
+                )),
                 Ok(None) => None,
                 Err(failure) => Some((Err(failure), None)),
             }

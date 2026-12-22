@@ -13,6 +13,7 @@ use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::{StreamExt, stream::BoxStream};
 use model_access_contracts::inference::{Chunk as OutputChunk, ReasoningDelta, ToolCallDelta};
 use serde::{Deserialize, de::IgnoredAny};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 const MAX_TOOL_ARGUMENT_BYTES: usize = 512 * 1024;
@@ -28,45 +29,80 @@ struct Chunk<C = Choice> {
     error: Option<UpstreamError>,
 }
 
-// Some gateways send a placeholder choice with the final usage receipt. Decode
-// it separately: a missing delta is still invalid during content generation.
+// Some gateways repeat the choice with a usage snapshot or delayed output.
+// Relax the shape only after finish, without admitting more tool fragments.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UsagePlaceholder {
-    index: u32,
-    finish_reason: Option<IgnoredAny>,
+struct TailChoice {
+    index: Option<u32>,
+    finish_reason: Option<String>,
     logprobs: Option<IgnoredAny>,
-    delta: Option<EmptyDelta>,
+    delta: Option<TailDelta>,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyDelta {
+struct TailDelta {
     role: Option<String>,
     content: Option<String>,
-    reasoning: Option<String>,
-    reasoning_content: Option<String>,
-    reasoning_details: Option<Vec<IgnoredAny>>,
+    #[serde(flatten)]
+    reasoning: Fields,
     tool_calls: Option<Vec<IgnoredAny>>,
     function_call: Option<IgnoredAny>,
-    refusal: Option<IgnoredAny>,
+    refusal: Option<String>,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
 }
 
-impl UsagePlaceholder {
-    fn is_empty(&self) -> bool {
-        self.index == 0
-            && self.finish_reason.is_none()
-            && self.logprobs.is_none()
-            && self.delta.as_ref().is_none_or(|d| {
-                matches!(d.role.as_deref(), None | Some("assistant"))
-                    && d.content.as_ref().is_none_or(String::is_empty)
-                    && d.reasoning.as_ref().is_none_or(String::is_empty)
-                    && d.reasoning_content.as_ref().is_none_or(String::is_empty)
-                    && d.reasoning_details.as_ref().is_none_or(Vec::is_empty)
-                    && d.tool_calls.as_ref().is_none_or(Vec::is_empty)
-                    && d.function_call.is_none()
-                    && d.refusal.is_none()
-            })
+// Accept flags, counters and explicit metadata, but never silently swallow
+// text or structured output under an unfamiliar field name.
+fn metadata_only(fields: &BTreeMap<String, Value>) -> bool {
+    fields.iter().all(|(key, value)| match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(object) => object.is_empty() || key == "metadata",
+    })
+}
+
+impl TailChoice {
+    fn into_delta(self, finish: &str) -> Result<Option<Delta>, ErrorCategory> {
+        if self.index.is_some_and(|index| index != 0)
+            || self
+                .finish_reason
+                .as_deref()
+                .is_some_and(|reason| reason != finish)
+            || self.logprobs.is_some()
+            || !metadata_only(&self.extensions)
+        {
+            return Err(ErrorCategory::Validation);
+        }
+        let Some(delta) = self.delta else {
+            return Ok(None);
+        };
+        if !matches!(delta.role.as_deref(), None | Some("assistant"))
+            || !delta.reasoning.valid_tail()
+            || delta.tool_calls.is_some_and(|calls| !calls.is_empty())
+            || delta.function_call.is_some()
+            || delta.refusal.is_some_and(|text| !text.is_empty())
+            || !metadata_only(&delta.extensions)
+        {
+            return Err(ErrorCategory::Validation);
+        }
+        let content = delta.content.filter(|text| !text.is_empty());
+        if content.is_none() && delta.reasoning.text().is_none() {
+            return Ok(None);
+        }
+        if !matches!(finish, "stop" | "tool_calls") {
+            return Err(ErrorCategory::Validation);
+        }
+        Ok(Some(Delta {
+            content,
+            reasoning: delta.reasoning,
+            role: None,
+            tool_calls: None,
+            function_call: None,
+        }))
     }
 }
 
@@ -107,7 +143,7 @@ struct FunctionDelta {
 pub enum UsageMode {
     /// 每个响应最多接受一份用量回执。
     Strict,
-    /// 允许网关重复发送终态回执，重复回执的计量结果必须一致。
+    /// 网关可刷新累计用量，以最后一份合法快照结算。完整响应允许正常 EOF。
     GatewayFinal,
 }
 
@@ -128,7 +164,6 @@ pub(super) struct ReplyFragments {
     pub(super) reasoning_index: Option<u32>,
     pub(super) finish_reason: Option<String>,
     pub(super) usage: Option<Usage>,
-    usage_is_final: bool,
     tags: Tags,
     native_reasoning: bool,
 }
@@ -179,7 +214,7 @@ pub fn decode_frames<'a>(
 }
 
 /// 逐帧解析 Chat SSE，累积回复及用量并立即发出本帧增量。
-/// 收到 `[DONE]` 后把累积结果交给调用方完成工具参数校验和终态组装。
+/// 网关正常 EOF 与 `[DONE]` 共用终态校验，只有实际收到标记才记录 terminal_received。
 pub(super) fn read_sse<'a>(
     mut frames: WireFrames<'a>,
     usage_mode: UsageMode,
@@ -193,7 +228,16 @@ pub(super) fn read_sse<'a>(
         let mut bytes = 0usize;
         loop {
             check_active().map_err(ModelFailure::from)?;
-            let frame = frames.next().await
+            let next = frames.next().await;
+            if next.is_none() && matches!(usage_mode, UsageMode::GatewayFinal)
+                && matches!(reply.finish_reason.as_deref(), Some("stop" | "tool_calls"))
+                && reply.usage.is_some()
+            {
+                check_active().map_err(ModelFailure::from)?;
+                yield SseEvent::Done(reply);
+                return;
+            }
+            let frame = next
                 .unwrap_or_else(|| Err(Truncation::MissingTerminal.failure()))
                 .map_err(|error| {
                     if fixed_text_tools { error } else { reply.preserve_usage(error) }
@@ -204,8 +248,8 @@ pub(super) fn read_sse<'a>(
                     Err(ModelFailure::from(ErrorCategory::ResourceExhausted))?;
                 }
             }
-            let gateway_tail = reply.finish_reason.is_some() && matches!(usage_mode, UsageMode::GatewayFinal);
-            let Some(frame) = parse_frame(frame, gateway_tail)? else {
+            let gateway_finish = reply.finish_reason.as_deref().filter(|_| matches!(usage_mode, UsageMode::GatewayFinal));
+            let Some(frame) = parse_frame(frame, gateway_finish)? else {
                 observation::record_terminal();
                 yield SseEvent::Done(reply);
                 return;
@@ -231,7 +275,7 @@ pub(super) fn read_sse<'a>(
 /// Decode the shared Chat SSE envelope. Only the protocol terminator maps to None.
 fn parse_frame(
     frame: model_access_contracts::inference::Frame,
-    gateway_tail: bool,
+    gateway_finish: Option<&str>,
 ) -> Result<Option<Chunk>, ModelFailure> {
     if frame.event.as_deref() == Some("error") {
         let error = UpstreamError::from_body(&frame.data).unwrap_or_default();
@@ -240,16 +284,25 @@ fn parse_frame(
     if frame.data.as_slice() == b"[DONE]" {
         return Ok(None);
     }
-    if gateway_tail {
-        let tail: Chunk<UsagePlaceholder> = parse_chunk(&frame.data)?;
-        match tail.choices.as_slice() {
-            [] => {}
-            [choice] if tail.usage.is_some() && choice.is_empty() => {}
-            _ => return Err(protocol_failure(ErrorCategory::Validation)),
+    if let Some(finish) = gateway_finish {
+        let mut tail: Chunk<TailChoice> = parse_chunk(&frame.data)?;
+        if tail.choices.len() > 1 {
+            return Err(protocol_failure(ErrorCategory::Validation));
         }
-        // Reuse the normal receipt validation, including duplicate accounting.
+        let mut choices = Vec::new();
+        if let Some(choice) = tail.choices.pop() {
+            match choice.into_delta(finish).map_err(protocol_failure)? {
+                Some(delta) => choices.push(Choice {
+                    index: 0,
+                    delta,
+                    finish_reason: None,
+                }),
+                None if tail.usage.is_some() => {}
+                None => return Err(protocol_failure(ErrorCategory::Validation)),
+            }
+        }
         return Ok(Some(Chunk {
-            choices: Vec::new(),
+            choices,
             id: tail.id,
             model: tail.model,
             usage: tail.usage,
@@ -268,10 +321,9 @@ fn parse_chunk<C: serde::de::DeserializeOwned>(data: &[u8]) -> Result<Chunk<C>, 
     Ok(chunk)
 }
 
-// Gateways may send provisional snapshots and repeat the final receipt.
+// Snapshots are cumulative. Validate each one and settle only the last.
 fn record_usage(
     slot: &mut Option<Usage>,
-    usage_is_final: &mut bool,
     usage: Option<Usage>,
     has_finish_reason: bool,
     mode: UsageMode,
@@ -279,17 +331,13 @@ fn record_usage(
     let Some(usage) = usage else {
         return Ok(());
     };
-    if !has_finish_reason && matches!(mode, UsageMode::Strict) {
+    if matches!(mode, UsageMode::Strict) && (!has_finish_reason || slot.is_some()) {
         return Err(ErrorCategory::Validation);
     }
-    if let Some(previous) = slot.as_ref().filter(|_| *usage_is_final) {
-        if matches!(mode, UsageMode::Strict) || previous.receipt()? != usage.receipt()? {
-            return Err(ErrorCategory::Validation);
-        }
-    } else {
-        *slot = Some(usage);
-        *usage_is_final = has_finish_reason;
+    if matches!(mode, UsageMode::GatewayFinal) {
+        usage.validated_usage()?;
     }
+    *slot = Some(usage);
     Ok(())
 }
 
@@ -339,16 +387,20 @@ impl ReplyFragments {
             }
             record_usage(
                 &mut self.usage,
-                &mut self.usage_is_final,
                 usage,
                 self.finish_reason.is_some(),
                 usage_mode,
             )?;
             return Ok(chunks);
         }
-        if choices.len() != 1 || choices[0].index != 0 || self.finish_reason.is_some() {
+        let tail = self.finish_reason.is_some();
+        if choices.len() != 1
+            || choices[0].index != 0
+            || (tail && matches!(usage_mode, UsageMode::Strict))
+        {
             return Err(ErrorCategory::Validation);
         }
+        let snapshot = tail && usage.is_some();
         let choice = choices.pop().expect("one choice");
         let delta = choice.delta;
         if delta
@@ -364,10 +416,11 @@ impl ReplyFragments {
         }) {
             return Err(ErrorCategory::Validation);
         }
-        self.finish_reason = choice.finish_reason;
+        if !tail {
+            self.finish_reason = choice.finish_reason;
+        }
         record_usage(
             &mut self.usage,
-            &mut self.usage_is_final,
             usage,
             self.finish_reason.is_some(),
             usage_mode,
@@ -407,7 +460,8 @@ impl ReplyFragments {
             delta.reasoning.text()
         };
         self.native_reasoning |= native.is_some();
-        if let Some(text) = native.or_else(|| tagged.filter(|_| !self.native_reasoning)) {
+        let reasoning = native.or_else(|| tagged.filter(|_| !self.native_reasoning));
+        if let Some(text) = new_output(reasoning, snapshot, &self.reasoning) {
             self.reasoning.push_str(&text);
             chunks.push(OutputChunk::ReasoningDelta {
                 block_index: *self
@@ -419,7 +473,8 @@ impl ReplyFragments {
                 },
             });
         }
-        if let Some(text) = content {
+        if let Some(text) = new_output(content, snapshot, self.text.as_deref().unwrap_or_default())
+        {
             let accumulated = self.text.get_or_insert_with(String::new);
             if fixed_text_tools {
                 append(accumulated, &text, MAX_MODEL_TEXT_BYTES)?;
@@ -505,6 +560,18 @@ impl ReplyFragments {
             .collect();
         finalize(reason, self.text, Some(calls), usage, enabled_tools)
     }
+}
+
+// A usage tail may replay the whole output. Ordinary deltas can legitimately repeat.
+fn new_output(text: Option<String>, snapshot: bool, previous: &str) -> Option<String> {
+    let mut text = text?;
+    if snapshot && !previous.is_empty() && text.starts_with(previous) {
+        text.drain(..previous.len());
+        if text.is_empty() {
+            return None;
+        }
+    }
+    Some(text)
 }
 
 impl ToolFragments {
