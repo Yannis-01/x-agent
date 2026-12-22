@@ -4,6 +4,12 @@
 
 extern crate self as core_runtime_services;
 
+/// Product version reported by the running service and command hosts.
+pub const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod edge;
 pub mod event_scopes;
 pub mod http_server;
