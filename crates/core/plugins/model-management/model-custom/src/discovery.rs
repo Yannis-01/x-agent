@@ -605,7 +605,7 @@ impl ActiveModelDiscovery {
             Err(error) => {
                 current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
                 agent_telemetry::event!(Warn, "could not discover remote custom models");
-                tracing::warn!(kind = ?error.kind(), "could not discover remote custom models");
+                tracing::warn!({ "error.type" = ?error.kind() }, "could not discover remote custom models");
                 Ok(restored)
             }
         }

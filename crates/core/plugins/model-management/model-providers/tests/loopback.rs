@@ -186,7 +186,7 @@ fn setup_rejects_non_loopback_and_invalid_credential() {
 // Each child has a fresh environment and runs the real authenticated HTTP exchange below.
 // Its Tokio runtime drains the background writes before the parent inspects the directory.
 #[test]
-fn request_body_debug_is_opt_in_and_does_not_capture_headers() {
+fn request_body_debug_is_opt_in_and_excludes_headers_and_content() {
     let home = tempfile::tempdir().unwrap();
     let debug = home.path().join("debug");
     let run = |setting: Option<(&str, &str)>| {
@@ -224,13 +224,13 @@ fn request_body_debug_is_opt_in_and_does_not_capture_headers() {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("mock-credential"));
         assert!(!raw.contains("答案"));
+        assert!(!raw.contains("你好"));
         let body: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(body["model"], "test-model");
         assert_eq!(body["messages_count"], 3);
         assert_eq!(body["tools_count"], 0);
         assert_eq!(body["streaming"], false);
-        assert_eq!(body["full_body"]["messages"][2]["content"], "你好");
-        assert_eq!(body["full_body"]["stream"], false);
+        assert_eq!(body.get("full_body"), Some(&Value::Null));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
