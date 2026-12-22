@@ -1,6 +1,6 @@
 //! 一次模型调用的结构化摘要，包含最终回执和调用方提前结束消费的情况。
 
-use agent_model_inference_support::observation::ObserveWire;
+use agent_model_inference_support::observation::{ObserveWire, diagnostic_id};
 use core_contracts::{CallContext, CancellationToken, ErrorCategory, ModelRef, ModelUsage};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
@@ -8,7 +8,7 @@ use model_access_contracts::inference::{
 };
 use std::time::Instant;
 
-/// 用于将模型调用摘要路由到 `model-management.log` 的 tracing target。
+/// 用于在 Core 统一日志中识别模型调用摘要的 tracing target。
 pub const MODEL_API_CALL_LOG_TARGET: &str = "codeagent_model_management";
 
 /// 在首次消费时开始计时，在交付终态前写摘要。调用方丢弃流时由守卫收尾。
@@ -146,7 +146,7 @@ impl<'a> CallLog<'a> {
     pub(super) fn response_model(&mut self, model_id: Option<&str>) {
         self.response_model_id = model_id
             .filter(|id| !id.is_empty() && *id != self.model.model_id)
-            .map(str::to_owned);
+            .map(|id| diagnostic_id(id).to_owned());
     }
 
     pub(super) fn first_token(&mut self) {
@@ -162,11 +162,8 @@ impl<'a> CallLog<'a> {
     pub(super) fn model_failure(&mut self, error: &core_contracts::ModelFailure) {
         self.diagnostics = error.diagnostics().copied();
         self.mapped_status = Some(error.public_http_status());
-        self.failure(
-            error.category,
-            error.usage.as_ref(),
-            error.to_public_error(),
-        );
+        let public = error.to_public_error();
+        self.failure(error.category, error.usage.as_ref(), public);
     }
 
     fn failure(
@@ -206,14 +203,12 @@ impl<'a> CallLog<'a> {
             .and_then(serde_json::Value::as_str)
             .or_else(|| diagnostics.and_then(|d| d.failure_stage));
         let error = error.filter(|_| outcome == "failed");
-        let ttft = (wire.streaming != Some(false))
-            .then(|| {
-                [wire.first_token, self.first_token]
-                    .into_iter()
-                    .flatten()
-                    .min()
-            })
-            .flatten()
+        let ttft = wire
+            .first_token
+            .into_iter()
+            .chain(self.first_token)
+            .min()
+            .filter(|_| wire.streaming != Some(false))
             .map(|first| millis(first.saturating_duration_since(self.started)));
         let cause = self
             .diagnostics
@@ -244,13 +239,13 @@ impl<'a> CallLog<'a> {
                 if self.diagnostics.is_some_and(|d| d.provider_mapped) { "provider" } else { "common" }
             }),
             source,
-            model = wire.model.as_deref().unwrap_or(&self.model.model_id),
-            provider_id = self.model.provider_id.as_deref(),
+            model = diagnostic_id(wire.model.as_deref().unwrap_or(&self.model.model_id)),
+            provider_id = self.model.provider_id.as_deref().map(diagnostic_id),
             response_model_id = self.response_model_id.as_deref(),
             session_id = self.context.session_id.as_ref().map(|id| id.as_str()),
             turn_id = self.context.turn_id.as_ref().map(|id| id.as_str()),
-            caller_plugin_id = self.context.plugin_id.as_ref().map(|id| id.as_str()),
-            agentId = self.agent_id.as_deref(),
+            caller_plugin_id = self.context.plugin_id.as_ref().map(|id| diagnostic_id(id.as_str())),
+            agentId = self.agent_id.as_deref().map(diagnostic_id),
             duration = millis(self.started.elapsed()),
             ttft,
             stopReason = wire.stop_reason.or(self.stop_reason),

@@ -125,7 +125,7 @@ impl SessionDeletionFence {
                 agent_telemetry::event!(Error, "deletion_fence_lock_poisoned");
                 tracing::error!(
                     target: LOG_TARGET,
-                    { error.type = "poisoned" },
+                    { "error.type" = "poisoned" },
                     "deletion_fence_lock_poisoned"
                 );
                 return None;

@@ -110,7 +110,7 @@ impl HistoryPruner {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "history_prune_session_view_unavailable"
                 );
                 return HistoryPruneResult::unchanged(&[]);
@@ -118,15 +118,15 @@ impl HistoryPruner {
         };
         let messages: &[Message] = &view.messages;
         let Some(meter) = self.meter.as_ref() else {
-            telemetry::estimate_failed(session_id, "token meter unavailable");
+            telemetry::estimate_failed(session_id, "service_unavailable");
             return HistoryPruneResult::unchanged(messages);
         };
         let estimate =
             match calculate_history_prune_pressure(meter.api.as_ref(), session_id, model, messages)
             {
                 Ok(estimate) => estimate,
-                Err(error) => {
-                    telemetry::estimate_failed(session_id, &error);
+                Err(_) => {
+                    telemetry::estimate_failed(session_id, "token_estimate");
                     return HistoryPruneResult::unchanged(messages);
                 }
             };
@@ -198,7 +198,7 @@ impl HistoryPruner {
                     freed_tokens += group.freed_tokens;
                     splice_message_rows(&mut projected, &group.message_id, &group.rows);
                 }
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(
                         Warn,
                         "history_prune_write_back_failed",
@@ -207,7 +207,7 @@ impl HistoryPruner {
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = %session_id,
-                        error = ?error,
+                        "error.type" = "message_write",
                         "history_prune_write_back_failed"
                     )
                 }

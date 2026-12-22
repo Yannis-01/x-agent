@@ -173,8 +173,7 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
             );
             tracing::warn!(
                 target: LOG_TARGET,
-                path = %path.display(),
-                error = %error,
+                { "error.type" = crate::diagnostics::io_error_type(&error) },
                 "transcript stat failed before write init; refusing to initialize write state"
             );
             return WriteInit::empty(true);
@@ -190,8 +189,7 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
             );
             tracing::warn!(
                 target: LOG_TARGET,
-                path = %path.display(),
-                error = %error,
+                { "error.type" = crate::diagnostics::io_error_type(&error) },
                 "transcript open failed before write init; refusing to initialize write state"
             );
             return WriteInit::empty(true);
@@ -225,18 +223,22 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
     }
 }
 
+fn log_read_failure(error: &std::io::Error) {
+    agent_telemetry::event!(
+        Warn,
+        "transcript read failed before write init; keeping records parsed so far",
+    );
+    tracing::warn!(
+        target: LOG_TARGET,
+        { "error.type" = crate::diagnostics::io_error_type(error) },
+        "transcript read failed before write init; keeping records parsed so far"
+    );
+}
+
 fn scan_whole(file: &mut File, state: &mut ScanState) -> bool {
     let mut bytes = Vec::new();
     if let Err(error) = file.read_to_end(&mut bytes) {
-        agent_telemetry::event!(
-            Warn,
-            "transcript read failed before write init; keeping records parsed so far",
-        );
-        tracing::warn!(
-            target: LOG_TARGET,
-            error = %error,
-            "transcript read failed before write init; keeping records parsed so far"
-        );
+        log_read_failure(&error);
         return true;
     }
     let complete = complete_len(&bytes);
@@ -255,15 +257,7 @@ fn scan_streaming(file: &mut File, state: &mut ScanState) -> bool {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "transcript read failed before write init; keeping records parsed so far",
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    error = %error,
-                    "transcript read failed before write init; keeping records parsed so far"
-                );
+                log_read_failure(&error);
                 return true;
             }
         };

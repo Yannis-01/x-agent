@@ -242,9 +242,8 @@ impl CommandSlashSync {
                 }),
             ) {
                 Ok(registration) => registered.push(registration),
-                Err(error) => {
-                    agent_telemetry::event!(Warn, "command slash registration skipped");
-                    tracing::warn!(command = %name, error = %error, "command slash registration skipped")
+                Err(_) => {
+                    warn_skill!("command_registration", "command slash registration skipped")
                 }
             }
         }
@@ -259,14 +258,12 @@ impl CommandSlashSync {
     ) -> Option<Vec<skill_command_contracts::CommandSummary>> {
         match tokio::task::spawn_blocking(move || catalog.list()).await {
             Ok(Ok(commands)) => Some(commands),
-            Ok(Err(error)) => {
-                agent_telemetry::event!(Warn, "command slash sync skipped");
-                tracing::warn!(error = %error, "command slash sync skipped");
+            Ok(Err(_)) => {
+                warn_skill!("catalog_read", "command slash sync skipped");
                 None
             }
             Err(error) => {
-                agent_telemetry::event!(Warn, "command slash sync task failed");
-                tracing::warn!(error = %error, "command slash sync task failed");
+                warn_skill_task!(error, "command slash sync task failed");
                 None
             }
         }

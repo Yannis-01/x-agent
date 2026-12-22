@@ -175,7 +175,8 @@ async fn list(
         SessionListQueryScope::Project => SessionScope::Project,
         SessionListQueryScope::All => SessionScope::All,
     });
-    let limit = count_param("limit", query.limit)?;
+    // 契约未给 `limit` 声明最小值；负数按未传处理，不限制返回条数。
+    let limit = limit_param(query.limit);
     // 剔除当前会话发生在分页之后：多取一条，剔除后再截断，页大小与偏移都不变。
     let current = match query.exclude_current_session.map(QueryFlag::into_bool) {
         Some(true) => active.current().map(|session| session.session_id),
@@ -229,17 +230,14 @@ fn millis_param(name: &str, value: Option<f64>) -> Result<Option<u64>, ApiError>
         .ok_or_else(|| invalid_request(format!("{name} must be a non-negative number of millis")))
 }
 
-/// 条数参数（`limit`）：契约给的是 JSON number，小数向下取整；负数、非有限值与超出 `usize` 的
-/// 值 400。
-fn count_param(name: &str, value: Option<f64>) -> Result<Option<usize>, ApiError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let valid = value.is_finite() && (0.0..=usize::MAX as f64).contains(&value);
-    valid
-        .then_some(value as usize)
-        .map(Some)
-        .ok_or_else(|| invalid_request(format!("{name} must be a non-negative count")))
+/// 条数参数（`limit`）：契约给的是 JSON number，小数向下取整；负数与非有限值按未传处理，
+/// 超出 `usize` 的值按 `usize::MAX` 截断（效果等同不限制条数）。
+fn limit_param(value: Option<f64>) -> Option<usize> {
+    let value = value?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(value.min(usize::MAX as f64) as usize)
 }
 
 /// 偏移参数（`offset`）：契约是 `i64` 且 `minimum: 0`；负数按参数非法拒绝，而不是交给反序列化
@@ -296,13 +294,13 @@ async fn activate(
         cwd: response.info.directory,
     };
     active.set(Some(next.clone()));
-    if let Err(error) =
+    if let Err(_publish) =
         root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: Some(next) })
     {
         agent_telemetry::event!(Warn, "active_session_changed_publish_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = %error,
+            { "error.type" = "publish" },
             "active_session_changed_publish_failed"
         );
     }
@@ -354,13 +352,13 @@ fn clear_active_if_current(active: &ActiveSessionService, root: &Context, sessio
         return;
     }
     active.set(None);
-    if let Err(error) =
+    if let Err(_publish) =
         root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: None })
     {
         agent_telemetry::event!(Warn, "active_session_changed_publish_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = %error,
+            { "error.type" = "publish" },
             "active_session_changed_publish_failed"
         );
     }

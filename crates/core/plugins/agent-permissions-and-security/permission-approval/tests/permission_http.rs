@@ -472,7 +472,9 @@ async fn launcher_and_device_principals_keep_the_previous_behavior() {
             Some(json!({"reply": "once"})),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        // SDK 回复接口是幂等的：不存在的请求按已处理返回 true，与 3.2 基线一致。
+        assert_eq!(status, StatusCode::OK, "{missing}");
+        assert_eq!(missing, true, "{missing}");
 
         let (status, added) = request(
             &fixture.router,

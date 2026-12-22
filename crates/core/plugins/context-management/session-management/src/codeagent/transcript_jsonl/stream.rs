@@ -119,7 +119,6 @@ pub(super) fn spawn(
                                     let reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
                                     Box::new(ForwardBatches::new(
                                         reader,
-                                        path,
                                         session_id,
                                         plan,
                                         reject_branch,
@@ -135,7 +134,6 @@ pub(super) fn spawn(
                                     match BackwardBatches::new(
                                         file,
                                         len,
-                                        path,
                                         session_id,
                                         plan,
                                         reject_branch,
@@ -305,7 +303,6 @@ impl StreamPlan {
 /// 正向扫描：从文件开头逐行读取。
 struct ForwardBatches<R> {
     reader: R,
-    path: PathBuf,
     session_id: SessionId,
     plan: StreamPlan,
     reject_branch: bool,
@@ -319,16 +316,9 @@ struct ForwardBatches<R> {
 }
 
 impl<R: BufRead> ForwardBatches<R> {
-    fn new(
-        reader: R,
-        path: PathBuf,
-        session_id: SessionId,
-        plan: StreamPlan,
-        reject_branch: bool,
-    ) -> Self {
+    fn new(reader: R, session_id: SessionId, plan: StreamPlan, reject_branch: bool) -> Self {
         Self {
             reader,
-            path,
             session_id,
             plan,
             reject_branch,
@@ -373,7 +363,7 @@ impl<R: BufRead> Iterator for ForwardBatches<R> {
                 return self.plan.flush().map(Ok);
             }
             if !self.line.ends_with(b"\n") {
-                log_partial_tail(&self.path);
+                log_partial_tail(&self.session_id);
                 self.done = true;
                 return self.plan.flush().map(Ok);
             }
@@ -436,7 +426,6 @@ impl<R: BufRead> Iterator for ForwardBatches<R> {
 /// 反向扫描：从文件尾部按块回扫，块内从右往左切行。
 struct BackwardBatches<R> {
     reader: R,
-    path: PathBuf,
     session_id: SessionId,
     plan: StreamPlan,
     /// 文件左边界处的半行：下一次读到更早的块后拼成完整行。
@@ -462,14 +451,12 @@ impl<R: Read + Seek> BackwardBatches<R> {
     fn new(
         reader: R,
         len: u64,
-        path: PathBuf,
         session_id: SessionId,
         plan: StreamPlan,
         reject_branch: bool,
     ) -> Result<Self, TranscriptError> {
         let mut this = Self {
             reader,
-            path,
             session_id,
             plan,
             carry: Vec::new(),
@@ -544,7 +531,7 @@ impl<R: Read + Seek> BackwardBatches<R> {
                 if self.carry_terminated {
                     lines.push(segments[0].to_vec());
                 } else {
-                    log_partial_tail(&self.path);
+                    log_partial_tail(&self.session_id);
                 }
             } else {
                 self.carry = segments[0].to_vec();
@@ -724,14 +711,14 @@ pub(super) fn strip_line_end(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-pub(super) fn log_partial_tail(path: &Path) {
+pub(super) fn log_partial_tail(session_id: &SessionId) {
     agent_telemetry::event!(
         Debug,
         "streaming transcript read stopped at a trailing partial line"
     );
     tracing::debug!(
         target: LOG_TARGET,
-        file = %path.display(),
+        session_id = session_id.as_str(),
         "streaming transcript read stopped at a trailing partial line"
     );
 }

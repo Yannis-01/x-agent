@@ -20,8 +20,8 @@ pub use evaluate_permission_rules::{
     EvaluatePermissionRules, process_rule_scope, workspace_rule_scope,
 };
 pub use manage_permission_rules::{
-    AUTO_MODE_ID, DANGEROUS_ALLOW_PREFIXES, ManagePermissionRules, MemoryRuleStore,
-    is_dangerous_allow, run_rule_scope, session_rule_scope,
+    ASK_RULE_CONTENT_SEPARATOR, AUTO_MODE_ID, DANGEROUS_ALLOW_PREFIXES, ManagePermissionRules,
+    MemoryRuleStore, is_dangerous_allow, run_rule_scope, session_rule_scope,
 };
 pub use match_permission_rules::{
     CommandContent, FilePathContent, GetPermissionRuleMatcherWithDefaults, InputFieldEquals,

@@ -119,17 +119,7 @@ impl SessionMetaGitBranch {
             Ok(Some(_)) => {}
             Ok(None) => self.refresh_locked(session_id, directory).await,
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "session_git_branch_read_failed",
-                    session_id = session_id.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error = ?error,
-                    "session_git_branch_read_failed"
-                );
+                Self::log_read_failure(session_id, &error);
             }
         }
     }
@@ -142,12 +132,12 @@ impl SessionMetaGitBranch {
         let git = self.git.as_ref()?;
         match git.resolve_repo(directory).await {
             Ok(repo) => Some(repo.and_then(|repo| repo.current_branch)),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Debug, "session_git_branch_lookup_failed");
                 tracing::debug!(
                     target: LOG_TARGET,
                     reason = "resolve_repo",
-                    error = ?error,
+                    "error.type" = "git_lookup",
                     "session_git_branch_lookup_failed"
                 );
                 None
@@ -164,17 +154,7 @@ impl SessionMetaGitBranch {
             Ok(Some(current)) if current == next => return,
             Ok(_) => {}
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "session_git_branch_read_failed",
-                    session_id = session_id.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error = ?error,
-                    "session_git_branch_read_failed"
-                );
+                Self::log_read_failure(session_id, &error);
                 return;
             }
         }
@@ -196,10 +176,24 @@ impl SessionMetaGitBranch {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_git_branch_write_failed"
             );
         }
+    }
+
+    fn log_read_failure(session_id: &SessionId, error: &MetaError) {
+        agent_telemetry::event!(
+            Warn,
+            "session_git_branch_read_failed",
+            session_id = session_id.as_str(),
+        );
+        tracing::warn!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "error.type" = crate::diagnostics::meta_error_type(error),
+            "session_git_branch_read_failed"
+        );
     }
 
     /// 元数据里当前保存的分支值；键不存在时是 `Ok(None)`。

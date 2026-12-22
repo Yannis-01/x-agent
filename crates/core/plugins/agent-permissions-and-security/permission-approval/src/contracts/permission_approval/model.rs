@@ -318,7 +318,6 @@ pub struct PendingPermission {
     #[serde(rename = "agent_color", skip_serializing_if = "Option::is_none")]
     pub agent_color: Option<String>,
     /// 是否危险操作。
-    // TODO(危险操作标记)：创建请求的入参里没有这个标记，上游提供后补上。
     #[serde(rename = "is_danger", skip_serializing_if = "Option::is_none")]
     pub is_danger: Option<bool>,
     /// 虚拟工具名。
@@ -372,7 +371,9 @@ impl PendingPermission {
                 .and_then(|a| a.get("color"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            is_danger: None,
+            is_danger: details
+                .and_then(|d| d.get("is_danger"))
+                .and_then(Value::as_bool),
             virtual_tool: None,
             extras: view.extras.clone(),
         }

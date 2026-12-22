@@ -355,7 +355,7 @@ impl SessionPermissionMode {
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     session_id,
-                    mode_id = %target,
+                    mode_id = crate::diagnostic_id(&target),
                     "permission_mode_unavailable_fell_back_to_default"
                 );
                 save_needed = !in_memory;

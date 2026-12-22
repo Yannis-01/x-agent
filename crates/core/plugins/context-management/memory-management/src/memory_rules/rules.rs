@@ -109,6 +109,9 @@ impl MemoryRules {
                 self.warn_parse_failure_once(Path::new(&file.path));
                 continue;
             };
+            if frontmatter.effective_layer() == MemoryLayer::Persistent {
+                continue;
+            }
             let Some(globs) = frontmatter.globs else {
                 continue;
             };

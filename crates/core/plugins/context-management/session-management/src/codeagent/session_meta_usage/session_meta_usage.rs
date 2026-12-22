@@ -141,7 +141,7 @@ impl SessionMetaUsage {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::meta_error_type(&error),
                     "session_static_usage_read_failed"
                 );
                 return;
@@ -184,7 +184,7 @@ impl SessionMetaUsage {
         };
         let estimated_prompt = match meter.api.estimate_messages(prompt, &model) {
             Ok(tokens) => tokens,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "session_static_usage_estimate_failed",
@@ -193,7 +193,7 @@ impl SessionMetaUsage {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "token_estimate",
                     "session_static_usage_estimate_failed"
                 );
                 return;
@@ -218,7 +218,7 @@ impl SessionMetaUsage {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_static_usage_write_failed"
             );
         }

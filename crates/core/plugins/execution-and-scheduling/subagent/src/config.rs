@@ -101,19 +101,18 @@ impl GateSettings {
             match *name {
                 MAX_NESTED_DEPTH_VARIABLE => {
                     gates.max_nested_depth =
-                        or_default(parse_positive(value), DEFAULT_MAX_NESTED_DEPTH, name, value)
+                        or_default(parse_positive(value), DEFAULT_MAX_NESTED_DEPTH, name)
                 }
                 MAX_RUNNING_SUBAGENTS_VARIABLE => {
                     gates.max_running_subagents_per_session = or_default(
                         parse_positive(value),
                         DEFAULT_MAX_RUNNING_SUBAGENTS_PER_SESSION,
                         name,
-                        value,
                     );
                 }
                 DISABLE_BACKGROUND_TASKS_VARIABLE => {
                     gates.background_tasks_disabled = parse_flag(value).unwrap_or_else(|| {
-                        warn_invalid(name, value);
+                        warn_invalid(name);
                         GateSettings::default().background_tasks_disabled
                     });
                 }
@@ -162,15 +161,15 @@ fn parse_flag(value: &str) -> Option<bool> {
 }
 
 /// 取解析结果，缺失时回退默认值并记一次 WARN。
-fn or_default(parsed: Option<u32>, default: u32, name: &str, value: &str) -> u32 {
+fn or_default(parsed: Option<u32>, default: u32, name: &str) -> u32 {
     parsed.unwrap_or_else(|| {
-        warn_invalid(name, value);
+        warn_invalid(name);
         default
     })
 }
 
-/// 记一次门控设置回退告警；正文固定，变化的值只进属性。
-fn warn_invalid(name: &str, value: &str) {
+/// 记一次门控设置回退告警；只保留已知的设置名，不记录配置原文。
+fn warn_invalid(name: &str) {
     agent_telemetry::event!(
         Warn,
         "the gate setting is not a valid value; falling back to the default",
@@ -178,7 +177,6 @@ fn warn_invalid(name: &str, value: &str) {
     tracing::warn!(
         target: crate::LOG_TARGET,
         setting = name,
-        value,
         "the gate setting is not a valid value; falling back to the default"
     );
 }

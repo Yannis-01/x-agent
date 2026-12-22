@@ -239,12 +239,8 @@ where
         match self.ctx.get::<SessionProfiles>() {
             Ok(views) => views
                 .call(|v, _| v.bind_request(&mut request))
-                .map_err(|error| {
-                    session_unavailable_caused(
-                        &session_id,
-                        "model_profile_service_call_failed",
-                        &error,
-                    )
+                .map_err(|_| {
+                    session_unavailable(&session_id, "model_profile_service_call_failed")
                 })??,
             Err(
                 cordis_plugin_sdk::ServiceLookupError::Missing { .. }
@@ -254,7 +250,7 @@ where
                 return Err(session_unavailable_caused(
                     &session_id,
                     "model_profile_service_unavailable",
-                    &error,
+                    Some(error.code()),
                 ));
             }
         }
@@ -522,7 +518,11 @@ where
 /// 加载失败是另一类原因，保留 `SessionLoadFailed`。
 async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result<(), AgentError> {
     let service = ctx.get::<ContextService>().map_err(|error| {
-        session_unavailable_caused(&session_id, "context_service_unavailable", &error)
+        session_unavailable_caused(
+            &session_id,
+            "context_service_unavailable",
+            Some(error.code()),
+        )
     })?;
     let session = session_id.clone();
     let prepared = service
@@ -530,11 +530,16 @@ async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result
             |service, _| async move { session_context(service.api.as_ref(), &session).await },
         )
         .await
-        .map_err(|error| {
-            session_unavailable_caused(&session_id, "context_service_call_failed", &error)
-        })?;
+        .map_err(|_| session_unavailable(&session_id, "context_service_call_failed"))?;
     // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
     prepared.map(|_| ()).map_err(|error| {
+        use context_management_contracts::context::ViewError;
+        let error_type = match error {
+            ViewError::SessionAlreadyExists => "session_already_exists",
+            ViewError::SessionNotFound => "session_not_found",
+            ViewError::InvalidRevision => "invalid_revision",
+            ViewError::Internal(_) => "internal",
+        };
         agent_telemetry::event!(
             Warn,
             "session_context_load_failed",
@@ -543,7 +548,7 @@ async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result
         tracing::warn!(
             target: crate::LOG_TARGET,
             session_id = session_id.as_str(),
-            error = ?error,
+            "error.type" = error_type,
             "session_context_load_failed"
         );
         AgentError::SessionLoadFailed

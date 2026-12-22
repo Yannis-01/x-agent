@@ -68,9 +68,12 @@ fn append(file: &Path, bytes: &[u8]) {
         .unwrap();
 }
 
-/// 最小的 tracing subscriber：按发生顺序收集事件的 `(级别, message)`，其余一律忽略。
+/// 最小的 tracing subscriber：同时捕获正文与属性，避免只检查正文而漏掉结构化字段。
 #[derive(Default)]
-struct EventCapture(Mutex<Vec<(tracing::Level, String)>>);
+struct EventCapture {
+    events: Mutex<Vec<(tracing::Level, String)>>,
+    fields: Mutex<Vec<(String, String)>>,
+}
 
 impl tracing::subscriber::Subscriber for EventCapture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -90,12 +93,18 @@ impl tracing::subscriber::Subscriber for EventCapture {
         // message 字段以 `fmt::Arguments` 记录，经 `record_debug` 到达这里。
         event.record(
             &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let value = format!("{value:?}").trim_matches('"').to_owned();
                 if field.name() == "message" {
-                    message = format!("{value:?}").trim_matches('"').to_owned();
+                    message = value;
+                } else {
+                    self.fields
+                        .lock()
+                        .unwrap()
+                        .push((field.name().to_owned(), value));
                 }
             },
         );
-        self.0
+        self.events
             .lock()
             .unwrap()
             .push((*event.metadata().level(), message));
@@ -203,17 +212,11 @@ fn missing_file_is_a_debug_event_while_other_stat_failures_warn() {
     // 注册 dispatcher 时 tracing-core 会把全局最大级别提到 TRACE（默认 OFF），无需手动放开。
     let capture = Arc::new(EventCapture::default());
     tracing::subscriber::with_default(Arc::clone(&capture), || {
-        log_stat_failure(
-            Path::new("missing.v2.jsonl"),
-            &io::Error::new(ErrorKind::NotFound, "not found"),
-        );
-        log_stat_failure(
-            Path::new("locked.v2.jsonl"),
-            &io::Error::new(ErrorKind::PermissionDenied, "denied"),
-        );
+        log_stat_failure(&io::Error::new(ErrorKind::NotFound, "not found"));
+        log_stat_failure(&io::Error::new(ErrorKind::PermissionDenied, "denied"));
     });
 
-    let events = capture.0.lock().unwrap().clone();
+    let events = capture.events.lock().unwrap().clone();
     assert_eq!(
         events.iter().map(|(level, _)| *level).collect::<Vec<_>>(),
         [tracing::Level::DEBUG, tracing::Level::WARN]
@@ -228,6 +231,44 @@ fn missing_file_is_a_debug_event_while_other_stat_failures_warn() {
             "transcript stat failed; returning empty transcript",
         ]
     );
+}
+
+#[test]
+fn transcript_diagnostics_keep_categories_and_sizes_but_not_private_data() {
+    use crate::codeagent::transcript_jsonl::layout::validate_agent_id;
+    use context_management_contracts::transcript::transcript::TranscriptError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("private-path.v2.jsonl");
+    fs::write(&file, b"private-prompt\nprivate-tail").unwrap();
+    let capture = Arc::new(EventCapture::default());
+    tracing::subscriber::with_default(Arc::clone(&capture), || {
+        log_stat_failure(&io::Error::new(
+            ErrorKind::PermissionDenied,
+            "private-error",
+        ));
+        assert!(read_whole(&file).is_empty());
+        assert!(read_streaming(&file).is_empty());
+        let Err(TranscriptError::BackendError { reason, .. }) = validate_agent_id("/private-agent")
+        else {
+            panic!("invalid agent id should still fail");
+        };
+        assert!(reason.contains("/private-agent"));
+    });
+    let events = capture.events.lock().unwrap();
+    let fields = capture.fields.lock().unwrap();
+    assert!(!format!("{events:?} {fields:?}").contains("private-"));
+    for (key, value) in [
+        ("error.type", "permission_denied"),
+        ("error.type", "invalid_agent_id"),
+        ("line", "1"),
+        ("bytes", "14"),
+    ] {
+        assert!(
+            fields.iter().any(|(k, v)| k == key && v == value),
+            "missing {key}={value}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -591,7 +632,6 @@ async fn load_uncached_only_caches_when_the_file_is_unchanged() {
 
 #[test]
 fn parse_complete_lines_consumes_only_newline_terminated_lines() {
-    let path = Path::new("session.v2.jsonl");
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&user_line(0));
     bytes.extend_from_slice(b"{broken\n");
@@ -600,7 +640,7 @@ fn parse_complete_lines_consumes_only_newline_terminated_lines() {
 
     let mut records = Vec::new();
     let mut line_no = 1;
-    let consumed = parse_complete_lines(&bytes, &mut records, path, &mut line_no);
+    let consumed = parse_complete_lines(&bytes, &mut records, &mut line_no);
 
     assert_eq!(consumed, bytes.len() - br#"{"type":"user""#.len());
     assert_eq!(uuids(&records), ["u-0", "u-1"]);
@@ -612,13 +652,10 @@ fn parse_complete_lines_consumes_only_newline_terminated_lines() {
     let mut records = Vec::new();
     let mut line_no = 7;
     assert_eq!(
-        parse_complete_lines(b"{partial", &mut records, path, &mut line_no),
+        parse_complete_lines(b"{partial", &mut records, &mut line_no),
         0
     );
-    assert_eq!(
-        parse_complete_lines(b"", &mut records, path, &mut line_no),
-        0
-    );
+    assert_eq!(parse_complete_lines(b"", &mut records, &mut line_no), 0);
     assert!(records.is_empty());
     assert_eq!(line_no, 7);
 }

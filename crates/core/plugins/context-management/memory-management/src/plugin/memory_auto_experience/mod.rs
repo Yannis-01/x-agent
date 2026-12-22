@@ -24,6 +24,7 @@ use crate::memory_auto_experience::{
     AutoExperienceConfig, ExperienceIndexMaintainer, ExperienceSystemMessageEmitter,
     MemoryAutoExperience, MemoryWriteEmitter, read_auto_experience_config,
 };
+use crate::memory_extraction::{ExtractionForkGuard, ExtractionKind};
 
 mod executor;
 mod listeners;
@@ -162,6 +163,12 @@ impl Plugin for MemoryAutoExperiencePlugin {
         }
         resolved = read_auto_experience_config(provider.as_deref(), &resolved).await;
         let sessions = context.service_snapshot::<SessionService>().ok();
+        crate::plugin::memory_extraction::register_extraction_guard(
+            &context,
+            ExtractionKind::Experience,
+            Arc::new(ExtractionForkGuard::new()),
+            sessions.clone(),
+        )?;
         let transcripts = context.service_snapshot::<TranscriptService>().ok();
         let memory_workspace = context.service_snapshot::<MemoryWorkspaceService>().ok();
         let maintainer = Arc::new(ExperienceServiceMaintainer {

@@ -1,4 +1,4 @@
-﻿//! 团队事件的唯一发射出口。
+//! 团队事件的唯一发射出口。
 //!
 //! 团队事件都从这里发出：成员状态变化、成员模式变化、成员终止、收件箱
 //! 消息、团队删除。协调器的各层（生命周期层、关闭协调器、团队协调器）只调用 [`TeamEventSink`] 的
@@ -173,18 +173,19 @@ impl TeamEventSink {
             budget: Duration::from_secs(10),
             non_interactive: true,
         };
-        if let Err(error) = context
+        if context
             .notify_serial::<hook_management_contracts::services::TeammateIdleHook>(
                 cordis_plugin_sdk::EventRouting::GlobalOnly,
                 request,
             )
             .await
+            .is_err()
         {
             agent_telemetry::event!(Warn, "a teammate idle hook could not be dispatched");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 event = hook_management_contracts::services::TeammateIdleHook::NAME,
-                error = %error,
+                "error.type" = "dispatch_failed",
                 "a teammate idle hook could not be dispatched"
             );
         }
@@ -404,17 +405,17 @@ impl TeamEventSink {
     /// 发一个事件；失败只记一条固定 WARN。
     ///
     /// 事件是通知，不是业务动作：监听方失败不能让一次已经落盘的写入被回滚，因此这里吞掉错误。
-    /// 诊断只带事件名与框架错误，不带载荷内容（载荷里有团队名、成员名与消息正文）。
+    /// 诊断只带事件名与失败类别，不带载荷内容（载荷里有团队名、成员名与消息正文）。
     fn emit<E: Event<Output = ()>>(&self, payload: E::Args) {
         let Some(context) = &self.context else {
             return;
         };
-        if let Err(error) = context.emit::<E>(payload) {
+        if context.emit::<E>(payload).is_err() {
             agent_telemetry::event!(Warn, "a team event could not be emitted");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
-                error = %error,
+                "error.type" = "dispatch_failed",
                 "a team event could not be emitted"
             );
         }

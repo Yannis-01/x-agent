@@ -24,6 +24,8 @@ pub struct MemorySettings {
     pub memory_layer_filter: bool,
     /// Include conditional rules in listing.
     pub include_conditional: bool,
+    /// Whether project/local config approved `@include external` for this directory.
+    pub include_external: bool,
 }
 
 impl Default for MemorySettings {
@@ -37,6 +39,7 @@ impl Default for MemorySettings {
             local_settings_enabled: true,
             memory_layer_filter: true,
             include_conditional: true,
+            include_external: false,
         }
     }
 }

@@ -155,6 +155,14 @@ impl MemoryWorkspace {
             }
             None => self.base_directory_settings(),
         };
+        let approved = match provider {
+            Some(provider) => {
+                crate::memory_workspace::settings::read_include_external(provider, &directory_path)
+                    .await
+            }
+            None => None,
+        };
+        snapshot.settings.include_external = approved.unwrap_or(self.config.include_external);
         snapshot.settings.memory_layer_filter = self.config.settings.memory_layer_filter;
         snapshot.settings.include_conditional = self.config.settings.include_conditional;
         if let Ok(mut cache) = self.directory_settings.lock() {
@@ -206,10 +214,14 @@ impl MemoryWorkspace {
         if lower.contains("/agent-memory") {
             return MemoryType::AgentMemory;
         }
-        if lower.ends_with("/agents.local.md") {
+        if lower.ends_with("/agents.local.md") || lower.ends_with("/claude.local.md") {
             return MemoryType::Local;
         }
-        if lower.contains("/.cac/rules/") || lower.ends_with("/agents.md") {
+        if lower.contains("/.cac/rules/")
+            || lower.contains("/.claude/rules/")
+            || lower.ends_with("/agents.md")
+            || lower.ends_with("/claude.md")
+        {
             return MemoryType::Project;
         }
         MemoryType::AutoMem
@@ -418,6 +430,21 @@ impl MemoryWorkspace {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Detect managed memory directories.
+    pub fn is_memory_directory(&self, path: &str) -> Result<bool, MemoryError> {
+        Ok(crate::memory_workspace::detect::is_memory_directory(path))
+    }
+
+    /// Detect auto-managed memory patterns.
+    pub fn is_auto_managed_memory_pattern(&self, pattern: &str) -> Result<bool, MemoryError> {
+        Ok(crate::memory_workspace::detect::is_auto_managed_memory_pattern(pattern))
+    }
+
+    /// Detect shell commands targeting managed memory paths.
+    pub fn is_shell_command_targeting_memory(&self, command: &str) -> Result<bool, MemoryError> {
+        Ok(crate::memory_workspace::detect::is_shell_command_targeting_memory(command))
     }
 
     /// Build memory prompt section for a directory.

@@ -4,7 +4,7 @@
 //! `HttpServerService` 注册，随该插件的运行代次一起生效和退役。
 //!
 //! 会话上下文句柄、请求上下文组装与用量读取是进程内接口，经 `ContextService` 调用，不对外提供 HTTP。
-//! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
+//! 错误统一使用 `ApiError` 信封：参数非法 400，其余 500；不存在的会话返回默认上下文 200。
 
 use crate::codeagent::context_token_meter::BreakdownByType;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
@@ -88,10 +88,7 @@ fn default_model() -> ModelRef {
 }
 
 /// 确保会话的上下文已打开：已登记的上下文直接复用；未登记时经 `create_session_context`
-/// 打开，由它加载会话并登记上下文。
-///
-/// 只对已存在的会话打开：`create_session_context` 对不存在的会话会新建，而查询不能产生这个
-/// 副作用，所以先打开会话确认它存在；不存在的会话仍按会话不存在返回。
+/// 打开，由它加载会话并登记上下文。调用方已确认会话存在，查询不会新建会话。
 async fn ensure_context_open(
     context: &ContextService,
     session: Option<&Arc<SessionService>>,
@@ -142,6 +139,17 @@ async fn get(
     // 与会话端点一致：格式不对的会话 ID 是参数错误，不是"会话不存在"。
     validate_session_id(&id)
         .map_err(|_| ApiError::invalid_request("session.invalid_request", "invalid session id"))?;
+    // 查询不能产生副作用：不存在的会话直接返回默认上下文，不打开也不新建上下文。
+    if let Some(session) = session {
+        let exists = session
+            .api
+            .session_exists(&id)
+            .await
+            .map_err(session_error)?;
+        if !exists {
+            return Ok(Json(inactive_context(session_id)));
+        }
+    }
     // 会话的上下文尚未打开时（服务重启或会话被回收后）先打开，再统计。
     ensure_context_open(context, session, &id).await?;
     let data = context
@@ -170,6 +178,20 @@ async fn get(
         body["attachments"] = serde_json::json!(attachment_entries(&view.messages));
     }
     Ok(Json(dispatch_query_waterfall(root, body).await))
+}
+
+/// 不存在会话的默认上下文：只有契约固定字段，不含任何实际用量。
+fn inactive_context(session_id: String) -> Value {
+    serde_json::json!({
+        "session_id": session_id,
+        "token_budget": {
+            "used": 0,
+            "available": 0,
+            "percentage": 0,
+        },
+        "summary": "Session not active",
+        "attachments": [],
+    })
 }
 
 /// 最近一次压缩的时间：压缩边界消息自带写入时间（RFC 3339）。
@@ -244,11 +266,11 @@ async fn dispatch_query_waterfall(
         .await
     {
         Ok(body) => body,
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Warn, "context_query_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_context",
-                error = ?error,
+                { "error.type" = "waterfall" },
                 "context_query_waterfall_failed"
             );
             terminal_body

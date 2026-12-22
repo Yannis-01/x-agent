@@ -6,9 +6,9 @@
 //! 不重复校验令牌或浏览器来源。
 
 use crate::contracts::permission_approval::{
-    ExplainPermission, ListPendingPermissionsQuery, ManagePermissionApproval, PendingPermission,
-    PermissionExplainFailure, PermissionExplainOutcome, PermissionRisk, ReplyChoice,
-    ReplyPermission,
+    ApprovalError, ExplainPermission, ListPendingPermissionsQuery, ManagePermissionApproval,
+    PendingPermission, PermissionExplainFailure, PermissionExplainOutcome, PermissionRisk,
+    ReplyChoice, ReplyPermission,
 };
 use crate::contracts::services::permission_approval::{
     ExplainPermissionService, PermissionApprovalService,
@@ -265,10 +265,7 @@ impl HttpState {
             message: body.message.clone(),
         };
         if let Some(bridge) = &self.kernel_bridge {
-            match bridge
-                .reply(kernel_principal(&principal), request.clone())
-                .await
-            {
+            match bridge.reply(kernel_principal(&principal), request.clone()).await {
                 Ok(Some(replied)) => {
                     return Json::<PermissionReplyResponse200>(replied).into_response();
                 }
@@ -278,6 +275,8 @@ impl HttpState {
         }
         match self.approval.reply_permission(request).await {
             Ok(replied) => Json::<PermissionReplyResponse200>(replied).into_response(),
+            // 幂等：不存在或已处理的请求按已处理返回 true，与 3.2 基线一致。
+            Err(ApprovalError::NotFound) => Json(true).into_response(),
             Err(error) => request_failed(error.http_status(), &error.to_string()),
         }
     }

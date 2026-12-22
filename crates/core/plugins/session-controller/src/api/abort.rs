@@ -14,8 +14,12 @@ use axum::{
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::prompt::SessionAbortPath;
-use core_wire::responses::prompt::SessionAbortResponse200;
-use session_state_contracts::{SessionStateService, with_session_abort};
+use core_wire::responses::{
+    prompt::SessionAbortResponse200, session::SessionStatus as PublicSessionStatus,
+};
+use session_state_contracts::{
+    SessionStateService, SessionStatus as StateSessionStatus, with_session_abort,
+};
 use std::sync::Arc;
 
 /// 只分派一次中断；排队输入不动，返回是否命中执行。
@@ -72,6 +76,26 @@ async fn abort_active_run(
     Ok(accepted)
 }
 
+/// 读取会话状态并投影为公开响应中的状态枚举。
+fn session_status(
+    generation: &Generation,
+    session_id: &SessionId,
+) -> ApiResult<PublicSessionStatus> {
+    let status = generation
+        .root
+        .get::<SessionStateService>()
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .call(|state, _| state.api.get_status(session_id))
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .status;
+    Ok(match status {
+        StateSessionStatus::Idle => PublicSessionStatus::Idle,
+        StateSessionStatus::Busy => PublicSessionStatus::Busy,
+        StateSessionStatus::RequiresAction => PublicSessionStatus::RequiresAction,
+    })
+}
+
 /// abort 的 HTTP 边界：只做提取，协议映射交给 `abort_active_run`。
 ///
 /// `generation` 是注册路由时绑定的本次代次依赖；代次已退役时由调用方传入 `None`。
@@ -107,7 +131,21 @@ pub async fn abort(
         }
     };
     match abort_active_run(&generation, &session_id, expected, &principal).await {
-        Ok(accepted) => (StatusCode::OK, Json::<SessionAbortResponse200>(accepted)).into_response(),
+        Ok(accepted) => {
+            let id = SessionId::from(session_id.clone());
+            match session_status(&generation, &id) {
+                Ok(status) => (
+                    StatusCode::OK,
+                    Json::<SessionAbortResponse200>(SessionAbortResponse200 {
+                        id: session_id,
+                        status,
+                        aborted: accepted,
+                    }),
+                )
+                    .into_response(),
+                Err(error) => error_response(error),
+            }
+        }
         Err(error) => error_response(error),
     }
 }

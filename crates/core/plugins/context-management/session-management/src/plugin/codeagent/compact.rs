@@ -69,7 +69,7 @@ impl Plugin for CompactPlugin {
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = CompactService::NAME,
-                error.type = "service_unavailable",
+                "error.type" = "service_unavailable",
                 "session_http_endpoints_not_registered"
             );
         }

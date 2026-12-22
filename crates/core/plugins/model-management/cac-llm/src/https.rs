@@ -799,28 +799,32 @@ fn parse_model_list(
     }
     // 推理级别和展示的模型目录使用同一份去重、协议过滤后的快照。
     let mut seen = HashSet::new();
+    let mut mismatches = 0usize;
     listed.data.retain(|entry| {
         if !seen.insert(entry.id.clone()) {
             return false;
         }
-        if let Some(protocol) = protocol.filter(|protocol| entry.excludes(*protocol)) {
+        if protocol.is_some_and(|protocol| entry.excludes(protocol)) {
             if configured.contains(&entry.id) {
                 agent_telemetry::event!(
                     Warn,
                     "keeping a configured model that does not advertise the selected protocol",
                 );
-                tracing::warn!(
-                    target: transport::HTTPS_MODEL_REQUEST_TARGET,
-                    model_id = %entry.id,
-                    protocol = protocol.profile(),
-                    reason = "configured_model_protocol_mismatch",
-                    "keeping a configured model that does not advertise the selected protocol"
-                );
+                mismatches += 1;
             }
             return false;
         }
         true
     });
+    if mismatches > 0 {
+        tracing::warn!(
+            target: transport::HTTPS_MODEL_REQUEST_TARGET,
+            model_count = mismatches,
+            protocol = protocol.map(HttpsModelProtocol::profile),
+            "error.type" = "configured_model_protocol_mismatch",
+            "keeping a configured model that does not advertise the selected protocol"
+        );
+    }
     Ok(listed)
 }
 

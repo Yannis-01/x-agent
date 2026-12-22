@@ -24,10 +24,12 @@ pub(super) fn register_turn_listener(
     if non_interactive {
         return Ok(());
     }
+    let spawn_context = context.clone();
     context
         .on(
             Listener::<LoopLifecycleWaterfall>::around(move |_, args: LoopLifecycleHook, next| {
                 let deps = deps.clone();
+                let spawn_context = spawn_context.clone();
                 Box::pin(async move {
                     if matches!(args.stage, LoopLifecycleStage::AfterTurnEnd)
                         && !is_subagent_context(&args)
@@ -39,7 +41,7 @@ pub(super) fn register_turn_listener(
                             .and_then(|service| service.api.get_cwd(&args.session_id).ok())
                             .map(|path| path.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        spawn_schedule(deps, session_id, directory);
+                        spawn_schedule(&spawn_context, deps, session_id, directory);
                     }
                     next.run(args).await
                 })
@@ -50,8 +52,23 @@ pub(super) fn register_turn_listener(
     Ok(())
 }
 
-fn spawn_schedule(deps: DreamScheduleDeps, session_id: String, directory: String) {
-    tokio::spawn(async move {
-        scheduler::run_schedule(&deps, session_id, directory).await;
-    });
+fn spawn_schedule(
+    context: &PluginRunContext,
+    deps: DreamScheduleDeps,
+    session_id: String,
+    directory: String,
+) {
+    // Own the task under the plugin generation so cancellation/dispose drops
+    // the in-flight dream future and runs its rollback/abort guard.
+    if context
+        .spawn_task(async move {
+            scheduler::run_schedule(&deps, session_id, directory).await;
+        })
+        .is_err()
+    {
+        tracing::debug!(
+            target: "codeagent_memory_dream",
+            "memory_dream_schedule_task_rejected"
+        );
+    }
 }

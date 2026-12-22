@@ -573,8 +573,7 @@ impl JsonlStore {
                         );
                         tracing::warn!(
                             target: LOG_TARGET,
-                            path = %file.display(),
-                            ?error,
+                            session_id = session_id.as_str(), "error.type" = crate::diagnostics::transcript_error_type(&error),
                             "repairing adopted transcript failed; reading it without registering"
                         );
                         Some(file)
@@ -643,8 +642,7 @@ impl JsonlStore {
                 );
                 tracing::warn!(
                     target: LOG_TARGET,
-                    path = %file.display(),
-                    ?error,
+                    session_id = session_id.as_str(), "error.type" = crate::diagnostics::transcript_error_type(&error),
                     "repairing adopted sub session transcript failed; reading it without registering"
                 );
                 Some(file)
@@ -909,7 +907,7 @@ impl TranscriptStoreBackend for JsonlStore {
             // 创建期间被并发删除：不登记，尽力移除刚建的文件，按栅栏拒绝。
             if self.is_deleted(session_id) {
                 if let Err(error) = fs::remove_file(&file) {
-                    log_cleanup_failure(session_id, &file, &error);
+                    log_cleanup_failure(session_id, &error);
                 }
                 return Err(delete_fenced(session_id));
             }
@@ -1370,7 +1368,7 @@ async fn adopt_found_session(
     }
     if store.is_deleted(session_id) {
         if created && let Err(error) = fs::remove_file(&file) {
-            log_cleanup_failure(session_id, &file, &error);
+            log_cleanup_failure(session_id, &error);
         }
         return Err(delete_fenced(session_id));
     }
@@ -1443,7 +1441,7 @@ fn sub_session_parent<'a>(file: &'a Path, session_id: &SessionId) -> Option<&'a 
 /// 时 `remove_dir` 失败、原样保留。每一步都尽力而为：删除方可能已经把其中一部分清掉了。
 fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
     if let Err(error) = fs::remove_file(file) {
-        log_cleanup_failure(session_id, file, &error);
+        log_cleanup_failure(session_id, &error);
     }
     let Some(subagents) = file.parent() else {
         return;
@@ -1455,12 +1453,12 @@ fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
         && session_dir.file_name().and_then(|name| name.to_str()) == Some(session_id.as_str())
         && let Err(error) = fs::remove_dir(session_dir)
     {
-        log_cleanup_failure(session_id, session_dir, &error);
+        log_cleanup_failure(session_id, &error);
     }
 }
 
-/// 删除栅栏命中后"尽力删除"失败：只记文件名与稳定的错误类别，不记全路径与错误原文。
-fn log_cleanup_failure(session_id: &SessionId, path: &Path, error: &std::io::Error) {
+/// 删除栅栏命中后"尽力删除"失败：只记会话 ID 与稳定的错误类别，不记全路径与错误原文。
+fn log_cleanup_failure(session_id: &SessionId, error: &std::io::Error) {
     agent_telemetry::event!(
         Warn,
         "created_transcript_file_cleanup_failed",
@@ -1469,24 +1467,9 @@ fn log_cleanup_failure(session_id: &SessionId, path: &Path, error: &std::io::Err
     tracing::warn!(
         target: LOG_TARGET,
         session_id = session_id.as_str(),
-        file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
-        error.type = io_error_type(error),
+        "error.type" = crate::diagnostics::io_error_type(error),
         "created_transcript_file_cleanup_failed"
     );
-}
-
-/// `io::ErrorKind` 的稳定字符串分类：日志里只出现类别，不出现错误原文。
-fn io_error_type(error: &std::io::Error) -> &'static str {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => "not_found",
-        std::io::ErrorKind::PermissionDenied => "permission_denied",
-        std::io::ErrorKind::AlreadyExists => "already_exists",
-        std::io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
-        _ => "other",
-    }
 }
 
 /// `select` / `key_values` / `range` 三个过滤条件同时满足，且不被 `skip_file_history_snapshots` 丢弃

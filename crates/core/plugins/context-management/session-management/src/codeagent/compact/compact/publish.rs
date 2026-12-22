@@ -27,7 +27,7 @@ impl Compact {
         committed: &CompactionCommitted,
     ) {
         let context = self.run.context();
-        if let Err(error) =
+        if let Err(_publish) =
             context.emit::<CompactBoundaryEvent>(public_envelope_for::<CompactBoundaryEvent, _>(
                 session_id,
                 CompactBoundary {
@@ -40,9 +40,9 @@ impl Compact {
             ))
         {
             agent_telemetry::event!(Warn, "compact_boundary_publish_failed");
-            tracing::warn!(target: LOG_TARGET, error = ?error, "compact_boundary_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compact_boundary_publish_failed");
         }
-        if let Err(error) = context
+        if let Err(_publish) = context
             .parallel::<SessionCompactedEvent>(public_envelope_for::<SessionCompactedEvent, _>(
                 session_id,
                 SessionCompacted {
@@ -54,7 +54,7 @@ impl Compact {
             .await
         {
             agent_telemetry::event!(Warn, "session_compacted_publish_failed");
-            tracing::warn!(target: LOG_TARGET, error = ?error, "session_compacted_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "session_compacted_publish_failed");
         }
     }
 }

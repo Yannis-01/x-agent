@@ -412,6 +412,11 @@ impl MediaStore {
             return Err(error);
         }
         drop(guard);
+        self.enforce_space_best_effort(session_id, media_type);
+        Ok(path)
+    }
+
+    fn enforce_space_best_effort(&self, session_id: &SessionId, media_type: MediaType) {
         if let Err(error) = self.enforce_space() {
             agent_telemetry::event!(
                 Warn,
@@ -422,11 +427,10 @@ impl MediaStore {
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
                 media_type = media_type_name(media_type),
-                error_kind = ?error,
+                "error.type" = crate::diagnostics::media_error_type(&error),
                 "session_media_space_enforcement_failed"
             );
         }
-        Ok(path)
     }
 
     fn delete_media(&self, path: &ParsedMediaPath) -> Result<(), MediaError> {
@@ -516,20 +520,7 @@ impl MediaStore {
             .unwrap_or_else(poisoned)
             .remove(&path.path);
         self.cache.lock().unwrap_or_else(poisoned).remove(&new_path);
-        if let Err(error) = self.enforce_space() {
-            agent_telemetry::event!(
-                Warn,
-                "session_media_space_enforcement_failed",
-                session_id = path.session_id.as_str(),
-            );
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = path.session_id.as_str(),
-                media_type = media_type_name(path.media_type),
-                error_kind = ?error,
-                "session_media_space_enforcement_failed"
-            );
-        }
+        self.enforce_space_best_effort(&path.session_id, path.media_type);
         Ok(MediaMeta {
             path: new_path,
             media_type: path.media_type,

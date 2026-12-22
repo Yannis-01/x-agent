@@ -12,6 +12,18 @@
 //! `agent.loop_start` 通知，在代理开始时为它登记这些服务器，在代理关闭时移除，
 //! 见 `agent_servers` 模块。
 
+// 同一条固定正文交给两个诊断接口；结构化分类只用于 tracing。
+macro_rules! mcp_log {
+    (@level Warn) => { tracing::Level::WARN };
+    (@level Debug) => { tracing::Level::DEBUG };
+    (@level Info) => { tracing::Level::INFO };
+    (@level Error) => { tracing::Level::ERROR };
+    ($level:ident, $message:literal $(, $($fields:tt)+)?) => {{
+        agent_telemetry::event!($level, $message);
+        tracing::event!(mcp_log!(@level $level), $({ $($fields)+ },)? $message);
+    }};
+}
+
 mod agent_servers;
 mod config;
 mod connection;

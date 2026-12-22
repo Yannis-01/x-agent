@@ -40,3 +40,31 @@ async fn admission_backend_resolves_the_registered_service() {
     state.bind_lifecycle_context(runtime.context());
     assert!(state.resolve_turn_admission().is_some());
 }
+
+#[test]
+fn admission_failure_keeps_503_and_logs_only_the_backend_category() {
+    use codeagent_plugin_session_management::storage::StorageError;
+    let detail = "/private/user/db https://private.invalid/?token=private-token";
+    let logs = crate::tests::diagnostic_logs::capture(|| {
+        for source in [
+            TurnAdmissionError::Unavailable(Some(Box::new(StorageError::Recovery(detail.into())))),
+            TurnAdmissionError::Unavailable(Some(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                detail,
+            )))),
+            TurnAdmissionError::Unavailable(None),
+        ] {
+            let response = store_problem(source, "private-request");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    });
+    assert_eq!(logs.len(), 2);
+    for (log, category) in logs.iter().zip(["recovery", "permission_denied"]) {
+        assert_eq!(
+            log["fields"]["message"],
+            "Turn admission backend unavailable"
+        );
+        assert_eq!(log["fields"]["error.type"], category);
+        assert!(!log.to_string().contains("private"));
+    }
+}

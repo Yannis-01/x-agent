@@ -90,9 +90,12 @@ impl Plugin for ContextBtwPlugin {
     ) -> Result<(), Self::ApplyError> {
         // 登记 `btwUseCount`：配置模块只返回登记过的字段，写入也按所有者校验。
         if let Ok(registry) = ctx.service_snapshot::<ConfigSchemaRegistry>() {
-            if let Err(error) = registry.register_fields(use_count_registration()) {
+            if registry.register_fields(use_count_registration()).is_err() {
                 agent_telemetry::event!(Warn, "btwUseCount declaration was not registered");
-                tracing::warn!(%error, "btwUseCount declaration was not registered");
+                tracing::warn!(
+                    { "error.type" = "settings_registration" },
+                    "btwUseCount declaration was not registered"
+                );
             }
         }
         // 业务实例持有本代次：模型与上下文服务在调用时解析，缺席按能力降级。

@@ -192,11 +192,11 @@ fn mount_post_tool_use(ctx: &PluginRunContext, backup: FileBackup) -> Result<(),
     ctx.on(Listener::<PostToolUseHook>::observer(move |_ctx, request| {
         let backup = backup.clone();
         async move {
-            if let Err(error) = backup.on_post_tool_use(request).await {
+            if backup.on_post_tool_use(request).await.is_err() {
                 agent_telemetry::event!(Warn, "file_backup_post_tool_use_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = "file_backup" },
                     "file_backup_post_tool_use_failed"
                 );
             }
@@ -216,11 +216,11 @@ fn mount_tool_result(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), R
         Listener::<ToolResultEvent>::observer(move |_ctx, notice: ToolResultNotice| {
             let backup = backup.clone();
             async move {
-                if let Err(error) = backup.on_tool_result(&notice.result).await {
+                if backup.on_tool_result(&notice.result).await.is_err() {
                     agent_telemetry::event!(Warn, "file_backup_tool_result_failed");
                     tracing::warn!(
                         target: LOG_TARGET,
-                        error = ?error,
+                        { "error.type" = "file_backup" },
                         "file_backup_tool_result_failed"
                     );
                 }
@@ -240,7 +240,7 @@ struct CordisFileBackupEvents {
 impl FileBackupEvents for CordisFileBackupEvents {
     fn history_updated(&self, session_id: &SessionId) {
         // 业务属性为空、会话 ID 写在外层：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
-        if let Err(error) = self
+        if let Err(_publish) = self
             .ctx
             .emit::<FileHistoryUpdatedEvent>(public_envelope_for::<FileHistoryUpdatedEvent, _>(
                 session_id,
@@ -251,7 +251,7 @@ impl FileBackupEvents for CordisFileBackupEvents {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = FileHistoryUpdatedEvent::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "file_backup_event_emit_failed"
             );
         }

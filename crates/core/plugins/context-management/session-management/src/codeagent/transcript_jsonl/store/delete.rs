@@ -190,17 +190,17 @@ async fn unlink_transcript(main: &Path) -> bool {
         Ok(Ok(())) => true,
         Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
             agent_telemetry::event!(Debug, "transcript file already absent");
-            tracing::debug!(target: LOG_TARGET, path = %main.display(), "transcript file already absent");
+            tracing::debug!(target: LOG_TARGET, "transcript file already absent");
             false
         }
         Ok(Err(error)) => {
             agent_telemetry::event!(Warn, "unlink transcript failed");
-            tracing::warn!(target: LOG_TARGET, path = %main.display(), error = %error, "unlink transcript failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = crate::diagnostics::io_error_type(&error) }, "unlink transcript failed");
             false
         }
         Err(error) => {
             agent_telemetry::event!(Warn, "unlink task failed");
-            tracing::warn!(target: LOG_TARGET, path = %main.display(), error = %error, "unlink task failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = crate::diagnostics::join_error_type(&error) }, "unlink task failed");
             false
         }
     }
@@ -216,17 +216,17 @@ async fn remove_session_dir(dir: &Path) -> bool {
         Ok(Ok(())) => return true,
         Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
             agent_telemetry::event!(Debug, "session dir already absent");
-            tracing::debug!(target: LOG_TARGET, path = %dir.display(), "session dir already absent");
+            tracing::debug!(target: LOG_TARGET, "session dir already absent");
             return true;
         }
         Ok(Err(error)) => {
             agent_telemetry::event!(Warn, "remove session dir failed");
-            tracing::warn!(target: LOG_TARGET, path = %dir.display(), error = %error, "remove session dir failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = crate::diagnostics::io_error_type(&error) }, "remove session dir failed");
             return false;
         }
         Err(error) => {
             agent_telemetry::event!(Warn, "remove session dir task failed");
-            tracing::warn!(target: LOG_TARGET, path = %dir.display(), error = %error, "remove session dir task failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = crate::diagnostics::join_error_type(&error) }, "remove session dir task failed");
             return false;
         }
     }

@@ -1408,6 +1408,7 @@ async fn only_current_permission_epoch_resumes_the_active_run() {
                 call_id: None,
                 message_id: None,
                 identity: None,
+                is_danger: None,
             },
         ))
         .unwrap();

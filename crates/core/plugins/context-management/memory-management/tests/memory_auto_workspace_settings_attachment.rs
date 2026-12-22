@@ -54,10 +54,10 @@ fn document(entries: &[(&str, serde_json::Value)]) -> Document {
 }
 
 #[test]
-fn default_config_uses_computed_thresholds_instead_of_caps() {
+fn default_config_uses_absolute_caps_when_threshold_unavailable() {
     let config = AutoWorkspaceConfig::default();
-    assert_eq!(config.gate.normal_delta_tokens, 15_000_i64);
-    assert_eq!(config.gate.high_delta_tokens, 30_000_i64);
+    assert_eq!(config.gate.normal_delta_tokens, 20_000_i64);
+    assert_eq!(config.gate.high_delta_tokens, 40_000_i64);
     assert_eq!(config.gate.normal_delta_tokens_cap, 20_000_i64);
     assert_eq!(config.gate.high_delta_tokens_cap, 40_000_i64);
 }
@@ -73,8 +73,8 @@ fn apply_settings_document_recomputes_thresholds_without_auto_compact_threshold(
         }),
     )]);
     apply_settings_document(&gate_only, &mut config);
-    assert_eq!(config.gate.normal_delta_tokens, 12_000_i64);
-    assert_eq!(config.gate.high_delta_tokens, 18_000_i64);
+    assert_eq!(config.gate.normal_delta_tokens, 20_000_i64);
+    assert_eq!(config.gate.high_delta_tokens, 40_000_i64);
 
     let mut config = AutoWorkspaceConfig::default();
     let threshold_only = document(&[("autoCompactThreshold", serde_json::json!(100_000_i64))]);
@@ -420,7 +420,6 @@ async fn plugin_registers_owned_fields_without_duplicate_workspace_fields() {
     for expected in [
         "memoryExtractEnabled",
         "memoryExtractInterval",
-        "autoCompactThreshold",
         "autoMemoryGate",
     ] {
         assert!(
@@ -428,6 +427,7 @@ async fn plugin_registers_owned_fields_without_duplicate_workspace_fields() {
             "missing registered field {expected}"
         );
     }
+    assert!(!owned.iter().any(|path| path == "autoCompactThreshold"));
     assert!(!owned.iter().any(|path| path == "autoMemoryEnabled"));
     assert!(!owned.iter().any(|path| path == "autoMemoryDirectory"));
     assert!(

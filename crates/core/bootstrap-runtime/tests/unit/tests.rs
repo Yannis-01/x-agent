@@ -5,6 +5,8 @@ use tower::ServiceExt;
 
 #[path = "tests/approval_clock.rs"]
 mod approval_clock;
+#[path = "../support/diagnostic_logs.rs"]
+pub(crate) mod diagnostic_logs;
 #[path = "tests/subscriptions.rs"]
 mod subscriptions;
 #[path = "tests/write_json.rs"]

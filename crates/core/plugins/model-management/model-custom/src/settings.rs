@@ -811,8 +811,8 @@ fn warn_unavailable(provider_id: &str, reason: &'static str) {
     agent_telemetry::event!(Warn, "Skipping an unavailable custom model provider");
     tracing::warn!(
         target: MODEL_GATEWAY_LOG_TARGET,
-        provider_id,
-        reason,
+        provider_id = agent_model_inference_support::observation::diagnostic_id(provider_id),
+        "error.type" = reason,
         "Skipping an unavailable custom model provider"
     );
 }

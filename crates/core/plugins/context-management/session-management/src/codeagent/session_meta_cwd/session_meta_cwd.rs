@@ -261,7 +261,7 @@ impl SessionMetaCwd {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = %error,
+                    "error.type" = "workspace_switch",
                     "session_cwd_scope_switch_failed"
                 );
                 return Err(self
@@ -522,7 +522,7 @@ impl SessionMetaCwd {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_cwd_meta_create_write_failed"
             );
         }
@@ -568,7 +568,7 @@ impl SessionMetaCwd {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_cwd_scope_meta_rollback_failed"
             );
             failure = CwdError::Migration(format!(
@@ -645,7 +645,7 @@ impl SessionMetaCwd {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::transcript_error_type(&error),
                 "session_cwd_relocate_rollback_failed"
             );
             return CwdError::Migration(format!(
@@ -671,7 +671,7 @@ impl SessionMetaCwd {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "session_cwd_change_session_lookup_failed"
                 );
                 SessionResponse {

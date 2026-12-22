@@ -3,6 +3,7 @@
 pub mod check_permission_approval_plan;
 pub mod config;
 pub(super) mod create_permission_ask;
+pub mod danger_marking;
 pub mod deadline;
 pub mod effects;
 pub mod explain_permission;

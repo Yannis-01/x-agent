@@ -1293,7 +1293,7 @@ async fn dispatch_lifecycle_logs_acceptance_and_terminal_events() {
     );
 }
 
-/// 拒绝日志：目录里没有的定义在计划铸造之前被拒，一条 WARN 带调用方会话与请求类型。
+/// 拒绝日志：目录里没有的定义在计划铸造之前被拒，只记录调用方会话与稳定错误码。
 #[tokio::test]
 async fn a_rejected_dispatch_logs_the_rejection() {
     let harness = Harness::new();
@@ -1301,17 +1301,24 @@ async fn a_rejected_dispatch_logs_the_rejection() {
     let (buffer, offset) = capture_logs();
 
     let outcome = subagent
-        .dispatch(input_for(Some("missing"), "one"), caller())
+        .dispatch(
+            input_for(
+                Some("private-missing-definition"),
+                "private-dispatch-prompt",
+            ),
+            caller(),
+        )
         .await;
-    assert!(outcome.is_err(), "an unknown agent type is rejected");
+    let error = outcome.err().expect("an unknown agent type is rejected");
 
     let text = captured_since(&buffer, offset);
-    assert!(
-        text.contains("the subagent dispatch was rejected"),
-        "the rejection line is emitted: {text}"
-    );
-    assert!(
-        text.contains("agent_type=\"missing\""),
-        "the requested agent type is in the attributes: {text}"
-    );
+    let line = text
+        .lines()
+        .find(|line| {
+            line.contains("the subagent dispatch was rejected") && line.contains(error.code())
+        })
+        .expect("the rejection carries the stable error code");
+    assert!(line.contains("caller_session"));
+    assert!(!text.contains("private-missing-definition"));
+    assert!(!text.contains("private-dispatch-prompt"));
 }

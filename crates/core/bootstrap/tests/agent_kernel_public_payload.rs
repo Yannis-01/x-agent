@@ -100,9 +100,16 @@ fn session_status_map_bytes_are_pinned() {
 
 #[test]
 fn abort_and_error_payload_bytes_are_pinned() {
-    // abort 成功响应是裸布尔。
-    assert_eq!(serde_json::to_vec(&false).expect("serialize"), b"false");
-    assert_eq!(serde_json::to_vec(&true).expect("serialize"), b"true");
+    // abort 成功响应是带会话标识和状态的对象。
+    assert_eq!(
+        serde_json::to_vec(&serde_json::json!({
+            "id": "session",
+            "status": "idle",
+            "aborted": false
+        }))
+        .expect("serialize"),
+        br#"{"id":"session","status":"idle","aborted":false}"#
+    );
 
     // validation 错误（invalid session id 分支）。
     let validation = ErrorResponse::new("validation", "invalid session id", false);
@@ -295,7 +302,7 @@ async fn public_http_payloads_are_byte_identical_with_kernel_enabled_and_disable
         (
             post(enabled_addr, "/api/v2/session/s-parity/abort", true, ""),
             200,
-            Some(b"false".to_vec()),
+            Some(br#"{"id":"s-parity","status":"idle","aborted":false}"#.to_vec()),
         ),
         (
             post(

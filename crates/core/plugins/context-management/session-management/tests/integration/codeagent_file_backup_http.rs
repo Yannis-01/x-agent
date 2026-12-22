@@ -510,13 +510,17 @@ async fn diff_rejects_invalid_queries_and_unavailable_worktree() {
     .await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["error_code"], "session.diff_unavailable");
-    let (status, body) = get(
-        &mounted.routes,
-        route(DIFF),
-        "/api/v1/session/ffffffff-ffff-4fff-8fff-ffffffffffff/diff",
-    )
-    .await;
-    assert_eq!(status, 404, "{body}");
+    // 不存在的会话不校验存在性：按查询 directory 回退到目录级 diff。
+    for query in ["", "?directory=relative"] {
+        let (status, body) = get(
+            &mounted.routes,
+            route(DIFF),
+            &format!("/api/v1/session/ffffffff-ffff-4fff-8fff-ffffffffffff/diff{query}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{query} {body}");
+        assert_eq!(body, serde_json::json!([]), "{query} {body}");
+    }
 }
 
 /// 未知会话按错误信封返回 404；非法会话 ID 返回 400。

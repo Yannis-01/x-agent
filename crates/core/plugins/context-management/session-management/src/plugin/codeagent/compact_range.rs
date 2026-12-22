@@ -110,11 +110,11 @@ async fn enabled_from_settings(context: &PluginRunContext) -> bool {
     ) else {
         return false;
     };
-    if let Err(error) = register_fields(&registry) {
+    if register_fields(&registry).is_err() {
         agent_telemetry::event!(Warn, "compress_range_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = ?error,
+            { "error.type" = "settings_registration" },
             "compress_range_settings_registration_failed"
         );
         return false;
@@ -237,11 +237,11 @@ fn register_guidance(context: &PluginRunContext) -> Result<(), std::io::Error> {
     };
     context
         .defer("compact-range-guidance", move || async move {
-            if let Err(error) = service.api.unregister_section(handle) {
+            if service.api.unregister_section(handle).is_err() {
                 agent_telemetry::event!(Warn, "compress_range_guidance_unregister_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = "section_unregister" },
                     "compress_range_guidance_unregister_failed"
                 );
             }
