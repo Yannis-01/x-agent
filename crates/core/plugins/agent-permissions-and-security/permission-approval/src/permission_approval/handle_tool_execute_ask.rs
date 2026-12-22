@@ -278,6 +278,7 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution {
         // 事件入口：记录这次询问由哪个会话的哪次工具调用触发。工具参数和展示内容不记录。
+        let call_id = crate::diagnostic_id(&request.call_id);
         agent_telemetry::event!(
             Info,
             "approval_ask_triggered",
@@ -290,8 +291,8 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             event = "tool.execute.ask",
             session_id = request.session.as_deref(),
             turn_id = request.turn_id.as_deref(),
-            call_id = %request.call_id,
-            tool_name = %request.tool_name,
+            call_id,
+            tool_name = crate::diagnostic_id(&request.tool_name),
             "approval_ask_triggered"
         );
         let scope = AskScope {
@@ -324,9 +325,8 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             );
             tracing::error!(
                 target: crate::LOG_TARGET,
-                session_id = request.session.as_deref(),
-                call_id = %request.call_id,
-                error.type = "create_failed",
+                session_id = request.session.as_deref(), call_id,
+                "error.type" = "create_failed",
                 "approval_ask_unavailable"
             );
             return ToolExecuteAskResolution::Unavailable;
@@ -347,10 +347,9 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             );
             tracing::error!(
                 target: crate::LOG_TARGET,
-                session_id = request.session.as_deref(),
-                call_id = %request.call_id,
+                session_id = request.session.as_deref(), call_id,
                 request_id = %request_id,
-                error.type = "wait_failed",
+                "error.type" = "wait_failed",
                 "approval_ask_unavailable"
             );
             return ToolExecuteAskResolution::Unavailable;
@@ -450,9 +449,7 @@ pub fn handle_tool_ask(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> Pin<Box<dyn Future<Output = Option<tool_execution_contracts::AskResolution>> + Send>> {
     let handled = handle_tool_ask_with_feedback(handler, request);
-    Box::pin(async move {
-        handled.await.map(|(resolution, _)| resolution)
-    })
+    Box::pin(async move { handled.await.map(|(resolution, _)| resolution) })
 }
 
 /// 与 [handle_tool_ask] 相同，但同时返回用户批准时附带的反馈。
@@ -461,12 +458,8 @@ pub fn handle_tool_ask_with_feedback(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
 ) -> Pin<
     Box<
-        dyn Future<
-                Output = Option<(
-                    tool_execution_contracts::AskResolution,
-                    Option<String>,
-                )>,
-            > + Send,
+        dyn Future<Output = Option<(tool_execution_contracts::AskResolution, Option<String>)>>
+            + Send,
     >,
 > {
     match handler.route(tool_request(request)) {

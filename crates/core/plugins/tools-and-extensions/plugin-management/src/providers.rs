@@ -377,7 +377,7 @@ impl PluginAgentProvider {
                             "subagent definition in a plugin skipped because an earlier file declares the same name",
                         );
                         tracing::warn!(
-                            agent = %definition.name,
+                            { "error.type" = "duplicate_name" },
                             "subagent definition in a plugin skipped because an earlier file declares the same name"
                         );
                     } else {
@@ -386,10 +386,10 @@ impl PluginAgentProvider {
                 }
                 // 没有声明名称的 Markdown 不是子代理定义。
                 Ok(None) => {}
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(Warn, "subagent definition in a plugin skipped");
                     tracing::warn!(
-                        reason = %error,
+                        { "error.type" = "definition_load" },
                         "subagent definition in a plugin skipped"
                     )
                 }

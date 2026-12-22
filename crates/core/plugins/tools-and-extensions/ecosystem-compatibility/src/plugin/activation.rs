@@ -103,7 +103,7 @@ impl UnitActivation {
         *tools = Some((declarations, installed));
         let plugins = self.bridge.snapshot().await.plugins;
         agent_telemetry::event!(Info, "CodeAgent extension tools registered");
-        tracing::info!(target: LOG_TARGET, plugins = ?plugins, "CodeAgent extension tools registered");
+        tracing::info!(target: LOG_TARGET, plugin_count = plugins.len(), "CodeAgent extension tools registered");
     }
 
     pub(crate) async fn shutdown(&self) {

@@ -525,14 +525,14 @@ impl SkillTool {
                     "some tool rules of the asset are written incorrectly and were skipped"
                 )
             }
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "the tool rules of the asset could not be registered",
                 );
                 tracing::warn!(
                     rules = count,
-                    error = ?error,
+                    "error.type" = "rule_registration",
                     "the tool rules of the asset could not be registered"
                 )
             }

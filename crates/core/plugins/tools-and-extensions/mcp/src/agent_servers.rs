@@ -118,15 +118,7 @@ pub(crate) fn mount(context: &PluginRunContext, service: McpService) -> io::Resu
                         if let Err(error) = service.remove(&name, Some(McpScope::Dynamic)).await
                             && !matches!(error, McpError::NotFound(_))
                         {
-                            agent_telemetry::event!(
-                                Warn,
-                                "an MCP server registered for an agent could not be removed",
-                            );
-                            tracing::warn!(
-                                server = %name,
-                                %error,
-                                "an MCP server registered for an agent could not be removed"
-                            );
+                            mcp_log!(Warn, "an MCP server registered for an agent could not be removed", "error.type" = ?error.kind());
                         }
                     }
                     Ok::<(), CallbackError>(())
@@ -160,32 +152,25 @@ async fn register(
             continue;
         };
         if !inline_allowed(source) {
-            agent_telemetry::event!(
+            mcp_log!(
                 Warn,
-                "an inline MCP server of an agent definition was not registered: inline servers are only registered for user, built-in and plugin definitions",
-            );
-            tracing::warn!(
-                agent_type = %context.agent_type,
-                source = ?source,
-                index,
                 "an inline MCP server of an agent definition was not registered: \
-                 inline servers are only registered for user, built-in and plugin definitions"
+                 inline servers are only registered for user, built-in and plugin definitions",
+                "error.type" = "source_not_allowed",
+                source = ?source,
+                index
             );
             continue;
         }
         let name = registered_name(&context.agent_type, &session, index);
         let request = match inline_request(name.clone(), fields, &session) {
             Ok(request) => request,
-            Err(reason) => {
-                agent_telemetry::event!(
+            Err(_) => {
+                mcp_log!(
                     Warn,
                     "an inline MCP server of an agent definition is invalid",
-                );
-                tracing::warn!(
-                    agent_type = %context.agent_type,
                     index,
-                    reason = %reason,
-                    "an inline MCP server of an agent definition is invalid"
+                    "error.type" = "invalid_configuration"
                 );
                 continue;
             }
@@ -193,15 +178,11 @@ async fn register(
         match service.add(request).await {
             Ok(_) => registered.push(&session, name),
             Err(error) => {
-                agent_telemetry::event!(
+                mcp_log!(
                     Warn,
                     "an inline MCP server of an agent definition could not be registered",
-                );
-                tracing::warn!(
-                    agent_type = %context.agent_type,
-                    server = %name,
-                    %error,
-                    "an inline MCP server of an agent definition could not be registered"
+                    index,
+                    "error.type" = ?error.kind()
                 )
             }
         }

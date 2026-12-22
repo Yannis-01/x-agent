@@ -6,8 +6,8 @@ use super::{
 use crate::contracts::permission_approval::*;
 use serde_json::Value;
 use std::future::Future;
-use std::sync::Arc;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -24,8 +24,7 @@ pub(crate) type PrepareEffect =
 
 /// 询问创建之前的扩展步骤：让其他插件补充随通知事件发出的扩展数据。
 /// 步骤不可用时审批插件按没有扩展数据继续，不阻断询问。
-pub(crate) type ExtendAsk =
-    Arc<dyn Fn(ExtendAskInput) -> ExtendAskFuture + Send + Sync>;
+pub(crate) type ExtendAsk = Arc<dyn Fn(ExtendAskInput) -> ExtendAskFuture + Send + Sync>;
 
 /// 扩展步骤的输入：即将创建的请求的定位信息。
 #[derive(Clone, Debug)]
@@ -146,7 +145,7 @@ impl PermissionApproval {
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             request_id = %request_id,
-                            error.type = approval_error_type(&error),
+                            "error.type" = approval_error_type(&error),
                             "approval_maintenance_effect_start_failed"
                         );
                     }
@@ -159,11 +158,11 @@ impl PermissionApproval {
                     );
                     tracing::error!(
                         target: crate::LOG_TARGET,
-                                request_id = %request_id,
-                        error.type = approval_error_type(&error),
+                        request_id = %request_id,
+                        "error.type" = approval_error_type(&error),
                         "approval_maintenance_effect_prepare_failed"
                     )
-                },
+                }
             }
         }
         Ok(())
@@ -215,7 +214,10 @@ impl PermissionApproval {
         Ok(())
     }
     /// 校验其他插件补充的扩展数据：和展示材料共用一个大小上限，嵌套深度不超过 64 层。
-    pub(super) fn validate_extras(&self, extras: &BTreeMap<String, Value>) -> Result<(), ApprovalError> {
+    pub(super) fn validate_extras(
+        &self,
+        extras: &BTreeMap<String, Value>,
+    ) -> Result<(), ApprovalError> {
         let mut remaining = self.limits.payload_limit;
         for (key, value) in extras {
             remaining = remaining
@@ -312,7 +314,6 @@ impl PermissionApproval {
             .await
         {
             Ok(handler) if check_permission_approval_plan(handler.as_ref(), plan) => {
-                let handler_id = plan.handler_id.clone();
                 match (self.prepare_effect)(record.view.id.clone()) {
                     Ok(prepared) => (EffectPreparation::Queue, Some(prepared)),
                     Err(error) => {
@@ -324,8 +325,8 @@ impl PermissionApproval {
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             request_id = %record.view.id,
-                            error.type = approval_error_type(&error),
-                            handler_id,
+                            "error.type" = approval_error_type(&error),
+                            handler_id = crate::diagnostic_id(&plan.handler_id),
                             "approval_reply_effect_prepare_failed"
                         );
                         (
@@ -346,8 +347,8 @@ impl PermissionApproval {
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     request_id = %record.view.id,
-                    handler_id = plan.handler_id.as_str(),
-                    error.type = "effect_handler_unavailable",
+                    handler_id = crate::diagnostic_id(plan.handler_id.as_str()),
+                    "error.type" = "effect_handler_unavailable",
                     "approval_reply_effect_prepare_failed"
                 );
                 (
@@ -505,7 +506,7 @@ impl ManagePermissionApproval for PermissionApproval {
                     tracing::error!(
                         target: crate::LOG_TARGET,
                         request_id = %result.request.id,
-                        error.type = approval_error_type(&error),
+                        "error.type" = approval_error_type(&error),
                         "approval_reply_effect_start_failed"
                     );
                 }

@@ -83,7 +83,7 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                                 "some tool rules of an invoked skill or command are written incorrectly and were skipped"
                             )
                         },
-                        Err(error) => {
+                        Err(_) => {
                             agent_telemetry::event!(
                                 Warn,
                                 "the tool rules of an invoked skill or command could not be registered",
@@ -93,7 +93,7 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                             tracing::warn!(
                                 session_id = %session_id,
                                 run_id = run_id.as_str(),
-                                error = ?error,
+                                "error.type" = "rule_registration",
                                 "the tool rules of an invoked skill or command could not be registered"
                             )
                         },
