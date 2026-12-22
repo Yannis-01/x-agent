@@ -404,6 +404,106 @@ async fn model_reply_usage_is_written_on_the_last_block_only() {
     assert_eq!(usage.cache_read_input_tokens, 0, "这条回复没有缓存命中");
 }
 
+/// 终态里的不可落盘块不能吞掉上一条消息的元数据，供应方原因保留原值。
+#[tokio::test]
+async fn terminal_only_reply_keeps_metadata_on_the_last_writable_block() {
+    use model_access_contracts::inference::{ModelReply, ModelUsage, StopReason as ModelStop};
+    let model = TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter([Chunk::Finish(Ok(ModelReply {
+                message_id: None,
+                content: vec![
+                    replied_text("done"),
+                    ContentBlock::RedactedThinking {
+                        data: "hidden".into(),
+                    },
+                ],
+                finish: ModelStop::Other("provider_end".into()),
+                usage: ModelUsage {
+                    input_tokens: 7,
+                    ..Default::default()
+                },
+            }))])
+            .boxed()
+        }))
+    });
+    let (plugin_ctx, sessions) = loop_with_sessions(model).await;
+    let ids = listen_for_message_ids(&plugin_ctx);
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let appended = sessions.appended();
+    assert_eq!(appended.len(), 2);
+    let message = &appended[1];
+    assert!(!message.head().id.0.is_empty());
+    assert_eq!(
+        ids.lock().unwrap().as_slice(),
+        &[message.head().id.0.clone()]
+    );
+    let body = message.conversation().unwrap();
+    // 流没有响应头且输入未配置模型：与 master 一致，不伪造 providerId / modelId。
+    assert!(body.head.meta.get("providerId").is_none());
+    assert!(body.head.meta.get("modelId").is_none());
+    assert_eq!(body.stop_reason.as_deref(), Some("provider_end"));
+    assert_eq!(body.usage.unwrap().input_tokens, 7);
+}
+
+/// 失败终态优先用自身的已知用量，流意外中断则使用已收到的用量，不伪造停止原因。
+#[tokio::test]
+async fn failed_or_truncated_stream_preserves_known_usage() {
+    use model_access_contracts::inference::ModelUsage;
+    for failed in [true, false] {
+        let model = TestModel(move |_| {
+            Ok(prepared(move |_| {
+                let mut chunks = vec![
+                    Chunk::BlockCompleted {
+                        block_index: 0,
+                        block: replied_text("partial"),
+                    },
+                    Chunk::Usage(ModelUsage {
+                        input_tokens: 5,
+                        ..Default::default()
+                    }),
+                ];
+                if failed {
+                    let error =
+                        core_contracts::ModelFailure::from(core_contracts::ErrorCategory::Internal)
+                            .with_usage(Some(ModelUsage {
+                                input_tokens: 8,
+                                ..Default::default()
+                            }));
+                    chunks.push(Chunk::Finish(Err(error.into())));
+                }
+                futures_util::stream::iter(chunks).boxed()
+            }))
+        });
+        let (plugin_ctx, sessions) = loop_with_sessions(model).await;
+        let report = LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap()
+            .run()
+            .await;
+        assert_eq!(report.outcome, LoopOutcome::Failed);
+        let appended = sessions.appended();
+        let body = appended.last().unwrap().conversation().unwrap();
+        assert_eq!(body.usage.unwrap().input_tokens, if failed { 8 } else { 5 });
+        assert_eq!(
+            body.stop_reason.as_deref(),
+            Some(if failed {
+                "error:Internal"
+            } else {
+                "truncated"
+            }),
+            "non-success terminals must carry an explicit stop reason"
+        );
+    }
+}
+
 /// 一次被自动重试取代的回复：第一次尝试写了一个块，第二次尝试给出最终答复。
 fn replied_text(body: &str) -> ContentBlock {
     ContentBlock::Text {
@@ -422,7 +522,13 @@ fn retried_stream_model() -> impl LlmRuntimeApi + 'static {
                     block_index: 0,
                     block: replied_text("partial"),
                 },
-                start("attempt-2", 2),
+                {
+                    let Chunk::Start(mut header) = start("attempt-2", 2) else {
+                        unreachable!()
+                    };
+                    header.resolved_model_id = "fallback".into();
+                    Chunk::Start(header)
+                },
                 Chunk::BlockCompleted {
                     block_index: 0,
                     block: replied_text("done"),
@@ -465,6 +571,13 @@ async fn a_retried_reply_writes_each_attempt_under_its_own_message_id() {
         [("attempt-1", false), ("attempt-2", true)],
         "被放弃的尝试不带用量，最终答复带用量"
     );
+    let identities: Vec<_> = appended
+        .iter()
+        .filter(|m| matches!(m, Message::Assistant(_)))
+        // 测试输入没有配置模型；提供方标识为空时，与 master 一致不写入该键。
+        .map(|m| m.head().meta["modelId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(identities, ["model", "fallback"]);
     let usage = appended
         .last()
         .and_then(|message| message.conversation())
@@ -870,25 +983,22 @@ fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'sta
 #[tokio::test]
 async fn an_abort_after_model_reply_started_emits_an_aborted_reply_end() {
     let started = Arc::new(tokio::sync::Notify::new());
-    let (plugin_ctx, _sessions) =
-        loop_with_sessions(started_waiting_model(started.clone())).await;
+    let (plugin_ctx, _sessions) = loop_with_sessions(started_waiting_model(started.clone())).await;
     let completed = Arc::new(Mutex::new(None));
     let sink = completed.clone();
     plugin_ctx
-        .on(Listener::<LlmReplyCompletedEvent>::sync(
-            move |_, event| {
-                *sink.lock().unwrap() = Some((
-                    event.properties.outcome.clone(),
-                    event
-                        .meta
-                        .tags
-                        .as_ref()
-                        .and_then(|tags| tags.get("reply_aborted"))
-                        .cloned(),
-                ));
-                Ok(())
-            },
-        ))
+        .on(Listener::<LlmReplyCompletedEvent>::sync(move |_, event| {
+            *sink.lock().unwrap() = Some((
+                event.properties.outcome.clone(),
+                event
+                    .meta
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get("reply_aborted"))
+                    .cloned(),
+            ));
+            Ok(())
+        }))
         .unwrap();
     let handle = Arc::new(
         LoopEngine::new()
@@ -1562,3 +1672,45 @@ async fn a_continuation_waterfall_error_after_a_final_answer_still_completes() {
         LoopErrorReason::ContinuationFailed
     );
 }
+
+/// 仅用基线已有夹具：同样的模型正常返回，唯一变量是是否允许最后一块写入。
+#[tokio::test]
+async fn known_usage_is_independent_of_last_block_persistence() {
+    let mut samples = Vec::new();
+    for refuse_last in [false, true] {
+        let (ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+        if refuse_last {
+            sessions.refuse_appends_after(3);
+        }
+        let report = LoopEngine::new()
+            .with_plugin_ctx(ctx)
+            .create(input())
+            .unwrap()
+            .run()
+            .await;
+        assert_eq!(
+            report.outcome,
+            if refuse_last {
+                LoopOutcome::Failed
+            } else {
+                LoopOutcome::Completed
+            }
+        );
+        assert_eq!(report.turns.len(), 1);
+        assert_eq!(sessions.appended().len(), if refuse_last { 3 } else { 4 });
+        if refuse_last {
+            assert_eq!(report.errors[0].phase, ErrorPhase::ModelRequest);
+        }
+        let turn = &report.turns[0];
+        assert_eq!(report.usage, turn.usage);
+        samples.push((
+            turn.model_submitted,
+            report.usage.model_requests,
+            report.usage.prompt_tokens,
+        ));
+    }
+    assert_eq!(samples, [(true, 1, 1); 2], "末块允许写入、末块拒绝写入");
+}
+
+#[path = "loop_session_append/attempts.rs"]
+mod attempts;
