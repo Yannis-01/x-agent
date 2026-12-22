@@ -62,7 +62,6 @@ impl AgentDispatcher for SubagentDispatcher {
             task_prompt: request.prompt.clone(),
             agent_type,
             run_mode: Some(run_mode),
-            register_name: None,
             isolation,
             model: text("model"),
             permission_mode: text("permissionMode"),

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import export_openapi
+import ensure_rust_sdk
 import generate_rust_sdk as sdk
 import package_rust_sdks
 from openapi_sdk_types import METHODS, doc_lines
@@ -47,6 +48,71 @@ class PathParameterTests(unittest.TestCase):
 
 
 class SnapshotGenerationTests(unittest.TestCase):
+    def test_alias_cycles_fail_before_publishing_but_recursive_objects_are_valid(self):
+        def generate(schemas):
+            doc = {"openapi": "3.1.0", "paths": {}, "components": {"schemas": schemas}}
+            return dict(sdk.Generator([doc]).files())
+
+        ref = {"$ref": "#/components/schemas/Item"}
+        with self.assertRaisesRegex(ValueError, "alias cycle.*Item"):
+            generate({"Item": ref})
+        with self.assertRaisesRegex(ValueError, "alias cycle"):
+            generate({"Item": {"$ref": "#/components/schemas/Other"}, "Other": ref})
+        files = generate({"Item": {"type": "object", "properties": {"next": ref}}})
+        self.assertIn("Box<", "\n".join(files.values()))
+
+    def test_cached_sdk_checks_qualified_aliases_and_repairs_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("mod.rs", "v1.rs", "v2.rs", "internal_types.rs"):
+                (root / name).touch()
+            types = root / "types.rs"
+            bad = ("pub mod responses {\n    pub mod example {\n"
+                   "        pub type Item =\n            Box<crate::generated::types::responses::example::Item>;\n"
+                   "    }\n}\n")
+            good = bad.replace("::example::", "::other::")
+            types.write_text(good, encoding="utf-8")
+            with patch.object(ensure_rust_sdk, "rebuild") as rebuild:
+                ensure_rust_sdk.ensure(root)
+                rebuild.assert_not_called()
+                types.write_text(bad, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "invalid"):
+                    ensure_rust_sdk.ensure(root)
+                rebuild.assert_called_once()
+                rebuild.reset_mock()
+                rebuild.side_effect = lambda output: (output / "types.rs").write_text(good, encoding="utf-8")
+                ensure_rust_sdk.ensure(root)
+                ensure_rust_sdk.ensure(root)
+                rebuild.assert_called_once_with(root)
+
+    def test_missing_sdk_propagates_export_failure_without_using_stale_sources(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
+            run.side_effect = subprocess.CalledProcessError(1, ["export"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                ensure_rust_sdk.ensure(Path(tmp))
+            run.assert_called_once()
+
+    def test_repair_bootstraps_without_desktop_features_and_uses_only_fresh_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run, \
+                patch.object(ensure_rust_sdk, "cargo_artifacts", return_value={"export-openapi": "exporter"}):
+            ensure_rust_sdk.rebuild(Path(tmp))
+            build, v1, v2, internal, generate = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(build[:2], ["cargo", "build"])
+            self.assertIn("--no-default-features", build)
+            self.assertEqual(build[build.index("--features") + 1], "openapi-export")
+            self.assertEqual([v1, v2, internal], [["exporter", v] for v in ("v1", "v2", "internal-types")])
+            self.assertEqual([generate[3].name, generate[4].name], ["v1.json", "v2.json"])
+            self.assertEqual(generate[generate.index("--internal") + 1].name, "internal-types.json")
+            self.assertNotIn("--from-source", generate)
+
+    def test_internal_alias_does_not_confuse_a_public_type_with_itself(self):
+        source = ("pub mod responses {\n    pub mod example {\n"
+                  "        pub type Item = Box<crate::generated::types::responses::example::Item>;\n"
+                  "    }\n}\n")
+        self.assertFalse(ensure_rust_sdk.has_self_alias(source, sdk.INTERNAL_TYPES))
+        internal = source.replace(sdk.PUBLIC_TYPES, sdk.INTERNAL_TYPES)
+        self.assertTrue(ensure_rust_sdk.has_self_alias(internal, sdk.INTERNAL_TYPES))
+
     def test_pr_exports_share_the_same_dev_profile_without_changing_other_builds(self):
         for event, expected in (("merge_request", "0"), ("push", "1"), ("manual", "1"), ("", "1")):
             with self.subTest(event=event), patch.dict(
