@@ -88,31 +88,58 @@ impl SessionExport {
         let started = Instant::now();
         let result = self.run(&request, cancel).await;
         match &result {
-            Ok(receipt) => tracing::debug!(
-                target: LOG_TARGET,
-                session_id = request.session_id.as_str(),
-                message_count = receipt.message_count,
-                byte_size = receipt.byte_size,
-                source_revision = receipt.source_revision,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "session export completed"
-            ),
+            Ok(receipt) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session export completed",
+                    session_id = request.session_id.as_str(),
+                );
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = request.session_id.as_str(),
+                    message_count = receipt.message_count,
+                    byte_size = receipt.byte_size,
+                    source_revision = receipt.source_revision,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "session export completed"
+                )
+            }
             Err(error) => {
                 // 未找到、文件已存在、入参非法与取消都是正常的业务结果，只记调试级别；
-                // 读写失败才是需要关注的异常。错误文案不含输出文件的绝对路径。
+                // 读写失败才是需要关注的异常。不记录输出路径或失败原因原文。
+                let error_type = match error {
+                    ExportError::InvalidInput(_) => "invalid_input",
+                    ExportError::NotFound => "not_found",
+                    ExportError::FileAlreadyExists(_) => "file_already_exists",
+                    ExportError::Cancelled => "cancelled",
+                    ExportError::Transcript(error) => {
+                        crate::diagnostics::transcript_error_type(error)
+                    }
+                    ExportError::Write(_) => "write",
+                };
                 if matches!(error, ExportError::Write(_) | ExportError::Transcript(_)) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session export failed",
+                        session_id = request.session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = request.session_id.as_str(),
-                        error = %error,
+                        "error.type" = error_type,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "session export failed"
                     );
                 } else {
+                    agent_telemetry::event!(
+                        Debug,
+                        "session export refused",
+                        session_id = request.session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = request.session_id.as_str(),
-                        error = %error,
+                        "error.type" = error_type,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "session export refused"
                     );
@@ -358,10 +385,15 @@ impl SessionExport {
                 .await
                 .map(flatten_by_name)
                 .unwrap_or_else(|error| {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session meta read failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error = ?error,
+                        "error.type" = crate::diagnostics::meta_error_type(&error),
                         "session meta read failed"
                     );
                     HashMap::new()

@@ -102,6 +102,7 @@ fn register_compatibility_fields(registry: &ConfigSchemaRegistry) {
         .register_fields(compatibility_field_registration())
         .is_err()
     {
+        agent_telemetry::event!(Warn, "compatibility asset settings could not be registered");
         tracing::warn!("compatibility asset settings could not be registered");
     }
 }
@@ -144,7 +145,10 @@ async fn refresh_compat(
     .await;
     match result {
         Ok(effective) => flags.apply(&effective),
-        Err(_) => tracing::warn!("compatibility asset settings could not be read"),
+        Err(_) => {
+            agent_telemetry::event!(Warn, "compatibility asset settings could not be read");
+            tracing::warn!("compatibility asset settings could not be read")
+        }
     }
 }
 

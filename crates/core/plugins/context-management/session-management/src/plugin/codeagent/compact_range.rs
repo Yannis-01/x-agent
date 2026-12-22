@@ -110,10 +110,11 @@ async fn enabled_from_settings(context: &PluginRunContext) -> bool {
     ) else {
         return false;
     };
-    if let Err(error) = register_fields(&registry) {
+    if register_fields(&registry).is_err() {
+        agent_telemetry::event!(Warn, "compress_range_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = ?error,
+            { "error.type" = "settings_registration" },
             "compress_range_settings_registration_failed"
         );
         return false;
@@ -191,6 +192,7 @@ fn register_message_adapter(
     state: &Arc<RangeState>,
 ) -> Result<(), std::io::Error> {
     let Ok(service) = context.service_snapshot::<MessageAdapterService>() else {
+        agent_telemetry::event!(Warn, "message_adapter_hook_absent");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = "service_unavailable",
@@ -216,6 +218,7 @@ fn register_message_adapter(
 /// 注册系统提示词 guidance 段；提示词服务缺席时只记日志。
 fn register_guidance(context: &PluginRunContext) -> Result<(), std::io::Error> {
     let Ok(service) = context.service_snapshot::<ContextPromptService>() else {
+        agent_telemetry::event!(Warn, "compress_range_guidance_not_registered");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = "service_unavailable",
@@ -224,6 +227,7 @@ fn register_guidance(context: &PluginRunContext) -> Result<(), std::io::Error> {
         return Ok(());
     };
     let Ok(handle) = service.api.register_section(guidance_section()) else {
+        agent_telemetry::event!(Warn, "compress_range_guidance_not_registered");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = "already_registered",
@@ -233,10 +237,11 @@ fn register_guidance(context: &PluginRunContext) -> Result<(), std::io::Error> {
     };
     context
         .defer("compact-range-guidance", move || async move {
-            if let Err(error) = service.api.unregister_section(handle) {
+            if service.api.unregister_section(handle).is_err() {
+                agent_telemetry::event!(Warn, "compress_range_guidance_unregister_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = "section_unregister" },
                     "compress_range_guidance_unregister_failed"
                 );
             }
@@ -256,6 +261,7 @@ fn register_tool(
         context.service_snapshot::<ToolRuntimeService>(),
         config.tool_scope.clone(),
     ) else {
+        agent_telemetry::event!(Info, "range_compress_tool_not_registered");
         tracing::info!(
             target: LOG_TARGET,
             plugin_name = CompactRangeService::NAME,

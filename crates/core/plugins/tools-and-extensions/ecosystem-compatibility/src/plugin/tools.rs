@@ -4,11 +4,7 @@ use codeagent_compatibility_plugin_host_manager::{
     PluginTool, SidecarBridge, SidecarError, SidecarErrorKind, ToolContext, ToolExecuteRequest,
     ToolExecuteResponse,
 };
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tool_execution_contracts::{
     ScopeKey, ToolBodyOutput, ToolCatalog, ToolDefinition, ToolExecution, ToolExecutor, ToolName,
     ToolOutputDescriptor, ToolRawOutput, ToolRegistration, ToolRegistrationOptions,
@@ -45,20 +41,16 @@ impl ExtensionTools {
                 .entry(declaration.plugin_id.clone())
                 .or_default()
                 .clone();
-            match register_tool(
-                bridge,
-                runtime,
-                scope,
-                declaration,
-                owner,
-                workspace,
-            ) {
+            match register_tool(bridge, runtime, scope, declaration, owner, workspace) {
                 Ok(registration) => registrations.push(registration),
-                Err(error) => tracing::warn!(
-                    target: LOG_TARGET,
-                    error = %error,
-                    "extension custom tool registration skipped"
-                ),
+                Err(_) => {
+                    agent_telemetry::event!(Warn, "extension custom tool registration skipped");
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        { "error.type" = "tool_registration" },
+                        "extension custom tool registration skipped"
+                    )
+                }
             }
         }
         Self {
@@ -307,26 +299,22 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     for registration in registrations {
         match runtime.unregister(registration) {
             Ok(true) => {
-                if let Err(error) = runtime.drain_registration(registration).await {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        tool = %registration.name().as_str(),
-                        error = %error,
-                        "extension custom tool drain failed"
-                    );
+                if runtime.drain_registration(registration).await.is_err() {
+                    agent_telemetry::event!(Warn, "extension custom tool drain failed");
+                    tracing::warn!(target: LOG_TARGET, { "error.type" = "tool_drain" }, "extension custom tool drain failed");
                 }
             }
-            Ok(false) => tracing::warn!(
-                target: LOG_TARGET,
-                tool = %registration.name().as_str(),
-                "extension custom tool registration was already absent"
-            ),
-            Err(error) => tracing::warn!(
-                target: LOG_TARGET,
-                tool = %registration.name().as_str(),
-                error = %error,
-                "extension custom tool unregister failed"
-            ),
+            Ok(false) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "extension custom tool registration was already absent",
+                );
+                tracing::warn!(target: LOG_TARGET, "extension custom tool registration was already absent")
+            }
+            Err(_) => {
+                agent_telemetry::event!(Warn, "extension custom tool unregister failed");
+                tracing::warn!(target: LOG_TARGET, { "error.type" = "tool_unregister" }, "extension custom tool unregister failed")
+            }
         }
     }
 }

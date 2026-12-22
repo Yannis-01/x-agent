@@ -263,6 +263,7 @@ impl FileBackup {
         // 存储按 `(session_id, tool_use_id)` 唯一，一次调用只落一行；现有工具每次调用
         // 只改一个文件。出现多文件调用时这里只记第一个，存储约束需要另行扩展。
         if edits.len() > 1 {
+            agent_telemetry::event!(Debug, "file_backup_additional_files_skipped");
             tracing::debug!(
                 target: LOG_TARGET,
                 tool = edit.tool_name,
@@ -271,6 +272,7 @@ impl FileBackup {
             );
         }
         if completion.session_id.is_empty() {
+            agent_telemetry::event!(Warn, "file_backup_post_tool_use_skipped_empty_session");
             tracing::warn!(
                 target: LOG_TARGET,
                 tool = edit.tool_name,
@@ -280,6 +282,7 @@ impl FileBackup {
         }
         // 去重依赖工具调用 ID：两条来源可能先后到达同一次调用，没有 ID 就无法判重。
         if edit.tool_use_id.is_empty() {
+            agent_telemetry::event!(Debug, "file_backup_skipped_missing_tool_use_id");
             tracing::debug!(
                 target: LOG_TARGET,
                 tool = edit.tool_name,
@@ -299,6 +302,7 @@ impl FileBackup {
                 FileHistoryError::Io(format!("session existence check failed: {error:?}"))
             })?
         {
+            agent_telemetry::event!(Warn, "file_backup_skipped_unknown_session");
             tracing::warn!(
                 target: LOG_TARGET,
                 tool = edit.tool_name,
@@ -317,6 +321,7 @@ impl FileBackup {
         let current = match std::fs::read(&edit.file_path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                agent_telemetry::event!(Debug, "file_backup_post_tool_use_file_missing");
                 tracing::debug!(
                     target: LOG_TARGET,
                     tool = edit.tool_name,
@@ -325,10 +330,11 @@ impl FileBackup {
                 return Ok(());
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "file_backup_post_tool_use_read_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     tool = edit.tool_name,
-                    error = %io_message("read edited file", &error),
+                    "error.type" = crate::diagnostics::io_error_type(&error),
                     "file_backup_post_tool_use_read_failed"
                 );
                 return Ok(());
@@ -402,11 +408,16 @@ impl FileBackup {
     ) {
         let payload = match serde_json::to_value(payload) {
             Ok(payload) => payload,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "file_backup_effect_payload_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = %error,
+                    "error.type" = "serialization",
                     "file_backup_effect_payload_failed"
                 );
                 return;
@@ -425,10 +436,15 @@ impl FileBackup {
             .record_effect(session_id, message_id.clone(), effect)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "file_backup_record_effect_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::history_error_type(&error),
                 "file_backup_record_effect_failed"
             );
         }
@@ -458,6 +474,7 @@ impl FileBackup {
                 let (previous, missed) = apply_reverse(current, ops);
                 if missed > 0_usize {
                     // 反向替换没命中：文件内容可能在写入后又被改动（或工具改写了空白）。
+                    agent_telemetry::event!(Debug, "file_backup_reverse_replace_missed");
                     tracing::debug!(
                         target: LOG_TARGET,
                         replacements = ops.len(),
@@ -477,9 +494,13 @@ impl FileBackup {
                         match std::fs::read(self.backup_dir(session_id).join(&backup_name)) {
                             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                             Err(error) => {
+                                agent_telemetry::event!(
+                                    Warn,
+                                    "file_backup_write_previous_backup_unreadable",
+                                );
                                 tracing::warn!(
                                     target: LOG_TARGET,
-                                    error = %io_message("read previous backup", &error),
+                                    { "error.type" = crate::diagnostics::io_error_type(&error) },
                                     "file_backup_write_previous_backup_unreadable"
                                 );
                                 current.to_string()
@@ -490,6 +511,7 @@ impl FileBackup {
                         // 没有镜像也没有历史备份：只能以当前内容为旧内容（changes 为空），此时既
                         // 不知道是否新建文件，也给不出 diff。真实运行时的 Write 会带结构化镜像，
                         // 走到这里只剩 PostToolUse 来源或镜像被截断的旧调用。
+                        agent_telemetry::event!(Debug, "file_backup_write_without_prior_backup");
                         tracing::debug!(
                             target: LOG_TARGET,
                             "file_backup_write_without_prior_backup"
@@ -515,6 +537,11 @@ impl FileBackup {
         tool_use_id: &str,
     ) -> (MessageId, String, i64) {
         let Ok(view) = self.session.api.get_session_messages(session_id, None) else {
+            agent_telemetry::event!(
+                Warn,
+                "file_backup_message_lookup_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -534,6 +561,11 @@ impl FileBackup {
                 .position(|message| contains_tool_use(message, tool_use_id))
         };
         let index = matched.or_else(|| {
+            agent_telemetry::event!(
+                Warn,
+                "file_backup_message_anchor_missing",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -980,6 +1012,11 @@ impl BackupService for FileBackup {
         };
         // 幂等闸门：已回退过的记录不再执行任何文件操作。
         if recorded.as_ref().is_some_and(|change| change.reverted) {
+            agent_telemetry::event!(
+                Debug,
+                "file_backup_rollback_already_reverted",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -1024,12 +1061,17 @@ impl BackupService for FileBackup {
                 .map_err(|error| HistoryError::Io(io_message("write original file", &error)))?;
         }
         if let Some(record_id) = payload.record_id
-            && let Err(error) = self.store.mark_reverted(record_id)
+            && self.store.mark_reverted(record_id).is_err()
         {
+            agent_telemetry::event!(
+                Warn,
+                "file_backup_mark_reverted_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %error,
+                "error.type" = "storage_write",
                 "file_backup_mark_reverted_failed"
             );
         }
@@ -1046,21 +1088,32 @@ impl BackupService for FileBackup {
             && let Err(error) = std::fs::remove_file(&backup_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
+            agent_telemetry::event!(
+                Warn,
+                "file_backup_remove_backup_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %io_message("remove backup file", &error),
+                "error.type" = crate::diagnostics::io_error_type(&error),
                 "file_backup_remove_backup_failed"
             );
         }
-        if let Err(error) =
-            self.store
-                .touch_read(session_id.as_str(), &payload.file_path, now_epoch_ms())
+        if self
+            .store
+            .touch_read(session_id.as_str(), &payload.file_path, now_epoch_ms())
+            .is_err()
         {
+            agent_telemetry::event!(
+                Warn,
+                "file_backup_touch_read_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %error,
+                "error.type" = "storage_write",
                 "file_backup_touch_read_failed"
             );
         }
@@ -1099,6 +1152,11 @@ impl BackupService for FileBackup {
     /// 事件只在文件历史真正变化时发布——编辑落库（`FileBackup::record_completion`）与回退成功
     /// （`BackupService::rollback`）。
     fn checkpoint(&self, session_id: &SessionId, _ctx: &CheckpointCtx) -> Result<(), HistoryError> {
+        agent_telemetry::event!(
+            Debug,
+            "file_backup_checkpoint_noop",
+            session_id = session_id.as_str(),
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),

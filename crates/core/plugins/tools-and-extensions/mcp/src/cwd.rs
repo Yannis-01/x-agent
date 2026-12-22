@@ -29,10 +29,11 @@ pub(crate) fn mount(context: &PluginRunContext, registry: Arc<Registry>) -> io::
                     async move {
                         let result = registry.switch_directory(directory, trusted).await;
                         if result.failed > 0 {
-                            tracing::warn!(
+                            mcp_log!(
+                                Warn,
+                                "MCP servers could not fully follow the new working directory",
                                 failed = result.failed,
-                                errors = ?result.errors,
-                                "MCP servers could not fully follow the new working directory"
+                                "error.type" = "directory_reload"
                             );
                         }
                         Ok::<(), CallbackError>(())

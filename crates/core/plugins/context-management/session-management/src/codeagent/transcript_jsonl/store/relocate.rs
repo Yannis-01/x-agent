@@ -133,6 +133,11 @@ impl JsonlStore {
             } => {
                 if rollback_failed {
                     // 主文件已在新项目目录、会话目录仍在旧目录：上报迁移失败并保留现场，供人工诊断。
+                    agent_telemetry::event!(
+                        Error,
+                        "transcript_relocation_partially_applied",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::error!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -154,6 +159,11 @@ impl JsonlStore {
             match sessions.get(session_id) {
                 // 迁移期间登记项被换掉（并发迁移/重建）：不动新登记项，按后端内部冲突上报。
                 Some(current) if !Arc::ptr_eq(current, &state) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "transcript_relocation_registration_changed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -189,6 +199,11 @@ impl JsonlStore {
                 self.cache.invalidate(&target_agent);
             }
         }
+        agent_telemetry::event!(
+            Info,
+            "transcript_relocated",
+            session_id = session_id.as_str()
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),

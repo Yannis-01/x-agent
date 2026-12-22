@@ -125,6 +125,7 @@ impl Plugin for ContextPromptOptimizePlugin {
 /// 注册失败（例如字段已被其它 owner 占用）不影响优化功能，按错误处理并降级为 warn。
 fn register_settings_schema(context: &PluginRunContext) {
     let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>() else {
+        agent_telemetry::event!(Debug, "prompt_optimize_settings_registration_skipped");
         tracing::debug!(
             target: LOG_TARGET,
             reason = "registry_absent",
@@ -132,12 +133,11 @@ fn register_settings_schema(context: &PluginRunContext) {
         );
         return;
     };
-    if let Err(error) =
-        crate::codeagent::context_prompt_optimize::config::register_fields(&registry)
-    {
+    if crate::codeagent::context_prompt_optimize::config::register_fields(&registry).is_err() {
+        agent_telemetry::event!(Warn, "prompt_optimize_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = %error,
+            { "error.type" = "settings_registration" },
             "prompt_optimize_settings_registration_failed"
         );
     }
@@ -146,6 +146,7 @@ fn register_settings_schema(context: &PluginRunContext) {
 /// 用配置服务构造配置读取器；配置服务缺席、工作区不可用或绑定失败时返回 `None`（走静态配置）。
 async fn settings_reader(context: &PluginRunContext) -> Option<Arc<dyn OptimizeSettings>> {
     let Ok(provider) = context.service_snapshot::<SettingsProvider>() else {
+        agent_telemetry::event!(Debug, "prompt_optimize_settings_unavailable");
         tracing::debug!(
             target: LOG_TARGET,
             reason = "provider_absent",
@@ -155,6 +156,7 @@ async fn settings_reader(context: &PluginRunContext) -> Option<Arc<dyn OptimizeS
     };
     // 本组件不绑定会话：以进程当前目录同时作为工作区根与工作目录。
     let Ok(directory) = std::env::current_dir() else {
+        agent_telemetry::event!(Debug, "prompt_optimize_settings_unavailable");
         tracing::debug!(
             target: LOG_TARGET,
             reason = "workspace_unavailable",
@@ -164,11 +166,12 @@ async fn settings_reader(context: &PluginRunContext) -> Option<Arc<dyn OptimizeS
     };
     match WorkspaceSettings::bind(provider, directory).await {
         Ok(settings) => Some(Arc::new(settings) as Arc<dyn OptimizeSettings>),
-        Err(error) => {
+        Err(_) => {
+            agent_telemetry::event!(Debug, "prompt_optimize_settings_unavailable");
             tracing::debug!(
                 target: LOG_TARGET,
                 reason = "bind_failed",
-                error = %error,
+                "error.type" = "settings_bind",
                 "prompt_optimize_settings_unavailable"
             );
             None

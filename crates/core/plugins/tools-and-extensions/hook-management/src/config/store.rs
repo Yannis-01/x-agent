@@ -184,6 +184,7 @@ impl ScopedStore {
                     let overwrite = replacing.contains(entry.id.as_str())
                         && matches!(entry.definition.handler, HookHandler::Callback { .. });
                     if overwrite {
+                        agent_telemetry::event!(Warn, "hook.callback.overwrite");
                         tracing::warn!("hook.callback.overwrite");
                     }
                     !overwrite

@@ -60,6 +60,7 @@ pub(super) async fn record_approval_feedback(
         .append_message(&session_id, message, None)
         .await;
     if appended.is_err() {
+        agent_telemetry::event!(Warn, "approval feedback could not be recorded");
         tracing::warn!(
             target: crate::LOG_TARGET,
             error_kind = "approval_feedback_append_failed",

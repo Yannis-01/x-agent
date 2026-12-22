@@ -1,13 +1,8 @@
 //! Memory path normalization and detection predicates.
 //!
-//! TODO(memory-external: tool-domain consumers in tool-fs, tool-fs-search
-//! and tool-shell are not wired to this memory_detection interface because those
-//! crates belong to another responsibility domain; AR-MEM-MD01..AR-MEM-MD05 define
-//! collapse/badge and Read/shell command recognition calls there. Current
-//! workaround: memory-workspace exposes is_memory_file, is_memory_directory,
-//! is_auto_managed_memory_pattern and is_shell_command_targeting_memory (plus
-//! MemoryWorkspaceApi::is_memory_file) for those callers. Unblock by wiring the
-//! tool-domain Read/Grep/Glob/Bash paths to these APIs.)
+//! The plugin keeps path normalisation and detection predicates local for
+//! workspace consumers; tool-domain metadata projection lives outside this
+//! crate and is not implemented here.
 
 use std::{
     collections::HashSet,

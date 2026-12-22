@@ -8,8 +8,8 @@ use std::{
 };
 
 use context_management_contracts::memory::{
-    ExperienceExtractionState, MAX_TRAILING_RUNS, MemoryDeletePayload, MemoryError,
-    MemoryWritePayload, PendingContext,
+    ExperienceExtractionState, MAX_EXPERIENCES_PER_SESSION, MAX_TRAILING_RUNS, MemoryDeletePayload,
+    MemoryError, MemoryWritePayload, PendingContext,
 };
 use context_management_contracts::{BoxFuture, CancellationToken};
 use tracing::warn;
@@ -377,6 +377,7 @@ impl MemoryAutoExperience {
             Ok(outcome) => outcome,
             Err(error) => {
                 emit_extract_error(&request.session_id, "fork", error.kind());
+                agent_telemetry::event!(Warn, "memory_auto_experience_extraction_failed");
                 warn!(
                     target: "codeagent_memory_auto_experience",
                     error_kind = error.kind(),
@@ -397,10 +398,12 @@ impl MemoryAutoExperience {
             let path = Path::new(&request.memory_dir).join(relative);
             path.is_file()
         });
+        enforce_experience_cap(&request.memory_dir, &before, &mut written);
         if written.is_empty() {
             return Ok(ExperienceRunOutcome::default());
         }
         if let Err(error) = validate_memory_index(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_auto_experience_validate_index_failed");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 error_kind = error.kind(),
@@ -415,6 +418,7 @@ impl MemoryAutoExperience {
             });
         }
         if let Err(error) = self.maintainer.rebuild(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_auto_experience_index_rebuild_failed");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 error_kind = error.kind(),
@@ -436,3 +440,37 @@ impl MemoryAutoExperience {
 
 /// Default trailing cap from contract.
 pub const DEFAULT_MAX_TRAILING_RUNS: u32 = MAX_TRAILING_RUNS;
+
+/// Keep at most `MAX_EXPERIENCES_PER_SESSION` newly written experience files, deleting only the
+/// extra files created by this run and never touching files that existed before it.
+pub(crate) fn enforce_experience_cap(
+    memory_dir: &str,
+    before: &[String],
+    written: &mut Vec<String>,
+) {
+    let cap = usize::try_from(MAX_EXPERIENCES_PER_SESSION).unwrap_or(usize::MAX);
+    let mut kept = Vec::with_capacity(written.len());
+    let mut created = 0_usize;
+    for relative in written.drain(..) {
+        if before.iter().any(|existing| existing == &relative) {
+            kept.push(relative);
+            continue;
+        }
+        if created >= cap {
+            let path = Path::new(memory_dir).join(&relative);
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    target: "codeagent_memory_auto_experience",
+                    error_kind = ?error.kind(),
+                    "memory_auto_experience_overflow_remove_failed"
+                );
+            }
+            continue;
+        }
+        created += 1_usize;
+        kept.push(relative);
+    }
+    *written = kept;
+}

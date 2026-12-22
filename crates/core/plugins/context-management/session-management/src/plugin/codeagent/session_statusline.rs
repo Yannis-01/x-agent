@@ -144,12 +144,13 @@ impl Plugin for SessionStatuslinePlugin {
 /// 声明 `statusLine` 配置项。注册失败只记 warn，不阻止插件激活：后果只是状态栏命令保持
 /// 未配置，端点照常报告未执行。
 fn register_config_fields(registry: &ConfigSchemaRegistry) {
-    if let Err(error) = register_fields(registry) {
+    if register_fields(registry).is_err() {
+        agent_telemetry::event!(Warn, "session_statusline_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
             owner = SETTINGS_OWNER,
             key = STATUS_LINE_KEY,
-            error = ?error,
+            "error.type" = "settings_registration",
             "session_statusline_settings_registration_failed"
         );
     }

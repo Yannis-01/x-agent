@@ -169,10 +169,11 @@ impl ServerProcess for StreamingServerProcess {
                 .is_err()
             {
                 if process.terminate().await.is_err() {
-                    tracing::warn!("a language server process could not be terminated");
+                    lsp_log!(Warn => "a language server process could not be terminated");
                 }
-                if let Err(error) = process.wait().await {
-                    tracing::warn!(error = ?error, "the exit of a language server process cannot be confirmed");
+                if process.wait().await.is_err() {
+                    lsp_log!(Warn, "process_wait" =>
+                        "the exit of a language server process cannot be confirmed");
                 }
             }
         })

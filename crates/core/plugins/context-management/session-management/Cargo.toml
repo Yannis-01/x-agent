@@ -13,6 +13,7 @@
 "source_components" = ["agent-turn-storage", "agent-sessions", "agent-storage-sqlite"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
 
 [ "dependencies"."environment-management-contracts" ]
 "workspace" = true

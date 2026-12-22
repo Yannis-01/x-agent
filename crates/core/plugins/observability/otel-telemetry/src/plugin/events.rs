@@ -38,14 +38,7 @@ fn key(value: &str) -> Result<String, Skip> {
 }
 
 fn id(value: &str) -> Result<String, Skip> {
-    if (1..=256).contains(&value.len())
-        && !value.starts_with('/')
-        && !value.contains("..")
-        && !value.contains(":/")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
-    {
+    if crate::wire::valid_id(value) {
         Ok(value.to_owned())
     } else {
         Err(Skip::Filtered)

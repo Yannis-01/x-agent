@@ -42,14 +42,21 @@ pub(crate) fn mount(
                         .await;
                         match activated {
                             Ok(Ok(names)) if !names.is_empty() => {
-                                tracing::info!(skills = ?names, "conditional skills activated");
+                                agent_telemetry::event!(Info, "conditional skills activated");
+                                tracing::info!(count = names.len(), "conditional skills activated");
                             }
                             Ok(Ok(_)) => {}
-                            Ok(Err(error)) => {
-                                tracing::warn!(error = %error, "conditional skills not activated");
+                            Ok(Err(_)) => {
+                                warn_skill!(
+                                    "activation_failed",
+                                    "conditional skills not activated"
+                                );
                             }
                             Err(error) => {
-                                tracing::warn!(error = %error, "conditional skills activation task failed");
+                                warn_skill_task!(
+                                    error,
+                                    "conditional skills activation task failed"
+                                );
                             }
                         }
                     }

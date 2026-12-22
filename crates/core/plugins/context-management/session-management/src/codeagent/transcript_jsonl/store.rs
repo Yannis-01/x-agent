@@ -253,6 +253,15 @@ impl Target {
 }
 
 /// JSONL 转录后端；实现 [`TranscriptStoreBackend`]。用 [`JsonlStore::new`] 构造。
+/// 列表扫描缓存：记录文件身份、init 条目与尾部最大修订号，供读路径省掉重复打开。
+#[derive(Clone)]
+struct ScanCacheEntry {
+    path: PathBuf,
+    stamp: WriteStamp,
+    init: Option<EntryRecord>,
+    max_revision: Option<Revision>,
+}
+
 pub struct JsonlStore {
     cfg: JsonlStoreConfig,
     layout: Layout,
@@ -275,6 +284,8 @@ pub struct JsonlStore {
     /// 主文件已删但目录清理失败的删除目标：保留到目录清理成功，供重试。
     pending_deletions: Arc<Mutex<HashMap<SessionId, DeletePlan>>>,
     path_cache: Mutex<HashMap<SessionId, PathBuf>>,
+    /// 最近一次列表扫描得到的每会话头尾事实；只按文件身份（大小/mtime）命中。
+    scan_cache: Mutex<HashMap<SessionId, ScanCacheEntry>>,
     /// 最近一次完整正向读算出的写侧初始化状态（单槽）：打开会话后紧接着的首次追加
     /// （例如恢复时的元数据事实写入）直接复用，不必再扫一遍整份转录。
     write_init: Mutex<Option<(PathBuf, WriteStamp, WriteInit)>>,
@@ -393,8 +404,42 @@ impl JsonlStore {
             uuid_locks: Mutex::new(HashMap::new()),
             pending_deletions: Arc::default(),
             path_cache: Mutex::new(HashMap::new()),
+            scan_cache: Mutex::new(HashMap::new()),
             write_init: Mutex::new(None),
         }
+    }
+
+    /// 列表扫描缓存里仍然有效的尾部修订号；逐个校验文件身份，变化的会话不返回。
+    pub(crate) async fn cached_max_revisions(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Vec<(SessionId, Revision)> {
+        let entries: Vec<(SessionId, PathBuf, WriteStamp, Revision)> = match self.scan_cache.lock()
+        {
+            Ok(cache) => session_ids
+                .iter()
+                .filter_map(|session_id| {
+                    let entry = cache.get(session_id)?;
+                    let revision = entry.max_revision?;
+                    Some((
+                        session_id.clone(),
+                        entry.path.clone(),
+                        entry.stamp,
+                        revision,
+                    ))
+                })
+                .collect(),
+            Err(_) => return Vec::new(),
+        };
+        tokio::task::spawn_blocking(move || {
+            entries
+                .into_iter()
+                .filter(|(_, path, stamp, _)| stamp.matches(path))
+                .map(|(session_id, _, _, revision)| (session_id, revision))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// 写引擎句柄：插件卸载时可先撤销注册、再排空已入队的写入。
@@ -509,10 +554,13 @@ impl JsonlStore {
                     Ok(state) => Some(state.file.clone()),
                     Err(TranscriptError::DeleteFenced { .. }) => None,
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "repairing adopted transcript failed; reading it without registering",
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
-                            path = %file.display(),
-                            ?error,
+                            session_id = session_id.as_str(), "error.type" = crate::diagnostics::transcript_error_type(&error),
                             "repairing adopted transcript failed; reading it without registering"
                         );
                         Some(file)
@@ -575,10 +623,13 @@ impl JsonlStore {
             Ok(state) => Some(state.file.clone()),
             Err(TranscriptError::DeleteFenced { .. }) => None,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "repairing adopted sub session transcript failed; reading it without registering",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
-                    path = %file.display(),
-                    ?error,
+                    session_id = session_id.as_str(), "error.type" = crate::diagnostics::transcript_error_type(&error),
                     "repairing adopted sub session transcript failed; reading it without registering"
                 );
                 Some(file)
@@ -639,6 +690,11 @@ impl JsonlStore {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.layout.project_dir(working_directory)),
             None => {
+                agent_telemetry::event!(
+                    Warn,
+                    "parent transcript not found; deriving the subagent transcript from the working directory",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -838,7 +894,7 @@ impl TranscriptStoreBackend for JsonlStore {
             // 创建期间被并发删除：不登记，尽力移除刚建的文件，按栅栏拒绝。
             if self.is_deleted(session_id) {
                 if let Err(error) = fs::remove_file(&file) {
-                    log_cleanup_failure(session_id, &file, &error);
+                    log_cleanup_failure(session_id, &error);
                 }
                 return Err(delete_fenced(session_id));
             }
@@ -1006,13 +1062,34 @@ impl TranscriptStoreBackend for JsonlStore {
         limit: Option<u32>,
     ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
         Box::pin(async move {
-            let scanned = lite::scan_summaries_with_paths(&self.layout, limit).await?;
+            let scanned = lite::scan_summaries_with_details(&self.layout, limit).await?;
             if let Ok(mut cache) = self.path_cache.lock() {
-                for (path, summary) in &scanned {
-                    cache.insert(summary.session_id.clone(), path.clone());
+                for item in &scanned {
+                    cache.insert(item.summary.session_id.clone(), item.path.clone());
                 }
             }
-            Ok(scanned.into_iter().map(|(_, summary)| summary).collect())
+            if let Ok(mut cache) = self.scan_cache.lock() {
+                if limit.is_none() {
+                    cache.clear();
+                }
+                for item in &scanned {
+                    let session_id = item.summary.session_id.clone();
+                    if let Some(stamp) = item.stamp {
+                        cache.insert(
+                            session_id,
+                            ScanCacheEntry {
+                                path: item.path.clone(),
+                                stamp,
+                                init: item.init.clone(),
+                                max_revision: item.max_revision,
+                            },
+                        );
+                    } else {
+                        cache.remove(&session_id);
+                    }
+                }
+            }
+            Ok(scanned.into_iter().map(|item| item.summary).collect())
         })
     }
 
@@ -1035,6 +1112,83 @@ impl TranscriptStoreBackend for JsonlStore {
 }
 
 impl JsonlStore {
+    /// 尝试用列表扫描缓存直接回答读请求；不适用时返回 `None` 交给常规读路径。
+    fn scan_cache_answer(
+        &self,
+        target: &TranscriptTarget,
+        path: &Path,
+        params: &ReadStreamParams,
+    ) -> Option<Vec<EntryRecord>> {
+        if !matches!(target, TranscriptTarget::Session(_)) {
+            return None;
+        }
+        let session_id = session_of(target);
+        if self.scan_cache_hit(session_id, path, params)? {
+            Some(self.scan_cache_records(session_id, params))
+        } else {
+            None
+        }
+    }
+
+    /// 列表扫描缓存是否可安全回答这次读：文件身份未变，且满足 init 快路径或区间已越过尾部。
+    fn scan_cache_hit(
+        &self,
+        session_id: &SessionId,
+        path: &Path,
+        params: &ReadStreamParams,
+    ) -> Option<bool> {
+        let entry = {
+            let cache = self.scan_cache.lock().ok()?;
+            cache.get(session_id).cloned()?
+        };
+        if entry.path != path || !entry.stamp.matches(path) {
+            return None;
+        }
+        let init_query = params
+            .select
+            .as_ref()
+            .is_some_and(|types| types.len() == 1 && types.contains(&EntryType::SessionInit))
+            && params.limit == Some(1)
+            && params.range.from == 0
+            && params.range.to.is_none()
+            && params.range.limit.is_none()
+            && params.key_values.is_none()
+            && matches!(params.direction, ReadDirection::Forward);
+        if init_query && entry.init.is_some() {
+            return Some(true);
+        }
+        let past_tail = entry
+            .max_revision
+            .is_some_and(|max| params.range.from > max)
+            && params.range.to.is_none()
+            && params.range.limit.is_none()
+            && params.limit.is_none()
+            && params.key_values.is_none()
+            && matches!(params.direction, ReadDirection::Forward);
+        past_tail.then_some(true)
+    }
+
+    /// 返回缓存命中的读结果（调用前已确认 `scan_cache_hit` 为真）。
+    fn scan_cache_records(
+        &self,
+        session_id: &SessionId,
+        params: &ReadStreamParams,
+    ) -> Vec<EntryRecord> {
+        let init_query = params
+            .select
+            .as_ref()
+            .is_some_and(|types| types.len() == 1 && types.contains(&EntryType::SessionInit));
+        if !init_query {
+            return Vec::new();
+        }
+        self.scan_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(session_id).and_then(|entry| entry.init.clone()))
+            .into_iter()
+            .collect()
+    }
+
     /// 读取目标转录的原始条目：用流式接口 `Full` 读完自身文件（可按 `stream_params` 提前剔除
     /// 未选中的行），branch 形态再拼上父会话基线（基线不经流参数过滤，由调用方统一过滤）。
     ///
@@ -1048,6 +1202,9 @@ impl JsonlStore {
             return Ok(Vec::new());
         };
         let session_id = session_of(target);
+        if let Some(records) = self.scan_cache_answer(target, &path, &stream_params) {
+            return Ok(records);
+        }
         // 先探测文件头：格式版本与分支基线是文件级信息，不能被流参数过滤掉。
         let Some(head) = super::stream::probe_head(&path, session_id)? else {
             return Ok(Vec::new());
@@ -1198,7 +1355,7 @@ async fn adopt_found_session(
     }
     if store.is_deleted(session_id) {
         if created && let Err(error) = fs::remove_file(&file) {
-            log_cleanup_failure(session_id, &file, &error);
+            log_cleanup_failure(session_id, &error);
         }
         return Err(delete_fenced(session_id));
     }
@@ -1271,7 +1428,7 @@ fn sub_session_parent<'a>(file: &'a Path, session_id: &SessionId) -> Option<&'a 
 /// 时 `remove_dir` 失败、原样保留。每一步都尽力而为：删除方可能已经把其中一部分清掉了。
 fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
     if let Err(error) = fs::remove_file(file) {
-        log_cleanup_failure(session_id, file, &error);
+        log_cleanup_failure(session_id, &error);
     }
     let Some(subagents) = file.parent() else {
         return;
@@ -1283,33 +1440,23 @@ fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
         && session_dir.file_name().and_then(|name| name.to_str()) == Some(session_id.as_str())
         && let Err(error) = fs::remove_dir(session_dir)
     {
-        log_cleanup_failure(session_id, session_dir, &error);
+        log_cleanup_failure(session_id, &error);
     }
 }
 
-/// 删除栅栏命中后"尽力删除"失败：只记文件名与稳定的错误类别，不记全路径与错误原文。
-fn log_cleanup_failure(session_id: &SessionId, path: &Path, error: &std::io::Error) {
+/// 删除栅栏命中后"尽力删除"失败：只记会话 ID 与稳定的错误类别，不记全路径与错误原文。
+fn log_cleanup_failure(session_id: &SessionId, error: &std::io::Error) {
+    agent_telemetry::event!(
+        Warn,
+        "created_transcript_file_cleanup_failed",
+        session_id = session_id.as_str(),
+    );
     tracing::warn!(
         target: LOG_TARGET,
         session_id = session_id.as_str(),
-        file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
-        error.type = io_error_type(error),
+        "error.type" = crate::diagnostics::io_error_type(error),
         "created_transcript_file_cleanup_failed"
     );
-}
-
-/// `io::ErrorKind` 的稳定字符串分类：日志里只出现类别，不出现错误原文。
-fn io_error_type(error: &std::io::Error) -> &'static str {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => "not_found",
-        std::io::ErrorKind::PermissionDenied => "permission_denied",
-        std::io::ErrorKind::AlreadyExists => "already_exists",
-        std::io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
-        _ => "other",
-    }
 }
 
 /// `select` / `key_values` / `range` 三个过滤条件同时满足，且不被 `skip_file_history_snapshots` 丢弃

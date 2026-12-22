@@ -383,9 +383,9 @@ impl TeamCoordinator {
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "the task history could not be pruned");
                 tracing::warn!(
                     target: crate::LOG_TARGET,
-                    team_name = %manifest.name,
                     "the task history could not be pruned"
                 );
             }
@@ -421,6 +421,10 @@ impl TeamCoordinator {
             TeammateDefaultModelParse::Unset => None,
             TeammateDefaultModelParse::Parsed(model) => Some(model),
             TeammateDefaultModelParse::Invalid => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the teammate default model is invalid and was ignored",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     field = TEAMMATE_DEFAULT_MODEL_FIELD,
@@ -485,6 +489,7 @@ impl TeamCoordinator {
             .location
             .resolve_location(requested, &TeamSessionState::default())?;
         if let Some(reason) = selection.degraded {
+            agent_telemetry::event!(Warn, "the teammate mode was degraded to in-process");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 backend = probe::backend_name(selection.backend),
@@ -527,7 +532,6 @@ impl TeamCoordinator {
         self.supply_leader_options(&stored);
         self.refresh_cache(&caller.session_id).await;
         observe::creation_finished(
-            &stored.name,
             "succeeded",
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             0,
@@ -643,10 +647,13 @@ impl TeamCoordinator {
             return;
         }
         let Some(rules) = self.ports.permission_rules.as_ref() else {
+            agent_telemetry::event!(
+                Warn,
+                "the permission rule service is absent; allowed paths were skipped",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                team_name = %manifest.name,
-                member_name = %member.name,
+                agent_id = %member.member_agent_id,
                 "the permission rule service is absent; allowed paths were skipped"
             );
             return;
@@ -655,10 +662,13 @@ impl TeamCoordinator {
         let session_id = member.member_agent_id.as_str().to_owned();
         for allowed in &manifest.allowed_paths {
             if !std::path::Path::new(&allowed.path).is_absolute() && cwd.is_none() {
+                agent_telemetry::event!(
+                    Warn,
+                    "an allowed path is relative and the team working directory is unavailable",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
-                    team_name = %manifest.name,
-                    member_name = %member.name,
+                    agent_id = %member.member_agent_id,
                     "an allowed path is relative and the team working directory is unavailable"
                 );
                 continue;
@@ -676,10 +686,10 @@ impl TeamCoordinator {
                     session_id: Some(session_id.clone()),
                 };
                 if rules.add_permission_rule(request).await.is_err() {
+                    agent_telemetry::event!(Warn, "an allowed-path session rule was not applied");
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        team_name = %manifest.name,
-                        member_name = %member.name,
+                        agent_id = %member.member_agent_id,
                         "an allowed-path session rule was not applied"
                     );
                 } else {
@@ -836,10 +846,13 @@ impl TeamCoordinator {
                 if let Err(cleanup) =
                     remove_member(&*self.ports.archive, &team_name, &member.name).await
                 {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the roster row of a member that failed to start could not be removed",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        team_name = %team_name,
-                        member_name = %member.name,
+                        agent_id = %member.member_agent_id,
                         code = cleanup.code(),
                         "the roster row of a member that failed to start could not be removed"
                     );
@@ -934,10 +947,12 @@ impl TeamCoordinator {
             .wake_member(&team_name, &recipient)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the message was written but the member wake-up failed"
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                team_name,
-                member_name = %recipient,
                 code = error.code(),
                 "the message was written but the member wake-up failed"
             );
@@ -1308,7 +1323,6 @@ impl TeamCoordinator {
         // 与显式调用同一口径：删掉的团队可能还留在 leader 身份缓存里。
         self.cache.clear_leader_identities();
         observe::recovery_finished(
-            None,
             "succeeded",
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             swept.len(),
@@ -1354,16 +1368,22 @@ impl TeamCoordinator {
                     if expected_teardown_failure(&error) {
                         // 宿主（agent-runtime）自己也订阅了同一个事件，实例可能已经被它释放。
                         // 这不是故障：名册/指针/任务仍有下文那次收敛要收尾。
+                        agent_telemetry::event!(
+                            Debug,
+                            "a member instance was already gone when its session was closing",
+                        );
                         tracing::debug!(
-                            team_name = %manifest.name,
-                            member_name = %member.name,
+                            agent_id = %member.member_agent_id,
                             code = error.code(),
                             "a member instance was already gone when its session was closing"
                         );
                     } else {
+                        agent_telemetry::event!(
+                            Warn,
+                            "a team member could not be terminated while its session was closing",
+                        );
                         tracing::warn!(
-                            team_name = %manifest.name,
-                            member_name = %member.name,
+                            agent_id = %member.member_agent_id,
                             code = error.code(),
                             "a team member could not be terminated while its session was closing"
                         );
@@ -1380,8 +1400,11 @@ impl TeamCoordinator {
             match self.ports.paths.remove_team_dir(&manifest.name) {
                 Ok(()) => reclaimed.push(manifest.name.clone()),
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a team directory could not be removed while its session was closing",
+                    );
                     tracing::warn!(
-                        team_name = %manifest.name,
                         kind = ?error.kind(),
                         "a team directory could not be removed while its session was closing"
                     );
@@ -1432,10 +1455,10 @@ impl TeamCoordinator {
                 if report.alive {
                     continue;
                 }
+                agent_telemetry::event!(Warn, "a stale team member was terminated");
                 tracing::warn!(
                     target: crate::LOG_TARGET,
-                    team_name = %manifest.name,
-                    member_name = %member.name,
+                    agent_id = %member.member_agent_id,
                     phase = ?report.phase,
                     "a stale team member was terminated"
                 );
@@ -1450,10 +1473,13 @@ impl TeamCoordinator {
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "a stale team member could not be terminated",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
-                            team_name = %manifest.name,
-                            member_name = %member.name,
+                            agent_id = %member.member_agent_id,
                             code = error.code(),
                             "a stale team member could not be terminated"
                         );
@@ -1528,9 +1554,12 @@ impl TeamCoordinator {
             .lifecycle
             .set_leader_options(&manifest.name, leader_options(manifest, leader))
         {
+            agent_telemetry::event!(
+                Warn,
+                "the leader options of the team could not be registered; the idle report waits for the leader's next turn",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                team_name = %manifest.name,
                 code = error.code(),
                 "the leader options of the team could not be registered; the idle report waits for the leader's next turn"
             );
@@ -1551,6 +1580,11 @@ impl TeamCoordinator {
             .refresh(&*self.ports.team_context, session_id)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the team context cache could not be refreshed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 session_id = %session_id,
@@ -1584,9 +1618,13 @@ impl TeamCoordinator {
             Ok(snapshot) => snapshot.agent_state.status != VisibilityStatus::Idle,
             Err(AgentError::NotFound | AgentError::Disposed) => false,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "a member status could not be read while disbanding a team",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
-                    member_name = %member.name,
+                    agent_id = %member.member_agent_id,
                     code = error.code(),
                     "a member status could not be read while disbanding a team"
                 );

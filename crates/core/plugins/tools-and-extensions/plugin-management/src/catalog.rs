@@ -79,10 +79,6 @@ fn extension_error(failure: &PluginExtensionFailure) -> String {
 struct RegisteredMcp {
     /// 所属插件的标识。
     id: String,
-    /// 清单里的插件名称，用来组成登记名。
-    plugin: String,
-    /// 不带前缀的服务器名称。
-    server: String,
     /// 登记时的传输参数。
     transport: McpTransportConfig,
     /// 登记时对单个工具的覆盖。
@@ -593,6 +589,7 @@ impl PluginCatalog {
             in_use.contains(&normalize_path(path))
         });
         if !removed.is_empty() {
+            agent_telemetry::event!(Debug, "orphaned plugin versions removed");
             tracing::debug!(count = removed.len(), "orphaned plugin versions removed");
         }
     }
@@ -731,7 +728,10 @@ impl PluginCatalog {
                     project: None,
                     manifest,
                 })),
-                Err(_) => tracing::warn!("an inline plugin manifest could not be loaded"),
+                Err(_) => {
+                    agent_telemetry::event!(Warn, "an inline plugin manifest could not be loaded");
+                    tracing::warn!("an inline plugin manifest could not be loaded")
+                }
             }
         }
         if let Ok(mut registrations) = self.registrations.lock() {
@@ -758,18 +758,11 @@ impl PluginCatalog {
             return None;
         };
         for failure in &report.failures {
+            agent_telemetry::event!(Warn, "plugin extension reconcile failed");
             tracing::warn!(
                 target: "codeagent_extension_sidecar",
-                {
-                    "plugin.id" = %failure.plugin_id,
-                    "plugin.name" = %failure.plugin,
-                    "plugin.version" = %failure.version,
-                    "plugin.marketplace" = %failure.marketplace,
-                    "plugin.scope" = %failure.scope,
-                    "extension.file" = %failure.file,
-                    stage = failure.stage.as_str(),
-                    reason = %failure.reason,
-                },
+                stage = failure.stage.as_str(),
+                "error.type" = "extension_reconcile",
                 "plugin extension reconcile failed"
             );
         }
@@ -817,6 +810,10 @@ impl PluginCatalog {
         }
         *self.catalogs.extension_handle().write().await = Some(service);
         if let Some(report) = self.reconcile_extensions_from_cache().await {
+            agent_telemetry::event!(
+                Info,
+                "plugin extensions reconciled after the sidecar registered",
+            );
             tracing::info!(
                 target: "codeagent_extension_sidecar",
                 registered = report.registered,
@@ -875,7 +872,7 @@ impl PluginCatalog {
             Ok(registered) => registered.clone(),
             Err(_) => return,
         };
-        let stale: Vec<(String, RegisteredMcp)> = registered
+        let stale: Vec<String> = registered
             .iter()
             .filter(|(name, current)| {
                 wanted.iter().all(|server| {
@@ -887,19 +884,20 @@ impl PluginCatalog {
                         )
                 })
             })
-            .map(|(name, current)| (name.clone(), current.clone()))
+            .map(|(name, _)| name.clone())
             .collect();
-        for (name, current) in stale {
+        for name in stale {
             match crate::mcp::unregister(mcp, &name).await {
                 Ok(()) => {
                     registered.remove(&name);
                 }
-                Err(error) => tracing::warn!(
-                    plugin = %current.id,
-                    server = %current.server,
-                    reason = %error,
-                    "an MCP server of a plugin cannot be removed from the MCP client"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "an MCP server of a plugin cannot be removed from the MCP client",
+                    );
+                    tracing::warn!({ "error.type" = ?error.kind() }, "an MCP server of a plugin cannot be removed from the MCP client")
+                }
             }
         }
         for server in wanted {
@@ -912,11 +910,13 @@ impl PluginCatalog {
                 .transport(&server.server, &server.directories)
             {
                 Ok(configuration) => configuration,
-                Err(reason) => {
+                Err(_) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "an MCP server of a plugin is not registered because its configuration is invalid",
+                    );
                     tracing::warn!(
-                        plugin = server.id,
-                        server = server.server,
-                        reason = %reason,
+                        { "error.type" = "invalid_configuration" },
                         "an MCP server of a plugin is not registered because its configuration is invalid"
                     );
                     continue;
@@ -932,19 +932,18 @@ impl PluginCatalog {
                         name,
                         RegisteredMcp {
                             id: server.id.to_owned(),
-                            plugin: server.plugin.to_owned(),
-                            server: server.server.to_owned(),
                             transport,
                             tool_overrides,
                         },
                     );
                 }
-                Err(error) => tracing::warn!(
-                    plugin = server.id,
-                    server = server.server,
-                    reason = %error,
-                    "an MCP server of a plugin cannot be registered with the MCP client"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "an MCP server of a plugin cannot be registered with the MCP client",
+                    );
+                    tracing::warn!({ "error.type" = ?error.kind() }, "an MCP server of a plugin cannot be registered with the MCP client")
+                }
             }
         }
         if let Ok(mut guard) = self.registered_mcp.lock() {
@@ -960,23 +959,19 @@ impl PluginCatalog {
         self.reconcile_extensions(&[]).await;
         self.retired.store(true, Ordering::Release);
         *self.catalogs.extension_handle().write().await = None;
-        let registered: Vec<(String, RegisteredMcp)> = match self.registered_mcp.lock() {
-            Ok(registered) => registered
-                .iter()
-                .map(|(name, current)| (name.clone(), current.clone()))
-                .collect(),
+        let registered: Vec<String> = match self.registered_mcp.lock() {
+            Ok(registered) => registered.keys().cloned().collect(),
             // 锁被破坏时没有可移除的服务器。
             Err(_) => Vec::new(),
         };
         if let Some(mcp) = &self.catalogs.mcp {
-            for (name, current) in &registered {
+            for name in &registered {
                 if let Err(error) = crate::mcp::unregister(mcp, name).await {
-                    tracing::warn!(
-                        plugin = %current.id,
-                        server = %current.server,
-                        reason = %error,
-                        "an MCP server of a plugin cannot be removed while retiring"
+                    agent_telemetry::event!(
+                        Warn,
+                        "an MCP server of a plugin cannot be removed while retiring",
                     );
+                    tracing::warn!({ "error.type" = ?error.kind() }, "an MCP server of a plugin cannot be removed while retiring");
                 }
             }
         }

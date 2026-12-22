@@ -52,9 +52,10 @@ pub(super) fn register(
                 tokio::spawn(async move {
                     if let Err(failure) = compact.api.request_compaction(&session_id, request).await
                     {
+                        agent_telemetry::event!(Warn, "summarize_v1_failed");
                         tracing::warn!(
                             target: LOG_TARGET,
-                            error = ?failure,
+                            { "error.type" = match failure { CompactionFailure::Aborted { .. } => "aborted", CompactionFailure::Failed { kind, .. } => kind } },
                             "summarize_v1_failed"
                         );
                     }

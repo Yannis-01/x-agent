@@ -53,6 +53,7 @@ pub fn extract_error_telemetry(
 /// Emit `cac_experience_extract_complete`.
 pub fn emit_extract_complete(session_id: &str, written_count: usize) {
     let telemetry = extract_complete_telemetry(session_id, written_count);
+    agent_telemetry::event!(Info, "cac_experience_extract_complete");
     tracing::info!(
         target: "codeagent_memory_auto_experience",
         session_id_hash = telemetry.session_id_hash,
@@ -64,6 +65,7 @@ pub fn emit_extract_complete(session_id: &str, written_count: usize) {
 /// Emit `cac_experience_extract_error`.
 pub fn emit_extract_error(session_id: &str, stage: &'static str, error_kind: &'static str) {
     let telemetry = extract_error_telemetry(session_id, stage, error_kind);
+    agent_telemetry::event!(Warn, "cac_experience_extract_error");
     tracing::warn!(
         target: "codeagent_memory_auto_experience",
         session_id_hash = telemetry.session_id_hash,

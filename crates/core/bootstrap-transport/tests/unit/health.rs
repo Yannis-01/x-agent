@@ -67,8 +67,7 @@ async fn sdk_health_is_ok_when_ready() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.0["healthy"], true);
-    let version = body.0["version"].as_str().expect("version is a string");
-    assert!(!version.is_empty());
+    assert_eq!(body.0["version"], core_runtime_services::PRODUCT_VERSION);
 }
 
 #[tokio::test]
@@ -81,6 +80,5 @@ async fn sdk_health_is_unavailable_in_maintenance() {
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body.0["healthy"], false);
-    let version = body.0["version"].as_str().expect("version is a string");
-    assert!(!version.is_empty());
+    assert_eq!(body.0["version"], core_runtime_services::PRODUCT_VERSION);
 }

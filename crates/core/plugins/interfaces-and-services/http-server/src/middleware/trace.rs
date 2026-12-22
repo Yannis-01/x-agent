@@ -1,6 +1,7 @@
 //! Access may reject, unwind, or move dispatch to a durable write task. Share only
 //! server-owned identity across that boundary, never headers or the request URI.
-use crate::transport::LocalPeer;
+use super::panic::CaughtPanic;
+use crate::{routes::log_id, transport::LocalPeer};
 use agent_observation::{Context, in_turn, with_incoming_context};
 use axum::{
     body::{Body, Bytes},
@@ -105,22 +106,20 @@ impl RequestTrace {
     }
 
     fn failure(&self, response: &Response) {
-        let plugin = self.owner.get().map(|(name, _)| name.as_ref());
-        let route_operation_id = self.owner.get().and_then(|(_, id)| *id);
+        let plugin = self.owner.get().map(|(name, _)| log_id(name));
+        let route_operation_id = self.owner.get().and_then(|(_, id)| *id).map(log_id);
         let status_code = response.status().as_u16();
         let context = self.server(None);
         let trace_id = context.trace_id();
         let span_id = context.span_id();
-        if response
-            .extensions()
-            .get::<super::panic::CaughtPanic>()
-            .is_some()
-        {
+        if response.extensions().get::<CaughtPanic>().is_some() {
+            agent_telemetry::event!(Error, "HTTP request panicked");
             tracing::error!(target: crate::LOG_TARGET, trace_id, span_id, status_code, plugin, route_operation_id,
                 "error.type" = "panic", "HTTP request panicked");
         } else {
+            agent_telemetry::event!(Warn, "http_request_failed");
             tracing::warn!(target: crate::LOG_TARGET, trace_id, span_id, status_code, plugin, route_operation_id,
-                "http_request_failed");
+                "error.type" = "server_error", "http_request_failed");
         }
     }
 }

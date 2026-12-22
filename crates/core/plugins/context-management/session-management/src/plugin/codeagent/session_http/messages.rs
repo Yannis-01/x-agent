@@ -540,10 +540,15 @@ async fn display_messages(
         Ok(messages) if !messages.is_empty() => messages,
         Ok(_) => model_view,
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "session_display_messages_read_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: "codeagent_session",
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::session_error_type(&error),
                 "session_display_messages_read_failed"
             );
             model_view

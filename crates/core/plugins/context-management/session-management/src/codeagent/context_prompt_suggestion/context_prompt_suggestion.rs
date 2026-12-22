@@ -78,10 +78,10 @@
 //! | 建议生成成功（生成耗时） | `suggestion_generated` | `info` | `session_id`、`model`、`elapsed_ms`、`output_chars` |
 //! | 模型调用失败 | `suggestion_model_failed` | `warn` / `error` | `session_id`、`model`、`category` |
 //! | 模型调用超时 | `suggestion_model_timed_out` | `warn` | `session_id`、`model` |
-//! | 会话消息读不出来 | `suggestion_session_unavailable` | `warn` | `session_id`、`error` |
-//! | 配置读不出来（回退默认启用） | `suggestion_settings_unavailable` | `debug` | `session_id`、`error` |
+//! | 会话消息读不出来 | `suggestion_session_unavailable` | `warn` | `session_id`、`error.type` |
+//! | 配置读不出来（回退默认启用） | `suggestion_settings_unavailable` | `debug` | `session_id`、`error.type` |
 //! | 配置层或 env 层都没有可用取值（回退默认启用） | `suggestion_settings_default` | `debug` | `session_id` |
-//! | 权限模式读不出来（放行） | `suggestion_permission_mode_unavailable` | `warn` | `session_id`、`error` |
+//! | 权限模式读不出来（放行） | `suggestion_permission_mode_unavailable` | `warn` | `session_id`、`error.type` |
 //!
 //! 其余已知缺口逐条标了 TODO：
 //! - `TODO(subagent)`：设计稿要求经 `runForkedAgent` ephemeral fork 生成，当前直连补全；
@@ -315,11 +315,16 @@ impl ContextPromptSuggestion {
         if let Some(selector) = self.selector.as_ref() {
             match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Main) {
                 Ok(model) => return model,
-                Err(error) => {
+                Err(_) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "suggestion_session_model_unavailable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error = ?error,
+                        "error.type" = "model_selection",
                         "suggestion_session_model_unavailable"
                     );
                 }
@@ -352,11 +357,16 @@ impl ContextPromptSuggestion {
         let messages = match retry_once(|| self.session_messages_once(session_id)) {
             Ok(messages) => messages,
             Err((first, second)) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "suggestion_session_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?second,
-                    first_error = ?first,
+                    "error.type" = crate::diagnostics::session_error_type(&second),
+                    first_error_type = crate::diagnostics::session_error_type(&first),
                     "suggestion_session_unavailable"
                 );
                 return Err(Self::suppressed(REASON_SESSION_STATE));
@@ -426,6 +436,11 @@ impl ContextPromptSuggestion {
             Ok(Err(failure)) => {
                 // 预期内的运维失败（超时、限流、不可用、过载）记 warn，其余记 error。
                 if expected_operational_failure(failure.category) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "suggestion_model_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::event!(
                         target: LOG_TARGET,
                         Level::WARN,
@@ -435,6 +450,11 @@ impl ContextPromptSuggestion {
                         "suggestion_model_failed"
                     );
                 } else {
+                    agent_telemetry::event!(
+                        Error,
+                        "suggestion_model_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::event!(
                         target: LOG_TARGET,
                         Level::ERROR,
@@ -447,6 +467,11 @@ impl ContextPromptSuggestion {
                 return Err(SuggestionError(REASON_MODEL_FAILED.to_owned()));
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "suggestion_model_timed_out",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -465,6 +490,11 @@ impl ContextPromptSuggestion {
             return Err(Self::suppressed(reason.as_str()));
         }
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        agent_telemetry::event!(
+            Info,
+            "suggestion_generated",
+            session_id = session_id.as_str()
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -498,11 +528,16 @@ impl ContextPromptSuggestion {
         };
         let cwd = match self.session.api.get_cwd(session_id) {
             Ok(cwd) => cwd,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "suggestion_settings_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = "settings_read",
                     "suggestion_settings_unavailable"
                 );
                 return true;
@@ -524,11 +559,16 @@ impl ContextPromptSuggestion {
             .await
         {
             Ok(mode) => mode == PLAN_MODE_ID,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "suggestion_permission_mode_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = "permission_query",
                     "suggestion_permission_mode_unavailable"
                 );
                 false

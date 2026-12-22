@@ -186,6 +186,11 @@ impl SessionRevert {
         match agent_runtime.api.status(session_id) {
             Ok(snapshot) => is_busy_status(snapshot.agent_state.status),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_revert_agent_status_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -210,6 +215,12 @@ impl SessionRevert {
             .get_session(session_id)
             .await
             .map_err(map_session_error)?;
+        agent_telemetry::event!(
+            Info,
+            "session_revert_skipped_busy",
+            session_id = session_id.as_str(),
+            message_id = message_id.0.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -275,6 +286,12 @@ impl SessionRevert {
             .get_session(session_id)
             .await
             .map_err(map_session_error)?;
+        agent_telemetry::event!(
+            Info,
+            "session_revert_summarize_completed",
+            session_id = session_id.as_str(),
+            message_id = message_id.0.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -374,10 +391,15 @@ impl SessionRevert {
             {
                 Ok(report) => diff = report.diff_stats,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_revert_file_rollback_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error_kind = history_error_kind(&error),
+                        error_kind = crate::diagnostics::history_error_type(&error),
                         "session_revert_file_rollback_failed"
                     );
                 }
@@ -390,6 +412,11 @@ impl SessionRevert {
                     .await,
             );
         } else {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_file_rollback_skipped",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -438,6 +465,12 @@ impl SessionRevert {
             .as_ref()
             .map(|stats| (stats.files_changed.len(), stats.insertions, stats.deletions))
             .unwrap_or((0, 0, 0));
+        agent_telemetry::event!(
+            Info,
+            "session_revert_completed",
+            session_id = session_id.as_str(),
+            message_id = message_id.0.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -489,6 +522,11 @@ impl SessionRevert {
         let mut reverted = 0_u32;
         for child in children {
             let Some((first, last)) = self.child_message_bounds(&child.session_id) else {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_revert_subagent_effects_view_unavailable",
+                    session_id = child.session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = child.session_id.as_str(),
@@ -508,17 +546,27 @@ impl SessionRevert {
                     merged = merge_diff_stats(merged, report.diff_stats);
                 }
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_revert_subagent_effects_failed",
+                        session_id = child.session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = child.session_id.as_str(),
                         depth = child.depth,
-                        error_kind = history_error_kind(&error),
+                        error_kind = crate::diagnostics::history_error_type(&error),
                         "session_revert_subagent_effects_failed"
                     );
                 }
             }
         }
         // 只记计数，不记路径与文件内容。
+        agent_telemetry::event!(
+            Info,
+            "session_revert_subagent_effects_reverted",
+            session_id = session_id.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -555,16 +603,26 @@ impl SessionRevert {
                 .last()
                 .map(|message| message.head().id.clone()),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_revert_turn_end_view_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error_kind = session_error_kind(&error),
+                    error_kind = crate::diagnostics::session_error_type(&error),
                     "session_revert_turn_end_view_unavailable"
                 );
                 return;
             }
         };
         let Some(message_id) = message_id else {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_turn_end_without_messages",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -715,31 +773,6 @@ pub(crate) fn map_history_error(error: HistoryError) -> RevertError {
         HistoryError::Service(service_key, _) => {
             RevertError::Internal(format!("backup service failed: {service_key}"))
         }
-    }
-}
-
-/// 日志用的错误类别：只记类别，不记服务内部消息（可能含本机绝对路径）。
-pub(crate) fn history_error_kind(error: &HistoryError) -> &'static str {
-    match error {
-        HistoryError::Io(_) => "io",
-        HistoryError::UnknownService(_) => "unknown_service",
-        HistoryError::Service(_, _) => "service",
-    }
-}
-
-/// 日志用的会话错误类别。
-pub(crate) fn session_error_kind(error: &SessionError) -> &'static str {
-    match error {
-        SessionError::NotFound => "not_found",
-        SessionError::InvalidInput(_) => "invalid_input",
-        SessionError::AlreadyExists => "already_exists",
-        SessionError::StaleRevision { .. } => "stale_revision",
-        SessionError::PersistenceDisabled => "persistence_disabled",
-        SessionError::PersistenceFenced => "persistence_fenced",
-        SessionError::FileAlreadyExists(_) => "file_already_exists",
-        SessionError::Transcript(_) => "transcript",
-        SessionError::CloseIncomplete(_) => "close_incomplete",
-        SessionError::Internal(_) => "internal",
     }
 }
 

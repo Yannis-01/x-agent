@@ -15,7 +15,12 @@ fn fixture() -> (tempfile::TempDir, tempfile::TempDir) {
     fs::create_dir_all(&rules).unwrap();
     fs::write(
         rules.join("rust.md"),
-        "---\ntype: feedback\ndescription: Rust rule\npaths: [\"src/**/*.rs\"]\n---\nUse rustfmt\n",
+        "---\ntype: feedback\nlayer: dynamic\ndescription: Rust rule\npaths: [\"src/**/*.rs\"]\n---\nUse rustfmt\n",
+    )
+    .unwrap();
+    fs::write(
+        rules.join("persistent.md"),
+        "---\ntype: feedback\ndescription: Persistent rule\npaths: [\"src/**/*.rs\"]\n---\nPersistent rule body\n",
     )
     .unwrap();
     (project, home)

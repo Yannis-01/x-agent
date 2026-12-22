@@ -15,7 +15,11 @@ const MAX_HEADERS: usize = 32;
 /// An explicit snapshot for embedders, or instructions to resolve the host's
 /// user settings once Cordis services are available. Never log either form.
 #[derive(Clone)]
-pub struct Config(pub(crate) Source, pub(crate) Option<std::path::PathBuf>);
+pub struct Config {
+    pub(crate) source: Source,
+    pub(crate) directory: Option<std::path::PathBuf>,
+    pub(crate) business_logs: bool,
+}
 
 #[derive(Clone)]
 pub(crate) enum Source {
@@ -57,10 +61,18 @@ impl Config {
         })
         .map(|config| {
             config.map(|mut config| {
-                config.1 = user_storage();
+                config.directory = user_storage();
                 config
             })
         })
+    }
+
+    /// Opt an embedded, single-host process into independent business diagnostics.
+    /// The caller must own the process, including all producers of these events.
+    /// A missing Logs destination always disables the receiver.
+    pub fn with_business_logs(mut self) -> Self {
+        self.business_logs = true;
+        self
     }
 
     /// Set a private, absolute storage directory for a standalone embedder.
@@ -69,15 +81,15 @@ impl Config {
         if !directory.is_absolute() {
             return Err(ConfigError);
         }
-        self.1 = Some(directory);
+        self.directory = Some(directory);
         Ok(self)
     }
 
     pub(crate) fn storage_dir(&self) -> Option<std::path::PathBuf> {
-        if matches!(self.0, Source::Hosted) {
+        if matches!(self.source, Source::Hosted) {
             return user_storage();
         }
-        self.1.clone()
+        self.directory.clone()
     }
 
     /// Read a snapshot without mutating the process environment.
@@ -123,8 +135,8 @@ impl Config {
             (None, Some(path)) => parse_headers(&read_local(&path, MAX_HEADER_BYTES)?)?,
             (Some(_), Some(_)) => return Err(ConfigError),
         };
-        Ok(Some(Self(
-            Source::Explicit(Box::new(Target {
+        Ok(Some(Self {
+            source: Source::Explicit(Box::new(Target {
                 traces: Some(endpoint),
                 metrics,
                 logs,
@@ -133,8 +145,9 @@ impl Config {
                 identity: None,
                 certificate_id: None,
             })),
-            None,
-        )))
+            directory: None,
+            business_logs: false,
+        }))
     }
 }
 

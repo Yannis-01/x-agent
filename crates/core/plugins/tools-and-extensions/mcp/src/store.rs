@@ -474,10 +474,7 @@ impl ProviderSettings {
         let mut document: Value = match serde_json::from_str(&text) {
             Ok(document) => document,
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "earlier local MCP servers could not be read from the settings file"
-                );
+                mcp_log!(Warn, "earlier local MCP servers could not be read from the settings file", "error.type" = ?error.classify());
                 return Ok(0_usize);
             }
         };
@@ -710,9 +707,11 @@ fn read_opencode_sources(
             })
         })();
         if source.is_none() {
-            tracing::warn!(
-                entry = ?path.file_name().and_then(|name| name.to_str()),
-                "OpenCode MCP configuration skipped"
+            mcp_log!(
+                Warn,
+                "OpenCode MCP configuration skipped",
+                user_scope = user,
+                "error.type" = "invalid_configuration"
             );
         }
         source
@@ -963,7 +962,8 @@ impl ConfigStore for LocalConfigStore {
                 entries.insert(name.to_owned(), entry);
             }
             Err(poisoned) => {
-                tracing::warn!(
+                mcp_log!(
+                    Warn,
                     "the in-memory MCP registry is unavailable; the entry was not stored"
                 );
                 drop(poisoned);
@@ -998,7 +998,8 @@ impl ConfigStore for LocalConfigStore {
                 }
             }
             Err(poisoned) => {
-                tracing::warn!(
+                mcp_log!(
+                    Warn,
                     "the in-memory MCP registry is unavailable; the entry was not removed"
                 );
                 drop(poisoned);
@@ -1064,7 +1065,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
     let replaced = written.and_then(|()| replace_file(&temporary, path));
     if let Err(error) = replaced {
         if let Err(cleanup) = std::fs::remove_file(&temporary) {
-            tracing::warn!(kind = ?cleanup.kind(), "the temporary configuration file cannot be removed");
+            mcp_log!(Warn, "the temporary configuration file cannot be removed", kind = ?cleanup.kind());
         }
         return Err(error.into());
     }

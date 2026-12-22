@@ -54,9 +54,10 @@ impl LoopEngine {
         let service = match plugin_ctx.get::<LlmRuntimeService>() {
             Ok(service) => service,
             Err(error) => {
+                agent_telemetry::event!(Warn, "llm_runtime_service_lookup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = error.code() },
                     "llm_runtime_service_lookup_failed"
                 );
                 return match error {
@@ -236,8 +237,11 @@ async fn request_model(
     let mut pending: Option<(String, ContentBlock)> = None;
     let mut attempt = None;
     let print_chunks = log::model_chunk_logging_enabled();
+    // Count the full request stream independently of the local per-chunk log switch.
+    let mut telemetry_chunks = 0u64;
     let mut chunk_sequence = 0i32;
     while let Some(chunk) = chunks.next().await {
+        telemetry_chunks = telemetry_chunks.saturating_add(1);
         if print_chunks {
             chunk_sequence += 1i32;
             log_model_chunk(chunk_sequence, &chunk);
@@ -262,6 +266,14 @@ async fn request_model(
         if ctx.is_cancelled() {
             record_cancelled_llm_call(ctx, content_blocks(std::mem::take(&mut content)), usage);
             // 公开回复事件用明确的 abort 收尾；内部诊断仍保留精确的取消位置。
+            agent_telemetry::event!(
+                Debug,
+                "model stream cancelled before publication completed",
+                stream_chunks = telemetry_chunks,
+                session_id = &ctx.input.session_id,
+                run_id = ctx.run_id(),
+                model = true,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %ctx.input.session_id,
@@ -401,6 +413,15 @@ async fn request_model(
                 )
                 .await;
                 // 末块被会话拒写时，模型调用已经完成：已知用量仍要归集到本轮，再报告写入失败。
+                agent_telemetry::event!(
+                    Debug,
+                    "model_reply_usage",
+                    stream_chunks = telemetry_chunks,
+                    optional_message_id = reply.message_id.as_deref(),
+                    input_tokens = Some(reply.usage.input_tokens),
+                    output_tokens = Some(reply.usage.output_tokens),
+                    cache_read = Some(reply.usage.cached_input_tokens),
+                );
                 let outcome = LlmOutcome::completed(merged.clone(), reply.usage);
                 if let Err(error) = append_result {
                     record_failed_llm_call(ctx, outcome);
@@ -422,6 +443,13 @@ async fn request_model(
                 )
                 .await;
                 let known_usage = failure.usage.or(usage);
+                agent_telemetry::event!(
+                    Warn,
+                    "model_stream_failed",
+                    stream_chunks = telemetry_chunks,
+                    input_tokens = known_usage.map(|u| u.input_tokens),
+                    output_tokens = known_usage.map(|u| u.output_tokens),
+                );
                 // 末块被会话拒写时，失败终态和已知用量仍要归集到本轮，再报告写入失败。
                 if let Err(error) = append_result {
                     record_failed_llm_call(
@@ -456,6 +484,13 @@ async fn request_model(
         parts.model_identity(),
     )
     .await;
+    agent_telemetry::event!(
+        Warn,
+        "model_stream_truncated",
+        stream_chunks = telemetry_chunks,
+        input_tokens = usage.map(|u| u.input_tokens),
+        output_tokens = usage.map(|u| u.output_tokens),
+    );
     // 末块被会话拒写时，断流终态和已知用量仍要归集到本轮，再报告写入失败。
     if let Err(error) = append_result {
         record_failed_llm_call(
@@ -746,6 +781,14 @@ async fn apply_llm_request_pre_waterfall(
         },
     };
     let started = Instant::now();
+    agent_telemetry::event!(
+        Debug,
+        "loop_waterfall_started",
+        run_id = ctx.run_id(),
+        turn_id = &ctx.current_turn().turn_id,
+        session_id = &ctx.input.session_id,
+        model = true,
+    );
     tracing::debug!(
         target: LOG_TARGET,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
@@ -763,6 +806,14 @@ async fn apply_llm_request_pre_waterfall(
         })
         .await
         .map_err(|error| {
+            agent_telemetry::event!(
+                Debug,
+                "loop_waterfall_failed",
+                run_id = ctx.run_id(),
+                turn_id = &ctx.current_turn().turn_id,
+                session_id = &ctx.input.session_id,
+                model = true,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 waterfall = ev::LoopLlmRequestPreWaterfall::NAME,
@@ -773,6 +824,14 @@ async fn apply_llm_request_pre_waterfall(
             );
             (LoopErrorReason::BeforeHook, error.to_string())
         })?;
+    agent_telemetry::event!(
+        Debug,
+        "loop_waterfall_completed",
+        run_id = ctx.run_id(),
+        turn_id = &ctx.current_turn().turn_id,
+        session_id = &ctx.input.session_id,
+        model = true,
+    );
     tracing::debug!(
         target: LOG_TARGET,
         waterfall = ev::LoopLlmRequestPreWaterfall::NAME,

@@ -9,6 +9,7 @@ plugin_id = "session_state"
 logical_plugins = ["session_state"]
 
 [dependencies]
+agent-telemetry.workspace = true
 session-state-contracts.workspace = true
 agent-runtime-contracts.workspace = true
 context-management-contracts.workspace = true

@@ -10,6 +10,7 @@ plugin_id = "ecosystem_compatibility"
 logical_plugins = ["ecosystem_compatibility"]
 
 [dependencies]
+agent-telemetry.workspace = true
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 subprocess-contracts = { workspace = true }
 environment-management-contracts = { workspace = true }

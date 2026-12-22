@@ -340,6 +340,7 @@ pub fn session_start_inject(
         return Ok(None);
     }
     if let Err(error) = ensure_memory_dir_exists(memory_dir) {
+        agent_telemetry::event!(Warn, "memory_auto_workspace_ensure_dir_failed");
         warn!(
             target: "codeagent_memory_auto_workspace",
             error_kind = %error.kind(),
@@ -347,6 +348,7 @@ pub fn session_start_inject(
         );
     }
     if let Err(error) = validate_memory_index(memory_dir) {
+        agent_telemetry::event!(Warn, "memory_auto_workspace_validate_index_failed");
         warn!(
             target: "codeagent_memory_auto_workspace",
             error_kind = %error.kind(),

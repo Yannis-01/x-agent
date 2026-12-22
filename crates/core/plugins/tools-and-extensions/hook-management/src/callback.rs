@@ -41,6 +41,7 @@ impl CallbackHookHost {
         }
         let mut callbacks = self.callbacks.write().unwrap();
         if callbacks.contains_key(&id) {
+            agent_telemetry::event!(Warn, "hook.callback.overwrite");
             tracing::warn!("hook.callback.overwrite");
         }
         callbacks.insert(id, (mode, callback));

@@ -195,8 +195,8 @@ fn map_error(error: WorkspaceError) -> ApiError {
             )
         }
         WorkspaceError::InvalidQuery => invalid("limit must be a positive integer"),
-        WorkspaceError::InvalidId => invalid("invalid workspace id"),
-        WorkspaceError::NotFound => {
+        // 无法解析的标识与查不到的标识对客户端是同一件事：都指向一个不存在的工作区。
+        WorkspaceError::InvalidId | WorkspaceError::NotFound => {
             ApiError::not_found("workspace.not_found", "Workspace not found")
         }
         WorkspaceError::Unavailable | WorkspaceError::Rejected => {

@@ -40,6 +40,7 @@ impl From<&Routes> for Keys {
 
 #[derive(Default)]
 pub(crate) struct Batch {
+    pub logs: Vec<opentelemetry_proto::tonic::logs::v1::LogRecord>,
     starts: Vec<Span>,
     finished: Vec<Vec<Span>>,
     bytes: usize,
@@ -66,11 +67,14 @@ impl Batch {
     }
 
     pub fn full(&self) -> bool {
-        self.starts.len() >= 128 || self.finished.len() > 1 || self.frame_full()
+        self.logs.len() >= 64
+            || self.starts.len() >= 128
+            || self.finished.len() > 1
+            || self.frame_full()
     }
 
     pub fn empty(&self) -> bool {
-        self.starts.is_empty() && self.finished.is_empty()
+        self.logs.is_empty() && self.starts.is_empty() && self.finished.is_empty()
     }
 }
 

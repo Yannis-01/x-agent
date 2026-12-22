@@ -24,6 +24,7 @@ use crate::memory_auto_experience::{
     AutoExperienceConfig, ExperienceIndexMaintainer, ExperienceSystemMessageEmitter,
     MemoryAutoExperience, MemoryWriteEmitter, read_auto_experience_config,
 };
+use crate::memory_extraction::{ExtractionForkGuard, ExtractionKind};
 
 mod executor;
 mod listeners;
@@ -45,6 +46,7 @@ impl MemoryWriteEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_experience_write_event_dispatch_failed");
             debug!("memory_auto_experience_write_event_dispatch_failed");
         }
     }
@@ -56,6 +58,7 @@ impl MemoryWriteEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_experience_delete_event_dispatch_failed");
             debug!("memory_auto_experience_delete_event_dispatch_failed");
         }
     }
@@ -85,6 +88,7 @@ impl ExperienceSystemMessageEmitter for ContextMessageEmitter {
             let message = Message::System(body);
             let target = SessionId::from(session_id);
             if let Err(error) = sessions.api.append_message(&target, message, None).await {
+                agent_telemetry::event!(Warn, "memory_auto_experience_system_message_failed");
                 warn!(
                     target: "codeagent_memory_auto_experience",
                     error_kind = ?error,
@@ -102,6 +106,7 @@ struct ExperienceServiceMaintainer {
 impl ExperienceIndexMaintainer for ExperienceServiceMaintainer {
     fn rebuild(&self, memory_dir: &str) -> Result<(), MemoryError> {
         let Some(service) = self.service.as_ref() else {
+            agent_telemetry::event!(Warn, "memory_auto_experience_index_service_unavailable");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 "memory_auto_experience_index_service_unavailable"
@@ -158,6 +163,12 @@ impl Plugin for MemoryAutoExperiencePlugin {
         }
         resolved = read_auto_experience_config(provider.as_deref(), &resolved).await;
         let sessions = context.service_snapshot::<SessionService>().ok();
+        crate::plugin::memory_extraction::register_extraction_guard(
+            &context,
+            ExtractionKind::Experience,
+            Arc::new(ExtractionForkGuard::new()),
+            sessions.clone(),
+        )?;
         let transcripts = context.service_snapshot::<TranscriptService>().ok();
         let memory_workspace = context.service_snapshot::<MemoryWorkspaceService>().ok();
         let maintainer = Arc::new(ExperienceServiceMaintainer {

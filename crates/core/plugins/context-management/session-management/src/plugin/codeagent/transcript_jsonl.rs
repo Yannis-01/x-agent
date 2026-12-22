@@ -25,8 +25,12 @@ use std::sync::Arc;
 
 use context_management_contracts::session::service::{SessionClosedEvent, SessionDeletedEvent};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
+use context_management_contracts::transcript::list_facts::{
+    TranscriptListFactsApi, TranscriptListFactsService,
+};
 use context_management_contracts::transcript::service::TranscriptService;
-use context_management_contracts::transcript::transcript::StoreError;
+use context_management_contracts::transcript::transcript::{Revision, StoreError};
+use context_management_contracts::{BoxFuture, SessionId};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ServiceLookupError,
 };
@@ -75,6 +79,28 @@ impl From<StoreError> for TranscriptJsonlApplyError {
     }
 }
 
+/// 列表扫描事实提供方：只读 JsonlStore 的头尾扫描缓存，不打开转录文件。
+struct ScanFactsProvider(Arc<JsonlStore>);
+
+impl TranscriptListFactsApi for ScanFactsProvider {
+    fn max_revisions<'a>(
+        &'a self,
+        session_ids: &'a [SessionId],
+    ) -> BoxFuture<'a, Vec<(SessionId, Revision)>> {
+        let store = Arc::clone(&self.0);
+        let ids = session_ids.to_vec();
+        Box::pin(async move { store.cached_max_revisions(&ids).await })
+    }
+}
+
+/// 由共享的 JsonlStore 构造列表扫描事实服务；测试夹具注册自定义 store 时复用同一实现。
+#[doc(hidden)]
+pub fn scan_facts_service(store: Arc<JsonlStore>) -> TranscriptListFactsService {
+    TranscriptListFactsService {
+        api: Box::new(ScanFactsProvider(store)),
+    }
+}
+
 impl Plugin for TranscriptJsonl {
     type Config = JsonlStoreConfig;
     type Input = Arc<JsonlStoreConfig>;
@@ -107,6 +133,9 @@ impl Plugin for TranscriptJsonl {
         let engine = store.write_engine();
         let shared = SharedJsonlStore::new(Arc::clone(&store));
         transcript.api.register_store(Box::new(shared.clone()))?;
+        context
+            .provide(Arc::new(scan_facts_service(Arc::clone(&store))))
+            .map_err(|error| TranscriptJsonlApplyError::Lifecycle(error.to_string()))?;
         let closed_store = Arc::clone(&store);
         context
             .on(

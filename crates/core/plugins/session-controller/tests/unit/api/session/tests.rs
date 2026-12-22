@@ -3,7 +3,7 @@ use super::*;
 use serde_json::json;
 
 fn create_body(value: serde_json::Value) -> Result<CreateBody, serde_json::Error> {
-    serde_json::from_value(value)
+    CreateBody::decode(value)
 }
 
 /// SDV for the permission mode of a session create request.
@@ -69,4 +69,14 @@ fn create_body_reads_contract_parent_workspace_and_metadata_fields() {
     assert_eq!(aliases.parent_id.as_deref(), Some("parent-2"));
     assert_eq!(aliases.workspace_id.as_deref(), Some("workspace-2"));
     assert!(aliases.metadata.is_none());
+}
+
+#[test]
+fn create_body_keeps_legacy_validation_and_null_semantics() {
+    assert!(create_body(json!({"permission_mode":{"plan":null}})).is_err());
+    assert!(create_body(json!({"parentID":"a","parentId":"b"})).is_err());
+    assert!(create_body(json!({"setCurrentAsParent":null})).is_err());
+    let body = create_body(json!({"permission":null, "model":"legacy"})).unwrap();
+    assert!(body.permission.is_none());
+    assert!(matches!(body.model, Some(CreateModel::Legacy(name)) if name == "legacy"));
 }

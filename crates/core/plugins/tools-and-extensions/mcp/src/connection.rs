@@ -138,10 +138,15 @@ impl ClientHandler for ClientEvents {
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         // 接收方已经退出时无事可做；连接随后会以关闭事件收尾。
-        if let Err(error) = self.events.send(ServerEvent::ToolsChanged {
+        let event = ServerEvent::ToolsChanged {
             server: self.server.clone(),
-        }) {
-            tracing::debug!(error = %error, "the MCP registry is no longer listening");
+        };
+        if self.events.send(event).is_err() {
+            mcp_log!(
+                Debug,
+                "the MCP registry is no longer listening",
+                "error.type" = "channel_closed"
+            );
         }
     }
 
@@ -391,11 +396,20 @@ impl Connection {
         let generation = link.generation;
         let events = link.events.clone();
         tokio::spawn(async move {
-            let reason = running.waiting().await;
+            let reason = match running.waiting().await {
+                Ok(rmcp::service::QuitReason::Closed) => "closed",
+                Ok(rmcp::service::QuitReason::Cancelled) => "cancelled",
+                _ => "task_failed",
+            };
             cleanup.finish().await;
-            tracing::debug!(?reason, "an MCP connection ended");
-            if let Err(error) = events.send(ServerEvent::Closed { server, generation }) {
-                tracing::debug!(error = %error, "the MCP registry is no longer listening");
+            mcp_log!(Debug, "an MCP connection ended", reason);
+            let event = ServerEvent::Closed { server, generation };
+            if events.send(event).is_err() {
+                mcp_log!(
+                    Debug,
+                    "the MCP registry is no longer listening",
+                    "error.type" = "channel_closed"
+                );
             }
         });
         Self {

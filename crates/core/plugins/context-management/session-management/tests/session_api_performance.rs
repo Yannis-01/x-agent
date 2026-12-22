@@ -108,21 +108,26 @@ fn write_small_session(
     let timestamp = "2026-12-19T00:00:00.000Z";
     let lines = parse_json_lines([
         json!({
-            "type": "user", "format": 2, "uuid": "perf-init",
-            "timestamp": timestamp, "isSidechain": false, "cwd": cwd,
-            "userType": "external", "version": "0.0.1", "revision": 0,
+            "type": "system", "subtype": "init", "format": 2, "uuid": "perf-init",
+            "timestamp": timestamp, "cwd": cwd, "version": "0.0.1", "revision": 0,
+            "msg_count": 0
+        }),
+        json!({
+            "type": "user", "uuid": "perf-u1", "timestamp": timestamp,
+            "isSidechain": false, "cwd": cwd, "userType": "external",
+            "version": "0.0.1", "revision": 1, "msg_count": 1,
             "message": {"role": "user", "content": title}
         }),
         json!({
             "type": "assistant", "uuid": "perf-a1", "timestamp": timestamp,
             "isSidechain": false, "cwd": cwd, "userType": "external",
-            "version": "0.0.1", "revision": 1,
+            "version": "0.0.1", "revision": 2, "msg_count": 2,
             "message": {"role": "assistant", "content": [{"type": "text", "text": format!("answer-{title}")}]}
         }),
         json!({
             "type": "user", "uuid": "perf-u2", "timestamp": timestamp,
             "isSidechain": false, "cwd": cwd, "userType": "external",
-            "version": "0.0.1", "revision": 2,
+            "version": "0.0.1", "revision": 3, "msg_count": 3,
             "message": {"role": "user", "content": "follow-up"}
         }),
     ]);
@@ -148,26 +153,32 @@ fn write_large_session(
     let project_dir = home.join("projects").join("perf-large");
     fs::create_dir_all(&project_dir).unwrap();
     let path = project_dir.join(format!("{}.v2.jsonl", session_id.as_str()));
+    let init = json!({
+        "type": "system", "subtype": "init", "format": 2, "uuid": "large-init",
+        "timestamp": "2026-12-19T00:00:00.000Z", "cwd": cwd, "version": "0.0.1",
+        "revision": 0, "msg_count": 0
+    });
     let first = json!({
         "type": "user", "format": 2, "uuid": "large-first",
         "timestamp": "2026-12-19T00:00:00.000Z", "isSidechain": false,
-        "cwd": cwd, "userType": "external", "version": "0.0.1", "revision": 0,
-        "message": {"role": "user", "content": "bulk-message-"}
+        "cwd": cwd, "userType": "external", "version": "0.0.1", "revision": 1,
+        "msg_count": 1, "message": {"role": "user", "content": "bulk-message-1"}
     });
     let line_len = serde_json::to_string(&first).unwrap().len() + 1;
-    let count = (target_bytes / line_len).max(2);
+    let count = (target_bytes / line_len).max(1);
     let mut file = fs::File::create(&path).unwrap();
     use std::io::Write;
+    writeln!(file, "{}", serde_json::to_string(&init).unwrap()).unwrap();
     writeln!(file, "{}", serde_json::to_string(&first).unwrap()).unwrap();
     let cwd_json = serde_json::to_string(&cwd.display().to_string()).unwrap();
-    for index in 1..count {
+    for index in 2..=count {
         writeln!(
             file,
-            "{{\"type\":\"user\",\"format\":2,\"uuid\":\"bulk-{index}\",\"timestamp\":\"2026-12-19T00:00:00.000Z\",\"isSidechain\":false,\"cwd\":{cwd_json},\"userType\":\"external\",\"version\":\"0.0.1\",\"revision\":{index},\"message\":{{\"role\":\"user\",\"content\":\"bulk-message-{index}\"}}}}"
+            "{{\"type\":\"user\",\"format\":2,\"uuid\":\"bulk-{index}\",\"timestamp\":\"2026-12-19T00:00:00.000Z\",\"isSidechain\":false,\"cwd\":{cwd_json},\"userType\":\"external\",\"version\":\"0.0.1\",\"revision\":{index},\"msg_count\":{index},\"message\":{{\"role\":\"user\",\"content\":\"bulk-message-{index}\"}}}}"
         )
         .unwrap();
     }
-    (path, (count - 1) as u64)
+    (path, count as u64)
 }
 
 async fn route_call(routes: &RecordedRoutes, route: (Method, &str), path: &str) -> (u16, Vec<u8>) {
@@ -218,7 +229,7 @@ async fn session_list_and_detail_perf_on_large_directory() {
         let session_id = uuid_from_int(index as u128 + 1);
         let title = format!("question-{index}");
         write_small_session(home.path(), &workspace, &session_id, &title);
-        seeds.push((session_id.clone(), title, 2));
+        seeds.push((session_id.clone(), title, 3));
     }
     seed_meta(home.path(), &seeds);
 

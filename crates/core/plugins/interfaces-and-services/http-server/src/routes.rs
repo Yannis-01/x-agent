@@ -119,13 +119,8 @@ impl PluginHttpRoutes {
                 let plugin = route.plugin.clone();
                 let declaration = *declaration;
                 drop(table);
-                log_conflict(
-                    &plugin,
-                    declaration.1.method,
-                    Some(declaration),
-                    "host_route",
-                    None,
-                );
+                let method = declaration.1.method;
+                log_conflict(&plugin, method, Some(declaration), "host_route", None);
                 return Err(error);
             }
         }
@@ -182,6 +177,7 @@ impl PluginHttpRoutes {
             .or_else(|| version.builtin_contracts().find(|c| c.id == id));
         drop(table);
         if contract.is_none() {
+            agent_telemetry::event!(Debug, "SDK operation lookup failed");
             tracing::debug!(target: crate::LOG_TARGET, api_version = version_name(version),
                 "error.type" = "operation_not_found", "SDK operation lookup failed");
         }
@@ -360,6 +356,13 @@ fn conflicts_with_builtin(route: &RouteDeclaration) -> bool {
     })
 }
 
+/// Plugin names and operation IDs are not validated by route registration.
+pub(crate) fn log_id(id: &str) -> &str {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    let valid = (1..=128).contains(&id.len()) && id.bytes().all(allowed);
+    if valid { id } else { "_OTHER" }
+}
+
 fn log_conflict(
     plugin: &str,
     method: &str,
@@ -367,8 +370,10 @@ fn log_conflict(
     reason: &'static str,
     existing_plugin: Option<&str>,
 ) {
-    tracing::warn!(target: crate::LOG_TARGET, plugin, method, existing_plugin,
-        operation_id = declaration.map(|r| r.1.id),
+    agent_telemetry::event!(Warn, "HTTP route registration conflict");
+    tracing::warn!(target: crate::LOG_TARGET, plugin = log_id(plugin), method,
+        existing_plugin = existing_plugin.map(log_id),
+        operation_id = declaration.map(|r| log_id(r.1.id)),
         api_version = declaration.map(|r| version_name(r.0)),
         "error.type" = reason, "HTTP route registration conflict");
 }
@@ -481,8 +486,9 @@ fn insert_route(
             drop(table);
             drop(removed);
             if let Some((row, _)) = registration {
-                tracing::debug!(target: crate::LOG_TARGET, plugin = row.plugin_name.as_ref(),
-                    method = row.method.as_str(), operation_id = row.operation_id, api_version,
+                agent_telemetry::event!(Debug, "HTTP route unregistered");
+                tracing::debug!(target: crate::LOG_TARGET, plugin = log_id(&row.plugin_name),
+                    method = row.method.as_str(), operation_id = row.operation_id.map(log_id), api_version,
                     "HTTP route unregistered");
             }
         }
@@ -502,8 +508,9 @@ fn insert_route(
         table.operations.insert((r.0.prefix(), r.1.id), (route, r));
     }
     drop(table);
-    tracing::debug!(target: crate::LOG_TARGET, plugin = plugin_name.as_ref(),
-        method = method.as_str(), operation_id = declaration.map(|r| r.1.id), api_version,
+    agent_telemetry::event!(Debug, "HTTP route registered");
+    tracing::debug!(target: crate::LOG_TARGET, plugin = log_id(&plugin_name),
+        method = method.as_str(), operation_id = declaration.map(|r| log_id(r.1.id)), api_version,
         "HTTP route registered");
     Ok(())
 }

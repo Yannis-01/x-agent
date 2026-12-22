@@ -228,11 +228,16 @@ impl SessionArchiveApi for SessionArchive {
                     Ok(_) | Err(ArchiveError::NotFound) => {
                         result.messages = result.messages.saturating_add(1_u32);
                     }
-                    Err(error) => {
+                    Err(_) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_archive_cleanup_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
-                            error = ?error,
+                            "error.type" = "persistence",
                             "session_archive_cleanup_failed"
                         );
                         result.errors = result.errors.saturating_add(1_u32);

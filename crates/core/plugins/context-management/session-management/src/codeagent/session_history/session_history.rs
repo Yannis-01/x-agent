@@ -172,11 +172,16 @@ impl SessionHistory {
             let effects = match service.effects_in_range(session_id, from, to) {
                 Ok(effects) => effects,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_history_service_effects_query_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
                         service_key = %service_key,
-                        error = ?error,
+                        "error.type" = crate::diagnostics::history_error_type(&error),
                         "session_history_service_effects_query_failed"
                     );
                     continue;
@@ -220,6 +225,7 @@ impl SessionHistoryApi for SessionHistory {
             .insert(key.clone(), service)
             .is_some();
         if replaced {
+            agent_telemetry::event!(Info, "session_history_backup_service_replaced");
             tracing::info!(target: LOG_TARGET, service_key = %key, "session_history_backup_service_replaced");
         }
         Ok(())
@@ -253,6 +259,11 @@ impl SessionHistoryApi for SessionHistory {
             for selected in selected.iter().rev() {
                 let effect = &selected.effect;
                 let Some(service) = services.get(&effect.service_key) else {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_history_service_unknown",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -275,11 +286,16 @@ impl SessionHistoryApi for SessionHistory {
                         }
                     }
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_history_rollback_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
                             service_key = %effect.service_key,
-                            error = ?error,
+                            "error.type" = crate::diagnostics::history_error_type(&error),
                             "session_history_rollback_failed"
                         );
                         report.skipped += 1;
@@ -329,11 +345,16 @@ impl SessionHistoryApi for SessionHistory {
             // 单个备份服务的检查点失败只告警，不中断本次登记，也不吞掉其余服务的分发。
             for (service_key, service) in self.service_snapshot()? {
                 if let Err(error) = service.checkpoint(session_id, &ctx) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_history_checkpoint_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
                         service_key = %service_key,
-                        error = ?error,
+                        "error.type" = crate::diagnostics::history_error_type(&error),
                         "session_history_checkpoint_failed"
                     );
                 }

@@ -637,6 +637,7 @@ impl OnlineUpdates {
         if let Err(error) = result
             && let Err(storage) = self.install.fail_online_prepare(generation, error.code())
         {
+            agent_telemetry::event!(Warn, "could not persist update outcome");
             tracing::warn!(target: "codeagent_updates", kind = ?storage.kind(), "could not persist update outcome");
         }
         result

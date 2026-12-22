@@ -104,6 +104,11 @@ impl ContextLoopdetect {
     /// 注入失败只记 warn（fail-open）：检测与中止仍然生效，不因会话写入失败改变控制流。
     pub async fn inject_feedback(&self, session_id: &SessionId, text: &str) {
         let Some(session) = &self.session else {
+            agent_telemetry::event!(
+                Debug,
+                "loop_feedback_injection_unavailable",
+                session_id = &session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -116,15 +121,21 @@ impl ContextLoopdetect {
         }]);
         body.head = MessageHead::new();
         body.subtype = Some(FEEDBACK_SUBTYPE.to_owned());
-        if let Err(error) = session
+        if session
             .api
             .append_message(session_id, Message::User(body), None)
             .await
+            .is_err()
         {
+            agent_telemetry::event!(
+                Warn,
+                "loop_feedback_injection_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "message_write",
                 "loop_feedback_injection_failed"
             );
         }
@@ -190,6 +201,7 @@ impl ContextLoopdetect {
             None => 0_u32,
         };
         let level = feedback::level_for_retry(retry_count);
+        agent_telemetry::event!(Warn, "loop_detected", session_id = &session_id);
         tracing::warn!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -528,6 +540,7 @@ impl ContextLoopdetectApi for ContextLoopdetect {
                     entry.content.set_skip_detection(true);
                     entry.tool.set_skip_detection(true);
                 }
+                agent_telemetry::event!(Warn, "loop_recovery_decision", session_id = &session_id);
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,

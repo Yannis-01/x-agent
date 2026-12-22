@@ -73,9 +73,10 @@ fn windows_roots() -> CertificateResult {
     {
         Ok(store) => store,
         Err(error) => {
+            agent_telemetry::event!(Warn, "Could not read the Windows model gateway root store");
             tracing::warn!(
                 target: super::HTTPS_MODEL_REQUEST_TARGET,
-                kind = ?error.kind(),
+                { "error.type" = ?error.kind() },
                 "Could not read the Windows model gateway root store"
             );
             return native;
@@ -104,6 +105,10 @@ fn root_store(
     let mut roots = RootCertStore::empty();
     let (_, rejected) = roots.add_parsable_certificates(native.certs);
     if rejected != 0 || !native.errors.is_empty() {
+        agent_telemetry::event!(
+            Warn,
+            "Some model gateway CA certificates could not be loaded"
+        );
         tracing::warn!(
             target: super::HTTPS_MODEL_REQUEST_TARGET,
             rejected,
@@ -114,14 +119,24 @@ fn root_store(
     if let Some(path) = extra_ca {
         match read_bundle(path) {
             Ok(extra) => roots.extend(extra.roots),
-            Err(error) => tracing::warn!(
-                target: super::HTTPS_MODEL_REQUEST_TARGET,
-                kind = ?error.kind(),
-                "The additional model gateway CA bundle could not be loaded"
-            ),
+            Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "The additional model gateway CA bundle could not be loaded",
+                );
+                tracing::warn!(
+                    target: super::HTTPS_MODEL_REQUEST_TARGET,
+                    { "error.type" = ?error.kind() },
+                    "The additional model gateway CA bundle could not be loaded"
+                )
+            }
         }
     }
     if roots.is_empty() && allow_public_fallback {
+        agent_telemetry::event!(
+            Warn,
+            "No usable platform roots found for the model gateway, using bundled public roots",
+        );
         tracing::warn!(
             target: super::HTTPS_MODEL_REQUEST_TARGET,
             "No usable platform roots found for the model gateway, using bundled public roots"

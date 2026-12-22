@@ -71,6 +71,16 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    fn log(&self) {
+        agent_telemetry::event!(Debug, "transcript replay diagnostic");
+        tracing::debug!(
+            target: LOG_TARGET,
+            revision = self.revision,
+            "error.type" = "replay_anomaly",
+            "transcript replay diagnostic"
+        );
+    }
+
     fn new(revision: Revision, reason: impl Into<String>) -> Self {
         Self {
             revision,
@@ -240,12 +250,7 @@ fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
     }
 
     for diagnostic in &out.diagnostics {
-        tracing::debug!(
-            target: LOG_TARGET,
-            revision = diagnostic.revision,
-            reason = %diagnostic.reason,
-            "transcript replay diagnostic"
-        );
+        diagnostic.log();
     }
     out.records.extend(pinned);
     out.records.extend(view);
@@ -328,12 +333,7 @@ fn replay_from_owned(records: Vec<EntryRecord>, keep_pre_compact: bool) -> Vec<E
     }
 
     for diagnostic in &diagnostics {
-        tracing::debug!(
-            target: LOG_TARGET,
-            revision = diagnostic.revision,
-            reason = %diagnostic.reason,
-            "transcript replay diagnostic"
-        );
+        diagnostic.log();
     }
     let mut out = Vec::with_capacity(pinned.len() + view.len() + metadata.len());
     out.extend(pinned);

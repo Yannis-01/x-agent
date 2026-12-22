@@ -164,25 +164,36 @@ impl Inner {
             })
             .await;
         let collected = collected.unwrap_or_else(|error| {
+            agent_telemetry::event!(
+                Warn,
+                "assembled_attachment_collect_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = crate::diagnostics::session_error_type(&error),
                 "assembled_attachment_collect_failed"
             );
             Vec::new()
         });
         for attachment in collected {
-            if let Err(error) = self
+            if self
                 .session
                 .api
                 .append_message(session_id, Message::Attachment(attachment), None)
                 .await
+                .is_err()
             {
+                agent_telemetry::event!(
+                    Warn,
+                    "assembled_attachment_write_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "message_write",
                     "assembled_attachment_write_failed"
                 );
             }
@@ -227,6 +238,11 @@ impl Inner {
         }
         let backfilled = backfill_missing_tool_results(&mut messages);
         if backfilled > 0_usize {
+            agent_telemetry::event!(
+                Debug,
+                "tool_results_backfilled",
+                session_id = &inputs.session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %inputs.session_id,
@@ -322,11 +338,16 @@ impl Inner {
         }
         let Ok(service) = self.run.service_snapshot::<ContextAttachmentsService>() else {
             if !STATIC_ATTACHMENTS_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                agent_telemetry::event!(
+                    Warn,
+                    "static_attachment_sections_dropped",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
                     model_id = %model.model_id,
-                    error.type = "service_unavailable",
+                    "error.type" = "service_unavailable",
                     "static_attachment_sections_dropped"
                 );
             }
@@ -346,11 +367,16 @@ impl Inner {
         let attachments = service
             .api
             .static_attachments(&context)
-            .unwrap_or_else(|error| {
+            .unwrap_or_else(|_| {
+                agent_telemetry::event!(
+                    Warn,
+                    "static_attachment_sections_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "static_attachment",
                     "static_attachment_sections_failed"
                 );
                 Vec::new()
@@ -484,10 +510,11 @@ fn adapter_message(
         Message::Attachment(body) | Message::Extension(body) => {
             return match attachments.serialize_attachment(body) {
                 Ok(message) => Some(message),
-                Err(error) => {
+                Err(_) => {
+                    agent_telemetry::event!(Debug, "attachment_not_sent_to_model");
                     tracing::debug!(
                         target: LOG_TARGET,
-                        error = ?error,
+                        { "error.type" = "attachment_serialization" },
                         "attachment_not_sent_to_model"
                     );
                     None

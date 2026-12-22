@@ -109,6 +109,9 @@ impl MemoryRules {
                 self.warn_parse_failure_once(Path::new(&file.path));
                 continue;
             };
+            if frontmatter.effective_layer() == MemoryLayer::Persistent {
+                continue;
+            }
             let Some(globs) = frontmatter.globs else {
                 continue;
             };
@@ -185,6 +188,7 @@ impl MemoryRules {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
+            agent_telemetry::event!(Warn, "memory_rule_frontmatter_parse_failed");
             warn!(rule = %rule, "memory_rule_frontmatter_parse_failed");
         }
     }

@@ -60,6 +60,7 @@ pub(crate) async fn serve(
             }
         }
     }));
+    agent_telemetry::event!(Info, "HTTP listener started");
     tracing::info!(target: crate::LOG_TARGET, port, "HTTP listener started");
     let retiring = generation.clone();
     let served = axum::serve(
@@ -80,6 +81,7 @@ pub(crate) async fn serve(
     } else {
         "shutdown"
     };
+    agent_telemetry::event!(Info, "HTTP listener stopped");
     tracing::info!(target: crate::LOG_TARGET, port, reason, "HTTP listener stopped");
     served
 }
@@ -123,7 +125,8 @@ impl axum::serve::Listener for Listener {
                 Ok(socket) => socket,
                 Err(error) => {
                     if !clone_failed {
-                        tracing::warn!(target: crate::LOG_TARGET, {error.type = ?error.kind()},
+                        agent_telemetry::event!(Warn, "HTTP socket duplication failed");
+                        tracing::warn!(target: crate::LOG_TARGET, {"error.type" = ?error.kind()},
                             "HTTP socket duplication failed");
                         clone_failed = true;
                     }
@@ -131,6 +134,7 @@ impl axum::serve::Listener for Listener {
                 }
             };
             if clone_failed {
+                agent_telemetry::event!(Info, "HTTP socket duplication recovered");
                 tracing::info!(target: crate::LOG_TARGET, "HTTP socket duplication recovered");
             }
             let generation = self.generation.clone();
@@ -213,7 +217,8 @@ impl WriteDeadline {
             Box::pin(tokio::time::sleep(std::time::Duration::from_secs(30)))
         });
         if timer.as_mut().poll(cx).is_ready() {
-            tracing::warn!(target: crate::LOG_TARGET, {error.type = "write_timeout"},
+            agent_telemetry::event!(Warn, "HTTP socket write stalled");
+            tracing::warn!(target: crate::LOG_TARGET, {"error.type" = "write_timeout"},
                 "HTTP socket write stalled");
             Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,

@@ -118,12 +118,8 @@ async fn reload(sources: &LegacyReloadSources) -> ReloadPartResult {
             ));
         } else {
             result.success = result.success.saturating_add(1);
-            tracing::info!(
-                target: LOG_TARGET,
-                plugin_id = %plugin_id,
-                entry = %entry.display(),
-                "CodeAgent extension registered by reload"
-            );
+            agent_telemetry::event!(Info, "CodeAgent extension registered by reload");
+            tracing::info!(target: LOG_TARGET, "CodeAgent extension registered by reload");
         }
     }
     result

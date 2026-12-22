@@ -98,8 +98,16 @@ impl LoopHandle for DefaultLoopHandle {
             Arc::clone(&self.stop),
             self.input.cancellation.clone(),
         );
-        self.execute(&mut ctx).await;
+        agent_telemetry::Scope::run(self.input.session_id.as_str(), self.input.run_id.as_str())
+            .during(self.execute(&mut ctx))
+            .await;
         let report = ctx.build_report();
+        agent_telemetry::event!(
+            Debug,
+            "loop_finished",
+            session_id = self.input.session_id.as_str(),
+            run_id = self.input.run_id.as_str(),
+        );
         tracing::debug!(
             target: super::LOG_TARGET,
             outcome = ?report.outcome,

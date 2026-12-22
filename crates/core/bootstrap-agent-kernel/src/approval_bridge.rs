@@ -49,6 +49,10 @@ impl KernelApprovalBridge for ApprovalBridge {
                 if matches!(snapshot.state, RunState::Terminated(_)) {
                     continue;
                 }
+                let is_danger = record
+                    .tool_name
+                    .as_deref()
+                    .and_then(|tool| danger_mark(tool, &record.request.final_args));
                 pending.push(PendingPermission {
                     id: record.approval_id.as_str().to_owned(),
                     session_id: record.session_id,
@@ -69,7 +73,7 @@ impl KernelApprovalBridge for ApprovalBridge {
                     agent_id: None,
                     agent_name: None,
                     agent_color: None,
-                    is_danger: None,
+                    is_danger,
                     virtual_tool: None,
                     // 内核审批账目不保存创建请求时补充的扩展数据，这里按空值返回。
                     extras: Default::default(),
@@ -189,6 +193,22 @@ impl KernelApprovalBridge for ApprovalBridge {
             Ok(Some(true))
         })
     }
+}
+
+/// 内核审批没有权限插件给出的规则内容，按实际命令判定；判定规则与审批插件一致。
+fn danger_mark(tool: &str, arguments: &serde_json::Value) -> Option<bool> {
+    if !matches!(tool, "Bash" | "PowerShell") {
+        return None;
+    }
+    let command = arguments
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Some(
+        codeagent_plugin_permission_approval::permission_approval::danger_marking::is_dangerous_shell_ask(
+            tool, None, command,
+        ),
+    )
 }
 
 pub fn permitted(

@@ -28,7 +28,7 @@ use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService, ModelSelectionBackend, ModelSelectionError,
     inference::{
-        AdapterCall, AdapterMessage, CallPurpose, Chunk, ContentBlock, MessageContent,
+        AdapterCall, AdapterMessage, CallPurpose, Chunk, ContentBlock, CoreError, MessageContent,
         ModelTargetOptions, PrepareCallOptions, Role, SystemBlock,
     },
 };
@@ -69,21 +69,32 @@ pub enum ModelTextError {
     Cancelled,
 }
 
+impl ModelTextError {
+    pub(super) fn diagnostic_type(&self) -> &'static str {
+        match self {
+            Self::Unavailable { stage } => match stage {
+                ModelTextStage::Lookup => "lookup_unavailable",
+                ModelTextStage::Bind => "bind_unavailable",
+                ModelTextStage::Prepare => "prepare_unavailable",
+                ModelTextStage::Role => "role_unavailable",
+            },
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+            Self::EmptyResponse => "empty_response",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 impl std::fmt::Display for ModelTextError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
-            Self::Unavailable {
-                stage: ModelTextStage::Lookup,
-            } => "model service unavailable at lookup",
-            Self::Unavailable {
-                stage: ModelTextStage::Bind,
-            } => "model service unavailable at bind",
-            Self::Unavailable {
-                stage: ModelTextStage::Prepare,
-            } => "model service unavailable at prepare",
-            Self::Unavailable {
-                stage: ModelTextStage::Role,
-            } => "model service unavailable at role",
+            Self::Unavailable { stage } => match stage {
+                ModelTextStage::Lookup => "model service unavailable at lookup",
+                ModelTextStage::Bind => "model service unavailable at bind",
+                ModelTextStage::Prepare => "model service unavailable at prepare",
+                ModelTextStage::Role => "model service unavailable at role",
+            },
             Self::Failed => "model call failed",
             Self::Timeout => "model call timed out",
             Self::EmptyResponse => "model returned no text",
@@ -214,6 +225,10 @@ async fn resolve_target(
     };
     let model = match resolve(session.clone()).await {
         Err(ModelSelectionError::SessionNotFound) => {
+            agent_telemetry::event!(
+                Debug,
+                "goal model role session not found; retrying without session",
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 role = model_role_name(role),
@@ -226,10 +241,17 @@ async fn resolve_target(
     let model = match model {
         Ok(model) => model,
         Err(error) => {
+            agent_telemetry::event!(Warn, "goal model role resolution failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 role = model_role_name(role),
-                error = ?error,
+                "error.type" = match error {
+                    ModelSelectionError::SessionNotFound => "session_not_found",
+                    ModelSelectionError::ModelUnavailable => "model_unavailable",
+                    ModelSelectionError::Conflict => "conflict",
+                    ModelSelectionError::RecoveryRequired => "recovery_required",
+                    ModelSelectionError::Unavailable => "unavailable",
+                },
                 "goal model role resolution failed"
             );
             return Err(role_unavailable());
@@ -239,6 +261,19 @@ async fn resolve_target(
         route: model.provider_id.clone(),
         model_id: Some(model.model_id),
     })
+}
+
+/// 不透传提供方设置的不可用原因码。
+fn model_error_type(error: CoreError) -> &'static str {
+    match error {
+        CoreError::Unavailable { .. } => "unavailable",
+        CoreError::InvalidConfig => "invalid_config",
+        CoreError::DuplicateRoute => "duplicate_route",
+        CoreError::Cancelled => "cancelled",
+        CoreError::Timeout => "timeout",
+        CoreError::PermissionDenied => "permission_denied",
+        _ => "unknown",
+    }
 }
 
 /// 通过对话运行时服务生成文本：系统提示、用户内容，不带工具，收集回复里的文本。
@@ -252,9 +287,10 @@ async fn complete_with_runtime(
     target: ModelTargetOptions,
 ) -> Result<String, ModelTextError> {
     let api = runtime.bind(call, None).map_err(|error| {
+        agent_telemetry::event!(Warn, "goal model runtime bind failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = ?error,
+            { "error.type" = model_error_type(error) },
             "goal model runtime bind failed"
         );
         ModelTextError::Unavailable {
@@ -271,9 +307,10 @@ async fn complete_with_runtime(
         )
         .await
         .map_err(|error| {
+            agent_telemetry::event!(Warn, "goal model call preparation failed");
             tracing::warn!(
                 target: LOG_TARGET,
-                error = ?error,
+                { "error.type" = model_error_type(error) },
                 "goal model call preparation failed"
             );
             ModelTextError::Unavailable {
@@ -308,6 +345,7 @@ async fn complete_with_runtime(
                 ..
             } => completed.get_or_insert_with(String::new).push_str(&text),
             Chunk::Finish(Err(failure)) => {
+                agent_telemetry::event!(Warn, "goal model stream failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error_category = ?failure.category,
@@ -337,10 +375,11 @@ async fn complete_with_runtime(
 
 /// `call_async` 在调用开始之前返回的错误：模型服务虽然登记在总线上，这次调用却没有被接受。
 /// 原因细节留在进程内，这里只按查找阶段不可用归类。
-fn lookup_unavailable<E: std::fmt::Debug>(error: E) -> Result<String, ModelTextError> {
+fn lookup_unavailable() -> Result<String, ModelTextError> {
+    agent_telemetry::event!(Warn, "goal model runtime call was rejected");
     tracing::warn!(
         target: LOG_TARGET,
-        error = ?error,
+        { "error.type" = "service_call_failed" },
         "goal model runtime call was rejected"
     );
     Err(ModelTextError::Unavailable {
@@ -406,7 +445,7 @@ impl CompleteModelText for ModelServiceTextCompletion {
                 // `call_async` 自己返回的错误发生在调用开始之前（例如运行时不接受这次的调用
                 // 上下文），按查找阶段不可用归类；调用开始之后的错误已经由
                 // `complete_with_runtime` 按阶段分类。
-                result = &mut model_call => Some(result.unwrap_or_else(lookup_unavailable)),
+                result = &mut model_call => Some(result.unwrap_or_else(|_| lookup_unavailable())),
             };
             if let Some(result) = first {
                 return result;

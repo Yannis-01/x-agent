@@ -200,7 +200,7 @@ impl MailboxLayer {
     /// 返回 `None` 表示**整份分片**读不出来（读写失败、或某一行不是合法 JSON）：调用方据此降级。
     /// 形状不合 [`MailboxEntry`] 的记录只跳过那一条并记一次 WARN——与 [`MailboxLayer::next_seq`]
     /// 同一口径（裁决 57），两处不会对同一条坏记录给出不同结论。
-    async fn read_shard(&self, sender: &str, target: &FsTarget) -> Option<Vec<MailboxEntry>> {
+    async fn read_shard(&self, target: &FsTarget) -> Option<Vec<MailboxEntry>> {
         let path = self.fs.process_path(target);
         let records = self.storage.read_jsonl(path, 0, SHARD_RECORDS).await.ok()?;
         let mut entries = Vec::with_capacity(records.len());
@@ -212,9 +212,12 @@ impl MailboxLayer {
             }
         }
         if malformed > 0 {
+            agent_telemetry::event!(
+                Warn,
+                "a mailbox shard holds records that are not mailbox entries",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                sender,
                 malformed,
                 "a mailbox shard holds records that are not mailbox entries"
             );
@@ -230,7 +233,7 @@ impl MailboxLayer {
     /// 形状不合 [`MailboxEntry`] 的记录跳过并记一次 WARN：它们不贡献序号（`seq` 本来就该等于
     /// 记录位置，见模块文档的已知边界），这里也不因此拒绝写入——拒绝会让一支已经出问题的邮箱
     /// 永远收不到新消息。
-    async fn next_seq(&self, sender: &str, path: &Path) -> Result<u64, AgentTeamError> {
+    async fn next_seq(&self, path: &Path) -> Result<u64, AgentTeamError> {
         let records = match self
             .storage
             .read_jsonl(path.to_path_buf(), 0, SHARD_RECORDS)
@@ -253,9 +256,12 @@ impl MailboxLayer {
             }
         }
         if malformed > 0 {
+            agent_telemetry::event!(
+                Warn,
+                "a mailbox shard holds records that are not mailbox entries; the sequence skips them",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                sender,
                 malformed,
                 "a mailbox shard holds records that are not mailbox entries; the sequence skips them"
             );
@@ -281,6 +287,11 @@ impl MailboxLayer {
                 })
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the mailbox cursor could not be read",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %session_id,
@@ -316,7 +327,7 @@ impl Mailbox for MailboxLayer {
                     detail: "the mailbox directory could not be created".to_owned(),
                 })?;
             let path = self.paths.shard_path(team_name, recipient, sender);
-            let seq = self.next_seq(sender, &path).await?;
+            let seq = self.next_seq(&path).await?;
             let message = MailboxEntry {
                 seq,
                 message_id: next_message_id(seq),
@@ -379,26 +390,29 @@ impl Mailbox for MailboxLayer {
                 // 分片名是磁盘上的既有数据：不是单段名字就跳过，避免把怪名字当成发送者名回传给
                 // 调用方（下一次 `append` 会在 `shard_path` 的断言上炸）。
                 if !is_single_segment(sender) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a mailbox shard whose sender name is not one path segment was skipped",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        team_name,
-                        recipient,
                         "a mailbox shard whose sender name is not one path segment was skipped"
                     );
                     continue;
                 }
                 shards += 1;
-                match self.read_shard(sender, &shard.target).await {
+                match self.read_shard(&shard.target).await {
                     Some(records) => {
                         fresh.extend(records.into_iter().filter(|entry| unread(&cursor, entry)));
                     }
                     None => {
                         unreadable += 1;
+                        agent_telemetry::event!(
+                            Warn,
+                            "a mailbox shard could not be read and was skipped",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
-                            team_name,
-                            recipient,
-                            sender,
                             "a mailbox shard could not be read and was skipped"
                         );
                     }
@@ -459,6 +473,11 @@ impl Mailbox for MailboxLayer {
                 Ok(_) => Ok(()),
                 Err(error) => {
                     // 只记错误类别：上游原文可能带路径，既不进 `detail` 也不进日志（裁决 58）。
+                    agent_telemetry::event!(
+                        Warn,
+                        "the mailbox cursor could not be written",
+                        session_id = &recipient_session,
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         session_id = %recipient_session,

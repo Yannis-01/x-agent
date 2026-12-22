@@ -103,6 +103,9 @@ fn asked(
             call_id,
             identity: view.identity.clone(),
             message_id,
+            is_danger: details
+                .get("is_danger")
+                .and_then(serde_json::Value::as_bool),
         },
     )
 }

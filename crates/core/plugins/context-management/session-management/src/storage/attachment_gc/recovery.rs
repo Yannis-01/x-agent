@@ -48,6 +48,7 @@ impl SqliteStore {
         })?;
         if report.inconsistent > 0 {
             // 事务已结束，只记录已算出的标量。
+            agent_telemetry::event!(Warn, "attachment_gc_claims_could_not_be_requeued");
             tracing::warn!(
                 target: LOG_TARGET,
                 attachment_gc_interrupted = report.requeued + report.inconsistent,

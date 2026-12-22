@@ -448,6 +448,11 @@ impl SessionMetaTitle {
         // 占位标题（如 "New session"、"untitled:"）不能成为 AI 标题：会话查询会优先显示它，
         // 后续轮次又会被 AiTitlePresent 门控跳过，等于把占位值固化下来。
         if is_placeholder_title(candidate) {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_title_candidate_placeholder",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -467,6 +472,11 @@ impl SessionMetaTitle {
         match self.set_text(session_id, AI_TITLE, candidate, false).await {
             Ok(()) => Ok(true),
             Err(MetaError::Rejected { reason, .. }) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_title_ai_title_rejected",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -532,10 +542,15 @@ impl SessionMetaTitle {
     /// 写入失败只记调试日志，不影响本轮。
     async fn remember_first_prompt(&self, session_id: &SessionId, messages: &[Message]) {
         if let Err(error) = self.store_first_prompt(session_id, messages).await {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_title_first_prompt_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_meta_title_first_prompt_failed"
             );
         }
@@ -569,6 +584,11 @@ impl SessionMetaTitle {
     ) -> Result<Generation, MetaError> {
         // 上一次模型调用失败后按会话退避：失败不落盘，不给退避就会每轮重发一次注定失败的调用。
         if self.in_retry_backoff(session_id) {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_title_retry_backoff",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -597,6 +617,11 @@ impl SessionMetaTitle {
         let title = match candidate {
             // 模型回复到达后再复查一次取消：调用期间轮次可能已经取消，此时不固化候选。
             Some(_) if signal.is_cancelled() => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_meta_title_generation_cancelled",
+                    session_id = session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -620,10 +645,15 @@ impl SessionMetaTitle {
         if matches!(error, MetaError::NotActive { .. }) {
             return;
         }
+        agent_telemetry::event!(
+            Warn,
+            "session_meta_title_generation_failed",
+            session_id = session_id.as_str(),
+        );
         tracing::warn!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
-            error = ?error,
+            "error.type" = crate::diagnostics::meta_error_type(error),
             "session_meta_title_generation_failed"
         );
     }
@@ -653,6 +683,11 @@ impl SessionMetaTitle {
         signal: &CancellationToken,
     ) -> ModelAttempt {
         let Some(selector) = self.model_selector.as_ref() else {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_title_selection_absent",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -674,17 +709,27 @@ impl SessionMetaTitle {
             other => Err(other),
         }) {
             Ok(model) => model,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_meta_title_model_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = "model_selection",
                     "session_meta_title_model_unavailable"
                 );
                 return ModelAttempt::unavailable();
             }
         };
         let Some(catalog) = self.catalog.as_ref() else {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_title_catalog_absent",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -693,6 +738,11 @@ impl SessionMetaTitle {
             return ModelAttempt::unavailable();
         };
         let Some(provider) = catalog.resolve(&model) else {
+            agent_telemetry::event!(
+                Warn,
+                "session_meta_title_model_unavailable",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -706,10 +756,15 @@ impl SessionMetaTitle {
             Some(gate) => gate.language(session_id).await,
             None => None,
         };
+        agent_telemetry::event!(
+            Debug,
+            "session_meta_title_language",
+            session_id = session_id.as_str(),
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
-            language = language.as_ref().map(|language| language.0.as_str()),
+            has_language = language.is_some(),
             "session_meta_title_language"
         );
         // 候选不合格时补一次带更硬约束的请求：模型偶尔会把用户消息抄成标题或写成一段解答，
@@ -723,6 +778,11 @@ impl SessionMetaTitle {
             {
                 ReplyOutcome::Text(text) => text,
                 ReplyOutcome::NotText => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "session_meta_title_reply_unusable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -739,6 +799,11 @@ impl SessionMetaTitle {
             match title_text(&text).and_then(|body| title_candidate(&body, description)) {
                 Ok(candidate) => return ModelAttempt::with_model(model).candidate(candidate),
                 Err(reason) if !reminded => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "session_meta_title_candidate_rejected",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -748,6 +813,11 @@ impl SessionMetaTitle {
                     reminded = true;
                 }
                 Err(reason) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_meta_title_candidate_rejected",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -808,6 +878,11 @@ impl SessionMetaTitle {
                     if attempt + 1_usize < ThinkingControl::ALL.len()
                         && failure.category == ErrorCategory::Validation =>
                 {
+                    agent_telemetry::event!(
+                        Debug,
+                        "session_meta_title_thinking_control_rejected",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -818,6 +893,11 @@ impl SessionMetaTitle {
                 }
                 Ok(Err(failure)) => {
                     if expected_operational_failure(failure.category) {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_meta_title_model_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::event!(
                             target: LOG_TARGET,
                             Level::WARN,
@@ -827,6 +907,11 @@ impl SessionMetaTitle {
                             "session_meta_title_model_failed"
                         );
                     } else {
+                        agent_telemetry::event!(
+                            Error,
+                            "session_meta_title_model_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::event!(
                             target: LOG_TARGET,
                             Level::ERROR,
@@ -839,6 +924,11 @@ impl SessionMetaTitle {
                     return ReplyOutcome::Failed;
                 }
                 Err(_) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_meta_title_model_timed_out",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -883,10 +973,15 @@ impl SessionMetaTitle {
             Ok(None) => MetaChangeDecision::Allow,
             Ok(Some(_)) => rejection("user title takes precedence over generated title"),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_title_gate_projection_unavailable",
+                    session_id = payload.session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = payload.session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::meta_error_type(&error),
                     "session_meta_title_gate_projection_unavailable"
                 );
                 rejection(format!("title projection unavailable: {error:?}"))
@@ -948,12 +1043,17 @@ impl SessionMetaTitle {
             .await?
         {
             Some(MetaValue::String(text)) => Ok(Some(text)),
-            Some(other) => {
+            Some(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_title_field_not_text",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
                     field = name,
-                    value = %other,
+                    "error.type" = "type_mismatch",
                     "session_meta_title_field_not_text"
                 );
                 Ok(None)
@@ -1162,6 +1262,11 @@ impl Generation {
             // 后者的具体原因已由 `ask_model` 记录，这里不重复。
             Self::Skipped | Self::Generated { model: None, .. } => {}
             Self::PassedThrough { title } => {
+                agent_telemetry::event!(
+                    Info,
+                    "session_meta_title_generation",
+                    session_id = &session_id,
+                );
                 tracing::info!(
                     target: LOG_TARGET,
                     session_id,
@@ -1178,6 +1283,11 @@ impl Generation {
                 title,
                 input_chars,
             } => {
+                agent_telemetry::event!(
+                    Info,
+                    "session_meta_title_generation",
+                    session_id = &session_id,
+                );
                 tracing::info!(
                     target: LOG_TARGET,
                     session_id,

@@ -68,21 +68,39 @@ pub(crate) async fn release(
         return;
     };
     match workspace.release(&lease).await {
-        Ok(WorkspaceRelease::Removed) => tracing::info!(
-            target: crate::LOG_TARGET,
-            agent_id = %lease.session_id,
-            "the isolation worktree was removed after the run settled"
-        ),
-        Ok(WorkspaceRelease::Kept) => tracing::info!(
-            target: crate::LOG_TARGET,
-            agent_id = %lease.session_id,
-            "the isolation worktree was kept because it still has uncommitted or unmerged changes"
-        ),
-        Err(error) => tracing::warn!(
-            target: crate::LOG_TARGET,
-            agent_id = %lease.session_id,
-            code = error.code(),
-            "the isolation worktree could not be released after the run settled"
-        ),
+        Ok(WorkspaceRelease::Removed) => {
+            agent_telemetry::event!(
+                Info,
+                "the isolation worktree was removed after the run settled",
+            );
+            tracing::info!(
+                target: crate::LOG_TARGET,
+                agent_id = %lease.session_id,
+                "the isolation worktree was removed after the run settled"
+            )
+        }
+        Ok(WorkspaceRelease::Kept) => {
+            agent_telemetry::event!(
+                Info,
+                "the isolation worktree was kept because it still has uncommitted or unmerged changes",
+            );
+            tracing::info!(
+                target: crate::LOG_TARGET,
+                agent_id = %lease.session_id,
+                "the isolation worktree was kept because it still has uncommitted or unmerged changes"
+            )
+        }
+        Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "the isolation worktree could not be released after the run settled",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %lease.session_id,
+                code = error.code(),
+                "the isolation worktree could not be released after the run settled"
+            )
+        }
     }
 }

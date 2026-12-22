@@ -4,7 +4,6 @@ mod static_sections;
 
 use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -74,6 +73,16 @@ pub enum SessionWriteError {
         actual: MessageRevision,
     },
     Internal(String),
+}
+
+impl SessionWriteError {
+    fn error_type(&self) -> &'static str {
+        match self {
+            Self::SessionNotFound => "session_not_found",
+            Self::StaleRevision { .. } => "stale_revision",
+            Self::Internal(_) => "internal",
+        }
+    }
 }
 
 impl From<SessionError> for SessionWriteError {
@@ -421,11 +430,16 @@ impl ContextAttachments {
                         self.release_date(session_id, today);
                     }
                     let error = map_append_error(error);
+                    agent_telemetry::event!(
+                        Error,
+                        "attachment_write_failed",
+                        session_id = &session_id,
+                    );
                     tracing::error!(
                         target: LOG_TARGET,
                         session_id = %session_id,
                         written,
-                        error = ?error,
+                        "error.type" = error.error_type(),
                         "attachment_write_failed"
                     );
                     return Err(error);
@@ -457,10 +471,15 @@ impl ContextAttachments {
         match self.session.api.get_session_messages(session_id, None) {
             Ok(view) => view.messages,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "attachment_messages_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "attachment_messages_unavailable"
                 );
                 Vec::new()
@@ -507,11 +526,16 @@ impl ContextAttachments {
         match collected {
             Ok(Ok(attachments)) => Ok(attachments),
             Ok(Err(error)) => {
+                agent_telemetry::event!(
+                    Error,
+                    "attachment_collect_dispatch_failed",
+                    session_id = &session_id,
+                );
                 tracing::error!(
                     target: LOG_TARGET,
                     session_id = %session_id,
                     phase = ?phase,
-                    error = ?error,
+                    "error.type" = "dispatch",
                     "attachment_collect_dispatch_failed"
                 );
                 Err(SessionWriteError::Internal(format!(
@@ -519,6 +543,11 @@ impl ContextAttachments {
                 )))
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "attachment_collection_timeout",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -545,11 +574,16 @@ impl ContextAttachments {
     }
 
     /// token 服务缺席或计量失败：静态段限流跳过，本次收集的静态段全部保留。
-    fn meter_unavailable(session_id: &SessionId, error: impl Debug) {
+    fn meter_unavailable(session_id: &SessionId, error_type: &'static str) {
+        agent_telemetry::event!(
+            Warn,
+            "attachment_meter_unavailable",
+            session_id = &session_id
+        );
         tracing::warn!(
             target: LOG_TARGET,
             session_id = %session_id,
-            error = ?error,
+            "error.type" = error_type,
             "attachment_meter_unavailable"
         );
     }
@@ -565,8 +599,8 @@ impl ContextAttachments {
     ) -> (Option<u64>, Option<Arc<ContextTokenMeterService>>) {
         let meter = match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => meter,
-            Err(error) => {
-                Self::meter_unavailable(session_id, error);
+            Err(_) => {
+                Self::meter_unavailable(session_id, "service_unavailable");
                 return (None, None);
             }
         };
@@ -575,11 +609,16 @@ impl ContextAttachments {
             .get_effective_context_window_size(session_id, model)
         {
             Ok(limits) => (Some(limits.context_window), Some(meter)),
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "attachment_context_window_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "context_window",
                     "attachment_context_window_unavailable"
                 );
                 (None, Some(meter))
@@ -632,10 +671,15 @@ impl ContextAttachmentsApi for ContextAttachments {
             let model = payload.model.clone();
             self.prune_model_cache(&session_id, &payload.messages);
             let attachments = self.collect_phase(payload).await.map_err(|error| {
+                agent_telemetry::event!(
+                    Warn,
+                    "attachment_collect_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = error.error_type(),
                     "attachment_collect_failed"
                 );
                 SessionError::from(error)

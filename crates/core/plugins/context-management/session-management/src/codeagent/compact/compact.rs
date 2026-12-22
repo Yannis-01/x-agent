@@ -332,26 +332,41 @@ impl Compact {
             Ok(CompactManualRequestedDecision::Continue) => ManualTakeover::NotTaken,
             Ok(CompactManualRequestedDecision::TakeoverFailed { error_code, reason }) => {
                 // 日志只记错误种类，不记原因正文。
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_manual_takeover_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error_code,
+                    error_code = if error_code == ABORTED_CODE { ABORTED_CODE } else { "takeover_failed" },
                     "compact_manual_takeover_failed"
                 );
                 ManualTakeover::Failed(takeover_error_from_decision(&error_code, &reason))
             }
-            Err(hook_error) => {
+            Err(_) => {
                 // 事件链本身失败（其它订阅方返回错误）：这次手动压缩按失败结束，错误正文不带入。
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_manual_takeover_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
                     error_code = "hook_failed",
                     "compact_manual_takeover_failed"
                 );
+                agent_telemetry::event!(
+                    Debug,
+                    "compact_manual_requested_hook_failed",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?hook_error,
+                    "error.type" = "hook",
                     "compact_manual_requested_hook_failed"
                 );
                 ManualTakeover::Failed(CompactError::Engine(TAKEOVER_UNSUCCESSFUL.to_owned()))
@@ -364,7 +379,7 @@ impl Compact {
     /// 操作标识取接管结果的标识，与响应式插件在生成摘要前发布的 `started` 相同。
     fn publish_taken_over_success(&self, session_id: &SessionId, committed: &CompactionCommitted) {
         let summary_text = committed.summary_text.clone();
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
@@ -375,9 +390,10 @@ impl Compact {
                     },
                 ))
         {
-            tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
+            agent_telemetry::event!(Warn, "compaction_delta_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_delta_publish_failed");
         }
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -395,10 +411,11 @@ impl Compact {
                     },
                 ))
         {
+            agent_telemetry::event!(Warn, "compaction_ended_publish_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 operation_id = %committed.operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compaction_ended_publish_failed"
             );
         }
@@ -422,7 +439,7 @@ impl Compact {
                 Some(compact_error_kind(failure).to_owned()),
             ),
         };
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -440,10 +457,11 @@ impl Compact {
                     },
                 ))
         {
+            agent_telemetry::event!(Warn, "compaction_ended_publish_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 operation_id = %takeover_operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compaction_ended_publish_failed"
             );
         }
@@ -468,7 +486,7 @@ impl Compact {
                 },
             ),
         };
-        if let Err(publish) = self
+        if let Err(_publish) = self
             .run
             .context()
             .emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
@@ -482,11 +500,16 @@ impl Compact {
                 },
             ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_completed_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compact_completed_publish_failed"
             );
         }
@@ -494,7 +517,7 @@ impl Compact {
 
     /// 手动压缩开始时发布 `compaction/started`（auto 路径由 compact-auto 自己发布）。
     fn publish_started(&self, session_id: &SessionId, operation_id: &str, trigger: CompactTrigger) {
-        if let Err(error) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
@@ -505,7 +528,8 @@ impl Compact {
                     },
                 ))
         {
-            tracing::warn!(target: LOG_TARGET, error = ?error, "compaction_started_publish_failed");
+            agent_telemetry::event!(Warn, "compaction_started_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_started_publish_failed");
         }
     }
 
@@ -534,7 +558,7 @@ impl Compact {
         // 成功时先发一条全文 delta（与 compact-auto 一致：不做真实增量，
         // 提交完成后把整段摘要作为单条 delta 推送），再发 ended。
         if let Some(text) = &summary_text
-            && let Err(publish) =
+            && let Err(_publish) =
                 self.run
                     .context()
                     .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
@@ -545,10 +569,11 @@ impl Compact {
                         },
                     ))
         {
-            tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
+            agent_telemetry::event!(Warn, "compaction_delta_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_delta_publish_failed");
         }
         let recent = summary_text.as_deref().and_then(recent_interaction_trace);
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -566,7 +591,8 @@ impl Compact {
                     },
                 ))
         {
-            tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_ended_publish_failed");
+            agent_telemetry::event!(Warn, "compaction_ended_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_ended_publish_failed");
         }
     }
 }
@@ -705,6 +731,11 @@ impl Compact {
                 vec![summary_message(scope.operation_id, &provided.raw_summary)];
             // 结果的来源决定下游订阅方是否还有撤销机会：预备摘要在事件链中途给出决策即结束
             // 事件链，排在它后面的订阅方不会运行，主流程只能按「结果已锁定」处理。
+            agent_telemetry::event!(
+                Debug,
+                "compact_provided_result_selected",
+                session_id = &session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -845,6 +876,7 @@ impl CompactApi for Compact {
         );
         Box::pin(
             async move {
+                agent_telemetry::event!(Info, "compaction_requested");
                 tracing::info!(target: LOG_TARGET, "compaction_requested");
                 // 会话不存在时先失败：`compact/manual-requested` 与 `compaction/started|ended`
                 // 都不该为一个不存在的会话发布，隐藏的 `open` 副作用也不该发生。
@@ -908,10 +940,12 @@ impl CompactApi for Compact {
                         }
                     }
                     Err(CompactError::Aborted) => {
+                        agent_telemetry::event!(Info, "compaction_aborted");
                         tracing::info!(target: LOG_TARGET, "compaction_aborted");
                     }
                     Err(error) => {
                         // 日志只记错误种类：`Engine` 变体的正文不进日志属性。
+                        agent_telemetry::event!(Warn, "compaction_failed");
                         tracing::warn!(
                             target: LOG_TARGET,
                             error_kind = compact_error_kind(error),
@@ -951,6 +985,7 @@ impl CompactApi for Compact {
         match self.engine.set(engine) {
             Ok(()) => Ok(()),
             Err(_) => {
+                agent_telemetry::event!(Warn, "compaction_engine_already_registered");
                 tracing::warn!(target: LOG_TARGET, "compaction_engine_already_registered");
                 Err(CompactError::EngineAlreadyRegistered)
             }
@@ -965,9 +1000,11 @@ impl Compact {
         request: CompactRequest,
     ) -> Result<CompactSummary, CompactError> {
         check_request(request.deadline, &request.cancellation)?;
+        agent_telemetry::event!(Info, "compaction_summary_started");
         tracing::info!(target: LOG_TARGET, "compaction_summary_started");
         let started = Instant::now();
         let result = self.run_engine(session_id, request).await;
+        agent_telemetry::event!(Info, "compaction_summary_finished");
         tracing::info!(
             target: LOG_TARGET,
             duration_ms = started.elapsed().as_millis() as u64,
@@ -984,15 +1021,18 @@ impl Compact {
     ) -> Result<CompactSummary, CompactError> {
         self.ensure_session_open(session_id).await?;
         let engine = self.engine.get().ok_or_else(|| {
+            agent_telemetry::event!(Warn, "compaction_engine_unavailable");
             tracing::warn!(target: LOG_TARGET, "compaction_engine_unavailable");
             CompactError::Engine("no compaction engine registered".to_string())
         })?;
+        agent_telemetry::event!(Info, "compaction_context_started");
         tracing::info!(target: LOG_TARGET, "compaction_context_started");
         let context_started = Instant::now();
         let context_service = self
             .run
             .service_snapshot::<ContextService>()
             .map_err(|error| {
+                agent_telemetry::event!(Warn, "compaction_context_service_unavailable");
                 tracing::warn!(target: LOG_TARGET, "compaction_context_service_unavailable");
                 CompactError::Engine(format!("context service unavailable: {error}"))
             })?;
@@ -1010,6 +1050,7 @@ impl Compact {
                 &options.cancellation,
             )
             .await?;
+        agent_telemetry::event!(Info, "compaction_context_finished");
         tracing::info!(
             target: LOG_TARGET,
             duration_ms = context_started.elapsed().as_millis() as u64,
@@ -1037,6 +1078,7 @@ impl Compact {
             request
         };
 
+        agent_telemetry::event!(Info, "compaction_engine_started");
         tracing::info!(
             target: LOG_TARGET,
             message_count = request.messages.len(),
@@ -1056,6 +1098,7 @@ impl Compact {
                 &options.cancellation,
             )
             .await?;
+        agent_telemetry::event!(Info, "compaction_engine_finished");
         tracing::info!(
             target: LOG_TARGET,
             duration_ms = engine_started.elapsed().as_millis() as u64,
@@ -1066,9 +1109,11 @@ impl Compact {
         let summary = summary?;
 
         if summary.text.trim().is_empty() {
+            agent_telemetry::event!(Warn, "compaction_summary_empty");
             tracing::warn!(target: LOG_TARGET, "compaction_summary_empty");
             return Err(CompactError::ValidationFailed("empty summary".to_string()));
         }
+        agent_telemetry::event!(Info, "compaction_summary_validated");
         tracing::info!(target: LOG_TARGET, "compaction_summary_validated");
         Ok(summary)
     }
@@ -1129,10 +1174,12 @@ impl Drop for DeadlineNotifier {
 
 fn check_request(deadline: Instant, cancellation: &CancellationToken) -> Result<(), CompactError> {
     if cancellation.is_cancelled() {
+        agent_telemetry::event!(Info, "compaction_cancelled");
         tracing::info!(target: LOG_TARGET, "compaction_cancelled");
         return Err(CompactError::Aborted);
     }
     if Instant::now() >= deadline {
+        agent_telemetry::event!(Warn, "compaction_deadline_exceeded");
         tracing::warn!(target: LOG_TARGET, "compaction_deadline_exceeded");
         return Err(CompactError::DeadlineExceeded);
     }
@@ -1318,6 +1365,7 @@ fn log_commit_retries(session_id: &SessionId, operation_id: &str, conflicts: u64
     if conflicts == 0 {
         return;
     }
+    agent_telemetry::event!(Debug, "compaction_commit_retried", session_id = &session_id);
     tracing::debug!(
         target: LOG_TARGET,
         session_id = %session_id,

@@ -5,11 +5,12 @@
 //! AR-DREAM-D01/D02。当前优先 SilentFork（max_turns=5、ToolPolicy 白名单、system_prompt），父会话
 //! 非交互或 fork 不可用时降级 Sync；解除需 subagent/agent-runtime 契约扩展并暴露回调。
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use agent_runtime_contracts::execution_and_scheduling::ToolPolicy;
 use context_management_contracts::memory::{EXTRACTOR_ALLOWED_TOOL_NAMES, MemoryError};
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use context_management_contracts::{BoxFuture, SessionId};
 use subagent_contracts::SubagentService;
 use subagent_contracts::subagent::{
@@ -17,8 +18,62 @@ use subagent_contracts::subagent::{
 };
 
 use crate::memory_dream::{DreamExecutionOutcome, DreamExecutor, DreamRequest};
+use crate::memory_extraction::{ExtractionKind, append_extraction_marker, extraction_marker};
 
 const DREAM_SYSTEM_PROMPT: &str = "You are a memory consolidation agent. Follow the five-phase consolidation instructions, never hard-delete memory files, archive obsolete entries under .archived/<category>/, and preserve frontmatter type/layer fields.";
+
+fn tool_use_ids(messages: &[Message]) -> HashSet<String> {
+    messages
+        .iter()
+        .flat_map(MessageExt::blocks)
+        .filter_map(|block| match block {
+            MessageBlock::ToolUse { id, .. } => Some(id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn session_tool_use_ids(
+    sessions: &SessionService,
+    session_id: &SessionId,
+) -> Option<HashSet<String>> {
+    let view = sessions.api.get_session_messages(session_id, None).ok()?;
+    Some(tool_use_ids(&view.messages))
+}
+
+fn count_new_tool_uses(child: &HashSet<String>, parent: &HashSet<String>) -> u32 {
+    u32::try_from(child.difference(parent).count()).unwrap_or(u32::MAX)
+}
+
+/// Best-effort termination of an in-flight silent fork when the dream task
+/// future is cancelled before the fork reaches a terminal state.
+struct SilentForkGuard {
+    subagent: Arc<SubagentService>,
+    caller: CallerContext,
+    agent_id: Option<core_contracts::AgentId>,
+}
+
+impl SilentForkGuard {
+    fn disarm(&mut self) {
+        self.agent_id = None;
+    }
+}
+
+impl Drop for SilentForkGuard {
+    fn drop(&mut self) {
+        let Some(agent_id) = self.agent_id.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let subagent = Arc::clone(&self.subagent);
+        let caller = self.caller.clone();
+        handle.spawn(async move {
+            let _ = subagent.subagent.terminate(&caller, &agent_id).await;
+        });
+    }
+}
 
 /// Production dream executor backed by `SubagentService`.
 pub struct SubagentDreamExecutor {
@@ -34,9 +89,14 @@ impl SubagentDreamExecutor {
                 .get_cwd(&SessionId::from(request.session_id.clone()))
                 .ok()
         });
+        let workspace_dir = cwd
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let marker = extraction_marker(ExtractionKind::Dream, &request.memory_dir, &workspace_dir);
         DispatchInput {
             description: "Consolidate memory (dream)".into(),
-            task_prompt: request.prompt.clone(),
+            task_prompt: append_extraction_marker(&request.prompt, &marker),
             agent_type: None,
             run_mode: Some(run_mode),
             register_name: None,
@@ -45,7 +105,7 @@ impl SubagentDreamExecutor {
             permission_mode: None,
             cwd,
             max_turns: Some(5_u32),
-            system_prompt: Some(DREAM_SYSTEM_PROMPT.to_owned()),
+            system_prompt: Some(append_extraction_marker(DREAM_SYSTEM_PROMPT, &marker)),
             tool_policy: Some(ToolPolicy {
                 allow: Some(
                     EXTRACTOR_ALLOWED_TOOL_NAMES
@@ -96,7 +156,13 @@ impl SubagentDreamExecutor {
         caller: &CallerContext,
         session: &SessionId,
         agent_id: core_contracts::AgentId,
+        parent_baseline: Option<HashSet<String>>,
     ) -> Result<DreamExecutionOutcome, MemoryError> {
+        let mut guard = SilentForkGuard {
+            subagent: Arc::clone(&self.subagent),
+            caller: caller.clone(),
+            agent_id: Some(agent_id.clone()),
+        };
         let timeout_ms = crate::memory_dream::config::DREAM_FORK_TIMEOUT_MS;
         let wait = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
@@ -109,20 +175,49 @@ impl SubagentDreamExecutor {
         .await;
         match wait {
             Ok(Ok(results)) => {
+                guard.disarm();
                 if results
                     .first()
                     .is_some_and(|item| item.status == SubagentStatus::Failed)
                 {
                     Err(MemoryError::Internal("dream fork failed".into()))
                 } else {
-                    Ok(DreamExecutionOutcome::default())
+                    let summary = results.first().and_then(|item| item.summary.clone());
+                    let tool_use_count = self.silent_tool_uses(session, &agent_id, parent_baseline);
+                    Ok(DreamExecutionOutcome {
+                        summary,
+                        turns: Vec::new(),
+                        tool_use_count,
+                        files_touched: Vec::new(),
+                    })
                 }
             }
             Ok(Err(_)) | Err(_) => {
+                guard.disarm();
                 let _ = self.subagent.subagent.terminate(caller, &agent_id).await;
                 Err(MemoryError::Internal("dream idle timeout".into()))
             }
         }
+    }
+
+    fn silent_tool_uses(
+        &self,
+        parent_session: &SessionId,
+        agent_id: &core_contracts::AgentId,
+        parent_baseline: Option<HashSet<String>>,
+    ) -> u32 {
+        let Some(sessions) = self.sessions.as_deref() else {
+            return 0_u32;
+        };
+        let child_session = SessionId::from(agent_id.to_string());
+        let Some(child_ids) = session_tool_use_ids(sessions, &child_session) else {
+            return 0_u32;
+        };
+        let mut parent_ids = parent_baseline.unwrap_or_default();
+        if let Some(current) = session_tool_use_ids(sessions, parent_session) {
+            parent_ids.extend(current);
+        }
+        count_new_tool_uses(&child_ids, &parent_ids)
     }
 }
 
@@ -133,6 +228,10 @@ impl DreamExecutor for SubagentDreamExecutor {
     ) -> BoxFuture<'a, Result<DreamExecutionOutcome, MemoryError>> {
         Box::pin(async move {
             let session = SessionId::from(request.session_id.clone());
+            let parent_baseline = self
+                .sessions
+                .as_deref()
+                .and_then(|sessions| session_tool_use_ids(sessions, &session));
             let caller = CallerContext {
                 session_id: session.clone(),
                 agent_id: core_contracts::AgentId::from(request.session_id.clone()),
@@ -148,7 +247,8 @@ impl DreamExecutor for SubagentDreamExecutor {
             .await;
             match dispatch {
                 Ok(Ok(DispatchResult::SilentFork(SilentForkResult { agent_id }))) => {
-                    self.finish_silent(&caller, &session, agent_id).await
+                    self.finish_silent(&caller, &session, agent_id, parent_baseline)
+                        .await
                 }
                 Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
                     self.run_sync(&request, caller, base_input).await
@@ -157,3 +257,7 @@ impl DreamExecutor for SubagentDreamExecutor {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/memory_dream/executor/tests.rs"]
+mod tests;

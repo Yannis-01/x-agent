@@ -170,12 +170,7 @@ impl ShutdownCoordinator {
     }
 
     /// 关闭成员会话并移除工作副本；失败只记 WARN，不阻断名册收敛。
-    async fn release_member_resources(
-        &self,
-        team_name: &str,
-        member_name: &str,
-        session_id: &SessionId,
-    ) {
+    async fn release_member_resources(&self, session_id: &SessionId) {
         let worktree = lock(&self.worktree).clone();
         if let Some(worktree) = worktree {
             match worktree
@@ -184,12 +179,14 @@ impl ShutdownCoordinator {
                 .await
             {
                 Ok(_) | Err(WorktreeError::NoActiveWorktree) => {}
-                Err(_) => tracing::warn!(
-                    target: crate::LOG_TARGET,
-                    team_name,
-                    member_name,
-                    "the member worktree could not be removed"
-                ),
+                Err(_) => {
+                    agent_telemetry::event!(Warn, "the member worktree could not be removed");
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        session_id = %session_id,
+                        "the member worktree could not be removed"
+                    )
+                }
             }
         }
         match self
@@ -199,12 +196,14 @@ impl ShutdownCoordinator {
             .await
         {
             Ok(_) | Err(SessionError::NotFound) => {}
-            Err(_) => tracing::warn!(
-                target: crate::LOG_TARGET,
-                team_name,
-                member_name,
-                "the member session could not be closed"
-            ),
+            Err(_) => {
+                agent_telemetry::event!(Warn, "the member session could not be closed");
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    session_id = %session_id,
+                    "the member session could not be closed"
+                )
+            }
         }
     }
 
@@ -499,8 +498,7 @@ impl ShutdownCoordinator {
                 .await
                 .map_err(crate::error::agent_error)?;
             // 3.5 资源收尾：先移除工作副本，再关闭成员会话；失败只 WARN，名册按三处收敛处理。
-            self.release_member_resources(team_name, member_name, &session_id)
-                .await;
+            self.release_member_resources(&session_id).await;
             // 4. 三处收敛（第三处会请求任务终止）。
             let report = self.converge(team_name, member_name).await;
             if report.roster {
@@ -549,10 +547,12 @@ impl ShutdownCoordinator {
             let manifest = match self.archive.load(team_name).await {
                 Ok(manifest) => Some(manifest),
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the team archive could not be read before converging a member",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        team_name,
-                        member_name,
                         code = error.code(),
                         "the team archive could not be read before converging a member"
                     );
@@ -570,7 +570,7 @@ impl ShutdownCoordinator {
             let roster = match remove_member(&*self.archive, team_name, member_name).await {
                 Ok(_) => true,
                 Err(error) => {
-                    warn_step(team_name, member_name, "roster", &error);
+                    warn_step("roster", &error);
                     false
                 }
             };
@@ -581,7 +581,7 @@ impl ShutdownCoordinator {
                     match self.identity.unbind(&session_id).await {
                         Ok(()) => true,
                         Err(error) => {
-                            warn_step(team_name, member_name, "pointer", &error);
+                            warn_step("pointer", &error);
                             false
                         }
                     }
@@ -605,7 +605,7 @@ impl ShutdownCoordinator {
                             match self.task_runtime.stop(task_id, CancelOrigin::Parent) {
                                 Ok(_) => true,
                                 Err(error) => {
-                                    warn_task(team_name, member_name, &error);
+                                    warn_task(&error);
                                     false
                                 }
                             }
@@ -669,11 +669,10 @@ fn operation_result(
 }
 
 /// 记一条收敛步骤失败：失败原因只进日志（固定句子 + 稳定错误码），不上抛。
-fn warn_step(team_name: &str, member_name: &str, step: &'static str, error: &AgentTeamError) {
+fn warn_step(step: &'static str, error: &AgentTeamError) {
+    agent_telemetry::event!(Warn, "a convergence step failed");
     tracing::warn!(
         target: crate::LOG_TARGET,
-        team_name,
-        member_name,
         step,
         code = error.code(),
         "a convergence step failed"
@@ -681,12 +680,14 @@ fn warn_step(team_name: &str, member_name: &str, step: &'static str, error: &Age
 }
 
 /// 记一条任务终止请求失败：与 [`warn_step`] 同一口径，只带稳定错误码。
-fn warn_task(team_name: &str, member_name: &str, error: &TaskError) {
+fn warn_task(error: &TaskError) {
     let mapped = crate::error::task_error(error.clone());
+    agent_telemetry::event!(
+        Warn,
+        "the member task could not be stopped while converging"
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
-        team_name,
-        member_name,
         step = "task",
         code = mapped.code(),
         "the member task could not be stopped while converging"

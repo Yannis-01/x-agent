@@ -29,6 +29,12 @@ impl LoopEngine {
             error: ctx.turn_error().cloned(),
         };
         let started = Instant::now();
+        agent_telemetry::event!(
+            Debug,
+            "loop_waterfall_started",
+            run_id = ctx.run_id(),
+            session_id = &ctx.input.session_id,
+        );
         tracing::debug!(
             target: LOG_TARGET,
             waterfall = LoopContinuationWaterfall::NAME,
@@ -46,6 +52,12 @@ impl LoopEngine {
                     .input
                     .as_ref()
                     .is_some_and(|input| !input.is_empty());
+                agent_telemetry::event!(
+                    Debug,
+                    "loop_waterfall_finished",
+                    run_id = ctx.run_id(),
+                    session_id = &ctx.input.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     waterfall = LoopContinuationWaterfall::NAME,
@@ -53,14 +65,20 @@ impl LoopEngine {
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     outcome = "completed",
                     is_continue = decision.is_continue,
-                    source = %decision.source,
-                    reason = %decision.reason,
+                    has_source = !decision.source.is_empty(),
+                    has_reason = !decision.reason.is_empty(),
                     has_input,
                     "loop_waterfall_finished"
                 );
                 Ok(decision)
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "loop_waterfall_finished",
+                    run_id = ctx.run_id(),
+                    session_id = &ctx.input.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     waterfall = LoopContinuationWaterfall::NAME,

@@ -155,5 +155,6 @@ fn delete_retired_builds(path: &Path) -> io::Result<()> {
 }
 
 fn warn_cleanup(error: &io::Error) {
+    agent_telemetry::event!(Warn, "release version cleanup deferred");
     tracing::warn!(target: "codeagent_updates", kind = ?error.kind(), "release version cleanup deferred");
 }

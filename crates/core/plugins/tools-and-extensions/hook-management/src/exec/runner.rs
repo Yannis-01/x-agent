@@ -175,9 +175,7 @@ pub struct HooksEngine {
     defaults: crate::exec::defaults::ExecutionDefaults,
     invocation_counter: AtomicU64,
     pub(crate) notifications: Arc<crate::lifecycle::notifications::Notifications>,
-    permission_mode: Option<
-        ServiceRef<permission_contracts::SessionPermissionModeQueryService>,
-    >,
+    permission_mode: Option<ServiceRef<permission_contracts::SessionPermissionModeQueryService>>,
     plugin_entries: Mutex<Vec<Entry>>,
     plugin_index: Mutex<HashMap<String, PluginRecord>>,
     lease_epochs: Mutex<HashMap<String, u64>>,
@@ -382,6 +380,7 @@ impl HooksEngine {
             return;
         }
         if self.prepare_settings(None, cwd, false).await.is_err() {
+            agent_telemetry::event!(Warn, "hook.settings_prewarm_failed");
             tracing::warn!("hook.settings_prewarm_failed");
         }
     }
@@ -527,6 +526,7 @@ impl HooksEngine {
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "hook.settings_refresh_failed");
                 tracing::warn!("hook.settings_refresh_failed");
             }
         }
@@ -703,9 +703,9 @@ impl HooksEngine {
         let source_id = source.source_id();
         let epoch = {
             let mut epochs = self.lease_epochs.lock().unwrap();
-            *epochs.entry(source.owner_lease.clone()).or_insert_with(|| {
-                self.plugin_epoch.fetch_add(1, Ordering::SeqCst)
-            })
+            *epochs
+                .entry(source.owner_lease.clone())
+                .or_insert_with(|| self.plugin_epoch.fetch_add(1, Ordering::SeqCst))
         };
         if self
             .retired_leases
@@ -739,7 +739,11 @@ impl HooksEngine {
                 content_hash: String::new(),
                 security: false,
             };
-            hasher.update(serde_json::to_string(&registration.settings).unwrap_or_default().as_bytes());
+            hasher.update(
+                serde_json::to_string(&registration.settings)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
         }
         let content_hash = hex::encode(hasher.finalize());
         for registration in &mut registrations {
@@ -775,11 +779,7 @@ impl HooksEngine {
         })
     }
 
-    pub(crate) fn unregister_plugin(
-        &self,
-        source_id: &str,
-        token: u64,
-    ) -> Result<bool, HookError> {
+    pub(crate) fn unregister_plugin(&self, source_id: &str, token: u64) -> Result<bool, HookError> {
         let record = {
             let mut index = self.plugin_index.lock().unwrap();
             match index.get(source_id) {
@@ -807,9 +807,7 @@ impl HooksEngine {
         let mut index = self.plugin_index.lock().unwrap();
         let removed: Vec<String> = index
             .iter()
-            .filter(|(id, record)| {
-                record.owner_lease == owner_lease && !keep.contains(id)
-            })
+            .filter(|(id, record)| record.owner_lease == owner_lease && !keep.contains(id))
             .map(|(id, _)| id.clone())
             .collect();
         for id in &removed {
@@ -911,8 +909,7 @@ impl HooksEngine {
                 winners.insert(record.plugin_id.clone(), (precedence, root_len, id.clone()));
             }
         }
-        let winner_ids: HashSet<String> =
-            winners.into_values().map(|(_, _, id)| id).collect();
+        let winner_ids: HashSet<String> = winners.into_values().map(|(_, _, id)| id).collect();
         drop(index);
         self.plugin_entries
             .lock()
@@ -975,6 +972,7 @@ impl HooksEngine {
         if !directory.reserve(context.len() as u64) {
             result.additional_context = Some(context.chars().take(CONTEXT_PREVIEW_CHARS).collect());
             result.diagnostics.push("hook.context.disk_full".into());
+            agent_telemetry::event!(Warn, "hook.context.disk_full");
             tracing::warn!("hook.context.disk_full");
             return Ok(());
         }
@@ -1006,6 +1004,7 @@ impl HooksEngine {
             .iter()
             .any(|diagnostic| diagnostic == "hook.invalid_permission_decision")
         {
+            agent_telemetry::event!(Warn, "hook.invalid_permission_decision");
             tracing::warn!("hook.invalid_permission_decision");
         }
         if level == HookLevel::Project {
@@ -1276,7 +1275,8 @@ impl HooksEngine {
                         hook_management_contracts::HookHandler::McpTool { .. } => "mcp_tool",
                     }
                     .into(),
-                    output: Some(format!("{raw_stdout}{raw_stderr}")).filter(|text| !text.is_empty()),
+                    output: Some(format!("{raw_stdout}{raw_stderr}"))
+                        .filter(|text| !text.is_empty()),
                     stdout: Some(raw_stdout),
                     stderr: Some(raw_stderr),
                     exit_code: Some(raw_exit),
@@ -1338,7 +1338,9 @@ impl HooksEngine {
             }
             Ok(result)
         };
-        let span = tracing::info_span!("codeagent.hook",event=%request.hook_name,generation,decision_only=request.decision_only);
+        let event = registry::canonical_event(&request.hook_name);
+        let decision_only = request.decision_only;
+        let span = tracing::info_span!("codeagent.hook", event, generation, decision_only);
         let operation = std::panic::AssertUnwindSafe(operation.instrument(span))
             .catch_unwind()
             .map(|result| {
@@ -1407,7 +1409,6 @@ impl HooksEngine {
                 HookHandler::Prompt { .. } => "prompt",
                 HookHandler::Agent { .. } => "agent",
                 HookHandler::McpTool { .. } => "mcp_tool",
-
                 HookHandler::Callback { .. } => "callback",
             }
             .into(),
@@ -1431,10 +1432,12 @@ impl HooksEngine {
                 .try_emit(record))),
             Ok(Ok(()))
         ) {
+            agent_telemetry::event!(Warn, "hook.report.dropped");
             tracing::warn!("hook.report.dropped");
         }
 
-        tracing::debug!(event=%request.hook_name,decision=?result.decision,diagnostic_count=result.diagnostics.len(),"Hook execution completed.");
+        agent_telemetry::event!(Debug, "Hook execution completed.");
+        tracing::debug!(event, decision = ?result.decision, diagnostic_count = result.diagnostics.len(), "Hook execution completed.");
         result
     }
 
@@ -1529,6 +1532,7 @@ impl HooksEngine {
                 continue;
             }
             if snapshot.settings_disabled && entry.origin.kind == HookSourceKind::Builtin {
+                agent_telemetry::event!(Debug, "hook.config.disable_all_hooks_partial");
                 tracing::debug!("hook.config.disable_all_hooks_partial");
             }
             if request
@@ -1571,6 +1575,7 @@ impl HooksEngine {
                 let matched = if request.decision_only {
                     crate::config::prefilter::evaluate(rule, &request.input).unwrap_or_else(|()| {
                         batch.diagnostics.push("hook.recheck.if_unsafe".into());
+                        agent_telemetry::event!(Warn, "hook.recheck.if_unsafe");
                         tracing::warn!("hook.recheck.if_unsafe");
                         false
                     })
@@ -2065,9 +2070,10 @@ fn hook_output_reportable(batch: &HookBatchResult) -> bool {
 /// 执行失败/解析错误等诊断不发布（3.x 走 debug 日志）；仅启动事件（SessionStart/
 /// Setup）保留原有可展示判定。statusline 走独立路径不经此处。
 fn hook_output_reportable_for_sse(hook_name: &str, batch: &HookBatchResult) -> bool {
-    let has_user_message = batch.results.iter().any(|result| {
-        result.system_message.is_some() || result.effects.display_content.is_some()
-    });
+    let has_user_message = batch
+        .results
+        .iter()
+        .any(|result| result.system_message.is_some() || result.effects.display_content.is_some());
     let blocked = batch.decision == Some(hook_management_contracts::HookDecision::Deny)
         || !batch.blocking_errors.is_empty();
     has_user_message
@@ -2096,9 +2102,7 @@ fn hook_output_text(batch: &HookBatchResult) -> Option<String> {
                 .iter()
                 .find_map(|result| result.effects.display_content.clone())
         })
-        .or_else(|| {
-            (!batch.blocking_errors.is_empty()).then(|| batch.blocking_errors.join("\n"))
-        })
+        .or_else(|| (!batch.blocking_errors.is_empty()).then(|| batch.blocking_errors.join("\n")))
 }
 
 /// Managed plugin hooks may only contribute decisions (never Allow), context and
@@ -2124,7 +2128,11 @@ fn restrict_managed_plugin_batch(batch: &mut HookBatchResult) {
         result.provenance = None;
         result.effects = HookEffects::default();
     }
-    if batch.results.iter().any(|result| result.origin_id.starts_with("plugin:")) {
+    if batch
+        .results
+        .iter()
+        .any(|result| result.origin_id.starts_with("plugin:"))
+    {
         batch.additional_contexts = batch
             .results
             .iter()
@@ -2148,7 +2156,8 @@ fn restrict_managed_plugin_batch(batch: &mut HookBatchResult) {
 struct TraceReports;
 impl HookReportSink for TraceReports {
     fn try_emit(&self, record: HookExecutionRecord) -> Result<(), Box<HookExecutionRecord>> {
-        tracing::debug!(event=%record.event,outcome=?record.outcome,generation=record.generation,"Hook execution completed.");
+        agent_telemetry::event!(Debug, "Hook execution completed.");
+        tracing::debug!(event = registry::canonical_event(&record.event), outcome = ?record.outcome, generation = record.generation, "Hook execution completed.");
         Ok(())
     }
 }

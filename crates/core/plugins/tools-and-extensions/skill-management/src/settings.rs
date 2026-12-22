@@ -182,13 +182,20 @@ pub async fn read_compat_settings(
 /// 在配置模块中登记字段。登记失败只意味着读不到这些配置项，技能模块按
 /// 默认值继续工作。
 pub fn register_fields(registry: &ConfigSchemaRegistry) {
-    if let Err(error) = registry.register_fields(skill_field_registration()) {
-        tracing::warn!(error = %error, "skill settings could not be registered");
+    if registry
+        .register_fields(skill_field_registration())
+        .is_err()
+    {
+        warn_skill!(
+            "settings_registration",
+            "skill settings could not be registered"
+        );
     }
     if registry
         .register_fields(compatibility_field_registration())
         .is_err()
     {
+        agent_telemetry::event!(Warn, "compatibility asset settings could not be registered");
         tracing::warn!("compatibility asset settings could not be registered");
     }
 }

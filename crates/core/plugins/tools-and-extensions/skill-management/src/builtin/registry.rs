@@ -203,7 +203,11 @@ impl BuiltinRegistry {
         skill: &'static BuiltinSkill,
     ) {
         let Ok(mut entries) = self.entries.lock() else {
-            tracing::error!(skill = %skill.name, "built-in skill registry lock is poisoned");
+            agent_telemetry::event!(Error, "built-in skill registry lock is poisoned");
+            tracing::error!(
+                { "error.type" = "lock_poisoned" },
+                "built-in skill registry lock is poisoned"
+            );
             return;
         };
         // 同一个技能只登记一次。

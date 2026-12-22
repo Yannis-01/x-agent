@@ -177,6 +177,7 @@ pub(super) async fn run_scheduler_tick(deps: DreamScheduleDeps) {
     let fresh = read_dream_config(deps.provider.as_deref(), &deps.workspace.config()).await;
     deps.workspace.update_config(fresh);
     if !deps.workspace.is_gate_open() {
+        agent_telemetry::event!(Debug, "auto_dream.gate.skipped");
         debug!(
             target: "codeagent_memory_dream",
             reason = "disabled",
@@ -194,6 +195,7 @@ pub(super) async fn run_scheduler_tick(deps: DreamScheduleDeps) {
     let responses = match sessions.api.list_sessions(params).await {
         Ok(responses) => responses,
         Err(_) => {
+            agent_telemetry::event!(Warn, "memory_dream_sessions_list_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 "memory_dream_sessions_list_failed"
@@ -211,6 +213,7 @@ pub(super) async fn run_schedule(deps: &DreamScheduleDeps, session_id: String, d
     let fresh = read_dream_config(deps.provider.as_deref(), &deps.workspace.config()).await;
     deps.workspace.update_config(fresh);
     if !deps.workspace.is_gate_open() {
+        agent_telemetry::event!(Debug, "auto_dream.gate.skipped", session_id = &session_id);
         debug!(
             target: "codeagent_memory_dream",
             session_id,
@@ -220,6 +223,7 @@ pub(super) async fn run_schedule(deps: &DreamScheduleDeps, session_id: String, d
         return;
     }
     let Some(executor) = deps.executor.as_deref() else {
+        agent_telemetry::event!(Warn, "memory_dream_subagent_unavailable");
         warn!(
             target: "codeagent_memory_dream",
             "memory_dream_subagent_unavailable"
@@ -253,6 +257,7 @@ pub(super) async fn run_schedule(deps: &DreamScheduleDeps, session_id: String, d
         prompt: String::new(),
     };
     if let Err(error) = deps.workspace.run_dream_task(request, executor).await {
+        agent_telemetry::event!(Warn, "memory_dream_task_failed");
         warn!(
             target: "codeagent_memory_dream",
             error_kind = error.kind(),
@@ -277,6 +282,7 @@ async fn touched_sessions(
         Ok(summaries) => summaries,
         Err(_) => {
             workspace.finish_session_scan(now, false);
+            agent_telemetry::event!(Debug, "memory_dream_transcript_scan_failed");
             debug!(
                 target: "codeagent_memory_dream",
                 "memory_dream_transcript_scan_failed"

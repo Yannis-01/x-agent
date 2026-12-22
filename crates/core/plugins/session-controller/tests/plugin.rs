@@ -46,7 +46,9 @@ use core_runtime_services::http_server::RequestPrincipal;
 use futures_util::future::BoxFuture;
 use model_access_contracts::ModelSelectionError;
 use model_selection_contracts::{
-    TranscriptModelError, TranscriptModelWrite, TranscriptModelWriter,
+    ModelSync, SessionModelRequest, SessionModelUpdate, SessionModelUpdateFuture,
+    TranscriptModelError, TranscriptModelSelect, TranscriptModelSelector, TranscriptModelWrite,
+    TranscriptModelWriter,
 };
 use session_state_contracts::{
     AcquireRequest, AcquireTarget, EnqueueRequest, PromptMode, WorkCancelAction,
@@ -419,6 +421,8 @@ impl Plugin for CatalogPlugin {
 /// 返回的详情）；两者分开是为了让用例构造"列表里有、详情里没有"的竞态，而不必改替身代码。
 #[derive(Clone, Default)]
 struct NoSessions {
+    /// 创建用例记录传给会话服务的原始参数，未启用时仍返回 NotFound。
+    created: Option<Arc<std::sync::Mutex<Vec<CreateSessionParams>>>>,
     /// 改名用例共享的当前标题。
     title: Arc<std::sync::Mutex<Option<String>>>,
     /// `list_children` 返回的下级会话。
@@ -430,9 +434,27 @@ struct NoSessions {
 impl SessionApi for NoSessions {
     fn create_session(
         &self,
-        _params: CreateSessionParams,
+        params: CreateSessionParams,
     ) -> BoxFuture<'_, Result<SessionHandle, SessionError>> {
-        Box::pin(async { Err(SessionError::NotFound) })
+        use context_management_contracts::session::{SessionContext, SessionDirectory};
+        Box::pin(async move {
+            let created = self.created.as_ref().ok_or(SessionError::NotFound)?;
+            created.lock().unwrap().push(params);
+            Ok(SessionHandle {
+                context: SessionContext {
+                    session_id: SessionId::from(KNOWN),
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: None,
+                    },
+                    original_cwd: Default::default(),
+                    session_cwd: Default::default(),
+                    session_project_dir: Default::default(),
+                    parent_session_id: None,
+                },
+                generation: 1,
+            })
+        })
     }
 
     fn open_session<'a>(
@@ -1864,7 +1886,10 @@ async fn prompt_creates_session_but_abort_only_checks_active_work() {
         .send(axum::http::Method::POST, OTHER_SESSION_ABORT_PATH, "")
         .await;
     assert_eq!(abort.status(), StatusCode::OK);
-    assert_eq!(body_json(abort).await, false);
+    assert_eq!(
+        body_json(abort).await,
+        serde_json::json!({"id": "session-2", "status": "idle", "aborted": false})
+    );
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
@@ -2151,7 +2176,7 @@ async fn abort_reports_command_cancellation_without_a_run_receipt() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(
         body_json(host.send(Method::POST, &abort, "").await).await,
-        false
+        serde_json::json!({"id": KNOWN, "status": "idle", "aborted": false})
     );
     let command = state
         .api
@@ -2169,13 +2194,16 @@ async fn abort_reports_command_cancellation_without_a_run_receipt() {
         .unwrap();
     let response = host.send(Method::POST, &abort, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await, true);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"id": KNOWN, "status": "idle", "aborted": true})
+    );
     assert!(command.cancellation_token.is_cancelled());
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
     state.api.release(command.work_token).unwrap();
     assert_eq!(
         body_json(host.send(Method::POST, &abort, "").await).await,
-        false
+        serde_json::json!({"id": KNOWN, "status": "idle", "aborted": false})
     );
 }
 
@@ -2185,7 +2213,10 @@ async fn abort_reports_an_inactive_session_as_not_accepted() {
     host.mount().await;
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await, serde_json::Value::Bool(false));
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"id": SESSION, "status": "idle", "aborted": false})
+    );
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
@@ -2261,7 +2292,10 @@ async fn abort_reports_an_accepted_interruption() {
         .unwrap();
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await, serde_json::Value::Bool(true));
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"id": SESSION, "status": "busy", "aborted": true})
+    );
     assert!(cancel.is_cancelled());
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
     state.release(item.work_token).unwrap();
@@ -2785,6 +2819,8 @@ async fn cd_response_carries_optional_session_fields_with_a_value() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
+    assert_eq!(body["session"]["fileSize"].as_u64(), Some(4096));
+    assert_eq!(body["session"]["messageCount"].as_u64(), Some(42));
     assert_no_null(&body, "");
     let change: core_wire::responses::session::SessionCdResponse =
         serde_json::from_value(body).expect("body matches the session cd contract");
@@ -3263,6 +3299,7 @@ struct ModeSwitch {
 /// 权限插件的切换服务替身：记录收到的切换；`reject` 为真时拒绝目标模式。
 #[derive(Clone, Default)]
 struct FakePermissionSwitch {
+    applied: Option<&'static str>,
     switches: Arc<std::sync::Mutex<Vec<ModeSwitch>>>,
     reject: bool,
 }
@@ -3292,7 +3329,7 @@ impl permission_contracts::SwitchSessionPermissionMode for FakePermissionSwitch 
                     "fake plugin refused the mode".to_owned(),
                 ));
             }
-            Ok("default".to_owned())
+            Ok(self.applied.unwrap_or("default").to_owned())
         })
     }
 }
@@ -3358,6 +3395,36 @@ impl FakeModelSelection {
     }
 }
 
+impl TranscriptModelSelect for FakeModelSelection {
+    fn update_session<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<ModelRouteScope>,
+        target: Option<SessionModelRef>,
+    ) -> SessionModelUpdateFuture<'a> {
+        Box::pin(async move {
+            Ok(SessionModelUpdate {
+                model: target.unwrap_or_else(|| SessionModelRef {
+                    provider_id: Some("provider".into()),
+                    model_id: "default".into(),
+                }),
+                sync: Some(ModelSync {
+                    preference: true,
+                    ..Default::default()
+                }),
+            })
+        })
+    }
+    fn select<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<ModelRouteScope>,
+        _: SessionModelRequest,
+    ) -> BoxFuture<'a, Result<SessionModelRef, ModelSelectionError>> {
+        unreachable!("PATCH uses update_session")
+    }
+}
+
 impl TranscriptModelWrite for FakeModelSelection {
     fn validate(
         &self,
@@ -3404,6 +3471,8 @@ impl Plugin for ModelWriterPlugin {
     }
 
     async fn apply(&self, ctx: PluginRunContext, service: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(TranscriptModelSelector(service.clone())))
+            .map_err(io::Error::other)?;
         let concrete = Arc::clone(service);
         let writer: Arc<dyn TranscriptModelWrite> = concrete;
         ctx.provide(Arc::new(TranscriptModelWriter(writer)))
@@ -3601,4 +3670,126 @@ async fn prompt_async_reports_validation_when_the_permission_plugin_rejects_the_
         "validation"
     );
     assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+}
+
+#[tokio::test]
+async fn session_create_preserves_sdk_and_legacy_parameters() {
+    use axum::http::Method;
+    use serde_json::json;
+    let created = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut detail = known_session(&SessionId::from(KNOWN));
+    detail.file_size = Some(9_007_199_254_740_993);
+    detail.message_count = Some(0);
+    let host = start_with_sessions(
+        FakeRuntime::new(),
+        NoSessions {
+            created: Some(created.clone()),
+            details: vec![detail],
+            ..Default::default()
+        },
+    )
+    .await;
+    host.mount().await;
+    for version in ["v1", "v2"] {
+        let path = format!("/api/{version}/session");
+        let sdk = json!({
+            "title": "demo", "parentID": "parent", "workspaceID": "work",
+            "permission_mode": "plan", "metadata": {"key": 1},
+            "permission": [{"permission":"read", "pattern":"*", "action":"allow"}]
+        });
+        let legacy = json!({
+            "title": "demo", "parentId": "parent", "workspaceId": "work",
+            "permissionMode": "plan", "model": "legacy", "disablePersistence": true, "extension": 42
+        });
+        for input in [sdk, legacy] {
+            let response = host.send(Method::POST, &path, &input.to_string()).await;
+            let status = response.status();
+            let body = body_json(response).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["title"], "demo");
+            assert_eq!(body["fileSize"].as_u64(), Some(9_007_199_254_740_993));
+            assert_eq!(body["messageCount"].as_u64(), Some(0));
+            serde_json::from_value::<core_wire::responses::session::SessionCreateResponse200>(body)
+                .unwrap();
+            let params = created.lock().unwrap().pop().unwrap();
+            assert_eq!(json!(params.params), input);
+            assert_eq!(params.parent_session_id.unwrap().as_str(), "parent");
+            assert_eq!(params.workspace_id.unwrap().as_str(), "work");
+            assert_eq!(
+                params.disable_persistence,
+                input.get("disablePersistence").is_some()
+            );
+            assert_eq!(params.model.as_deref(), input["model"].as_str());
+            assert_eq!(params.permission.as_ref(), input.get("permission"));
+        }
+        let response = host
+            .send(Method::PATCH, &format!("{path}/{KNOWN}"), "{}")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let patched = body_json(response).await;
+        assert_eq!(patched["fileSize"].as_u64(), Some(9_007_199_254_740_993));
+        assert!(patched.get("permission_mode").is_none());
+        serde_json::from_value::<core_wire::responses::session::SessionUpdateResponse200>(patched)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn session_update_returns_selected_model_and_sync_result() {
+    let (host, _) = start_with_model_writer().await;
+    host.mount().await;
+    for (body, expected) in [
+        (
+            r#"{"model":{"providerID":"provider","id":"chosen"}}"#,
+            "chosen",
+        ),
+        (r#"{"model":null}"#, "default"),
+    ] {
+        let response = host
+            .send(
+                axum::http::Method::PATCH,
+                &format!("/api/v2/session/{KNOWN}"),
+                body,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply = body_json(response).await;
+        assert_eq!(
+            reply["model"],
+            serde_json::json!({"providerID":"provider","id":expected})
+        );
+        assert_eq!(
+            reply["metadata"]["model_sync"],
+            serde_json::json!({"preference":true,"user":false,"project":false})
+        );
+        serde_json::from_value::<core_wire::responses::session::SessionUpdateResponse200>(reply)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn session_update_preserves_the_effective_permission_mode() {
+    for applied in ["default", "plugin-defined"] {
+        let host = start().await;
+        mount_fake_permission_switch(
+            &host,
+            Arc::new(FakePermissionSwitch {
+                applied: Some(applied),
+                ..Default::default()
+            }),
+        )
+        .await;
+        host.mount().await;
+        for version in ["v1", "v2"] {
+            let response = host
+                .send(
+                    axum::http::Method::PATCH,
+                    &format!("/api/{version}/session/{KNOWN}"),
+                    r#"{"permission_mode":"plan"}"#,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await["permission_mode"], applied);
+        }
+    }
 }

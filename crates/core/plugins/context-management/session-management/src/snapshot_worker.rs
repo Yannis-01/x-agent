@@ -44,7 +44,11 @@ pub fn spawn_snapshot_worker(
             })
             .await
             {
-                tracing::warn!(%error, "snapshot background task interrupted");
+                agent_telemetry::event!(Warn, "snapshot background task interrupted");
+                tracing::warn!(
+                    { "error.type" = crate::diagnostics::join_error_type(&error) },
+                    "snapshot background task interrupted"
+                );
             }
         }
     })
@@ -65,7 +69,11 @@ fn check_pending(
             Ok(sessions) if sessions.is_empty() => return,
             Ok(sessions) => sessions,
             Err(error) => {
-                tracing::warn!(%error, "could not read pending snapshot checks");
+                agent_telemetry::event!(Warn, "could not read pending snapshot checks");
+                tracing::warn!(
+                    { "error.type" = crate::diagnostics::snapshot_error_type(error) },
+                    "could not read pending snapshot checks"
+                );
                 return;
             }
         };
@@ -78,7 +86,12 @@ fn check_pending(
                 Ok(published) => report_completion(published, began.elapsed()),
                 Err(error) => {
                     // 失败保留同一任务。继续当前批次，避免单个会话挡住后续工作。
-                    tracing::warn!(%error, "pending snapshot check deferred");
+                    agent_telemetry::event!(Warn, "pending snapshot check deferred");
+                    tracing::warn!(
+                        session_id = session.as_str(),
+                        "error.type" = crate::diagnostics::snapshot_error_type(error),
+                        "pending snapshot check deferred"
+                    );
                 }
             }
             after = session;

@@ -67,6 +67,7 @@ impl BtwUseCount {
     pub fn record(&self, run: &PluginRunContext) -> u64 {
         let recorded = self.recorded.fetch_add(1, Ordering::Relaxed) + 1;
         let Ok(writer) = run.service_snapshot::<SettingsWriter>() else {
+            agent_telemetry::event!(Debug, "btw_use_count_not_persisted");
             tracing::debug!(
                 target: super::LOG_TARGET,
                 count = recorded,
@@ -82,10 +83,11 @@ impl BtwUseCount {
         let writer = writer.for_owner(REGISTRANT);
         // 预处理是同步接口（3.1.6.6），持久化不能在调用线程上等配置通道。
         tokio::spawn(async move {
-            if let Err(error) = persist(provider.as_ref(), &writer).await {
+            if persist(provider.as_ref(), &writer).await.is_err() {
+                agent_telemetry::event!(Warn, "btw_use_count_not_persisted");
                 tracing::warn!(
                     target: super::LOG_TARGET,
-                    %error,
+                    { "error.type" = "settings_write" },
                     "btw_use_count_not_persisted"
                 );
             }

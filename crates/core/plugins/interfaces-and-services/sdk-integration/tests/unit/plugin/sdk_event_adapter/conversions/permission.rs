@@ -101,6 +101,59 @@ fn sdv_asked_omits_tool_without_both_ids() {
     );
 }
 
+/// SDV for the danger mark of the asked event.
+/// # Brief
+/// The internal `is_danger` mark reaches the SDK event under the same name and decodes as the SDK
+/// type; it stays absent when the internal event has none.
+#[test]
+fn sdv_asked_carries_is_danger() {
+    let properties = adapted(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": { "command": "python -c 'print(1)'" },
+            "patterns": [],
+            "always": [],
+            "is_danger": true
+        }),
+    );
+    assert_eq!(properties["is_danger"], json!(true));
+    let sdk: EventPermissionAskedProperties = serde_json::from_value(properties).unwrap();
+    assert_eq!(sdk.is_danger, Some(true));
+
+    let properties = adapted(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Read",
+            "input": { "file_path": "a.txt" },
+            "patterns": [],
+            "always": []
+        }),
+    );
+    assert!(properties.get("is_danger").is_none(), "{properties}");
+}
+
+/// SDV for a malformed danger mark.
+/// # Brief
+/// `is_danger` that is not a boolean fails conversion instead of being dropped silently.
+#[test]
+fn sdv_asked_rejects_non_boolean_is_danger() {
+    let result = asked(&event(
+        "permission.asked",
+        json!({
+            "request_id": "perm-1",
+            "tool": "Bash",
+            "input": {},
+            "patterns": [],
+            "always": [],
+            "is_danger": "yes"
+        }),
+    ));
+    assert!(matches!(result, Err(SseOutputError::ConversionFailed)));
+}
+
 /// SDV for the extras of the asked event.
 /// # Brief
 /// The internal `extras` object is carried into the SDK event unchanged and decodes as the SDK type.

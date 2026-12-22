@@ -63,12 +63,15 @@ impl Plugin for McpPlugin {
             match settings.migrate_local_servers().await {
                 Ok(0) => (),
                 Ok(count) => {
-                    tracing::info!(count, "local MCP servers were moved into the global store");
+                    mcp_log!(
+                        Info,
+                        "local MCP servers were moved into the global store",
+                        count
+                    );
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "earlier local MCP servers could not be moved"
-                ),
+                Err(error) => {
+                    mcp_log!(Warn, "earlier local MCP servers could not be moved", "error.type" = ?error.kind())
+                }
             }
         }
         // 传输适配器在场时登记 MCP 对外事件；适配器缺席不影响 MCP 服务本身。
@@ -145,13 +148,21 @@ impl Plugin for McpPlugin {
         let service = registry.service();
         let http_service = service.clone();
         let agent_service = service.clone();
-        if let Err(error) = context.spawn_task(run) {
+        if context.spawn_task(run).is_err() {
             // 框架不会显示插件返回的错误，这里先记录下来再返回。
-            tracing::error!(?error, "the MCP registry task cannot be started");
+            mcp_log!(
+                Error,
+                "the MCP registry task cannot be started",
+                "error.type" = "task_spawn"
+            );
             return Err(io::Error::other("the MCP registry task cannot be started"));
         }
-        context.provide(Arc::new(service)).map_err(|error| {
-            tracing::error!(%error, "the MCP service cannot be published");
+        context.provide(Arc::new(service)).map_err(|_| {
+            mcp_log!(
+                Error,
+                "the MCP service cannot be published",
+                "error.type" = "service_publish"
+            );
             io::Error::other("the MCP service cannot be published")
         })?;
         // 代理定义里内联声明的 MCP 服务器：代理开始时登记，关闭时移除，见
@@ -173,10 +184,11 @@ impl Plugin for McpPlugin {
                 registry.hook_executor(),
             )))
             .map(|_| ())
-            .map_err(|error| {
-                tracing::error!(
-                    %error,
-                    "the MCP hook executor cannot be published"
+            .map_err(|_| {
+                mcp_log!(
+                    Error,
+                    "the MCP hook executor cannot be published",
+                    "error.type" = "service_publish"
                 );
                 io::Error::other("the MCP hook executor cannot be published")
             })
@@ -196,8 +208,12 @@ fn settings(
     let writer = context.service_snapshot::<SettingsWriter>();
     match (registry, provider, writer) {
         (Ok(registry), Ok(provider), Ok(writer)) => {
-            ProviderSettings::register(&registry).map_err(|error| {
-                tracing::error!(%error, "the MCP settings fields cannot be registered");
+            ProviderSettings::register(&registry).map_err(|_| {
+                mcp_log!(
+                    Error,
+                    "the MCP settings fields cannot be registered",
+                    "error.type" = "settings_registration"
+                );
                 io::Error::other("the MCP settings fields cannot be registered")
             })?;
             Ok(Some(ProviderSettings::new(

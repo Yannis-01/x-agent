@@ -169,6 +169,11 @@ pub(crate) fn register(
                     if let Err(error) =
                         collect(identity.as_ref(), mailbox.as_ref(), &mut payload).await
                     {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the teammate mailbox attachment could not be collected",
+                            session_id = &payload.session_id,
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             session_id = %payload.session_id,

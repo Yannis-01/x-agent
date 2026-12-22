@@ -61,6 +61,12 @@ impl LoopEngine {
                     .then(|| ctx.turn().summary.usage.clone()),
             };
             let started = Instant::now();
+            agent_telemetry::event!(
+                Debug,
+                "loop_waterfall_started",
+                run_id = ctx.run_id(),
+                session_id = &ctx.input.session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 waterfall = LoopLifecycleWaterfall::NAME,
@@ -76,6 +82,12 @@ impl LoopEngine {
                 .await
             {
                 Ok(payload) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "loop_waterfall_completed",
+                        run_id = ctx.run_id(),
+                        session_id = &ctx.input.session_id,
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         waterfall = LoopLifecycleWaterfall::NAME,
@@ -87,6 +99,12 @@ impl LoopEngine {
                     ctx.adopt_payload(payload);
                 }
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "loop_waterfall_failed",
+                        run_id = ctx.run_id(),
+                        session_id = &ctx.input.session_id,
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         waterfall = LoopLifecycleWaterfall::NAME,

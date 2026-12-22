@@ -17,7 +17,7 @@ use context_management_contracts::session::service::{SessionHistoryService, Sess
 use context_management_contracts::session::session_revert::{CheckpointRequest, RevertError};
 use context_management_contracts::session::{Message, MessageId};
 
-use super::session_revert::{LOG_TARGET, history_error_kind, map_history_error, map_session_error};
+use super::session_revert::{LOG_TARGET, map_history_error, map_session_error};
 
 /// 压缩期间恒放行的检查点原因（用户消息不可跳过）。
 const USER_MESSAGE_REASON: &str = "user_message";
@@ -69,6 +69,11 @@ impl CheckpointManager {
 
         // 压缩期为半替换的消息数组窗口：非用户消息检查点跳过（user_message 恒放行）。
         if self.is_compact_in_progress() && request.reason != USER_MESSAGE_REASON {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_checkpoint_skipped_compact",
+                session_id = request.session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = request.session_id.as_str(),
@@ -99,11 +104,16 @@ impl CheckpointManager {
         {
             Ok(()) => Ok(()),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_revert_checkpoint_failed",
+                    session_id = request.session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = request.session_id.as_str(),
                     reason = request.reason.as_str(),
-                    error_kind = history_error_kind(&error),
+                    error_kind = crate::diagnostics::history_error_type(&error),
                     "session_revert_checkpoint_failed"
                 );
                 Err(map_history_error(error))

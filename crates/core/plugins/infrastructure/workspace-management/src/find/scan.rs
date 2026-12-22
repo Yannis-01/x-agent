@@ -103,6 +103,7 @@ pub(super) fn search(
     }
     if skipped > 0 {
         // 路径不进日志，只记录未纳入检索的条目数。
+        agent_telemetry::event!(Debug, "find_files_skipped_entries");
         tracing::debug!(target: "codeagent_workspace_management", skipped, "find_files_skipped_entries");
     }
 

@@ -939,7 +939,11 @@ async fn sdv_e2e_cancel() {
     .await
     .expect("abort");
     assert_eq!(status, 200);
-    assert_eq!(body, b"true", "abort must be accepted while run is active");
+    let body: Value = serde_json::from_slice(&body).expect("abort response");
+    assert_eq!(
+        body["aborted"], true,
+        "abort must be accepted while run is active"
+    );
     wait_idle(address, session).await;
     assert_eq!(server.sends.load(Ordering::SeqCst), 1);
     // 门控从未放行：Run 只能经取消收束，不可能正常完成。

@@ -122,6 +122,7 @@ pub fn config_from_view(view: &WorkspaceConfigView) -> PromptOptimizerConfig {
             // `Missing`/`Disabled`：这一层没有配置，继续看更高层。
             LayerStatus::Missing | LayerStatus::Disabled => continue,
             LayerStatus::Invalid => {
+                agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
                 tracing::debug!(
                     target: LOG_TARGET,
                     layer = ?source,
@@ -140,6 +141,7 @@ pub fn config_from_view(view: &WorkspaceConfigView) -> PromptOptimizerConfig {
             continue;
         };
         if !value.is_object() {
+            agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
             tracing::debug!(
                 target: LOG_TARGET,
                 layer = ?source,
@@ -151,6 +153,7 @@ pub fn config_from_view(view: &WorkspaceConfigView) -> PromptOptimizerConfig {
         }
         // `SettingsValue` 保留数字的原始写法，转成 JSON 后整数字段的类型判定与手写 JSON 一致。
         let Ok(serde_json::Value::Object(object)) = serde_json::to_value(value) else {
+            agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
             tracing::debug!(
                 target: LOG_TARGET,
                 layer = ?source,
@@ -166,6 +169,7 @@ pub fn config_from_view(view: &WorkspaceConfigView) -> PromptOptimizerConfig {
         }
     }
     if !found {
+        agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
         tracing::debug!(
             target: LOG_TARGET,
             key = SETTINGS_KEY,
@@ -205,6 +209,7 @@ fn apply_object(
 
 /// 单个字段类型不符时记一条 debug 并保持默认值。
 fn fallback_field(field: &'static str) {
+    agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
     tracing::debug!(
         target: LOG_TARGET,
         field,
@@ -256,6 +261,7 @@ impl OptimizeSettings for WorkspaceSettings {
             match self.provider.read_config(&self.workspace, None).await {
                 Ok(ConfigRead::Workspace(view)) => config_from_view(&view),
                 Ok(ConfigRead::Layer(_)) => {
+                    agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
                     tracing::debug!(
                         target: LOG_TARGET,
                         reason = "unexpected_layer_view",
@@ -263,12 +269,13 @@ impl OptimizeSettings for WorkspaceSettings {
                     );
                     PromptOptimizerConfig::default()
                 }
-                Err(error) => {
+                Err(_) => {
                     // 配置服务不可用不阻断优化：回退默认值，原因只记错误本身（不含路径与配置值）。
+                    agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
                     tracing::debug!(
                         target: LOG_TARGET,
                         reason = "read_failed",
-                        error = %error,
+                        "error.type" = "settings_read",
                         "prompt_optimize_settings_fallback"
                     );
                     PromptOptimizerConfig::default()

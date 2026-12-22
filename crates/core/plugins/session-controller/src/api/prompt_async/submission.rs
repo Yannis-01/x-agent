@@ -44,6 +44,7 @@ fn record_receipt(receipt: &RunAgentReceipt) -> &'static str {
         RunDisposition::Queued { .. } => ("queued", None),
     };
     // 只记录运行时回执，不记录请求中的消息、工作区或拒绝原因。
+    agent_telemetry::event!(Info, "agent.submit.receipt", optional_run_id = run_id);
     tracing::info!(submission_id = %receipt.submission_id, run_id, outcome, "agent.submit.receipt");
     outcome
 }

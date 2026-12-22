@@ -20,6 +20,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use super::session_view::{SessionProjection, session_projection};
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, StatusCode};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     EventEnvelope, LoopStageEvent,
@@ -53,6 +54,7 @@ use core_runtime_services::http_server::HttpServerService;
 use core_wire::requests::session::{
     SessionRevertBody, SessionRevertPath, SessionRevertRequestOperation,
 };
+use core_wire::responses::session::SessionRevert as WireRevert;
 use model_selection_contracts::services::ModelSelector;
 use subagent_contracts::SubagentService;
 
@@ -261,7 +263,7 @@ async fn revert_endpoint(
     revert: Arc<SessionRevert>,
     session_id: String,
     body: SessionRevertBody,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<SessionProjection>, ApiError> {
     let session_id = SessionId::from(session_id);
     if revert.is_busy(&session_id) {
         return Err(busy_error());
@@ -277,7 +279,7 @@ async fn revert_endpoint(
         })
         .await
         .map_err(revert_error)?;
-    Ok(Json(revert_response(&result, part_id.as_deref())))
+    Ok(Json(revert_response(result, part_id)))
 }
 
 /// 忙会话的 HTTP 错误：409 conflict。
@@ -291,30 +293,25 @@ fn busy_error() -> ApiError {
 }
 
 /// 回退结果的响应投影：契约响应是 `Session`，回退详情放在会话对象的 `revert` 字段。
-fn revert_response(result: &RevertResult, part_id: Option<&str>) -> serde_json::Value {
-    let mut session = super::session_view::session_json(&result.session);
-    session["revert"] = revert_info_response(&result.revert, part_id);
-    session
+fn revert_response(result: RevertResult, part_id: Option<String>) -> SessionProjection {
+    session_projection(&result.session).with_revert(revert_info_response(result.revert, part_id))
 }
 
-/// 契约 `Session.revert` 的投影；可选字段没有值时省略，符合契约的 `present` 解析。
-fn revert_info_response(info: &RevertInfo, part_id: Option<&str>) -> serde_json::Value {
-    let mut value = serde_json::json!({
-        "messageID": info.message_id.0,
-        "operation": operation_wire_name(info.operation),
-        "removedMessageIds": info
-            .removed_message_ids
-            .iter()
-            .map(|message_id| message_id.0.as_str())
-            .collect::<Vec<&str>>(),
-    });
-    if let Some(part_id) = part_id.filter(|id| !id.is_empty()) {
-        value["partID"] = serde_json::json!(part_id);
+fn revert_info_response(info: RevertInfo, part_id: Option<String>) -> WireRevert {
+    WireRevert {
+        message_id: info.message_id.0,
+        part_id: part_id.filter(|id| !id.is_empty()),
+        operation: Some(operation_wire_name(info.operation).into()),
+        removed_message_ids: Some(
+            info.removed_message_ids
+                .into_iter()
+                .map(|id| id.0)
+                .collect(),
+        ),
+        diff: info.diff.as_ref().map(diff_wire_text),
+        snapshot: None,
+        summary_message_ids: None,
     }
-    if let Some(diff) = info.diff.as_ref() {
-        value["diff"] = serde_json::json!(diff_wire_text(diff));
-    }
-    value
 }
 
 /// 契约的 `revert.diff` 是字符串；把文件变更统计序列化为 JSON 字符串，保留结构化统计。
@@ -375,11 +372,12 @@ struct CordisRevertEvents {
 
 impl CordisRevertEvents {
     fn emit<E: Event>(&self, payload: E::Args) {
-        if let Err(error) = self.ctx.emit::<E>(payload) {
+        if let Err(_publish) = self.ctx.emit::<E>(payload) {
+            agent_telemetry::event!(Warn, "session_revert_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = E::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_revert_event_emit_failed"
             );
         }
@@ -412,3 +410,7 @@ impl RevertEventPort for CordisRevertEvents {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_revert/http.rs"]
+mod http_tests;

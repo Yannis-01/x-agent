@@ -60,14 +60,18 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
     }
 }
 
-/// 派发在计划铸造之前被拒绝时的告警：此时还没有 `agent_id`，用调用方会话与请求的定义名定位。
+/// 派发在计划铸造之前被拒绝时的告警：此时还没有 `agent_id`，用调用方会话与稳定错误码定位。
 ///
 /// 拒绝原因只记稳定 `code()`，不带上游自由文本；日志落在子代理模块的专属 target 上。
-fn warn_dispatch_rejected(caller: &CallerContext, input: &DispatchInput, error: &SubagentError) {
+fn warn_dispatch_rejected(caller: &CallerContext, error: &SubagentError) {
+    agent_telemetry::event!(
+        Warn,
+        "the subagent dispatch was rejected",
+        session_id = &caller.session_id,
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         caller_session = %caller.session_id,
-        agent_type = input.agent_type.as_deref().unwrap_or_default(),
         code = error.code(),
         "the subagent dispatch was rejected"
     );
@@ -186,6 +190,10 @@ impl SubagentCoordinator {
             DispatchResult::SilentFork(_) => Ok(()),
         };
         if let Err(error) = settled {
+            agent_telemetry::event!(
+                Warn,
+                "the successful dispatch could not be settled in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -211,6 +219,10 @@ impl SubagentCoordinator {
         let results = self.ports.results.as_ref();
         // 先分类、后终态（设计 D6）：盘上不会出现“Failed 但没有分类”的中间态。
         if let Err(settle) = results.classify_failure(agent_id, Some(error.code())).await {
+            agent_telemetry::event!(
+                Warn,
+                "the failed dispatch could not be classified in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -219,6 +231,10 @@ impl SubagentCoordinator {
             );
         }
         if let Err(settle) = results.notify_terminal(agent_id, status, None).await {
+            agent_telemetry::event!(
+                Warn,
+                "the failed dispatch could not be settled in the dispatch ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -245,6 +261,10 @@ impl SubagentCoordinator {
             .stop(task_id, CancelOrigin::Parent)
             .is_err()
         {
+            agent_telemetry::event!(
+                Warn,
+                "the task of the terminated subagent could not be stopped",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -265,6 +285,10 @@ impl SubagentCoordinator {
             .release_termination(parent_session, agent_id)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the termination claim could not be released after a failed termination",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -321,7 +345,7 @@ impl Subagent for SubagentCoordinator {
             {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    warn_dispatch_rejected(&caller, &input, &error);
+                    warn_dispatch_rejected(&caller, &error);
                     return Err(error);
                 }
             };
@@ -337,7 +361,7 @@ impl Subagent for SubagentCoordinator {
                     match self.ports.definition.resolve_model(model, &caller).await {
                         Ok(resolved_model) => resolved_model,
                         Err(error) => {
-                            warn_dispatch_rejected(&caller, &input, &error);
+                            warn_dispatch_rejected(&caller, &error);
                             return Err(error);
                         }
                     };
@@ -366,7 +390,7 @@ impl Subagent for SubagentCoordinator {
             {
                 Ok(planned) => planned,
                 Err(error) => {
-                    warn_dispatch_rejected(&caller, &input, &error);
+                    warn_dispatch_rejected(&caller, &error);
                     return Err(error);
                 }
             };
@@ -374,25 +398,26 @@ impl Subagent for SubagentCoordinator {
             // 3. 台账登记（`Pending`）：先登记再执行，起步失败也能在台账里找到这次尝试。
             //    登记失败时计划已存在，告警带上 `agent_id`，槽位由 `Drop` 兜底归还。
             if let Err(error) = self.ports.results.register(plan.clone()).await {
+                agent_telemetry::event!(
+                    Warn,
+                    "the subagent dispatch could not be registered in the ledger",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %plan.agent_id,
                     parent_session = %plan.caller.session_id,
-                    definition = %plan.definition_name,
                     code = error.code(),
                     "the subagent dispatch could not be registered in the ledger"
                 );
                 return Err(error);
             }
-            // 受理即记一条生命周期日志：`agent_id`、定义名与形态在这里对齐，此后按
-            // `agent_id` 就能在 `logs/subagent.log` 里串起这次派发的全部诊断。
-            let definition_name = plan.definition_name.clone();
+            // 定义名来自工具输入；用内部 agent_id 关联受理与结算。
             let form = plan.form;
+            agent_telemetry::event!(Info, "the subagent dispatch was accepted");
             tracing::info!(
                 target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,
                 parent_session = %plan.caller.session_id,
-                definition = %definition_name,
                 form = ?form,
                 depth = plan.depth,
                 "the subagent dispatch was accepted"
@@ -411,24 +436,28 @@ impl Subagent for SubagentCoordinator {
             //    周期；后台与两种 fork 的返回只是受理，终态由任务侧结算时另行落日志。
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match &result {
-                Ok(result) => tracing::info!(
-                    target: crate::LOG_TARGET,
-                    agent_id = %result_agent_id(result),
-                    definition = %definition_name,
-                    form = ?form,
-                    outcome = dispatch_outcome(result),
-                    duration_ms,
-                    "the subagent dispatch finished"
-                ),
-                Err(error) => tracing::warn!(
-                    target: crate::LOG_TARGET,
-                    agent_id = %planned_agent_id,
-                    definition = %definition_name,
-                    form = ?form,
-                    code = error.code(),
-                    duration_ms,
-                    "the subagent dispatch failed"
-                ),
+                Ok(result) => {
+                    agent_telemetry::event!(Info, "the subagent dispatch finished");
+                    tracing::info!(
+                        target: crate::LOG_TARGET,
+                        agent_id = %result_agent_id(result),
+                        form = ?form,
+                        outcome = dispatch_outcome(result),
+                        duration_ms,
+                        "the subagent dispatch finished"
+                    )
+                }
+                Err(error) => {
+                    agent_telemetry::event!(Warn, "the subagent dispatch failed");
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        agent_id = %planned_agent_id,
+                        form = ?form,
+                        code = error.code(),
+                        duration_ms,
+                        "the subagent dispatch failed"
+                    )
+                }
             }
             result
         })
@@ -524,6 +553,10 @@ impl Subagent for SubagentCoordinator {
             let session_id = SessionId::from(agent_id.as_str());
             if let Err(error) = self.ports.runtime.api.abort(&session_id).await {
                 let error = crate::error::agent_error(error);
+                agent_telemetry::event!(
+                    Warn,
+                    "the active run could not be aborted while terminating the subagent",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %agent_id,
@@ -541,6 +574,10 @@ impl Subagent for SubagentCoordinator {
             }
             if let Err(error) = self.ports.runtime.api.dispose(&session_id).await {
                 let error = crate::error::agent_error(error);
+                agent_telemetry::event!(
+                    Warn,
+                    "the agent instance could not be disposed while terminating the subagent",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %agent_id,
@@ -573,6 +610,10 @@ impl Subagent for SubagentCoordinator {
                 )
                 .await
             {
+                agent_telemetry::event!(
+                    Warn,
+                    "the terminated subagent could not be settled in the dispatch ledger",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %agent_id,
@@ -589,6 +630,10 @@ impl Subagent for SubagentCoordinator {
             {
                 Ok(record) => record.status,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the terminated subagent could not be read back from the dispatch ledger",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %agent_id,

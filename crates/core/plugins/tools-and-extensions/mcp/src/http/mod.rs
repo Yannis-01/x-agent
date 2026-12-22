@@ -441,7 +441,7 @@ impl HttpState {
             && path.is_dir()
             && let Err(error) = self.service.switch_directory(path.to_path_buf()).await
         {
-            tracing::debug!(%error, "the MCP configuration directory could not be switched");
+            mcp_log!(Debug, "the MCP configuration directory could not be switched", "error.type" = ?error.kind());
         }
     }
 

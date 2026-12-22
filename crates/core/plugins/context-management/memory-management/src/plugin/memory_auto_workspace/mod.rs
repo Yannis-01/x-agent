@@ -30,6 +30,7 @@ use crate::memory_auto_workspace::{
     AutoWorkspaceConfig, MemoryAutoWorkspace, MemoryAutoWorkspaceEventEmitter,
     SessionSystemMessageEmitter, read_workspace_config, session_start_inject,
 };
+use crate::memory_extraction::{ExtractionForkGuard, ExtractionKind};
 
 mod executor;
 mod listeners;
@@ -54,6 +55,7 @@ impl MemoryAutoWorkspaceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_workspace_write_event_dispatch_failed");
             debug!("memory_auto_workspace_write_event_dispatch_failed");
         }
     }
@@ -65,6 +67,7 @@ impl MemoryAutoWorkspaceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_workspace_delete_event_dispatch_failed");
             debug!("memory_auto_workspace_delete_event_dispatch_failed");
         }
     }
@@ -94,6 +97,7 @@ impl SessionSystemMessageEmitter for ContextMessageEmitter {
             let message = Message::System(body);
             let target = SessionId::from(session_id);
             if let Err(error) = sessions.api.append_message(&target, message, None).await {
+                agent_telemetry::event!(Warn, "memory_auto_workspace_system_message_failed");
                 warn!(
                     target: "codeagent_memory_auto_workspace",
                     error_kind = ?error,
@@ -110,7 +114,6 @@ fn field_registration() -> Registration {
         [
             FieldSpec::boolean("memoryExtractEnabled"),
             FieldSpec::integer("memoryExtractInterval"),
-            FieldSpec::integer("autoCompactThreshold"),
             FieldSpec::object("autoMemoryGate").properties([
                 FieldSpec::boolean("adaptiveGateEnabled"),
                 FieldSpec::boolean("ordinaryTurnExtractionEnabled"),
@@ -175,6 +178,7 @@ impl Plugin for MemoryAutoWorkspacePlugin {
         if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>()
             && let Err(error) = registry.register_fields(field_registration())
         {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_settings_registration_failed");
             warn!(error = %error, "memory_auto_workspace_settings_registration_failed");
         }
         let mut resolved = config.clone();
@@ -183,6 +187,12 @@ impl Plugin for MemoryAutoWorkspacePlugin {
         }
         resolved = read_workspace_config(provider.as_deref(), &resolved).await;
         let sessions = context.service_snapshot::<SessionService>().ok();
+        crate::plugin::memory_extraction::register_extraction_guard(
+            &context,
+            ExtractionKind::Workspace,
+            Arc::new(ExtractionForkGuard::new()),
+            sessions.clone(),
+        )?;
         let eliminate = context.service_snapshot::<MemoryEliminateService>().ok();
         let workspace = Arc::new(
             MemoryAutoWorkspace::new(resolved)
@@ -281,6 +291,10 @@ fn register_prompt_section(
             context
                 .defer("memory auto workspace section", move || async move {
                     if let Err(error) = prompt.api.unregister_section(handle) {
+                        agent_telemetry::event!(
+                            Warn,
+                            "memory_auto_workspace_section_unregister_failed",
+                        );
                         warn!(
                             error = ?error,
                             "memory_auto_workspace_section_unregister_failed"
@@ -291,6 +305,7 @@ fn register_prompt_section(
                 .map_err(io::Error::other)?;
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_section_register_failed");
             warn!(error = ?error, "memory_auto_workspace_section_register_failed");
         }
     }

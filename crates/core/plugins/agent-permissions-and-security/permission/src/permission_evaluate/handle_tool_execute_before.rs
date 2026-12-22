@@ -142,31 +142,36 @@ pub async fn handle_tool_execute_before(
     input: &ToolPolicyInput,
 ) -> Result<PreToolDecision, PermissionError> {
     let call = input.call();
+    let session_id = input.caller().session_id();
+    let turn_id = input.origin().turn_id().map(|id| id.as_str());
+    let tool_name = call.name.as_str();
+    let call_id = crate::diagnostic_id(call.call_id.as_str());
+    agent_telemetry::event!(
+        Info,
+        "permission_evaluation_triggered",
+        session_id = session_id,
+        optional_turn_id = turn_id,
+        call_id = call.call_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         event = "tool.execute.before",
-        session_id = %input.caller().session_id(),
-        turn_id = input.origin().turn_id().map(|id| id.as_str()),
-        call_id = %call.call_id.as_str(),
-        tool_name = %call.name.as_str(),
+        session_id = %session_id, turn_id, call_id, tool_name,
         "permission_evaluation_triggered"
     );
     // plan 模式的两个工具由权限插件自己提供，交互式问答工具本身就是用户作答的通道：
     // 执行前都不经过权限判断，否则提问登记会被推迟到审批之后。
     // 退出 plan 模式先经过 permission.plan_mode.exit：没有监听器时直接退出；监听器要求确认时
     // 转成询问，由工具运行时发起审批，批准后才执行退出。进入 plan 模式和问答工具保持直接允许。
-    if call.name.as_str() == EXIT_PLAN_MODE {
-        return Ok(plan_mode_exit_decision(
-            evaluate.plan_exit_context(),
-            input.caller().session_id().as_str(),
-        )
-        .await);
+    if tool_name == EXIT_PLAN_MODE {
+        let context = evaluate.plan_exit_context();
+        return Ok(plan_mode_exit_decision(context, session_id.as_str()).await);
     }
-    if is_exempt_from_permission(call.name.as_str()) {
+    if is_exempt_from_permission(tool_name) {
         return Ok(PreToolDecision::Allow);
     }
     // 工具插件在装配时登记豁免：命中则跳过权限判断，不进入四层编排，也不触发结论改写。
-    if evaluate.is_tool_exempt(input.registration().source(), call.name.as_str()) {
+    if evaluate.is_tool_exempt(input.registration().source(), tool_name) {
         return Ok(PreToolDecision::Allow);
     }
     let summary = match evaluate
@@ -175,28 +180,37 @@ pub async fn handle_tool_execute_before(
     {
         Ok(summary) => summary,
         Err(error) => {
+            agent_telemetry::event!(
+                Error,
+                "permission_evaluation_failed",
+                session_id = session_id,
+                optional_turn_id = turn_id,
+                call_id = call.call_id.as_str(),
+                error_type = permission_error_type(&error),
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
-                session_id = %input.caller().session_id(),
-                turn_id = input.origin().turn_id().map(|id| id.as_str()),
-                call_id = %call.call_id.as_str(),
-                tool_name = %call.name.as_str(),
-                error.type = permission_error_type(&error),
+                session_id = %session_id, turn_id, call_id, tool_name,
+                "error.type" = permission_error_type(&error),
                 "permission_evaluation_failed"
             );
             return Err(error);
         }
     };
+    agent_telemetry::event!(
+        Info,
+        "permission_decided",
+        session_id = session_id,
+        optional_turn_id = turn_id,
+        call_id = call.call_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
-        session_id = %input.caller().session_id(),
-        turn_id = input.origin().turn_id().map(|id| id.as_str()),
-        call_id = %call.call_id.as_str(),
-        tool_name = %call.name.as_str(),
+        session_id = %session_id, turn_id, call_id, tool_name,
         decision = %decision_name(&summary.decision),
         original_decision = %decision_name(&summary.original_decision),
         rewritten = (summary.decision != summary.original_decision),
-        mode_id = %summary.mode_id,
+        mode_id = crate::diagnostic_id(&summary.mode_id),
         decided_by = summary.source.name(),
         rule_vote = ?summary.rule_vote,
         "permission_decided"

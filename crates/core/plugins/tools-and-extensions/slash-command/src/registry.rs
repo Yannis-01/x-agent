@@ -277,20 +277,15 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
                 .clone()
                 // 终点取链上传下来的 content：这样 Around 监听者用 next.run 传入的新
                 // 参数、以及 Mapper 监听者对 args 的改写，都能成为最终内容。
-                .waterfall::<SlashCommandBeforeSubmitEvent, _, _>(
-                    args,
-                    move |args| async move { Ok(args.content.clone()) },
-                )
+                .waterfall::<SlashCommandBeforeSubmitEvent, _, _>(args, move |args| async move {
+                    Ok(args.content.clone())
+                })
                 .await;
             Ok(SlashCommandResult::Submit(match rewritten {
                 Ok(content) => content,
-                Err(error) => {
+                Err(_) => {
                     // 挂点出错时保留处理程序给出的内容，不让扩展故障吞掉这次调用。
-                    tracing::warn!(
-                        command = %name,
-                        error = %error,
-                        "slash before-submit hook failed"
-                    );
+                    warn_command!("hook_dispatch", "slash before-submit hook failed");
                     content
                 }
             }))

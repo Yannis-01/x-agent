@@ -556,7 +556,8 @@ impl LanguageService for Host {
             if server.open_or_change(path, &text, true).await.is_err()
                 || server.saved(path).await.is_err()
             {
-                tracing::debug!("a document change could not be forwarded to the language server");
+                lsp_log!(Debug =>
+                    "a document change could not be forwarded to the language server");
             }
         })
     }

@@ -3,7 +3,7 @@
 use std::{convert::Infallible, io, sync::Arc};
 
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LoopPromptArgs, LoopPromptWaterfall,
+    AgentLoopStartEvent, LoopPromptArgs, LoopPromptWaterfall,
 };
 use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, FeatureFlagSdk, FeatureRegistry, SettingsProvider,
@@ -16,23 +16,26 @@ use context_management_contracts::{
     context::service::ContextAttachmentsService,
     context::service::context_attachments::AttachmentCollectEvent,
     memory::{
-        MemoryDeleteEvent, MemoryDeletePayload, MemoryFirstRecallEvent, MemoryFirstRecallPayload,
-        MemoryIndexService, MemoryRecallEvent, MemoryRecallPayload, MemoryRulesService,
-        MemoryStatsService, MemoryWorkspaceService,
+        AgentMemoryScope, MemoryDeleteEvent, MemoryDeletePayload, MemoryFirstRecallEvent,
+        MemoryFirstRecallPayload, MemoryIndexService, MemoryRecallEvent, MemoryRecallPayload,
+        MemoryRulesService, MemoryStatsService, MemoryWorkspaceService,
     },
     session::service::{SessionClosedEvent, SessionService},
     session::{AttachmentMessage, SessionError},
 };
 use cordis_plugin_sdk::{
-    Context, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+    CallbackError, Context, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    Service,
 };
 use core_runtime_services::http_server::HttpServerService;
 use fs_contracts::services::FileSystemService;
 use model_access_contracts::inference::{AdapterMessage, MessageContent, Role};
 use tracing::{debug, warn};
 
+use crate::memory_experience::is_main_query_source;
 use crate::memory_workspace::{
-    MemoryEventEmitter, MemorySettings, MemoryWorkspace, MemoryWorkspaceConfig,
+    ATTACHMENT_INSTRUCTIONS, InstructionAttachmentSerializer, MemoryEventEmitter, MemorySettings,
+    MemoryWorkspace, MemoryWorkspaceConfig,
     recall::{
         ATTACHMENT_CONDITIONAL_RULES, ATTACHMENT_NESTED_MEMORY, ATTACHMENT_RELEVANT_MEMORIES,
     },
@@ -51,6 +54,7 @@ impl MemoryEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_delete_event_dispatch_failed");
             debug!("memory_delete_event_dispatch_failed");
         }
     }
@@ -63,6 +67,7 @@ impl MemoryEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_recall_event_dispatch_failed");
             debug!("memory_recall_event_dispatch_failed");
         }
     }
@@ -76,6 +81,7 @@ impl MemoryEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_first_recall_event_dispatch_failed");
             debug!("memory_first_recall_event_dispatch_failed");
         }
     }
@@ -111,15 +117,31 @@ fn register_listeners(
     sessions: Option<Arc<SessionService>>,
     settings_provider: Option<Arc<SettingsProvider>>,
 ) -> io::Result<()> {
+    register_agent_memory_observer(context, workspace)?;
+    register_prompt_waterfall_listener(
+        context,
+        workspace,
+        sessions.clone(),
+        settings_provider.clone(),
+    )?;
+    register_attachment_collect_listener(context, workspace, sessions, settings_provider)?;
+    register_session_closed_listener(context, workspace)?;
+    Ok(())
+}
+
+fn register_prompt_waterfall_listener(
+    context: &PluginRunContext,
+    workspace: &Arc<MemoryWorkspace>,
+    sessions: Option<Arc<SessionService>>,
+    settings_provider: Option<Arc<SettingsProvider>>,
+) -> io::Result<()> {
     let prompt_workspace = Arc::clone(workspace);
-    let prompt_sessions = sessions.clone();
-    let prompt_settings = settings_provider.clone();
     context
         .on(
             Listener::<LoopPromptWaterfall>::around(move |_, args: LoopPromptArgs, next| {
                 let workspace = Arc::clone(&prompt_workspace);
-                let sessions = prompt_sessions.clone();
-                let settings = prompt_settings.clone();
+                let sessions = sessions.clone();
+                let settings = settings_provider.clone();
                 Box::pin(async move {
                     if let Some(sessions) = sessions
                         && let Ok(directory) = sessions.api.get_cwd(&args.session_id)
@@ -142,51 +164,69 @@ fn register_listeners(
             .options(ListenerOptions::global()),
         )
         .map_err(io::Error::other)?;
+    Ok(())
+}
 
+fn register_attachment_collect_listener(
+    context: &PluginRunContext,
+    workspace: &Arc<MemoryWorkspace>,
+    sessions: Option<Arc<SessionService>>,
+    settings_provider: Option<Arc<SettingsProvider>>,
+) -> io::Result<()> {
     let collect_workspace = Arc::clone(workspace);
-    let collect_sessions = sessions;
-    let collect_settings = settings_provider;
     context
         .on(Listener::<AttachmentCollectEvent>::mapper(
             move |_, mut payload: AttachmentCollectPayload| {
                 let workspace = Arc::clone(&collect_workspace);
-                let sessions = collect_sessions.clone();
-                let settings = collect_settings.clone();
+                let sessions = sessions.clone();
+                let settings = settings_provider.clone();
                 async move {
                     let session_id = payload.session_id.clone();
+                    let directory = sessions
+                        .as_ref()
+                        .and_then(|sessions| sessions.api.get_cwd(&session_id).ok())
+                        .map(|path| path.to_string_lossy().into_owned());
+                    let mut prompt_text = String::new();
+                    if let AttachmentCollectPhase::UserPromptSubmit { prompt } = &payload.phase {
+                        prompt_text = prompt.text.clone();
+                        if !prompt.text.trim().is_empty()
+                            && let Some(directory) = directory.as_deref()
+                        {
+                            workspace
+                                .resolve_directory_settings(settings.as_deref(), directory)
+                                .await;
+                            workspace.start_relevant_memory_prefetch(
+                                &session_id,
+                                directory,
+                                &prompt.text,
+                                &payload.messages,
+                                payload.cancellation.clone(),
+                            );
+                        }
+                    }
+                    if is_main_query_source(&payload.query_source.0)
+                        && let Some(directory) = directory.as_deref()
+                    {
+                        payload.attachments.extend(
+                            workspace.collect_instruction_attachments_scoped(
+                                &session_id,
+                                directory,
+                                false,
+                            ),
+                        );
+                    }
                     match &payload.phase {
-                        AttachmentCollectPhase::UserPromptSubmit { prompt } => {
-                            let mut directory_for_rules: Option<String> = None;
-                            if !prompt.text.trim().is_empty()
-                                && let Some(sessions) = sessions
-                                && let Ok(directory) = sessions.api.get_cwd(&session_id)
-                            {
-                                let directory_text = directory.to_string_lossy();
-                                workspace
-                                    .resolve_directory_settings(
-                                        settings.as_deref(),
-                                        &directory_text,
-                                    )
-                                    .await;
-                                workspace.start_relevant_memory_prefetch(
-                                    &session_id,
-                                    &directory_text,
-                                    &prompt.text,
-                                    &payload.messages,
-                                    payload.cancellation.clone(),
-                                );
-                                directory_for_rules = Some(directory_text.into_owned());
-                            }
+                        AttachmentCollectPhase::UserPromptSubmit { .. } => {
                             payload.attachments.extend(
                                 workspace
                                     .take_ready_relevant_memories(&session_id, &payload.messages),
                             );
-                            if let Some(directory) = directory_for_rules {
+                            if let Some(directory) = directory.as_deref() {
                                 payload.attachments.extend(
                                     workspace.collect_conditional_rule_attachments(
                                         &session_id,
-                                        &directory,
-                                        &prompt.text,
+                                        directory,
+                                        &prompt_text,
                                         &payload.messages,
                                     ),
                                 );
@@ -198,14 +238,11 @@ fn register_listeners(
                                 workspace
                                     .take_ready_relevant_memories(&session_id, &payload.messages),
                             );
-                            if let Some(sessions) = sessions.as_ref()
-                                && let Ok(directory) = sessions.api.get_cwd(&session_id)
-                            {
-                                let directory_text = directory.to_string_lossy();
+                            if let Some(directory) = directory.as_deref() {
                                 payload.attachments.extend(
                                     workspace.collect_conditional_rule_attachments(
                                         &session_id,
-                                        &directory_text,
+                                        directory,
                                         "",
                                         &payload.messages,
                                     ),
@@ -223,7 +260,13 @@ fn register_listeners(
         )
         .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
+    Ok(())
+}
 
+fn register_session_closed_listener(
+    context: &PluginRunContext,
+    workspace: &Arc<MemoryWorkspace>,
+) -> io::Result<()> {
     let closed_workspace = Arc::clone(workspace);
     context
         .on(
@@ -231,6 +274,39 @@ fn register_listeners(
                 let session_id: SessionId = SessionEventEnvelope::session_id(&envelope);
                 closed_workspace.reset_session(&session_id);
                 async { Ok(()) }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Bind each session to the agent memory scope of its active agent instance.
+fn register_agent_memory_observer(
+    context: &PluginRunContext,
+    workspace: &Arc<MemoryWorkspace>,
+) -> io::Result<()> {
+    let observing = Arc::clone(workspace);
+    context
+        .on(
+            Listener::<AgentLoopStartEvent>::observer(move |_, payload| {
+                let workspace = Arc::clone(&observing);
+                async move {
+                    let session_id = payload.properties.session_id;
+                    let agent = &payload.properties.agent_context;
+                    match agent
+                        .presenter
+                        .memory
+                        .as_deref()
+                        .and_then(AgentMemoryScope::parse)
+                    {
+                        Some(scope) => {
+                            workspace.record_agent_memory(&session_id, &agent.agent_type, scope);
+                        }
+                        None => workspace.forget_agent_memory(&session_id),
+                    }
+                    Ok::<(), CallbackError>(())
+                }
             })
             .options(ListenerOptions::global()),
         )
@@ -252,11 +328,25 @@ fn register_attachment_serializers(context: &PluginRunContext) {
             .register_attachment_serialize_service(subtype, Box::new(MemoryAttachmentSerializer))
             .is_err()
         {
+            agent_telemetry::event!(Warn, "memory_attachment_serializer_register_failed");
             warn!(
                 attachment_subtype = subtype,
                 "memory_attachment_serializer_register_failed"
             );
         }
+    }
+    if attachments
+        .api
+        .register_attachment_serialize_service(
+            ATTACHMENT_INSTRUCTIONS,
+            Box::new(InstructionAttachmentSerializer),
+        )
+        .is_err()
+    {
+        warn!(
+            attachment_subtype = ATTACHMENT_INSTRUCTIONS,
+            "memory_attachment_serializer_register_failed"
+        );
     }
 }
 

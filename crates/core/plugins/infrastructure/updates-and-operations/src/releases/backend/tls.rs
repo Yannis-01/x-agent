@@ -15,6 +15,7 @@ const MAX_CA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) fn client_config() -> io::Result<ClientConfig> {
     let native = rustls_native_certs::load_native_certs();
     if !native.errors.is_empty() {
+        agent_telemetry::event!(Warn, "could not load some native release CA certificates");
         tracing::warn!(
             count = native.errors.len(),
             "could not load some native release CA certificates"
@@ -57,6 +58,7 @@ fn append_bundle(roots: &mut RootCertStore, path: &Path, source: &str, optional:
         Ok(bundle) => roots.extend(bundle.roots),
         Err(error) if optional && error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
+            agent_telemetry::event!(Warn, "ignoring unreadable or invalid release CA bundle");
             tracing::warn!(source, kind = ?error.kind(), "ignoring unreadable or invalid release CA bundle")
         }
     }

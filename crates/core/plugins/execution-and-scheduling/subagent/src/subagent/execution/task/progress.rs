@@ -211,6 +211,10 @@ impl SubagentProgress {
             (handle, progress)
         };
         if self.task_runtime.progress(&handle, progress).is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "the subagent progress could not be reported to the task registry",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,"the subagent progress could not be reported to the task registry");
         }

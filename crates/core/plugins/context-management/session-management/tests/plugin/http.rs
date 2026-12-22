@@ -119,8 +119,8 @@ async fn the_delete_endpoint_is_served_on_both_versions() {
 }
 
 #[tokio::test]
-async fn list_takes_numeric_params_as_numbers_and_rejects_negative_ones() {
-    let (_dir, routes, _runtime) = mount().await;
+async fn list_treats_negative_limit_as_unbounded_and_rejects_other_negative_bounds() {
+    let (_dir, routes, runtime) = mount().await;
     // 契约把这些参数声明成 JSON number：小数被接受，并按整数毫秒 / 条数处理。
     let (status, listed) = call(
         &routes,
@@ -130,7 +130,40 @@ async fn list_takes_numeric_params_as_numbers_and_rejects_negative_ones() {
     )
     .await;
     assert_eq!(status, 200_u16, "{listed}");
-    for query in ["offset=-1", "start=-1", "limit=-2.5", "end=-0.5"] {
+    for index in 0_usize..3_usize {
+        let id = create_session(&runtime).await;
+        append_messages(
+            &runtime,
+            &id,
+            vec![support::user_message(
+                &format!("m{index}"),
+                &format!("hello {index}"),
+            )],
+        )
+        .await;
+    }
+    let (status, all) = call(
+        &routes,
+        LIST,
+        "/api/v1/session?scope=all&limit=999999",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{all}");
+    assert!(
+        all.as_array().is_some_and(|items| items.len() >= 3_usize),
+        "{all}"
+    );
+    let (status, one) = call(&routes, LIST, "/api/v1/session?scope=all&limit=1", None).await;
+    assert_eq!(status, 200_u16, "{one}");
+    assert_eq!(one.as_array().map(Vec::len), Some(1_usize), "{one}");
+    // 负 limit 按未传处理：不限制条数，与超大 limit 返回同一集合。
+    for query in ["scope=all&limit=-1", "scope=all&limit=-2.5"] {
+        let (status, body) = call(&routes, LIST, &format!("/api/v1/session?{query}"), None).await;
+        assert_eq!(status, 200_u16, "{query}: {body}");
+        assert_eq!(body, all, "{query}: {body}");
+    }
+    for query in ["offset=-1", "start=-1", "end=-0.5"] {
         let (status, body) = call(&routes, LIST, &format!("/api/v1/session?{query}"), None).await;
         assert_eq!(status, 400_u16, "{query}: {body}");
         assert_error(&body, "invalid_request", "session.invalid_request");
@@ -154,6 +187,13 @@ async fn session_queries_keep_explicit_false_and_support_both_versions() {
         .await;
         assert_eq!(status, 200, "{version}: {items}");
         assert_eq!(items[0]["id"], id.as_str(), "{items}");
+        for key in ["fileSize", "messageCount"] {
+            if let Some(number) = items[0].get(key) {
+                assert!(number.is_u64(), "{key}: {number}");
+            }
+        }
+        serde_json::from_value::<core_wire::responses::session::SessionListResponse200>(items)
+            .unwrap();
 
         let route = format!("{list}/{{sessionID}}/message");
         let path = format!("{list}/{id}/message");

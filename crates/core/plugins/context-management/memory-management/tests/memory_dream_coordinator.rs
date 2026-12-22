@@ -1,11 +1,12 @@
 use std::{
     fs,
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 
 use codeagent_plugin_memory_management::memory_dream::{
-    DreamConfig, DreamEventEmitter, DreamExecutionOutcome, DreamExecutor, DreamRequest,
-    DreamScheduleConfig, MemoryDream, ProcessProbe,
+    DreamConfig, DreamEventEmitter, DreamExecutionOutcome, DreamExecutor, DreamGateReason,
+    DreamRequest, DreamScheduleConfig, MemoryDream, ProcessProbe,
 };
 use context_management_contracts::BoxFuture;
 use context_management_contracts::memory::MemoryError;
@@ -107,6 +108,22 @@ fn config() -> DreamConfig {
         idle_timeout_ms: 500_i64,
         ..DreamConfig::default()
     }
+}
+
+fn current_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn set_mtime(path: &std::path::Path, modified: SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
 }
 
 fn request(memory_dir: &str) -> DreamRequest {
@@ -228,7 +245,7 @@ fn prepare_schedule_respects_gate_and_lock() {
     let memory_dir = temp.path().join("memory");
     fs::create_dir_all(&memory_dir).unwrap();
     let workspace = MemoryDream::new(config());
-    let probe = FakeProbe(false);
+    let probe = FakeProbe(true);
     let (decision, prior) =
         workspace.prepare_schedule(&memory_dir.to_string_lossy(), 10_000_000_i64, 2_u32, &probe);
     assert!(decision.allowed);
@@ -242,4 +259,118 @@ fn prepare_schedule_respects_gate_and_lock() {
     let (decision, _) =
         workspace.prepare_schedule(&memory_dir.to_string_lossy(), 10_000_000_i64, 2_u32, &probe);
     assert!(!decision.allowed);
+}
+
+#[test]
+fn reclaimed_lock_does_not_hold_min_hours_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory_dir = temp.path().join("memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+    let lock = memory_dir.join(".consolidate-lock");
+    let mut cfg = config();
+    cfg.schedule.min_hours = 24_u32;
+    cfg.schedule.min_sessions = 5_u32;
+    let workspace = MemoryDream::new(cfg);
+    let now = current_ms();
+
+    // Fresh mtime but dead/invalid PID: reclaimable and not blocked by 24h.
+    fs::write(&lock, "999999").unwrap();
+    let (decision, prior) =
+        workspace.prepare_schedule(&memory_dir.to_string_lossy(), now, 5_u32, &FakeProbe(false));
+    assert!(decision.allowed, "{decision:?}");
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap().trim(),
+        std::process::id().to_string()
+    );
+    assert!(prior.is_some());
+
+    // Fresh mtime and unparseable body are also reclaimable even if the probe
+    // would report any PID alive.
+    fs::write(&lock, "not-a-pid").unwrap();
+    let (decision, _) =
+        workspace.prepare_schedule(&memory_dir.to_string_lossy(), now, 5_u32, &FakeProbe(true));
+    assert!(decision.allowed, "{decision:?}");
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap().trim(),
+        std::process::id().to_string()
+    );
+
+    // A live fresh holder still blocks and its lock stays untouched.
+    fs::write(&lock, "4242").unwrap();
+    let before_mtime = fs::metadata(&lock).unwrap().modified().unwrap();
+    let (decision, prior) =
+        workspace.prepare_schedule(&memory_dir.to_string_lossy(), now, 5_u32, &FakeProbe(true));
+    assert!(!decision.allowed);
+    assert_eq!(decision.reason, DreamGateReason::NotEnoughHours);
+    assert!(prior.is_none());
+    assert_eq!(fs::read_to_string(&lock).unwrap().trim(), "4242");
+    assert_eq!(
+        fs::metadata(&lock).unwrap().modified().unwrap(),
+        before_mtime
+    );
+
+    // Stale (>1h) live holder is reclaimable even under the 24h min-hours gate.
+    set_mtime(
+        &lock,
+        SystemTime::now() - Duration::from_secs(2 * 3_600_u64),
+    );
+    let (decision, prior) =
+        workspace.prepare_schedule(&memory_dir.to_string_lossy(), now, 5_u32, &FakeProbe(true));
+    assert!(decision.allowed, "{decision:?}");
+    assert!(prior.unwrap_or(0_i64) > 0_i64);
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap().trim(),
+        std::process::id().to_string()
+    );
+}
+
+#[tokio::test]
+async fn aborting_in_flight_task_rolls_back_lock_and_emits_aborted() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory_dir = temp.path().join("memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+    let lock = memory_dir.join(".consolidate-lock");
+    let old_time = SystemTime::now() - Duration::from_secs(48 * 3_600_u64);
+    fs::write(&lock, "999999").unwrap();
+    set_mtime(&lock, old_time);
+    let old_ms = codeagent_plugin_memory_management::memory_dream::file_mtime_ms(&lock).unwrap();
+
+    let emitter = Arc::new(RecordingEmitter::default());
+    let workspace = MemoryDream::new(config()).with_event_emitter(emitter.clone());
+    let (decision, prior) = workspace.prepare_schedule(
+        &memory_dir.to_string_lossy(),
+        current_ms(),
+        2_u32,
+        &FakeProbe(false),
+    );
+    assert!(decision.allowed);
+    let mut req = request(&memory_dir.to_string_lossy());
+    req.prior_mtime_ms = prior.unwrap_or(0_i64);
+    assert_eq!(req.prior_mtime_ms, old_ms);
+
+    let executor = FakeExecutor {
+        fail: false,
+        delay_ms: 10_000_u64,
+    };
+    let task_workspace = workspace.clone();
+    let handle = tokio::spawn(async move {
+        let _ = task_workspace.run_dream_task(req, &executor).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50_u64)).await;
+    assert_eq!(
+        workspace.task_state("op-1").unwrap().status,
+        context_management_contracts::memory::DreamTaskStatus::Running
+    );
+    handle.abort();
+    let _ = handle.await;
+
+    assert_eq!(emitter.aborted.lock().unwrap().len(), 1_usize);
+    assert!(emitter.failed.lock().unwrap().is_empty());
+    assert!(emitter.completed.lock().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "");
+    let restored_ms =
+        codeagent_plugin_memory_management::memory_dream::file_mtime_ms(&lock).unwrap();
+    assert!(restored_ms.abs_diff(old_ms) <= 1_000_u64);
+    assert!(!memory_dir.join("dream-reports").exists());
+    assert!(workspace.task_state("op-1").is_none());
 }

@@ -236,6 +236,11 @@ pub(crate) fn register(
                     )
                     .await
                     {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the teammate heartbeat attachment could not be collected",
+                            session_id = &payload.session_id,
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             session_id = %payload.session_id,

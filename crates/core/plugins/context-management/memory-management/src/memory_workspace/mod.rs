@@ -1,7 +1,8 @@
 //! Workspace memory plugin.
 //!
-//! Discovery, scanning, prompt assembly, write gating, per-turn recall prefetch
-//! and file management HTTP endpoints for workspace memory.
+//! Discovery, scanning, prompt assembly, write gating, base instruction
+//! attachments, per-turn recall prefetch and file management HTTP endpoints
+//! for workspace memory.
 
 pub(crate) mod config;
 pub(crate) mod detect;
@@ -10,6 +11,7 @@ pub(crate) mod env_access;
 pub(crate) mod frontmatter;
 pub(crate) mod gate;
 pub mod http;
+pub(crate) mod instructions;
 pub(crate) mod recall;
 pub(crate) mod scan;
 pub(crate) mod settings;
@@ -30,6 +32,10 @@ pub use detect::{
 pub use discover::discover_memory_files;
 pub use gate::{AutoMemCanUseTool, can_use_tool, create_auto_mem_can_use_tool};
 pub use http::HTTP_ROUTES;
+pub use instructions::{
+    ATTACHMENT_GLOBAL_INSTRUCTIONS, ATTACHMENT_INSTRUCTIONS, InstructionAttachmentSerializer,
+    discover_instruction_files,
+};
 pub use recall::{
     ATTACHMENT_CONDITIONAL_RULES, ATTACHMENT_NESTED_MEMORY, ATTACHMENT_RELEVANT_MEMORIES,
     MAX_RELEVANT_MEMORIES, MAX_SESSION_BYTES, MEMORY_CHAR_BUDGET, MemoryEventEmitter,

@@ -12,7 +12,7 @@ fn config(endpoint: &str, extra: &[(&str, &str)]) -> Result<Target, ConfigError>
         .map(str::to_owned)
     })?
     .ok_or(ConfigError)?;
-    let Source::Explicit(target) = config.0 else {
+    let Source::Explicit(target) = config.source else {
         panic!()
     };
     Ok(*target)

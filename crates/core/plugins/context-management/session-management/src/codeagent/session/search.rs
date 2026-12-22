@@ -143,6 +143,7 @@ impl Session {
         }
         let candidates = prefilter(query, loaded);
         let Some(ranker) = self.inner.ranker.get() else {
+            agent_telemetry::event!(Warn, "session_search_ranker_missing");
             tracing::warn!(
                 target: LOG_TARGET,
                 query_chars = query.chars().count(),
@@ -153,11 +154,12 @@ impl Session {
         };
         let indices = match ranker.rank(query, &candidates).await {
             Ok(indices) => indices,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(Warn, "session_search_ranker_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     query_chars = query.chars().count(),
-                    error = %error,
+                    "error.type" = "ranking",
                     "session_search_ranker_failed"
                 );
                 return Ok(Vec::new());
@@ -172,6 +174,7 @@ impl Session {
             }
         }
         if ignored > 0 {
+            agent_telemetry::event!(Warn, "session_search_ranker_index_out_of_range");
             tracing::warn!(
                 target: LOG_TARGET,
                 query_chars = query.chars().count(),
@@ -192,12 +195,7 @@ impl Session {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error = ?error,
-                    "session_meta_read_failed"
-                );
+                Self::log_meta_read_failure(session_id, &error);
                 None
             }
         }
@@ -230,10 +228,15 @@ impl Session {
                 excerpt_from_entries(&entries)
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_search_excerpt_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::transcript_error_type(&error),
                     "session_search_excerpt_unavailable"
                 );
                 String::new()

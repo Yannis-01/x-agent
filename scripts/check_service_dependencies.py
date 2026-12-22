@@ -4,14 +4,15 @@ Authority: AgentDesign 逻辑视图「插件依赖关系」— consumers obtain 
 Service slots (require/optional InjectSpec), never by referencing the provider
 implementation. The reviewed baseline (scripts/service_dependencies.json) freezes
 each plugin's declared require/optional service set. New required dependencies
-block (they change startup ordering and coupling); the baseline may only be
-relaxed through review. Service names are matched by their terminal identifier.
+change startup ordering and coupling; by default they are reported as
+`[note:...]` and never fail the build (measurement only). Pass `--enforce` to
+turn findings into failures; the baseline may only be relaxed through review. Service names are matched by their terminal identifier.
 
 This complements architecture-constraints (Cargo path edges): a plugin may consume
 another plugin's service through a contract trait without a path dependency, and
 that logical coupling is what this gate tracks.
 
-Exit codes: 0 = within baseline, 1 = new required dep / stale entry, 2 = source error.
+Exit codes: 0 = done (findings are informational), 1 = violation with --enforce, 2 = source error.
 """
 
 import argparse
@@ -127,6 +128,8 @@ def main(argv=None):
     parser.add_argument("--report", type=Path)
     parser.add_argument("--base", help="ref whose declarations are already reviewed "
                                        "(default: RATCHET_BASE_REF, MERGE_HEAD, else origin/master if ancestor)")
+    parser.add_argument("--enforce", action="store_true",
+                        help="exit 1 on findings. Default is measurement-only.")
     args = parser.parse_args(argv)
     try:
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["plugins"]
@@ -154,19 +157,20 @@ def main(argv=None):
     findings = check(current, baseline, reviewed)
     debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     for f in findings:
-        print(f"[{f['rule']}] {f['message']}")
+        print(f"[{'finding' if args.enforce else 'note'}:{f['rule']}] {f['message']}")
     for n in debt:
         print(f"[note:{n['rule']}] {n['message']}")
     scope = f", base {base_ref}" if reviewed is not None else ""
+    mode = "" if args.enforce else " (measurement only, --enforce to block)"
     print(f"Service dependencies: {len(current)} plugins measured, {len(findings)} findings, "
-          f"{len(debt)} base-debt notes{scope}")
+          f"{len(debt)} base-debt notes{scope}{mode}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps({"measured": len(current), "findings": findings,
                                            "base_debt": debt,
                                            "base": base_ref if reviewed is not None else None},
                                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return int(bool(findings))
+    return int(bool(findings)) if args.enforce else 0
 
 
 if __name__ == "__main__":

@@ -47,6 +47,12 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                         .ok()
                         .flatten()
                     else {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the permission plugin is not mounted; the tool rules of an invoked skill or command were not registered",
+                            session_id = &session_id,
+                            run_id = run_id.as_str(),
+                        );
                         tracing::warn!(
                             session_id = %session_id,
                             run_id = run_id.as_str(),
@@ -62,19 +68,35 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                     };
                     match service.apply_run_permission_rules(rules).await {
                         Ok(receipt) if receipt.skipped == 0 => {}
-                        Ok(receipt) => tracing::warn!(
-                            session_id = %session_id,
-                            run_id = run_id.as_str(),
-                            applied = receipt.applied,
-                            skipped = receipt.skipped,
-                            "some tool rules of an invoked skill or command are written incorrectly and were skipped"
-                        ),
-                        Err(error) => tracing::warn!(
-                            session_id = %session_id,
-                            run_id = run_id.as_str(),
-                            error = ?error,
-                            "the tool rules of an invoked skill or command could not be registered"
-                        ),
+                        Ok(receipt) => {
+                            agent_telemetry::event!(
+                                Warn,
+                                "some tool rules of an invoked skill or command are written incorrectly and were skipped",
+                                session_id = &session_id,
+                                run_id = run_id.as_str(),
+                            );
+                            tracing::warn!(
+                                session_id = %session_id,
+                                run_id = run_id.as_str(),
+                                applied = receipt.applied,
+                                skipped = receipt.skipped,
+                                "some tool rules of an invoked skill or command are written incorrectly and were skipped"
+                            )
+                        },
+                        Err(_) => {
+                            agent_telemetry::event!(
+                                Warn,
+                                "the tool rules of an invoked skill or command could not be registered",
+                                session_id = &session_id,
+                                run_id = run_id.as_str(),
+                            );
+                            tracing::warn!(
+                                session_id = %session_id,
+                                run_id = run_id.as_str(),
+                                "error.type" = "rule_registration",
+                                "the tool rules of an invoked skill or command could not be registered"
+                            )
+                        },
                     }
                     Ok(())
                 }
@@ -95,6 +117,11 @@ pub(crate) fn mount(context: &PluginRunContext) -> Result<(), ExtensionError> {
                         args.request
                             .tools
                             .retain(|tool| !disallowed.contains(tool.name.as_str()));
+                        agent_telemetry::event!(
+                            Debug,
+                            "tools withheld from a model request",
+                            session_id = args.session_id.as_str(),
+                        );
                         tracing::debug!(
                             session_id = args.session_id.as_str(),
                             removed = before - args.request.tools.len(),

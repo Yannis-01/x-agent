@@ -46,6 +46,10 @@ impl Plugin for LlmRequestPlugin {
                         tokio::task::spawn_blocking(move || thread.join()).await,
                         Ok(Ok(()))
                     ) {
+                        agent_telemetry::event!(
+                            Warn,
+                            "model request recorder stopped unexpectedly",
+                        );
                         tracing::warn!("model request recorder stopped unexpectedly");
                     }
                 }

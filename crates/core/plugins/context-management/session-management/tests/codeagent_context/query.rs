@@ -19,21 +19,29 @@ use tower::ServiceExt;
 
 /// 转录存储只接受 UUID 形状的会话 ID。
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
-const ROUTE: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/context");
+const V1: &str = "/api/v1/session/{sessionID}/context";
+const V2: &str = "/api/v2/session/{sessionID}/context";
 
 /// 向已注册的 router 发请求，返回状态码与 JSON 响应体。
 async fn call(routes: &support::http::RecordedRoutes, path: &str) -> (u16, Value) {
     let router = routes
-        .router(ROUTE.0.clone(), ROUTE.1)
+        .router(
+            Method::GET,
+            if path.starts_with("/api/v2/") { V2 } else { V1 },
+        )
         .expect("the context endpoint should be registered");
     let request = Request::builder()
-        .method(ROUTE.0)
+        .method(Method::GET)
         .uri(path)
         .body(Body::empty())
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    if status == 200 {
+        serde_json::from_slice::<core_wire::responses::session::SessionContextResponse200>(&bytes)
+            .expect("context response must decode with the SDK contract");
+    }
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
 }
@@ -105,7 +113,58 @@ async fn context_query_without_subscribers_returns_the_plain_body() {
     let (status, body) = call(&routes, &path).await;
     assert_eq!(status, 200, "unexpected response: {body}");
     // 没有订阅方时字段保持契约里的空值，不报错。
-    assert!(body["autoCompactThreshold"].is_null(), "{body}");
+    assert_eq!(body.get("autoCompactThreshold"), Some(&Value::Null));
+    assert_eq!(body["attachments"], json!([]));
+    assert!(body.get("compact").is_none());
+    assert!(body.get("summary").is_none());
+    let v2 = format!("/api/v2/session/{SESSION_ID}/context?directory=%2Ftmp&workspace=demo");
+    let (status, second) = call(&routes, &v2).await;
+    assert_eq!(status, 200);
+    assert_eq!(second, body);
+}
+
+/// 不存在的会话：200 默认上下文，不打开/创建会话，也不产生上下文句柄。
+#[tokio::test]
+async fn context_query_unknown_session_returns_inactive_default_without_side_effects() {
+    let routes = support::http::RecordedRoutes::default();
+    let fake = Arc::new(support::FakeSession::new());
+    let (_runtime, root, _context) = mounted_with_setup(fake, FakePrompt::new("SYS"), {
+        let routes = routes.clone();
+        move |root| async move {
+            root.plugin(support::http::FakeHttpPlugin { routes }, ())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    let missing = "non-existent-session-id-12345";
+    let path = format!("/api/v2/session/{missing}/context?directory=%2Ftmp");
+    let (status, body) = call(&routes, &path).await;
+    assert_eq!(status, 200, "unexpected response: {body}");
+    assert_eq!(body["session_id"], missing);
+    assert_eq!(body["summary"], "Session not active");
+    assert!(body["token_budget"].is_object(), "{body}");
+    assert_eq!(body["token_budget"]["used"], 0, "{body}");
+    assert_eq!(body["token_budget"]["available"], 0, "{body}");
+    assert_eq!(body["token_budget"]["percentage"], 0, "{body}");
+    assert_eq!(body["attachments"], json!([]));
+    assert!(body.get("error").is_none(), "{body}");
+    assert_eq!(
+        body.as_object().map(serde_json::Map::len),
+        Some(4_usize),
+        "其他字段应缺省: {body}"
+    );
+    let sessions = root
+        .service_snapshot::<SessionService>()
+        .expect("SessionService should be published");
+    assert!(
+        !sessions
+            .api
+            .session_exists(&SessionId::from(missing))
+            .await
+            .expect("session existence query"),
+        "查询上下文不应物化会话"
+    );
 }
 
 #[tokio::test]

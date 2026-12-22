@@ -132,6 +132,33 @@ fn vote(vote: DecisionVote, reason: String) -> VoteWithReason {
     VoteWithReason { vote, reason }
 }
 
+/// 询问原因里携带匹配规则原始内容的分隔符。
+///
+/// 审批插件据此还原用户看到的规则内容（例如 `python:*`），用于危险操作标记；规则 ID 是
+/// `来源/原文` 的拼接，不能直接当规则内容使用。
+pub const ASK_RULE_CONTENT_SEPARATOR: &str = " | rule: ";
+
+/// 把规则转换成规则字符串里的内容部分；工具级规则没有内容时返回 None。
+fn ask_rule_content(rule: &CompiledRule) -> Option<String> {
+    rule.spec
+        .parameters
+        .get("pattern")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// 生成带规则内容的询问原因；工具级规则没有内容，原因里只有规则 ID。
+fn ask_vote(rule: &CompiledRule) -> VoteWithReason {
+    let reason = match ask_rule_content(rule) {
+        Some(content) => format!(
+            "ask rule matched: {}{ASK_RULE_CONTENT_SEPARATOR}{content}",
+            rule.spec.id
+        ),
+        None => format!("ask rule matched: {}", rule.spec.id),
+    };
+    vote(DecisionVote::Ask, reason)
+}
+
 /// 按设计稿的顺序判断多层规则，得到结果 A：
 /// 内置拒绝 → 用户拒绝 → 内置询问（可被覆盖）→ 用户询问 → 用户允许 → 都未命中时为询问。
 /// 层与层之间合并使用，不按层覆盖。
@@ -156,7 +183,12 @@ pub(super) async fn evaluate_permission_rules(
                     ));
                 }
                 (true, DecisionVote::Ask) => {
-                    builtin_ask.get_or_insert_with(|| rule.spec.id.clone());
+                    builtin_ask.get_or_insert_with(|| match ask_rule_content(rule) {
+                        Some(content) => {
+                            format!("{}{ASK_RULE_CONTENT_SEPARATOR}{content}", rule.spec.id)
+                        }
+                        None => rule.spec.id.clone(),
+                    });
                 }
                 (false, DecisionVote::Allow)
                     if rule.spec.matcher_id != TOOL_NAME_MATCHER_ID && !is_wildcard_allow(rule) =>
@@ -184,12 +216,7 @@ pub(super) async fn evaluate_permission_rules(
                 continue;
             }
             match rule.spec.behavior {
-                DecisionVote::Ask => {
-                    return Ok(vote(
-                        DecisionVote::Ask,
-                        format!("ask rule matched: {}", rule.spec.id),
-                    ));
-                }
+                DecisionVote::Ask => return Ok(ask_vote(rule)),
                 DecisionVote::Allow => {
                     return Ok(vote(
                         DecisionVote::Allow,

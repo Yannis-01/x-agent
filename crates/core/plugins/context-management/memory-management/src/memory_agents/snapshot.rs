@@ -9,7 +9,7 @@ use context_management_contracts::memory::{
     AgentMemoryScope, CustomAgentDefinition, MemoryError, PendingSnapshotUpdate, SnapshotAction,
     SnapshotCheckResult, SnapshotMeta, SyncedMeta,
 };
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use crate::memory_agents::{
     config::MemoryAgentsConfig,
@@ -141,6 +141,7 @@ pub(crate) fn initialize_from_snapshot(
     fs::create_dir_all(&local_dir)?;
     let snapshot_dir = snapshot_dir_for_agent(agent_type, directory)?;
     let entries = fs::read_dir(&snapshot_dir);
+    let mut copied = 0_usize;
     match entries {
         Ok(entries) => {
             for entry in entries.flatten() {
@@ -155,12 +156,17 @@ pub(crate) fn initialize_from_snapshot(
                     continue;
                 }
                 let target = local_dir.join(&name);
-                if let Err(error) = fs::copy(entry.path(), target) {
-                    warn!(error = %error, "agent_memory_snapshot_copy_failed");
+                match fs::copy(entry.path(), target) {
+                    Ok(_) => copied = copied.saturating_add(1_usize),
+                    Err(error) => {
+                        agent_telemetry::event!(Warn, "agent_memory_snapshot_copy_failed");
+                        warn!(error = %error, "agent_memory_snapshot_copy_failed");
+                    }
                 }
             }
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "agent_memory_snapshot_dir_read_failed");
             warn!(error = %error, "agent_memory_snapshot_dir_read_failed");
         }
     }
@@ -170,18 +176,55 @@ pub(crate) fn initialize_from_snapshot(
     match serde_json::to_vec_pretty(&synced) {
         Ok(bytes) => {
             if let Err(error) = fs::write(local_dir.join(".snapshot-synced.json"), bytes) {
+                agent_telemetry::event!(Warn, "agent_memory_snapshot_sync_meta_failed");
                 warn!(error = %error, "agent_memory_snapshot_sync_meta_failed");
             }
         }
-        Err(error) => warn!(error = %error, "agent_memory_snapshot_sync_meta_failed"),
+        Err(error) => {
+            agent_telemetry::event!(Warn, "agent_memory_snapshot_sync_meta_failed");
+            warn!(error = %error, "agent_memory_snapshot_sync_meta_failed")
+        }
     }
     if let Err(error) = validate_memory_index(&local_dir) {
+        agent_telemetry::event!(Warn, "agent_memory_snapshot_index_validate_failed");
         warn!(
             error = error.kind(),
             "agent_memory_snapshot_index_validate_failed"
         );
     }
+    info!(
+        target: "codeagent_memory_agents",
+        agent_type = %agent_type,
+        files_copied = copied,
+        "agent_memory_snapshot_initialized"
+    );
     Ok(())
+}
+
+fn snapshot_action_name(action: SnapshotAction) -> &'static str {
+    match action {
+        SnapshotAction::None => "none",
+        SnapshotAction::Initialize => "initialize",
+        SnapshotAction::PromptUpdate => "prompt-update",
+    }
+}
+
+fn log_snapshot_action(agent_type: &str, action: SnapshotAction, timestamp: Option<&str>) {
+    match action {
+        SnapshotAction::None => debug!(
+            target: "codeagent_memory_agents",
+            agent_type = %agent_type,
+            action = snapshot_action_name(action),
+            "agent_memory_snapshot_checked"
+        ),
+        SnapshotAction::Initialize | SnapshotAction::PromptUpdate => info!(
+            target: "codeagent_memory_agents",
+            agent_type = %agent_type,
+            action = snapshot_action_name(action),
+            snapshot_timestamp = timestamp.unwrap_or_default(),
+            "agent_memory_snapshot_checked"
+        ),
+    }
 }
 
 /// Check and initialize snapshots for custom agent definitions (only `user` scope).
@@ -190,6 +233,9 @@ pub fn initialized_agent_memory_snapshots(
     agents: &[CustomAgentDefinition],
     directory: &str,
 ) -> Result<Vec<CustomAgentDefinition>, MemoryError> {
+    if !config.auto_memory_enabled() {
+        return Ok(agents.to_vec());
+    }
     let mut output = Vec::with_capacity(agents.len());
     for agent in agents {
         let mut updated = agent.clone();
@@ -203,6 +249,11 @@ pub fn initialized_agent_memory_snapshots(
             AgentMemoryScope::User,
             directory,
         )?;
+        log_snapshot_action(
+            &agent.agent_type,
+            check.action,
+            check.snapshot_timestamp.as_deref(),
+        );
         match check.action {
             SnapshotAction::Initialize => {
                 if let Some(timestamp) = check.snapshot_timestamp.as_deref() {

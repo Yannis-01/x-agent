@@ -193,6 +193,7 @@ async fn dispatch_tool_hook(
     match bridge.invoke(request).await {
         Ok(response) => ToolHookDispatch::Done(response),
         Err(error) => {
+            agent_telemetry::event!(Warn, "extension.unavailable: hook dispatch failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event,
@@ -1534,6 +1535,7 @@ async fn session_info_body(bridge: &SidecarBridge, body: Value) -> Value {
     )
     .is_err()
     {
+        agent_telemetry::event!(Warn, "extension session info patch was invalid");
         tracing::warn!(target: LOG_TARGET, "extension session info patch was invalid");
         return view["info"].take();
     }
@@ -1568,6 +1570,7 @@ async fn compacting_instructions(
     )
     .is_err()
     {
+        agent_telemetry::event!(Warn, "extension compacting patch was invalid");
         tracing::warn!("extension compacting patch was invalid");
         return None;
     }
@@ -1836,6 +1839,7 @@ async fn shell_env(
     .await?;
     let mut view = json!({"env": shell_env_view(&request.env)});
     if apply_plugin_patches(&mut view, "shell/env", HookPhase::Before, &response.plugins).is_err() {
+        agent_telemetry::event!(Warn, "extension shell env patch was invalid");
         tracing::warn!("extension shell env patch was invalid");
         return None;
     }
@@ -2008,6 +2012,12 @@ fn tool_hook_decision(bridge: &SidecarBridge, dispatch: ToolHookDispatch) -> Pre
     }
 }
 
+// 调用标识来自外部输入。只在诊断边界采用与工具运行时相同的字符和长度限制。
+fn diagnostic_id(id: &str) -> Option<&str> {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    ((1..=128).contains(&id.len()) && id.bytes().all(valid)).then_some(id)
+}
+
 async fn tool_before_hook(
     hooks: &SidecarToolHooks,
     call: &ToolCall,
@@ -2015,10 +2025,15 @@ async fn tool_before_hook(
     arguments: &Value,
     deadline: Instant,
 ) -> ToolHookDispatch {
+    agent_telemetry::event!(
+        Debug,
+        "tool before hook dispatch",
+        call_id = call.call_id.as_str()
+    );
     tracing::debug!(
         target: LOG_TARGET,
         tool = %call.name.as_str(),
-        call_id = %call.call_id.as_str(),
+        call_id = diagnostic_id(call.call_id.as_str()),
         "tool before hook dispatch"
     );
     let call_id = if call.call_id.as_str().is_empty() {
@@ -2070,10 +2085,15 @@ async fn tool_after(
     mut draft: ToolOutputDraft,
 ) -> Result<ToolOutputDraft, ToolRuntimeError> {
     let execution = input.execution();
+    agent_telemetry::event!(
+        Debug,
+        "tool after hook dispatch",
+        call_id = execution.call().call_id.as_str(),
+    );
     tracing::debug!(
         target: LOG_TARGET,
         tool = %execution.call().name.as_str(),
-        call_id = %execution.call().call_id.as_str(),
+        call_id = diagnostic_id(execution.call().call_id.as_str()),
         "tool after hook dispatch"
     );
     // 没有监听者或单元不可用：输出原样保留。
@@ -2281,6 +2301,7 @@ pub(crate) fn install_event_notify(
             match receiver.recv().await {
                 Ok(event) => notify_server_event(&bridge, event).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    agent_telemetry::event!(Warn, "extension public events lagged");
                     tracing::warn!(target: LOG_TARGET, missed, "extension public events lagged");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2338,8 +2359,9 @@ async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
         truncated: false,
         payload,
     };
-    if let Err(error) = bridge.notify_event(event.clone()).await {
-        tracing::warn!(target: LOG_TARGET, event = %event.r#type, error = ?error, "extension public event notify failed");
+    if let Err(error) = bridge.notify_event(event).await {
+        agent_telemetry::event!(Warn, "extension public event notify failed");
+        tracing::warn!(target: LOG_TARGET, { "error.type" = ?error.kind }, "extension public event notify failed");
     }
 }
 
@@ -2361,7 +2383,8 @@ async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
         payload: Some(payload_object(payload)),
     };
     if let Err(error) = bridge.notify_event(event).await {
-        tracing::warn!(event = event_type, error = ?error, "extension event notify failed");
+        agent_telemetry::event!(Warn, "extension event notify failed");
+        tracing::warn!({ "error.type" = ?error.kind }, "extension event notify failed");
     }
 }
 
@@ -2426,7 +2449,13 @@ fn apply_plugin_patches(
             continue;
         };
         if let Err(error) = apply_patches(view, event, phase, patches) {
-            tracing::warn!(target = ?event, plugin = %outcome.plugin_id, detail = %error.detail, "extension patch was skipped");
+            agent_telemetry::event!(Warn, "extension patch was skipped");
+            tracing::warn!(
+                event,
+                phase = ?phase,
+                "error.type" = if error.pinned_violation { "pinned_violation" } else { "invalid_patch" },
+                "extension patch was skipped"
+            );
         }
     }
     Ok(())

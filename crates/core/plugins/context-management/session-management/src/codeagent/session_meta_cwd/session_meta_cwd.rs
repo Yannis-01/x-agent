@@ -253,10 +253,15 @@ impl SessionMetaCwd {
         // 不发事件，让调用方可以重试。
         if let Some(scope) = &self.scope {
             if let Err(error) = scope.switch_workspace(session_id, &directory) {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_cwd_scope_switch_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = %error,
+                    "error.type" = "workspace_switch",
                     "session_cwd_scope_switch_failed"
                 );
                 return Err(self
@@ -277,6 +282,11 @@ impl SessionMetaCwd {
             .directory_changed_sync(session_id, payload)
             .await;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        agent_telemetry::event!(
+            Info,
+            "session_cwd_changed",
+            session_id = session_id.as_str()
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -310,6 +320,7 @@ impl SessionMetaCwd {
                 match trust_directory(self.trust.as_deref(), directory).await {
                     Ok(()) => Ok(true),
                     Err(error) => {
+                        agent_telemetry::event!(Warn, "session_cwd_trust_register_failed");
                         tracing::warn!(
                             target: LOG_TARGET,
                             reason = error.reason(),
@@ -350,6 +361,11 @@ impl SessionMetaCwd {
             Ok(()) => Ok(()),
             // 会话明示持久化却找不到转录后端：这是真的不可用，不能当作"没有转录"放行。
             Err(TranscriptError::BackendUnavailable { .. }) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_cwd_transcript_flush_backend_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -383,6 +399,11 @@ impl SessionMetaCwd {
         {
             Ok(()) => Ok(()),
             Err(TranscriptError::BackendUnavailable { .. }) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_cwd_transcript_relocate_backend_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -493,10 +514,15 @@ impl SessionMetaCwd {
             return;
         }
         if let Err(error) = self.write_cwd(session_id, &directory).await {
+            agent_telemetry::event!(
+                Warn,
+                "session_cwd_meta_create_write_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_cwd_meta_create_write_failed"
             );
         }
@@ -534,10 +560,15 @@ impl SessionMetaCwd {
         const SUMMARY: &str = "session scope rebind failed";
         let mut failure = CwdError::Migration(format!("{SUMMARY}: {cause}"));
         if wrote_metadata && let Err(error) = self.write_cwd(session_id, previous_directory).await {
+            agent_telemetry::event!(
+                Warn,
+                "session_cwd_scope_meta_rollback_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_cwd_scope_meta_rollback_failed"
             );
             failure = CwdError::Migration(format!(
@@ -568,6 +599,11 @@ impl SessionMetaCwd {
             .api
             .change_cwd(session_id, previous_directory.to_path_buf())
         {
+            agent_telemetry::event!(
+                Warn,
+                "session_cwd_rollback_directory_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -601,10 +637,15 @@ impl SessionMetaCwd {
                 .relocate_transcript(session_id, previous_directory)
                 .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "session_cwd_relocate_rollback_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::transcript_error_type(&error),
                 "session_cwd_relocate_rollback_failed"
             );
             return CwdError::Migration(format!(
@@ -622,10 +663,15 @@ impl SessionMetaCwd {
         match self.session.api.get_session(session_id).await {
             Ok(session) => session,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_cwd_change_session_lookup_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "session_cwd_change_session_lookup_failed"
                 );
                 SessionResponse {

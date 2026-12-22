@@ -182,10 +182,11 @@ impl LocalTokenizer {
     ) -> &Option<Built> {
         cell.get_or_init(|| match build() {
             Ok(built) => Some(built),
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(Warn, "local_tokenizer_unavailable");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = %error,
+                    { "error.type" = "tokenizer_init" },
                     "local_tokenizer_unavailable"
                 );
                 None

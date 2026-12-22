@@ -33,7 +33,6 @@ use model_access_contracts::ModelSelectionError;
 mod backend;
 pub(crate) use backend::{TurnAdmissionPlugin, TurnAdmissionService};
 
-
 pub(crate) fn execute_submit(
     state: &ServerState,
     identity: &RequestIdentity,
@@ -253,9 +252,16 @@ fn commit(
     }
     .map_err(AdmissionError::Store)?;
     match write {
-        TurnAdmissionWrite::Committed { snapshot_error, .. } => {
+        TurnAdmissionWrite::Committed {
+            receipt,
+            snapshot_error,
+        } => {
             if let Some(error) = snapshot_error {
-                tracing::warn!(%error, "threshold snapshot capture failed after durable Turn admission");
+                tracing::warn!(
+                    turn_id = %receipt.turn_id,
+                    "error.type" = backend_error_type(error.as_ref()),
+                    "threshold snapshot capture failed after durable Turn admission"
+                );
             }
             Ok(())
         }
@@ -274,6 +280,16 @@ fn accepted(turn_id: String, version: AdmissionVersion) -> Response {
         }),
     )
         .into_response()
+}
+
+fn backend_error_type(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if let Some(storage) = error.downcast_ref() {
+        crate::persistence::storage_error_type(storage)
+    } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        crate::service::io_error_type(io)
+    } else {
+        "backend_unavailable"
+    }
 }
 
 fn store_problem(error: TurnAdmissionError, request_id: &str) -> Response {
@@ -322,7 +338,10 @@ fn store_problem(error: TurnAdmissionError, request_id: &str) -> Response {
         ),
         TurnAdmissionError::Unavailable(source) => {
             if let Some(source) = source {
-                tracing::warn!(error = %source, "Turn admission backend unavailable");
+                tracing::warn!(
+                    { "error.type" = backend_error_type(source.as_ref()) },
+                    "Turn admission backend unavailable"
+                );
             }
             (
                 StatusCode::SERVICE_UNAVAILABLE,

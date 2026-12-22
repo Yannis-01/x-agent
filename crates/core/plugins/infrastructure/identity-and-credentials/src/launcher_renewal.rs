@@ -23,6 +23,7 @@ pub async fn refresh_launcher_credential(
         delay = if matches!(issued, Ok(Ok(()))) {
             LAUNCHER_RENEWAL_INTERVAL
         } else {
+            agent_telemetry::event!(Warn, "could not renew local launcher credential");
             tracing::warn!(target: "codeagent_observability", "could not renew local launcher credential");
             LAUNCHER_RETRY_INTERVAL
         };

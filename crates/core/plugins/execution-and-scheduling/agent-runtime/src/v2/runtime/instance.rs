@@ -509,10 +509,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             })
             .await
             .unwrap_or_else(|error| {
+                agent_telemetry::event!(
+                    Warn,
+                    "run_continuation_inquiry_failed",
+                    session_id = &self.session_id,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %self.session_id,
-                    error.type = continuation_inquiry_error_type(&error),
+                    "error.type" = dispatch_error_type(&error),
                     "run_continuation_inquiry_failed"
                 );
                 RunContinuation::Stop
@@ -944,36 +949,24 @@ fn continuation_origin(
         kind: text(INPUT_KIND_META_KEY),
     }
 }
-/// 续推询问失败时写进日志的错误类别（`error.type`）。
+/// 事件分发失败时写进日志的错误类别（`error.type`）。
 ///
 /// 只给出稳定的类别，不带错误的原文：监听器返回的错误是插件自己写的文字，可能含有不能
 /// 写进日志的内容。Cordis 把回调的 panic 也转成一种回调错误，与监听器自己返回的错误落在
 /// 同一个变体里，只有错误文字不同；这里拿错误文字与 Cordis 的固定文字比较，比较的结果
 /// （是否 panic）才是写进日志的类别，错误文字本身不写进日志。
-fn continuation_inquiry_error_type(error: &cordis_plugin_sdk::DispatchError) -> &'static str {
+pub(in crate::v2) fn dispatch_error_type(error: &cordis_plugin_sdk::DispatchError) -> &'static str {
     use cordis_plugin_sdk::DispatchError;
     /// Cordis 把回调的 panic 转成错误时使用的固定文字。
     const CALLBACK_PANICKED: &str = "event callback panicked";
-    let callback = |errors: &[cordis_plugin_sdk::CallbackFailure]| {
-        if errors
-            .iter()
-            .any(|failure| failure.error.to_string() == CALLBACK_PANICKED)
-        {
-            "listener_panicked"
-        } else {
-            "listener_failed"
-        }
-    };
-    let terminal = |error: &cordis_plugin_sdk::CallbackError| {
-        if error.to_string() == CALLBACK_PANICKED {
-            "listener_panicked"
-        } else {
-            "listener_failed"
-        }
-    };
+    let panicked =
+        |error: &cordis_plugin_sdk::CallbackError| error.to_string() == CALLBACK_PANICKED;
     match error {
-        DispatchError::Callbacks(failures) => callback(failures),
-        DispatchError::Terminal(error) => terminal(error),
+        DispatchError::Callbacks(failures) if failures.iter().any(|f| panicked(&f.error)) => {
+            "listener_panicked"
+        }
+        DispatchError::Terminal(error) if panicked(error) => "listener_panicked",
+        DispatchError::Callbacks(_) | DispatchError::Terminal(_) => "listener_failed",
         DispatchError::WrongMode { .. } => "wrong_mode",
         DispatchError::UnsupportedListener { .. } => "unsupported_listener",
         DispatchError::Check { .. } => "dispatch_check_failed",

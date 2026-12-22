@@ -127,9 +127,10 @@ impl WriteEngine {
         self.inner.fenced_dirs.write().unwrap().push(dir.clone());
         queues.retain(|file, queue| {
             if file.starts_with(&dir) {
+                agent_telemetry::event!(Debug, "dropped queued batch: delete fenced");
                 tracing::debug!(
                     target: LOG_TARGET,
-                    path = %file.display(),
+                    count = queue.len(),
                     "dropped queued batch: delete fenced"
                 );
                 reject_all(
@@ -256,9 +257,10 @@ impl WriteEngine {
         let mut first_error = None;
         for (file, batch) in batches {
             if fenced_by(&fenced, &file) {
+                agent_telemetry::event!(Debug, "dropped queued batch: delete fenced");
                 tracing::debug!(
                     target: LOG_TARGET,
-                    path = %file.display(),
+                    count = batch.len(),
                     "dropped queued batch: delete fenced"
                 );
                 reject_all(
@@ -295,19 +297,22 @@ impl WriteEngine {
             let path = file.to_path_buf();
             let failure = match spawn_blocking(move || append_to_file(&path, &bytes)).await {
                 Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(err.to_string()),
-                Err(join_err) => Some(format!("append task failed: {join_err}")),
+                Ok(Err(err)) => Some((crate::diagnostics::io_error_type(&err), err.to_string())),
+                Err(join_err) => Some((
+                    crate::diagnostics::join_error_type(&join_err),
+                    format!("append task failed: {join_err}"),
+                )),
             };
-            let Some(reason) = failure else {
+            let Some((error_type, reason)) = failure else {
                 for tx in receipts {
                     let _ = tx.send(Ok(()));
                 }
                 continue;
             };
+            agent_telemetry::event!(Error, "append failed; rejecting the rest of the batch");
             tracing::error!(
                 target: LOG_TARGET,
-                path = %file.display(),
-                error = %reason,
+                { "error.type" = error_type },
                 "append failed; rejecting the rest of the batch"
             );
             reject_all(
@@ -387,10 +392,13 @@ fn write_chunk(
     let original_len = file.metadata()?.len();
     if let Err(error) = writer.write_all(bytes) {
         if let Err(truncate_error) = truncate_to(file, path, original_len) {
+            agent_telemetry::event!(
+                Debug,
+                "rolling back a failed append failed; a partial line may remain",
+            );
             tracing::debug!(
                 target: LOG_TARGET,
-                path = %path.display(),
-                error = %truncate_error,
+                { "error.type" = crate::diagnostics::io_error_type(&truncate_error) },
                 "rolling back a failed append failed; a partial line may remain"
             );
         }

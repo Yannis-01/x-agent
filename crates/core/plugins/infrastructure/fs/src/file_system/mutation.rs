@@ -313,6 +313,10 @@ fn finish_move(
     let source_status = match remove_observed(source, expected, None) {
         Ok(()) => FsMoveSourceStatus::Deleted,
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "Filesystem move committed the destination but could not remove the source",
+            );
             tracing::warn!(
                 target: "codeagent_observability",
                 op = "move_file",

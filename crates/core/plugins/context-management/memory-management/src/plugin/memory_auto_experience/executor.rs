@@ -1,10 +1,8 @@
 //! Production experience extractor backed by `SubagentService`.
 //!
-//! TODO(memory-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
-//! 工具 schema defer_loading 字段与 refreshTools 回调、运行时 canUseTool 权限回调)：
-//! AR-EXP-C01/C02/T01..T03。当前优先 SilentFork（max_turns=5、ToolPolicy 白名单、cwd、system_prompt），
-//! 父会话非交互或 fork 不可用时降级 Sync；输出路径经 `sanitize_written_paths` 过滤。解除需
-//! subagent/agent-runtime 契约扩展并暴露回调。
+//! 优先 SilentFork（max_turns=5、ToolPolicy 白名单、cwd、system_prompt），父会话非交互或 fork
+//! 不可用时降级 Sync；提示词携带内部标记，由 memory 插件在子会话事件中清理继承历史并执行
+//! 运行时工具门控，输出路径经 `sanitize_written_paths` 过滤且每个会话最多接受一条经验。
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -20,6 +18,7 @@ use crate::memory_auto_experience::{
     ExperienceExecutor, ExperienceExtractionOutcome, ExperienceExtractionRequest,
     experience_system_prompt, sanitize_written_paths, snapshot_experience_files,
 };
+use crate::memory_extraction::{ExtractionKind, append_extraction_marker, extraction_marker};
 
 /// Production experience executor backed by `SubagentService`.
 pub struct SubagentExperienceExecutor {
@@ -32,9 +31,14 @@ impl SubagentExperienceExecutor {
         request: &ExperienceExtractionRequest,
         run_mode: RunMode,
     ) -> DispatchInput {
+        let marker = extraction_marker(
+            ExtractionKind::Experience,
+            &request.memory_dir,
+            &request.directory,
+        );
         DispatchInput {
             description: "Extract experience memory".into(),
-            task_prompt: request.prompt.clone(),
+            task_prompt: append_extraction_marker(&request.prompt, &marker),
             agent_type: None,
             run_mode: Some(run_mode),
             register_name: None,
@@ -43,7 +47,10 @@ impl SubagentExperienceExecutor {
             permission_mode: None,
             cwd: Some(PathBuf::from(&request.directory)),
             max_turns: Some(request.max_turns),
-            system_prompt: Some(experience_system_prompt(&request.memory_dir)),
+            system_prompt: Some(append_extraction_marker(
+                &experience_system_prompt(&request.memory_dir),
+                &marker,
+            )),
             tool_policy: Some(ToolPolicy {
                 allow: Some(request.allowed_tools.clone()),
                 deny: Vec::new(),
@@ -144,6 +151,11 @@ impl SubagentExperienceExecutor {
         ));
         written.sort();
         written.dedup();
+        crate::memory_auto_experience::coordinator::enforce_experience_cap(
+            &request.memory_dir,
+            before,
+            &mut written,
+        );
         ExperienceExtractionOutcome {
             written_files: written,
             summary: outcome.summary,

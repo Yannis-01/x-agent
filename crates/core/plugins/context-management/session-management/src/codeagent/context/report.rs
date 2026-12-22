@@ -112,11 +112,16 @@ impl Inner {
             .await
         {
             Ok(sections) => sections,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "context_analysis_prompt_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "prompt_sections",
                     "context_analysis_prompt_unavailable"
                 );
                 Vec::new()
@@ -194,8 +199,8 @@ impl Inner {
         let mut total = meter
             .api
             .get_token(session_id, messages, tools, model, false)
-            .unwrap_or_else(|error| {
-                log_meter_error("context_total_tokens_unavailable", session_id, error);
+            .unwrap_or_else(|_| {
+                log_meter_error("context_total_tokens_unavailable", session_id);
                 0
             });
         // 本地估算分支只计消息与工具；API 用量锚点才包含系统提示词。无锚点时补上提示词，
@@ -204,10 +209,15 @@ impl Inner {
             Ok(usage) => usage.is_some(),
             Err(_) => {
                 // 查询失败按"无锚点"处理，与返回 `None` 的语义一致；错误只记稳定分类。
+                agent_telemetry::event!(
+                    Warn,
+                    "context_api_usage_anchor_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error.type = "usage_query_failed",
+                    "error.type" = "usage_query_failed",
                     "context_api_usage_anchor_unavailable"
                 );
                 false
@@ -223,8 +233,8 @@ impl Inner {
         }
         let usage = match meter.api.get_last_api_usage(session_id, messages) {
             Ok(usage) => usage.unwrap_or_default(),
-            Err(error) => {
-                log_meter_error("context_api_usage_unavailable", session_id, error);
+            Err(_) => {
+                log_meter_error("context_api_usage_unavailable", session_id);
                 NormalizedTokenUsage::default()
             }
         };
@@ -271,6 +281,11 @@ impl Inner {
     ) -> TokenDetails {
         let Some(meter) = meter else {
             // NOTE(provider): 明细的提供方随计量服务缺席；提供方已发布，此分支是 fail-open。
+            agent_telemetry::event!(
+                Debug,
+                "context_token_details_meter_absent",
+                session_id = &session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -280,14 +295,19 @@ impl Inner {
         };
         match meter.api.get_token_details(session_id, model) {
             Ok(details) => details,
-            Err(error) => {
+            Err(_) => {
                 // 明细由 meter 逐项取：skill_info / agents 读已发布的目录服务（逐条 name+tokens）；
                 // memory_files 依赖记忆文件加载器、mcp_tools 依赖异步的 MCP 工具清单，两项当前为空。
                 // 取不到时按空明细返回并留痕，不伪造条目。
+                agent_telemetry::event!(
+                    Debug,
+                    "context_token_details_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "token_details",
                     "context_token_details_unavailable"
                 );
                 TokenDetails::default()
@@ -306,8 +326,8 @@ impl Inner {
         match meter {
             Some(meter) => match meter.api.estimate_tools(tools, model) {
                 Ok(tokens) => tokens,
-                Err(error) => {
-                    log_meter_error("context_tools_tokens_unavailable", session_id, error);
+                Err(_) => {
+                    log_meter_error("context_tools_tokens_unavailable", session_id);
                     0
                 }
             },
@@ -326,8 +346,8 @@ impl Inner {
         match meter {
             Some(meter) => match meter.api.estimate_messages(messages, model) {
                 Ok(tokens) => tokens,
-                Err(error) => {
-                    log_meter_error("context_messages_tokens_unavailable", session_id, error);
+                Err(_) => {
+                    log_meter_error("context_messages_tokens_unavailable", session_id);
                     0
                 }
             },
@@ -351,23 +371,12 @@ impl Inner {
         let message = synthetic_system_message(text.clone());
         match meter.api.count_tokens_via_api(session_id, &[message], None) {
             Ok(tokens) => tokens,
-            Err(error) => {
-                log_meter_error(
-                    "context_system_prompt_tokens_unavailable",
-                    session_id,
-                    error,
-                );
-                meter
-                    .api
-                    .estimate_text(&text, model)
-                    .unwrap_or_else(|error| {
-                        log_meter_error(
-                            "context_system_prompt_estimate_unavailable",
-                            session_id,
-                            error,
-                        );
-                        0
-                    })
+            Err(_) => {
+                log_meter_error("context_system_prompt_tokens_unavailable", session_id);
+                meter.api.estimate_text(&text, model).unwrap_or_else(|_| {
+                    log_meter_error("context_system_prompt_estimate_unavailable", session_id);
+                    0
+                })
             }
         }
     }
@@ -408,8 +417,8 @@ impl Inner {
         meter
             .and_then(|meter| match meter.api.estimate_messages(subset, model) {
                 Ok(tokens) => Some(tokens),
-                Err(error) => {
-                    log_meter_error("context_breakdown_unavailable", session_id, error);
+                Err(_) => {
+                    log_meter_error("context_breakdown_unavailable", session_id);
                     None
                 }
             })

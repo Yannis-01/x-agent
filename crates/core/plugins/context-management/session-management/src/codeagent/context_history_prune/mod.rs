@@ -102,10 +102,15 @@ impl HistoryPruner {
         let view = match self.session.api.get_session_messages(session_id, None) {
             Ok(view) => view,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "history_prune_session_view_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "history_prune_session_view_unavailable"
                 );
                 return HistoryPruneResult::unchanged(&[]);
@@ -113,15 +118,15 @@ impl HistoryPruner {
         };
         let messages: &[Message] = &view.messages;
         let Some(meter) = self.meter.as_ref() else {
-            telemetry::estimate_failed(session_id, "token meter unavailable");
+            telemetry::estimate_failed(session_id, "service_unavailable");
             return HistoryPruneResult::unchanged(messages);
         };
         let estimate =
             match calculate_history_prune_pressure(meter.api.as_ref(), session_id, model, messages)
             {
                 Ok(estimate) => estimate,
-                Err(error) => {
-                    telemetry::estimate_failed(session_id, &error);
+                Err(_) => {
+                    telemetry::estimate_failed(session_id, "token_estimate");
                     return HistoryPruneResult::unchanged(messages);
                 }
             };
@@ -193,12 +198,19 @@ impl HistoryPruner {
                     freed_tokens += group.freed_tokens;
                     splice_message_rows(&mut projected, &group.message_id, &group.rows);
                 }
-                Err(error) => tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "history_prune_write_back_failed"
-                ),
+                Err(_) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "history_prune_write_back_failed",
+                        session_id = &session_id,
+                    );
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = %session_id,
+                        "error.type" = "message_write",
+                        "history_prune_write_back_failed"
+                    )
+                }
             }
         }
         // 统计只报成功写回的部分；一条都没写回时调用方按 noop 处理。

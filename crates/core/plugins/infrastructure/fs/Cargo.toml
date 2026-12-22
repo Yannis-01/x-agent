@@ -12,6 +12,7 @@
 "logical_plugins" = ["fs"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
 
 
 [ "dependencies"."agent-runtime-activity" ]

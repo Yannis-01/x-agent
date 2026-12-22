@@ -162,11 +162,12 @@ impl Plugin for ContextRecapPlugin {
                         sessions,
                     )));
             }
-            Err(error) => {
+            Err(_) => {
                 // 配置服务缺席：开关按默认（启用）判定，语言回退中文。
+                agent_telemetry::event!(Debug, "recap_settings_unavailable");
                 tracing::debug!(
                     target: LOG_TARGET,
-                    error = %error,
+                    { "error.type" = "settings_read" },
                     "recap_settings_unavailable"
                 );
                 recap = recap
@@ -191,6 +192,7 @@ impl Plugin for ContextRecapPlugin {
 /// 开关仍按默认值工作）。
 fn register_config_fields(registry: Option<&ConfigSchemaRegistry>) {
     let Some(registry) = registry else {
+        agent_telemetry::event!(Debug, "recap_settings_registry_unavailable");
         tracing::debug!(
             target: LOG_TARGET,
             owner = PLUGIN_NAME,
@@ -199,12 +201,13 @@ fn register_config_fields(registry: Option<&ConfigSchemaRegistry>) {
         );
         return;
     };
-    if let Err(error) = config::register_fields(registry) {
+    if config::register_fields(registry).is_err() {
+        agent_telemetry::event!(Warn, "recap_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
             owner = PLUGIN_NAME,
             key = config::AUTO_RECAP_ENABLED_KEY,
-            error = ?error,
+            "error.type" = "settings_registration",
             "recap_settings_registration_failed"
         );
     }
@@ -235,6 +238,11 @@ fn mount_session_closed(ctx: &PluginRunContext, recap: ContextRecap) -> Result<(
 /// 消息视图必须在这里回读（payload 只有 `session_id`）：读不到就按 skipped 留痕返回，不影响
 /// 关闭流程。
 fn start_auto_recap(owner: &PluginRunContext, recap: ContextRecap, session_id: SessionId) {
+    agent_telemetry::event!(
+        Info,
+        "recap_session_closed_received",
+        session_id = session_id.as_str(),
+    );
     tracing::info!(
         target: LOG_TARGET,
         session_id = session_id.as_str(),
@@ -243,11 +251,16 @@ fn start_auto_recap(owner: &PluginRunContext, recap: ContextRecap, session_id: S
     );
     let session = match owner.service_snapshot::<SessionService>() {
         Ok(session) => session,
-        Err(error) => {
+        Err(_) => {
+            agent_telemetry::event!(
+                Debug,
+                "recap_generation_not_started",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %error,
+                "error.type" = "service_unavailable",
                 "recap_generation_not_started"
             );
             return;
@@ -257,6 +270,7 @@ fn start_auto_recap(owner: &PluginRunContext, recap: ContextRecap, session_id: S
         Ok(view) => view.messages,
         Err(_) => {
             // 会话已关闭时消息视图可能读不到：只记原因码，不外溢、不 panic。
+            agent_telemetry::event!(Info, "recap_skipped", session_id = session_id.as_str());
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -272,6 +286,11 @@ fn start_auto_recap(owner: &PluginRunContext, recap: ContextRecap, session_id: S
         async move { recap.on_session_stop(&session_id, &messages, None).await }
     };
     if owner.spawn_task(generation).is_err() {
+        agent_telemetry::event!(
+            Debug,
+            "recap_generation_not_started",
+            session_id = session_id.as_str(),
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),

@@ -23,6 +23,7 @@ use configuration_and_feature_flags_contracts::services::settings_events::Settin
 pub use configuration_and_feature_flags_contracts::settings::WorkspaceBinding;
 use configuration_and_feature_flags_contracts::settings::*;
 pub use external::{ChangeFuture, ChangeHook};
+pub(crate) use global::GlobalView;
 pub use model_providers::{ModelProviderWrite, ProjectModelSettings};
 pub use startup::StartupSettings;
 use std::collections::{HashMap, HashSet};

@@ -76,16 +76,22 @@ pub(crate) async fn start(
     let origin = &offered.origin;
     let session = origin.session_id.as_deref();
     let call = origin.tool_call_id.as_deref();
-    let job = origin.job_id.as_deref();
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    let safe = |id: &&str| (1..=128).contains(&id.len()) && id.bytes().all(valid);
     // The terminal already started the process, so the listener that passed
     // the call on there did not settle it.
     if let Some(handle) = terminal.lock().expect("sandbox terminal poisoned").take() {
         if !matches!(answer, ShellSandboxReturn::Local) {
+            agent_telemetry::event!(
+                Warn,
+                "shell_sandbox_answered_after_local_start",
+                optional_session_id = session,
+                optional_call_id = call,
+            );
             tracing::warn!(
                 target: "codeagent_shell_sandbox",
-                session_id = session,
-                tool_call_id = call,
-                job_id = job,
+                session_id = session, tool_call_id = call.filter(safe),
+                job_id = origin.job_id.as_deref().filter(safe),
                 "shell_sandbox_answered_after_local_start"
             );
         }
@@ -94,11 +100,16 @@ pub(crate) async fn start(
     match answer {
         ShellSandboxReturn::Local => started(offered).map(Started::Local),
         ShellSandboxReturn::Finished(outcome) => {
+            agent_telemetry::event!(
+                Info,
+                "shell_sandbox_settled",
+                optional_session_id = session,
+                optional_call_id = call,
+            );
             tracing::info!(
                 target: "codeagent_shell_sandbox",
-                session_id = session,
-                tool_call_id = call,
-                job_id = job,
+                session_id = session, tool_call_id = call.filter(safe),
+                job_id = origin.job_id.as_deref().filter(safe),
                 "shell_sandbox_settled"
             );
             Ok(Started::Finished(outcome))

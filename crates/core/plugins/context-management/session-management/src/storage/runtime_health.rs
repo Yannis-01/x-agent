@@ -96,10 +96,11 @@ impl SqliteStore {
                     .swap(fault_code(fault), Ordering::Relaxed)
                     != fault_code(fault)
             {
+                agent_telemetry::event!(Debug, "additional_runtime_storage_fault_not_latched");
                 tracing::debug!(
                     target: LOG_TARGET,
                     latched_fault = fault_category(*latched),
-                    error.type = fault_category(fault),
+                    "error.type" = fault_category(fault),
                     "additional_runtime_storage_fault_not_latched"
                 );
             }

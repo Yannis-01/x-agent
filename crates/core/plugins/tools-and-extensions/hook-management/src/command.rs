@@ -385,6 +385,7 @@ fn command_line(
                 vec![OsString::from("-c"), OsString::from(script)],
             ));
         }
+        agent_telemetry::event!(Warn, "hook.shell.fallback_bash_on_windows");
         tracing::warn!("hook.shell.fallback_bash_on_windows");
         Ok((
             bash.as_deref()

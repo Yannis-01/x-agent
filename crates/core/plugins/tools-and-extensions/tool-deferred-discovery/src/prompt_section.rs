@@ -40,6 +40,7 @@ pub(super) fn register(context: &PluginRunContext) -> Result<(), ResourceError> 
     };
     let catalog = context.service_snapshot::<ToolCatalogService>().ok();
     let Ok(handle) = prompt.api.register_section(section(catalog)) else {
+        agent_telemetry::event!(Warn, "tool_search_guidance_not_registered");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = "section_registration_failed",
@@ -49,10 +50,11 @@ pub(super) fn register(context: &PluginRunContext) -> Result<(), ResourceError> 
     };
     context
         .defer("tool-search-guidance-section", move || async move {
-            if let Err(error) = prompt.api.unregister_section(handle) {
+            if prompt.api.unregister_section(handle).is_err() {
+                agent_telemetry::event!(Warn, "tool_search_guidance_unregister_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = "section_unregister_failed" },
                     "tool_search_guidance_unregister_failed"
                 );
             }

@@ -65,10 +65,11 @@ impl Plugin for CompactPlugin {
             super::compact_http::register(&context, &registrar, compact, sessions)?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            agent_telemetry::event!(Info, "session_http_endpoints_not_registered");
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = CompactService::NAME,
-                error.type = "service_unavailable",
+                "error.type" = "service_unavailable",
                 "session_http_endpoints_not_registered"
             );
         }

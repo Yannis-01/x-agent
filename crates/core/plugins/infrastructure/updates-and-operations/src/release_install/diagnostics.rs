@@ -69,6 +69,7 @@ impl ReleaseInstall {
 
     fn write_diagnostic(&self, file: &'static str, record: Value) {
         if let Err(error) = append(&self.updates.join(file), record) {
+            agent_telemetry::event!(Debug, "could not append update diagnostics");
             tracing::debug!(target: "codeagent_updates", kind = ?error.kind(), "could not append update diagnostics");
         }
     }

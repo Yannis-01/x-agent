@@ -54,6 +54,9 @@ impl AgentDispatcher for SubagentDispatcher {
             .and_then(|options| options.get("maxTurns"))
             .and_then(Value::as_u64)
             .map(|turns| turns as u32);
+        // 请求了结构化返回时，把子代理交回的 JSON 文本解析成对象再交给脚本；
+        // 文本不是合法 JSON 按派发失败处理，交给执行器的 schema 校验去判形状。
+        let structured = options.is_some_and(|options| options.contains_key("schema"));
         let input = DispatchInput {
             description: text("description").unwrap_or_else(|| request.prompt.clone()),
             task_prompt: request.prompt.clone(),
@@ -84,7 +87,15 @@ impl AgentDispatcher for SubagentDispatcher {
             .map_err(|error| error.to_string())?;
         match result {
             DispatchResult::Sync(sync) => {
-                Ok(sync.content.map(Value::String).unwrap_or(Value::Null))
+                if structured {
+                    let Some(content) = sync.content else {
+                        return Err("the subagent returned no structured content".to_owned());
+                    };
+                    serde_json::from_str(&content)
+                        .map_err(|_| "the subagent did not return structured JSON".to_owned())
+                } else {
+                    Ok(sync.content.map(Value::String).unwrap_or(Value::Null))
+                }
             }
             _ => Err("the subagent did not return synchronously".to_owned()),
         }

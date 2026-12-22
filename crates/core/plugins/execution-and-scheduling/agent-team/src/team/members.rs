@@ -293,6 +293,10 @@ impl MemberLedger {
     fn reap_finished(&mut self) {
         while let Some(joined) = self.tasks.try_join_next() {
             if let Err(error) = joined {
+                agent_telemetry::event!(
+                    Warn,
+                    "a finished member round monitor did not finish cleanly",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     cancelled = error.is_cancelled(),
@@ -313,6 +317,7 @@ impl MemberLedger {
 pub(crate) async fn join_rounds(mut tasks: JoinSet<()>) {
     while let Some(joined) = tasks.join_next().await {
         if let Err(error) = joined {
+            agent_telemetry::event!(Warn, "a member round monitor did not finish cleanly");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 cancelled = error.is_cancelled(),
@@ -345,8 +350,6 @@ async fn monitor_round(
         () = generation.cancelled() => {
             stop_registered_task(
                 task_runtime.as_ref(),
-                &round.team_name,
-                &round.member_name,
                 round.task_id.as_ref(),
                 CancelOrigin::Shutdown,
             );
@@ -355,8 +358,6 @@ async fn monitor_round(
         () = rounds.cancelled() => {
             stop_registered_task(
                 task_runtime.as_ref(),
-                &round.team_name,
-                &round.member_name,
                 round.task_id.as_ref(),
                 CancelOrigin::Shutdown,
             );
@@ -370,11 +371,9 @@ async fn monitor_round(
 /// 请求终止一轮登记的任务；没有编号或取消失败时只记 WARN。
 ///
 /// 取消是尽力而为的收场：代次退出时任务运行时可能已经先退役，`stop` 失败只说明"没有可确认的
-/// 终止"，不改写台账结论、也不阻断 drain。回调里只放团队与成员名，不放会话或提交标识。
+/// 终止"，不改写台账结论、也不阻断 drain。日志只记录稳定错误码。
 pub(crate) fn stop_registered_task(
     task_runtime: &dyn TaskRuntimePort,
-    team_name: &str,
-    member_name: &str,
     task_id: Option<&TaskId>,
     origin: CancelOrigin,
 ) {
@@ -382,38 +381,46 @@ pub(crate) fn stop_registered_task(
         return;
     };
     if let Err(error) = task_runtime.stop(task_id, origin) {
+        agent_telemetry::event!(
+            Warn,
+            "the task of an abandoned member round could not be stopped"
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
-            team_name,
-            member_name,
             code = crate::error::task_error(error).code(),
             "the task of an abandoned member round could not be stopped"
         );
     }
 }
 
-/// 记一条"轮次被成员终止取消"的诊断：只带团队与成员名，不带会话标识与提交标识。
+/// 记一条"轮次被成员终止取消"的诊断：只带内部会话标识。
 ///
 /// 与代次/台账级取消分开记，是因为它们的来路不同：这一条只会在
 /// [`MemberLedger::cancel_member`] 之后出现（成员终止），前两条是整代或整本台账的关闭。
 fn warn_member_cancelled(round: &MemberRound) {
+    agent_telemetry::event!(
+        Warn,
+        "a member round was cancelled before it finished because its member is being terminated",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
-        team_name = %round.team_name,
-        member_name = %round.member_name,
+        session_id = %round.session_id,
         "a member round was cancelled before it finished because its member is being terminated"
     );
 }
 
-/// 记一条"轮次被取消"的诊断：只带团队与成员名，不带会话标识与提交标识。
+/// 记一条"轮次被取消"的诊断：只带内部会话标识。
 ///
 /// 取消是正常路径（代次退出、成员终止），因此是 WARN 而不是 ERROR。措辞刻意只说"取消先于完成"，
 /// 不说"没有副作用"：取消落在结算开始之后时，档案与汇报可能只写了一部分（见模块文档）。
 fn warn_cancelled(round: &MemberRound) {
+    agent_telemetry::event!(
+        Warn,
+        "a member round was cancelled before it finished; a partially settled round is possible",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
-        team_name = %round.team_name,
-        member_name = %round.member_name,
+        session_id = %round.session_id,
         "a member round was cancelled before it finished; a partially settled round is possible"
     );
 }

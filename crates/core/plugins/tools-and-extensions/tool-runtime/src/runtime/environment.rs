@@ -44,6 +44,7 @@ pub(crate) async fn evaluate(
         Ok(contribution) => Ok(contribution),
         Err(error) if is_control_stop(&error) => Err(ToolRuntimeError::Cancelled),
         Err(_) => {
+            agent_telemetry::event!(Warn, "tool_environment_contribution_rejected");
             tracing::warn!(
                 target: "codeagent_tool_environment",
                 "tool_environment_contribution_rejected"

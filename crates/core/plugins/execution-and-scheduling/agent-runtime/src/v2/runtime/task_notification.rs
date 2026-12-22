@@ -71,11 +71,21 @@ fn deliver<H: LoopHandle + 'static>(
     };
     let Some(instance) = instance else {
         // 没有在册实例：这条会话当前没有 Agent 在跑，不为通知创建实例。
+        agent_telemetry::event!(
+            Debug,
+            "task_notification_without_instance",
+            session_id = &session_id,
+        );
         tracing::debug!(
             target: crate::LOG_TARGET,
             session_id = %session_id,
             task_id = %properties.task_id,
-            status = %properties.status,
+            status = match properties.status.as_str() {
+                "completed" => "completed",
+                "failed" => "failed",
+                "stopped" => "stopped",
+                _ => "unknown",
+            },
             "task_notification_without_instance"
         );
         return Ok(());

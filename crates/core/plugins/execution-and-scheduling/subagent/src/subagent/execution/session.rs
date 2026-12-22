@@ -76,6 +76,10 @@ fn working_directory(session: &SessionService, plan: &DispatchPlan) -> Option<Pa
         Ok(cwd) => Some(cwd),
         Err(_) => {
             // 错误正文可能带本机路径，只记“取不到”这个事实。
+            agent_telemetry::event!(
+                Warn,
+                "the parent session working directory is unavailable; the child session keeps the host default",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 parent_session_id = plan.parent_session_id.as_str(),
@@ -110,10 +114,14 @@ pub(crate) fn permission_mode(name: Option<&str>) -> Option<PermissionMode> {
         "dont_ask" => PermissionMode::DontAsk,
         "bypass_permissions" => PermissionMode::BypassPermissions,
         "auto" => PermissionMode::Auto,
-        other => {
+        _ => {
+            agent_telemetry::event!(
+                Warn,
+                "the session permission mode is unknown; falling back to the session default mode",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                permission_mode = other,
+                { "error.type" = "unknown_permission_mode" },
                 "the session permission mode is unknown; falling back to the session default mode"
             );
             return None;

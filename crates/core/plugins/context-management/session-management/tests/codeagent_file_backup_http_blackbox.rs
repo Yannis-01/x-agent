@@ -366,6 +366,34 @@ async fn http_diff_ignores_directory_and_workspace_bindings() {
     stack.process.shutdown().await;
 }
 
+/// 不存在的会话 diff 不校验存在性：按 directory 回退且不创建会话。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_diff_unknown_session_falls_back_to_directory() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let stack = boot_stack(home.path(), false).await;
+    let missing = SessionId::from("non-existent-session-id-12345");
+    let (status, body) = stack.request(
+        "GET",
+        &format!(
+            "/api/v2/session/{}/diff?directory=relative",
+            missing.as_str()
+        ),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body), serde_json::json!([]), "{body}");
+    assert!(
+        !stack
+            .sessions
+            .api
+            .session_exists(&missing)
+            .await
+            .expect("session existence query"),
+        "diff 查询不应创建会话"
+    );
+    stack.process.shutdown().await;
+}
+
 /// 一次编辑后，真实 HTTP 能查到文件历史、轮次 diff 与轮次摘要。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_endpoints_report_the_recorded_file_history() {

@@ -32,6 +32,8 @@ const fn probe(builder: codeagent_plugin_http_server::OperationBuilder) -> SdkCo
 
 const PROBE: SdkContract = probe(SdkContract::v2("probe.contract").get("/probe/contract"));
 const FAILURE: SdkContract = probe(SdkContract::v2("probe.failure").get("/probe/failure"));
+const PRIVATE_ID: SdkContract =
+    probe(SdkContract::v2("https://private.invalid/?token=private-operation").get("/probe/opaque"));
 const HEALTH_ALIAS: SdkContract = probe(SdkContract::v2("probe.health").get("/global/health"));
 const SESSION_ALIAS: SdkContract =
     probe(SdkContract::v2("probe.session").get("/session/{other_id}"));
@@ -61,6 +63,10 @@ impl Plugin for Probe {
                 Json("replacement")
             });
         }
+        let opaque = sdk_route!(PRIVATE_ID);
+        registrar.register_contract(&ctx, opaque, || async { StatusCode::BAD_GATEWAY })?;
+        let duplicate = registrar.register_contract(&ctx, opaque, || async { StatusCode::OK });
+        assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         let declaration = sdk_route!(PROBE);
         assert_eq!(declaration.1.capability.resource, "diagnostics");
         assert_eq!(declaration.1.capability.action, "inspect");
@@ -176,6 +182,18 @@ async fn contract_handler_serves_under_version_prefix_only() {
             .unwrap();
         assert_eq!(res.status(), StatusCode::CONFLICT);
     }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v2/probe/opaque?token=private-query")
+                .header("authorization", "Bearer private-auth")
+                .header("x-codeagent-operation-id", PRIVATE_ID.operation.id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let get = |path: &'static str| {
         app.clone()
             .oneshot(Request::get(path).body(Body::empty()).unwrap())
@@ -283,6 +301,21 @@ async fn contract_handler_serves_under_version_prefix_only() {
     replacement.dispose().await.unwrap();
     http.dispose().await.unwrap();
     let output = logs();
+    assert!(!output.contains("private-"));
+    assert!(!output.contains("private.invalid"));
+    for message in [
+        "HTTP route registered",
+        "HTTP route registration conflict",
+        "http_request_failed",
+        "HTTP route unregistered",
+    ] {
+        assert!(
+            output.lines().any(|line| line.contains(message)
+                && line.contains("_OTHER")
+                && line.contains("register-contract")),
+            "{message}"
+        );
+    }
     assert_eq!(output.matches("HTTP listener started").count(), 1);
     assert_eq!(output.matches("HTTP listener stopped").count(), 1);
     assert!(output.contains(&format!("port={port}")));

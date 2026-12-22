@@ -10,11 +10,14 @@
 //! `session/updated`。`metadata_projection_revision` 只是辅助水位（并发下允许重复），
 //! 事实先后一律以 `transcript_revision` 为准。
 
+use std::collections::HashMap;
+
 use super::{
     DeleteSessionMetaParams, MetaError, MetaReceipt, MetaSnapshot, MetaValue, SetSessionMetaParams,
 };
 use crate::BoxFuture;
 use crate::SessionId;
+use crate::transcript::transcript::Revision;
 
 /// session-meta 的业务接口，提供扩展元数据 KV 的读写与 projection-cache 重建。
 pub trait SessionMetaApi: Send + Sync {
@@ -86,6 +89,18 @@ pub trait SessionMetaApi: Send + Sync {
         &'a self,
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<MetaSnapshot, MetaError>>;
+
+    /// 列出场景的批量读取：只返回 projection-cache 明确为干净的会话快照。
+    ///
+    /// 缓存正在落盘/重建、带未完成标记、行不存在或版本不可信时，该会话不出现在结果里，调用方
+    /// 应按单会话 [`Self::get_session_metas`] 回退完整 reconcile；默认实现返回空映射，等价于全部回退。
+    fn get_session_metas_cached_batch<'a>(
+        &'a self,
+        sessions: &'a [(SessionId, Revision)],
+    ) -> BoxFuture<'a, Result<HashMap<SessionId, MetaSnapshot>, MetaError>> {
+        let _ = sessions;
+        Box::pin(async { Ok(HashMap::new()) })
+    }
 
     /// 删除一项会话元数据：追加带删除标记的 `MetadataChanged` 墓碑事件并刷新 projection-cache。
     /// # 参数

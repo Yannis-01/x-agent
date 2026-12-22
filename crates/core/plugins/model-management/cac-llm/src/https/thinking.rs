@@ -39,8 +39,9 @@ impl HttpsModelProvider {
             .as_ref()
             .map(|value| value.0.as_str());
         let invalid = |code: &'static str| {
+            agent_telemetry::event!(Debug, "could not encode Chat Completions thinking controls");
             tracing::debug!(
-                reason = code,
+                { "error.type" = code },
                 "could not encode Chat Completions thinking controls"
             );
             let mut failure = CallFailure::from(ErrorCategory::Validation);

@@ -719,8 +719,12 @@ impl CommandCatalog {
                         merged.entry(command.name.clone()).or_insert(command);
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(provider_id = id, error = %error, "command provider skipped");
+                Err(_) => {
+                    warn_skill!(
+                        "provider_failed",
+                        "command provider skipped",
+                        provider_id = id
+                    );
                 }
             }
         }
@@ -746,8 +750,12 @@ impl CommandCatalog {
                             .or_insert(command);
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(provider_id = id, error = %error, "command provider skipped");
+                Err(_) => {
+                    warn_skill!(
+                        "provider_failed",
+                        "command provider skipped",
+                        provider_id = id
+                    );
                 }
             }
         }
@@ -985,7 +993,11 @@ impl CommandCatalogBackend for CommandCatalog {
                     skipped.extend(scan.skipped);
                 }
                 Err(error) => {
-                    tracing::warn!(provider_id = id, error = %error, "command provider skipped");
+                    warn_skill!(
+                        "provider_failed",
+                        "command provider skipped",
+                        provider_id = id
+                    );
                     skipped.push((format!("{} source", provider.scope()), error.to_string()));
                 }
             }
@@ -1151,14 +1163,8 @@ fn walk(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                // 不记录完整路径：它包含用户主目录或项目位置。作用域加上文件名
-                // 足以定位是哪一项出了问题。
-                tracing::warn!(
-                    scope = %scope,
-                    entry = ?path.file_name().and_then(|name| name.to_str()),
-                    error = %error,
-                    "command entry skipped"
-                );
+                agent_telemetry::event!(Warn, "command entry skipped");
+                tracing::warn!(scope = %scope, "error.type" = ?error.kind(), "command entry skipped");
                 continue;
             }
         };
@@ -1198,12 +1204,8 @@ fn walk(
         match load_command(&path, &name, scope, max_file_bytes) {
             Ok(command) => commands.push(command),
             Err(error) => {
-                tracing::warn!(
-                    scope = %scope,
-                    name = %name,
-                    reason = error.reason(),
-                    "command skipped"
-                );
+                agent_telemetry::event!(Warn, "command skipped");
+                tracing::warn!(scope = %scope, "error.type" = error.reason(), "command skipped");
                 skipped.push((name, error.reason().to_owned()));
             }
         }
@@ -1305,13 +1307,8 @@ fn load_command(
     // 自动补全的参数提示取决于正文中的占位符，所以在加载时推导一次。
     fields.hints = placeholder_hints(&frontmatter.body, &fields);
     for issue in &report.issues {
-        tracing::warn!(
-            scope = %scope,
-            name = %name,
-            field = %issue.field,
-            line = issue.line,
-            "command field ignored"
-        );
+        agent_telemetry::event!(Warn, "command field ignored");
+        tracing::warn!(scope = %scope, line = issue.line, "command field ignored");
     }
     Ok(LoadedCommand {
         name: name.to_owned(),

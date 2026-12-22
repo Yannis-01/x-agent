@@ -286,24 +286,23 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
     });
     let agent = create_code_agent(options).await.unwrap();
     let v1 = agent.server.client_v1(None).await.unwrap();
-    assert!(v1.global_health().await.unwrap().data.unwrap().healthy);
+    let ready = agent.server.ready();
+    let expected = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert_eq!(ready.version.as_deref(), Some(expected));
+    let health_v1 = v1.global_health().await.unwrap().data.unwrap();
+    let health_v2 = agent.client.global_health().await.unwrap().data.unwrap();
+    assert!(health_v1.healthy && health_v2.healthy);
+    assert_eq!(health_v1.version, expected);
+    assert_eq!(health_v2.version, expected);
     let by_id = agent
         .client
         .call::<serde_json::Value>("global.health", Default::default())
         .await
+        .unwrap()
+        .data
         .unwrap();
-    assert_eq!(by_id.data.unwrap()["healthy"], true);
-    assert!(
-        agent
-            .client
-            .global_health()
-            .await
-            .unwrap()
-            .data
-            .unwrap()
-            .healthy
-    );
-    let ready = agent.server.ready();
+    assert_eq!(by_id["healthy"], true);
+    assert_eq!(by_id["version"], expected);
     let public = codeagent_sdk::create_code_agent_client_fetch(codeagent_sdk::ClientOptions::new(
         &ready.base_url,
         "test.codeagent.sdk",
@@ -331,7 +330,6 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
         )
     );
     let ready = agent.server.ready().clone();
-    assert_eq!(ready.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     let authority = ready.base_url.strip_prefix("http://").unwrap();
     assert_ne!(authority.parse::<std::net::SocketAddr>().unwrap().port(), 0);
 

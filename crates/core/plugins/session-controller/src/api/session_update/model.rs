@@ -1,15 +1,17 @@
 //! V2 会话更新只在此做协议和调用方转换。模型校验、默认值解析与持久化由选模插件负责。
 use super::super::session::{
-    invalid_request, model_selection_unavailable, session_error, session_json,
+    SessionProjection, invalid_request, model_selection_unavailable, session_error,
+    session_projection,
 };
 use agent_plugin_http::{ApiError, ApiErrorCode, StatusCode};
 use context_management_contracts::session::{SessionError, service::SessionService};
 use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::responses::session::SessionModel;
 use model_access_contracts::ModelSelectionError;
 use model_selection_contracts::{SessionModelTarget, SessionModelUpdate, TranscriptModelSelector};
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub(super) async fn apply(
     sessions: &SessionService,
@@ -18,7 +20,7 @@ pub(super) async fn apply(
     principal: Option<RequestPrincipal>,
     native: bool,
     target: Option<SessionModelTarget>,
-) -> Result<Value, ApiError> {
+) -> Result<SessionProjection, ApiError> {
     let routes = match principal {
         Some(RequestPrincipal::Launcher) => None,
         Some(RequestPrincipal::Device { owner_id }) if native => {
@@ -57,10 +59,18 @@ pub(super) async fn apply(
         .provider_id
         .ok_or_else(model_selection_unavailable)?;
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
-    let mut response = session_json(&session);
-    response["model"] = json!({"providerID": provider, "id": selected.model_id});
+    let mut response = session_projection(session);
+    response.session.model = Some(SessionModel {
+        provider_id: provider,
+        id: selected.model_id,
+        variant: None,
+    });
     if let Some(sync) = sync {
-        response["metadata"]["model_sync"] = json!(sync);
+        response
+            .session
+            .metadata
+            .get_or_insert_with(Default::default)
+            .insert("model_sync".into(), json!(sync));
     }
     Ok(response)
 }

@@ -69,6 +69,11 @@ impl JsonlStore {
         let mut bound: Option<Revision> = None;
         while let Some(branch) = pending_branch.take() {
             if levels.len() > MAX_BRANCH_DEPTH {
+                agent_telemetry::event!(
+                    Warn,
+                    "branch stream chain exceeds the supported depth; truncating",
+                    session_id = root_session.as_str(),
+                );
                 tracing::warn!(
                     target: super::LOG_TARGET,
                     session_id = root_session.as_str(),
@@ -79,6 +84,11 @@ impl JsonlStore {
             }
             let parent = SessionId::new(branch.parent_session_id.clone());
             if !visited.insert(parent.clone()) {
+                agent_telemetry::event!(
+                    Warn,
+                    "branch stream cycle detected; truncating",
+                    session_id = root_session.as_str(),
+                );
                 tracing::warn!(
                     target: super::LOG_TARGET,
                     session_id = root_session.as_str(),
@@ -116,11 +126,16 @@ impl JsonlStore {
                     });
                 }
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "branch stream parent probe failed; using baseline loader",
+                        session_id = root_session.as_str(),
+                    );
                     tracing::warn!(
                         target: super::LOG_TARGET,
                         session_id = root_session.as_str(),
                         parent_session_id = parent.as_str(),
-                        error = ?error,
+                        "error.type" = crate::diagnostics::transcript_error_type(&error),
                         "branch stream parent probe failed; using baseline loader"
                     );
                     let loaded = self.cache.load(&parent_path).await;

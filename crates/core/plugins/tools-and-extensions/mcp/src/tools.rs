@@ -36,8 +36,12 @@ pub(crate) struct ToolSet {
 impl Drop for ToolSet {
     fn drop(&mut self) {
         for registration in &self.registrations {
-            if let Err(error) = self.runtime.unregister(registration) {
-                tracing::warn!(error = %error, "an MCP tool could not be unregistered");
+            if self.runtime.unregister(registration).is_err() {
+                mcp_log!(
+                    Warn,
+                    "an MCP tool could not be unregistered",
+                    "error.type" = "tool_unregister"
+                );
             }
         }
     }
@@ -276,8 +280,12 @@ pub(crate) fn register(
                 let definition = build_hashed_definition(server, tool, &service, &sessions)?;
                 match discovery.register(scope, definition, options(), deferrable()) {
                     Ok(registration) => registrations.push(registration),
-                    Err(ToolRuntimeError::Duplicate { name }) => {
-                        tracing::warn!(%name, "an MCP tool is skipped because its name is taken");
+                    Err(ToolRuntimeError::Duplicate { .. }) => {
+                        mcp_log!(
+                            Warn,
+                            "an MCP tool is skipped because its name is taken",
+                            "error.type" = "duplicate_tool"
+                        );
                     }
                     Err(error) => {
                         failed = Some(error);

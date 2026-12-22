@@ -61,12 +61,19 @@ fn log_approval_fact(event: &ApprovalEvent) {
         ApprovalEvent::Resolved(view) => ("approval_resolved", view),
         ApprovalEvent::EffectResolved(view) => ("approval_effect_resolved", view),
     };
+    agent_telemetry::event!(
+        Info,
+        "approval_fact",
+        approval_id = &view.id,
+        optional_session_id = view.scope.session.as_deref(),
+        call_id = view.correlation.operation_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         event = name,
         request_id = %view.id,
         session_id = view.scope.session.as_deref(),
-        call_id = view.correlation.operation_id.as_str(),
+        call_id = crate::diagnostic_id(view.correlation.operation_id.as_str()),
         state = ask_state_name(view.state),
         reply = reply_name(view.effective_reply),
         downgraded = view.was_downgraded,
@@ -84,20 +91,22 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
     {
         Ok(dispatch) => dispatch,
         Err(_) => {
+            agent_telemetry::event!(Error, "approval_event_publish_failed");
             tracing::error!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
-                error.type = "dispatch_rejected",
+                "error.type" = "dispatch_rejected",
                 "approval_event_publish_failed"
             );
             return;
         }
     };
     if let Err(_) = dispatch.emit_contained(|_| {}) {
+        agent_telemetry::event!(Error, "approval_event_publish_failed");
         tracing::error!(
             target: crate::LOG_TARGET,
             event = E::NAME,
-            error.type = "listener_failed",
+            "error.type" = "listener_failed",
             "approval_event_publish_failed"
         );
     }
@@ -136,10 +145,11 @@ fn extend_ask(context: Context) -> ExtendAsk {
             {
                 Ok(result) => result.extras,
                 Err(_) => {
+                    agent_telemetry::event!(Warn, "approval_ask_extras_unavailable");
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         event = PermissionRequestWillAsk::NAME,
-                        error.type = "listener_failed",
+                        "error.type" = "listener_failed",
                         "approval_ask_extras_unavailable"
                     );
                     Default::default()
@@ -160,10 +170,9 @@ impl ApprovalEventSink for CordisSink {
         };
         // 消息归属查询按发布可见性做一次性查找；会话服务缺席时保持缺失。
         let context = &self.0;
-        let message_for_call =
-            |session_id: &str, call_id: &str| {
-                super::message_attribution::message_for_tool_call(context, session_id, call_id)
-            };
+        let message_for_call = |session_id: &str, call_id: &str| {
+            super::message_attribution::message_for_tool_call(context, session_id, call_id)
+        };
         for permission_event in
             crate::permission_approval::publish_permission_events::permission_events_for(
                 &event,
@@ -279,6 +288,7 @@ impl Plugin for PermissionApprovalPlugin {
             if let Err(_) = registry.register_fields(
                 codeagent_plugin_permission::permission_evaluate::read_permission_settings::permission_field_registration(),
             ) {
+                agent_telemetry::event!(Error, "approval_config_fields_registration_failed");
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     "approval_config_fields_registration_failed"
@@ -415,6 +425,7 @@ impl Plugin for PermissionApprovalPlugin {
             loop {
                 ticker.tick().await;
                 if let Err(_) = maintenance.maintenance().await {
+                    agent_telemetry::event!(Error, "approval_maintenance_failed");
                     tracing::error!(
                         target: crate::LOG_TARGET,
                         "approval_maintenance_failed"

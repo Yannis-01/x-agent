@@ -192,6 +192,23 @@ fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
     let mut reasons = Vec::new();
     let _ = reasons.try_reserve(request.reasons.len());
     reasons.extend(request.reasons.iter().cloned());
+    let rule_content = super::danger_marking::rule_content_of(&reasons).map(str::to_owned);
+    let command = request
+        .arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // 危险标记只在创建时算一次，之后随记录持久化，列表和事件都读同一个结果。
+    let is_danger =
+        codeagent_plugin_permission::permission_rules::parse_permission_rules::COMMAND_TOOLS
+            .contains(&request.tool_name.as_str())
+            .then(|| {
+                super::danger_marking::is_dangerous_shell_ask(
+                    &request.tool_name,
+                    rule_content.as_deref(),
+                    command,
+                )
+            });
     AskPresentation {
         title: format!("确认执行工具 {}", request.tool_name),
         message: if reasons.is_empty() {
@@ -208,6 +225,7 @@ fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
                 json!({ "id": agent.id, "name": agent.name, "color": agent.color })
             }),
             "reasons": reasons,
+            "is_danger": is_danger,
         }),
     }
 }
@@ -237,6 +255,7 @@ impl PendingToolAsk {
                     command_id: "tool-withdrawn".into(),
                 }).await;
                 if !matches!(result, Ok(_) | Err(ApprovalError::AlreadyFinalized(_))) {
+                    agent_telemetry::event!(Warn, "withdrawn tool approval could not be closed");
                     tracing::warn!(target: crate::LOG_TARGET, "withdrawn tool approval could not be closed");
                 }
             });
@@ -268,13 +287,21 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
         request: ToolExecuteAskRequest,
     ) -> ToolExecuteAskResolution {
         // 事件入口：记录这次询问由哪个会话的哪次工具调用触发。工具参数和展示内容不记录。
+        let call_id = crate::diagnostic_id(&request.call_id);
+        agent_telemetry::event!(
+            Info,
+            "approval_ask_triggered",
+            optional_session_id = request.session.as_deref(),
+            optional_turn_id = request.turn_id.as_deref(),
+            call_id = &request.call_id,
+        );
         tracing::info!(
             target: crate::LOG_TARGET,
             event = "tool.execute.ask",
             session_id = request.session.as_deref(),
             turn_id = request.turn_id.as_deref(),
-            call_id = %request.call_id,
-            tool_name = %request.tool_name,
+            call_id,
+            tool_name = crate::diagnostic_id(&request.tool_name),
             "approval_ask_triggered"
         );
         let scope = AskScope {
@@ -299,11 +326,16 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             extras: Default::default(),
         };
         let Ok(receipt) = self.create_permission_ask(create).await else {
+            agent_telemetry::event!(
+                Error,
+                "approval_ask_unavailable",
+                optional_session_id = request.session.as_deref(),
+                call_id = &request.call_id,
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
-                session_id = request.session.as_deref(),
-                call_id = %request.call_id,
-                error.type = "create_failed",
+                session_id = request.session.as_deref(), call_id,
+                "error.type" = "create_failed",
                 "approval_ask_unavailable"
             );
             return ToolExecuteAskResolution::Unavailable;
@@ -315,12 +347,18 @@ impl ResolveToolExecuteAsk for Arc<dyn ManagePermissionApproval> {
             PendingToolAsk(None)
         };
         let Ok(view) = self.wait_permission_approval(request_id.clone()).await else {
+            agent_telemetry::event!(
+                Error,
+                "approval_ask_unavailable",
+                optional_session_id = request.session.as_deref(),
+                call_id = &request.call_id,
+                approval_id = &request_id,
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
-                session_id = request.session.as_deref(),
-                call_id = %request.call_id,
+                session_id = request.session.as_deref(), call_id,
                 request_id = %request_id,
-                error.type = "wait_failed",
+                "error.type" = "wait_failed",
                 "approval_ask_unavailable"
             );
             return ToolExecuteAskResolution::Unavailable;

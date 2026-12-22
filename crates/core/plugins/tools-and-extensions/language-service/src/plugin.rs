@@ -70,6 +70,7 @@ impl Plugin for LanguageServicePlugin {
     ) -> Result<(), Self::ApplyError> {
         let enabled = enabled_builtin_plugins(&context, &config.directory).await;
         let servers = builtin_servers(&enabled);
+        agent_telemetry::event!(Info, "language service routes built");
         tracing::info!(
             target: crate::LOG_TARGET,
             enabled_plugins = enabled.len(),
@@ -88,8 +89,8 @@ impl Plugin for LanguageServicePlugin {
         host.register(config.directory.as_ref()).await;
         context
             .provide(Arc::new(LanguageServiceSlot(host.clone())))
-            .map_err(|error| {
-                tracing::error!(%error, "the language service cannot be published");
+            .map_err(|_| {
+                lsp_log!(Error, "service_publish" => "the language service cannot be published");
                 LanguageServicePluginError::Assembly("the service cannot be published".to_owned())
             })?;
         // 写工具修改文件后，把内容同步给已打开该文件的服务器。
@@ -132,15 +133,9 @@ impl Plugin for LanguageServicePlugin {
 /// 内置服务器插件是否启用。插件管理缺席时全部按未启用处理，与内置插件默认
 /// 关闭的规则一致。
 async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -> Vec<String> {
-    let service = match context.service_snapshot::<PluginManagementService>() {
-        Ok(service) => service,
-        Err(_) => {
-            tracing::info!(
-                target: crate::LOG_TARGET,
-                "language service host found no plugin management service"
-            );
-            return Vec::new();
-        }
+    let Ok(service) = context.service_snapshot::<PluginManagementService>() else {
+        lsp_log!(Info => "language service host found no plugin management service");
+        return Vec::new();
     };
     let filter = PluginListFilter {
         search: None,
@@ -150,8 +145,8 @@ async fn enabled_builtin_plugins(context: &PluginRunContext, directory: &Path) -
     };
     match service.list(Some(directory), &filter).await {
         Ok(plugins) => plugins.into_iter().map(|plugin| plugin.name).collect(),
-        Err(error) => {
-            tracing::info!(target: crate::LOG_TARGET, error = ?error, "language service host could not list enabled plugins");
+        Err(_) => {
+            lsp_log!(Info, "plugin_list" => "language service host could not list enabled plugins");
             Vec::new()
         }
     }
@@ -217,8 +212,9 @@ impl StatusSink for CordisStatusSink {
             &workspace,
             properties,
         );
-        if let Err(error) = self.context.emit::<LspUpdatedEvent>(event) {
-            tracing::debug!(%error, "the language service status could not be reported");
+        if self.context.emit::<LspUpdatedEvent>(event).is_err() {
+            lsp_log!(Debug, "event_dispatch" =>
+                "the language service status could not be reported");
         }
     }
 }

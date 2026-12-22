@@ -166,10 +166,11 @@ impl Plugin for ContextPlugin {
             )?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            agent_telemetry::event!(Info, "session_http_endpoints_not_registered");
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = ContextService::NAME,
-                error.type = "service_unavailable",
+                "error.type" = "service_unavailable",
                 "session_http_endpoints_not_registered"
             );
         }
@@ -248,6 +249,7 @@ fn record_usage(store: &Mutex<Option<SqliteUsageStore>>, db_path: &Path, row: Us
 }
 
 fn log_usage_write_failed(stage: &'static str) {
+    agent_telemetry::event!(Warn, "context_usage_record_failed");
     tracing::warn!(
         target: LOG_TARGET,
         stage,
@@ -330,6 +332,7 @@ fn register_system_prompt(
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(Warn, "system_prompt_write_failed_at_loop_start");
                     tracing::warn!(target: LOG_TARGET, "system_prompt_write_failed_at_loop_start");
                 }
                 Ok(())
@@ -442,11 +445,16 @@ async fn fill_session_usage(
                 return;
             }
             Ok(None) => return,
-            Err(error) => {
+            Err(_) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_usage_view_log_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "view_log",
                     "session_usage_view_log_unavailable"
                 );
             }
@@ -460,11 +468,12 @@ async fn fill_session_usage(
                 body["tokens"] = tokens;
             }
         }
-        Err(error) => {
+        Err(_) => {
+            agent_telemetry::event!(Debug, "session_usage_unavailable", session_id = &session_id);
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "session_read",
                 "session_usage_unavailable"
             );
         }

@@ -375,6 +375,10 @@ pub(crate) async fn dispose(
         });
     }
     if !errors.is_empty() {
+        agent_telemetry::event!(
+            Warn,
+            "server.instance.dispose completed with participant errors"
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             aborted_sessions,

@@ -17,7 +17,9 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
-use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration, SettingsValue};
+use configuration_and_feature_flags_contracts::settings::{
+    Document, FieldSpec, Registration, SettingsValue,
+};
 use context_management_contracts::{
     CancellationToken, EventEnvelope, SessionEventEnvelope, SessionId,
     context::context_attachments::{
@@ -65,6 +67,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_recall_dispatch_failed");
             debug!("memory_experience_recall_dispatch_failed");
         }
     }
@@ -77,6 +80,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_inject_event_dispatch_failed");
             debug!("memory_experience_inject_event_dispatch_failed");
         }
     }
@@ -89,6 +93,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_feedback_event_dispatch_failed");
             debug!("memory_experience_feedback_event_dispatch_failed");
         }
     }
@@ -100,6 +105,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_delete_dispatch_failed");
             debug!("memory_experience_delete_dispatch_failed");
         }
     }
@@ -246,6 +252,7 @@ fn start_prefetch(
                 }
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "memory_experience_prefetch_failed");
                 warn!(error = %error.kind(), "memory_experience_prefetch_failed");
                 Vec::new()
             }
@@ -666,6 +673,7 @@ fn register_feedback_listener(
                             if let Err(error) =
                                 experience.apply_feedback(&memory_dir, hit_paths, feedback_result)
                             {
+                                agent_telemetry::event!(Warn, "memory_experience_feedback_failed");
                                 warn!(error = %error.kind(), "memory_experience_feedback_failed");
                             }
                             let _ = experience.set_last_experience_hit_paths(Vec::new());
@@ -724,6 +732,48 @@ fn default_memory_dir(directory: &str, auto_memory_directory: Option<&str>) -> S
         .into_owned()
 }
 
+fn resolve_experience_config(
+    base: &MemoryExperienceConfig,
+    settings: Option<&Document>,
+    env_auto_memory_disabled: bool,
+) -> (MemoryExperienceConfig, Option<String>) {
+    let mut resolved = base.clone();
+    let mut auto_memory_directory = None;
+    if let Some(values) = settings {
+        if let Some(value) = values
+            .get("experienceEnabled")
+            .and_then(SettingsValue::as_bool)
+        {
+            resolved.experience_enabled = value;
+        }
+        if let Some(value) = values
+            .get("autoMemoryEnabled")
+            .and_then(SettingsValue::as_bool)
+        {
+            resolved.auto_memory_enabled = value;
+        }
+        if let Some(value) = values
+            .get("autoMemoryDirectory")
+            .and_then(SettingsValue::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            auto_memory_directory = Some(value.to_owned());
+        }
+    }
+    if env_auto_memory_disabled {
+        resolved.auto_memory_enabled = false;
+    }
+    (resolved, auto_memory_directory)
+}
+
+fn is_auto_memory_disabled_by_env() -> bool {
+    crate::memory_experience::env_access::is_truthy("CODEAGENT3_DISABLE_AUTO_MEMORY")
+        || crate::memory_experience::env_access::is_truthy("CODEAGENT3_SIMPLE")
+        || (crate::memory_experience::env_access::is_truthy("CODEAGENT3_REMOTE")
+            && crate::memory_experience::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR").is_none())
+}
+
 fn register_attachment_serializer(context: &PluginRunContext) {
     let Ok(attachments) = context.service_snapshot::<ContextAttachmentsService>() else {
         return;
@@ -736,6 +786,7 @@ fn register_attachment_serializer(context: &PluginRunContext) {
         )
         .is_err()
     {
+        agent_telemetry::event!(Warn, "memory_experience_serializer_register_failed");
         warn!(
             attachment_subtype = ATTACHMENT_RELEVANT_EXPERIENCES,
             "memory_experience_serializer_register_failed"
@@ -785,45 +836,25 @@ impl Plugin for MemoryExperiencePlugin {
                 [FieldSpec::boolean("experienceEnabled")],
             );
             if let Err(error) = registry.register_fields(registration) {
+                agent_telemetry::event!(Warn, "memory_experience_settings_registration_failed");
                 warn!(error = %error, "memory_experience_settings_registration_failed");
             }
         }
-        let mut resolved = config.clone();
-        if crate::memory_experience::env_access::is_truthy("CODEAGENT3_DISABLE_AUTO_MEMORY")
-            || crate::memory_experience::env_access::is_truthy("CODEAGENT3_SIMPLE")
-            || (crate::memory_experience::env_access::is_truthy("CODEAGENT3_REMOTE")
-                && crate::memory_experience::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR")
-                    .is_none())
-        {
-            resolved.auto_memory_enabled = false;
-        }
-        let settings_provider = context.service_snapshot::<SettingsProvider>().ok();
-        let mut auto_memory_directory: Option<String> = None;
-        if let Some(provider) = settings_provider.as_ref()
-            && let Ok(layer) = provider.read_user().await
-            && let Some(values) = layer.values.as_ref()
-        {
-            if let Some(value) = values
-                .get("experienceEnabled")
-                .and_then(SettingsValue::as_bool)
-            {
-                resolved.experience_enabled = value;
-            }
-            if let Some(value) = values
-                .get("autoMemoryEnabled")
-                .and_then(SettingsValue::as_bool)
-            {
-                resolved.auto_memory_enabled = value;
-            }
-            if let Some(value) = values
-                .get("autoMemoryDirectory")
-                .and_then(SettingsValue::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                auto_memory_directory = Some(value.to_owned());
-            }
-        }
+        let settings_document =
+            if let Some(provider) = context.service_snapshot::<SettingsProvider>().ok() {
+                provider
+                    .read_user()
+                    .await
+                    .ok()
+                    .and_then(|layer| layer.values)
+            } else {
+                None
+            };
+        let (resolved, auto_memory_directory) = resolve_experience_config(
+            config,
+            settings_document.as_ref(),
+            is_auto_memory_disabled_by_env(),
+        );
         let stats = context.service_snapshot::<MemoryStatsService>().ok();
         let mut experience =
             MemoryExperience::new(resolved).with_event_emitter(Arc::new(ContextEmitter {
@@ -851,3 +882,7 @@ impl Plugin for MemoryExperiencePlugin {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/memory_experience/plugin/tests.rs"]
+mod tests;

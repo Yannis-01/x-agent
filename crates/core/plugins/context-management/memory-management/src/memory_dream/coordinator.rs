@@ -26,7 +26,7 @@ use crate::memory_dream::{
         snapshot_memory_files, validate_memory_index,
     },
     lock::{
-        default_process_probe, read_last_consolidated_at, rollback_consolidation_lock,
+        default_process_probe, rollback_consolidation_lock, schedule_last_consolidated_at,
         try_acquire_consolidation_lock,
     },
     prompt::{build_consolidation_prompt, format_date_utc, redact_error},
@@ -100,6 +100,72 @@ pub struct DreamRequest {
     pub sessions_reviewing: f64,
     /// Consolidation prompt.
     pub prompt: String,
+}
+
+fn emit_aborted_event(events: &Arc<dyn DreamEventEmitter>, session_id: &str, operation_id: &str) {
+    events.emit_aborted(EventDreamAbortedProperties {
+        session_id: session_id.to_owned(),
+        operation_id: operation_id.to_owned(),
+        error: Some("user aborted".into()),
+    });
+    agent_telemetry::event!(Warn, "auto_dream.aborted", session_id = session_id);
+    tracing::warn!(
+        target: "codeagent_memory_dream",
+        session_id,
+        operation_id,
+        error = "user aborted",
+        "auto_dream.aborted"
+    );
+}
+
+/// Roll back the lock and emit aborted telemetry when a running task future is
+/// cancelled or dropped before reaching a terminal state.
+struct DreamTaskGuard {
+    memory_dir: String,
+    session_id: String,
+    operation_id: String,
+    prior_mtime_ms: i64,
+    events: Arc<dyn DreamEventEmitter>,
+    tasks: Arc<DreamTaskRegistry>,
+    armed: bool,
+}
+
+impl DreamTaskGuard {
+    fn new(
+        memory_dir: &str,
+        session_id: &str,
+        operation_id: &str,
+        prior_mtime_ms: i64,
+        events: &Arc<dyn DreamEventEmitter>,
+        tasks: &Arc<DreamTaskRegistry>,
+    ) -> Self {
+        Self {
+            memory_dir: memory_dir.to_owned(),
+            session_id: session_id.to_owned(),
+            operation_id: operation_id.to_owned(),
+            prior_mtime_ms,
+            events: Arc::clone(events),
+            tasks: Arc::clone(tasks),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DreamTaskGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        rollback_consolidation_lock(&self.memory_dir, self.prior_mtime_ms);
+        let _ = self
+            .tasks
+            .finish(&self.operation_id, DreamTaskStatus::Killed);
+        emit_aborted_event(&self.events, &self.session_id, &self.operation_id);
+    }
 }
 
 /// Dream consolidation executor port.
@@ -236,6 +302,7 @@ impl MemoryDream {
     }
 
     fn log_gate_skipped(session_id: &str, reason: &str, config: &DreamConfig) {
+        agent_telemetry::event!(Debug, "auto_dream.gate.skipped", session_id = &session_id);
         debug!(
             target: "codeagent_memory_dream",
             session_id,
@@ -265,7 +332,7 @@ impl MemoryDream {
                 None,
             );
         }
-        let last = read_last_consolidated_at(memory_dir);
+        let last = schedule_last_consolidated_at(memory_dir, now_ms, config.lock_stale_ms, probe);
         let preliminary = gate_schedule_decision(
             now_ms,
             last,
@@ -289,6 +356,7 @@ impl MemoryDream {
             ),
             None => {
                 Self::log_gate_skipped("", DreamGateReason::LockHeld.as_str(), &config);
+                agent_telemetry::event!(Debug, "auto_dream.lock.acquire.failed");
                 tracing::debug!(
                     target: "codeagent_memory_dream",
                     reason = "lock_held",
@@ -332,6 +400,15 @@ impl MemoryDream {
             hours_since: request.hours_since,
             sessions_reviewing: request.sessions_reviewing,
         });
+        agent_telemetry::event!(Info, "auto_dream.started", session_id = &request.session_id);
+        let mut guard = DreamTaskGuard::new(
+            &request.memory_dir,
+            &request.session_id,
+            &request.operation_id,
+            request.prior_mtime_ms,
+            &self.events,
+            &self.tasks,
+        );
         tracing::info!(
             target: "codeagent_memory_dream",
             session_id = %request.session_id,
@@ -348,10 +425,12 @@ impl MemoryDream {
         let result = self.invoke_executor(&run_request, executor).await;
         match result {
             Err(error) => {
+                guard.disarm();
                 self.fail_task(&request, &error);
                 Err(error)
             }
             Ok(outcome) => {
+                guard.disarm();
                 let summary =
                     self.complete_task(&request, &outcome, before_index, before_files, start);
                 Ok(summary)
@@ -387,6 +466,7 @@ impl MemoryDream {
             operation_id: request.operation_id.clone(),
             error: Some(message.clone()),
         });
+        agent_telemetry::event!(Warn, "auto_dream.failed", session_id = &request.session_id);
         tracing::warn!(
             target: "codeagent_memory_dream",
             session_id = %request.session_id,
@@ -432,6 +512,7 @@ impl MemoryDream {
         let report = activity::generate_report(&activity);
         let date = format_date_utc(request.now_ms);
         if let Err(error) = activity::write_report(&request.memory_dir, &date, &report) {
+            agent_telemetry::event!(Warn, "memory_dream_report_write_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -439,6 +520,7 @@ impl MemoryDream {
             );
         }
         if let Err(error) = rebuild_experience_index_files(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_dream_index_rebuild_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -446,6 +528,7 @@ impl MemoryDream {
             );
         }
         if let Err(error) = validate_memory_index(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_dream_validate_index_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -473,6 +556,11 @@ impl MemoryDream {
             files_touched_count: files_touched_count as f64,
             tool_use_count: outcome.tool_use_count as f64,
         });
+        agent_telemetry::event!(
+            Info,
+            "auto_dream.completed",
+            session_id = &request.session_id
+        );
         info!(
             target: "codeagent_memory_dream",
             session_id = %request.session_id,
@@ -498,6 +586,7 @@ impl MemoryDream {
         };
         let existing: HashSet<String> = snapshot_memory_files(memory_dir).into_keys().collect();
         if let Err(error) = stats.cleanup_orphaned_stats(memory_dir, &existing) {
+            agent_telemetry::event!(Warn, "memory_dream_stats_cleanup_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -505,6 +594,7 @@ impl MemoryDream {
             );
         }
         if let Err(error) = stats.merge_archived_stats(memory_dir) {
+            agent_telemetry::event!(Warn, "memory_dream_stats_merge_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -515,18 +605,7 @@ impl MemoryDream {
 
     /// Emit an aborted event (used for cancelled tasks).
     pub fn emit_aborted(&self, session_id: &str, operation_id: &str) {
-        self.events.emit_aborted(EventDreamAbortedProperties {
-            session_id: session_id.to_owned(),
-            operation_id: operation_id.to_owned(),
-            error: Some("user aborted".into()),
-        });
-        tracing::warn!(
-            target: "codeagent_memory_dream",
-            session_id,
-            operation_id,
-            error = "user aborted",
-            "auto_dream.aborted"
-        );
+        emit_aborted_event(&self.events, session_id, operation_id);
     }
 
     /// Public snapshot of one task state.

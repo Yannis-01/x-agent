@@ -4,6 +4,7 @@ use std::time::Duration;
 #[test]
 fn extensions_and_timeouts_use_declared_fields() {
     for name in [
+        MAX_OUTPUT_TOKENS,
         EXTRA_BODY,
         EXTRA_METADATA,
         STREAM_IDLE,
@@ -14,6 +15,23 @@ fn extensions_and_timeouts_use_declared_fields() {
     }
     assert!(!ENVIRONMENT.declared("UNREGISTERED_MODEL_OPTION"));
     assert!(ENVIRONMENT.var_os("UNREGISTERED_MODEL_OPTION").is_none());
+}
+
+#[test]
+fn output_tokens_accept_positive_values_and_bound_environment_overrides() {
+    for (value, expected) in [
+        (" 4096 ", 4096),
+        ("64000", 64000),
+        ("64001", 64000),
+        ("4294967296", 64000),
+        ("", 32000),
+        ("0", 32000),
+        ("-1", 32000),
+        ("1.5", 32000),
+        ("abc", 32000),
+    ] {
+        assert_eq!(parse_max_output_tokens(value), expected, "{value:?}");
+    }
 }
 
 #[test]

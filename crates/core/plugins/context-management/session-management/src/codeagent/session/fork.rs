@@ -369,10 +369,15 @@ impl Session {
             })
             .await;
         if let Err(error) = registered {
+            agent_telemetry::event!(
+                Warn,
+                "fork_custom_title_not_registered",
+                session_id = target_session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = target_session_id.as_str(),
-                ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "fork_custom_title_not_registered"
             );
         }
@@ -410,6 +415,11 @@ impl Session {
         )
         .map_err(|error| ForkError::Persistence(error.to_string()))?;
         if dropped_unreadable > 0 {
+            agent_telemetry::event!(
+                Debug,
+                "transcript_entry_dropped_on_fork",
+                session_id = target_session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = target_session_id.as_str(),
