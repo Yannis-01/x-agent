@@ -141,7 +141,9 @@ fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
 // TODO(始终允许的规则内容)：命令类工具按命令文本生成规则，其他工具按工具名生成；
 // 更精确的规则（例如按命令前缀）待确认后补充。
 fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan {
-    let is_command_tool = request.arguments.get("command").is_some();
+    let is_command_tool =
+        codeagent_plugin_permission::permission_rules::parse_permission_rules::COMMAND_TOOLS
+            .contains(&request.tool_name.as_str());
     let matcher = if is_command_tool {
         (
             "command_content",
