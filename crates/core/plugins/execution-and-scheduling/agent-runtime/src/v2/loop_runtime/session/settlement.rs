@@ -19,8 +19,8 @@ use context_management_contracts::{
     SessionId, ToolCallId,
     context::context_token_meter::NormalizedTokenUsage,
     session::{
-        ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId,
-        service::SessionService,
+        AppendMessageError, ConversationMessage, ConversationMessageExt, Message, MessageBlock,
+        MessageId, MessageWriteError, service::SessionService,
     },
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
@@ -146,7 +146,7 @@ impl LoopEngine {
             }
         };
         ctx.internal.settlement.interruption_notice_written = true;
-        if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
+        if let Err(error) = append_settling(ctx, &sessions, interruption_message(), false).await {
             let message = format!("the interruption notice was not written: {error}");
             ctx.record_error(
                 ErrorPhase::Finalize,
@@ -227,21 +227,35 @@ async fn append_settling(
     ctx: &mut LoopContext,
     sessions: &ServiceRef<SessionService>,
     message: Message,
+    retry_stale: bool,
 ) -> Result<(), SettlementWriteError> {
     let Some(left) = ctx.settle_budget() else {
-        return append_message(sessions, &ctx.input.session_id, message)
+        return append_settling_write(retry_stale, sessions, &ctx.input.session_id, message)
             .await
             .map(|_| ())
             .map_err(SettlementWriteError::Failed);
     };
     match tokio::time::timeout(
         left,
-        append_message(sessions, &ctx.input.session_id, message),
+        append_settling_write(retry_stale, sessions, &ctx.input.session_id, message),
     )
     .await
     {
         Ok(result) => result.map(|_| ()).map_err(SettlementWriteError::Failed),
         Err(_) => Err(SettlementWriteError::TimedOut),
+    }
+}
+
+async fn append_settling_write(
+    retry_stale: bool,
+    sessions: &ServiceRef<SessionService>,
+    session_id: &SessionId,
+    message: Message,
+) -> Result<String, String> {
+    if retry_stale {
+        append_message_retry_stale(sessions, session_id, message).await
+    } else {
+        append_message(sessions, session_id, message).await
     }
 }
 
@@ -273,23 +287,74 @@ pub(in crate::v2::loop_runtime) async fn append_message(
     session_id: &SessionId,
     message: Message,
 ) -> Result<String, String> {
+    append_message_once(sessions, session_id, message)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Retry one optimistic-concurrency failure with a fresh session revision.
+///
+/// Tool execution has already happened when its result is settled. An unrelated
+/// append between the revision read and this append must not turn that completed
+/// tool call into a failed turn. Other errors remain failures.
+async fn append_message_retry_stale(
+    sessions: &ServiceRef<SessionService>,
+    session_id: &SessionId,
+    message: Message,
+) -> Result<String, String> {
+    match append_message_once(sessions, session_id, message.clone()).await {
+        Err(AppendFailure::StaleRevision) => append_message_once(sessions, session_id, message)
+            .await
+            .map_err(|error| error.to_string()),
+        result => result.map_err(|error| error.to_string()),
+    }
+}
+
+#[derive(Debug)]
+enum AppendFailure {
+    StaleRevision,
+    Other(String),
+}
+
+impl std::fmt::Display for AppendFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleRevision => formatter.write_str("stale session revision"),
+            Self::Other(error) => formatter.write_str(error),
+        }
+    }
+}
+
+fn append_failure(error: AppendMessageError) -> AppendFailure {
+    match error {
+        AppendMessageError::Write(MessageWriteError::StaleRevision { .. }) => {
+            AppendFailure::StaleRevision
+        }
+        error => AppendFailure::Other(format!("{error:?}")),
+    }
+}
+
+async fn append_message_once(
+    sessions: &ServiceRef<SessionService>,
+    session_id: &SessionId,
+    message: Message,
+) -> Result<String, AppendFailure> {
     sessions
         .call_async(|sessions, _| async move {
             let revision = sessions
                 .api
                 .get_session_messages(session_id, None)
-                .map_err(|error| format!("{error:?}"))?
+                .map_err(|error| AppendFailure::Other(format!("{error:?}")))?
                 .revision;
             sessions
                 .api
                 .append_message(session_id, message, Some(revision))
                 .await
-                .map_err(|error| format!("{error:?}"))
+                .map_err(append_failure)
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| AppendFailure::Other(error.to_string()))?
         .map(|receipt| receipt.uuid.to_string())
-        .map_err(|error| format!("{error:?}"))
 }
 
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
@@ -451,7 +516,7 @@ pub(in crate::v2::loop_runtime) async fn append_tool_results(
                 .meta
                 .insert(TOOL_RECEIPT_META.to_owned(), Value::String(tag));
         }
-        if let Err(error) = append_settling(ctx, sessions, message).await {
+        if let Err(error) = append_settling(ctx, sessions, message, true).await {
             let message = format!("tool result {id} was not written: {error}");
             match error {
                 SettlementWriteError::TimedOut => {

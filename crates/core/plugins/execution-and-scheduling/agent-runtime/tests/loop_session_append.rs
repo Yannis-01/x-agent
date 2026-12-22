@@ -243,6 +243,45 @@ async fn tool_results_are_written_to_the_session_after_their_tool_calls() {
     );
 }
 
+/// A concurrent append between reading and writing a tool result is retried once
+/// with the fresh revision, so a completed tool call does not fail the turn.
+#[tokio::test]
+async fn stale_tool_result_append_retries_with_the_current_revision() {
+    let (plugin_ctx, sessions) = loop_with_sessions(tool_then_answer()).await;
+    // Reads are user input, assistant tool-use, then tool result. Advance the
+    // revision after the third read to reproduce the reported race.
+    sessions.race_read_at(3);
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        sessions.expected_revisions(),
+        [
+            expected_revision("0"),
+            expected_revision("1"),
+            expected_revision("2"),
+            expected_revision("3"),
+            expected_revision("4"),
+        ]
+    );
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Tool:result:a:true",
+            "Assistant:text",
+        ]
+    );
+}
+
 /// 真实的流式分片把工具块编在正文之后：工具块索引从 2 开始，而终态回复的内容是 0 基位置。
 /// 两套编号不一致时，同一个工具调用也只能写一条助手消息；否则下一轮请求会带上两个同 ID 的
 /// `tool_use`，却只有一个 `tool_result`，结构化请求会被拒绝。
