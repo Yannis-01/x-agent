@@ -34,10 +34,29 @@ use crate::goal::evaluation::{
 use crate::goal::evidence;
 use crate::goal::model_text::{ModelTextError, ModelTextStage};
 use crate::goal::prompt::continuation_prompt;
-use crate::goal::service::{
-    CompletionDeclaration, GoalError, GoalService, Outcome, StatusAction,
-};
+use crate::goal::service::{CompletionDeclaration, GoalError, GoalService, Outcome, StatusAction};
 use crate::goal::state::{Goal, GoalStatus, GoalTransition, Rejection, transition};
+
+// 只投影封闭的状态类别和运行时错误码，不格式化整个上游错误。
+fn goal_error_type(error: &GoalError) -> String {
+    use crate::goal::service::SubmitError;
+    match error {
+        GoalError::Store(kind) => format!("store.{kind:?}"),
+        GoalError::Rejected(reason) => format!("rejected.{reason:?}"),
+        GoalError::NoPendingReplacement => "no_pending_replacement".into(),
+        GoalError::PendingMismatch => "pending_mismatch".into(),
+        GoalError::Submit(SubmitError::Runtime(error)) => error.code().into(),
+        GoalError::Submit(kind) => format!("submit.{kind:?}"),
+    }
+}
+
+macro_rules! warn_goal {
+    ($session:ident, $error:ident, $message:literal) => {{
+        let session_id = $session.as_str();
+        agent_telemetry::event!(Warn, $message, session_id = session_id);
+        tracing::warn!(target: LOG_TARGET, session_id, "error.type" = goal_error_type(&$error), $message);
+    }};
+}
 
 /// 续推决定里 `meta` 上标明生成这条输入的插件的键（设计 2.4 节、E3）。
 ///
@@ -180,7 +199,13 @@ pub(crate) fn decide_on_usage(
     run_tokens: u64,
     completion_declared: bool,
 ) -> Decision {
-    let verdict = judge(input, goal.as_ref(), activated, run_tokens, completion_declared);
+    let verdict = judge(
+        input,
+        goal.as_ref(),
+        activated,
+        run_tokens,
+        completion_declared,
+    );
     match verdict {
         Verdict::Stop => Decision::Stop { goal: None },
         Verdict::NeedsEvaluation => Decision::NeedsEvaluation,
@@ -521,18 +546,8 @@ impl GoalTurnAccounting {
             // 没有目标：这次 Loop 不属于任何目标。
             Ok(None) => {}
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "goal usage could not be accounted",
-                    session_id = session.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session.as_str(),
-                    error = ?error,
-                    "goal usage could not be accounted"
-                )
-            },
+                warn_goal!(session, error, "goal usage could not be accounted")
+            }
         }
         hook
     }
@@ -722,17 +737,7 @@ impl GoalContinuationListener {
         match self.service.get(session).await {
             Ok(goal) => goal,
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "goal could not be read for continuation",
-                    session_id = session.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session.as_str(),
-                    error = ?error,
-                    "goal could not be read for continuation"
-                );
+                warn_goal!(session, error, "goal could not be read for continuation");
                 None
             }
         }
@@ -810,15 +815,9 @@ impl GoalContinuationListener {
             })
             .await
         {
-            agent_telemetry::event!(
-                Warn,
-                "goal pause validation could not be recorded",
-                session_id = session.as_str(),
-            );
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = session.as_str(),
-                error = ?error,
+            warn_goal!(
+                session,
+                error,
                 "goal pause validation could not be recorded"
             );
         }
@@ -889,17 +888,7 @@ impl GoalContinuationListener {
             Ok(Outcome::Written(goal)) => goal,
             // 目标被别的写入方改过，或者写入失败：本次变更没有生效，不续推。
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "goal evaluation could not be recorded",
-                    session_id = session.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session.as_str(),
-                    error = ?error,
-                    "goal evaluation could not be recorded"
-                );
+                warn_goal!(session, error, "goal evaluation could not be recorded");
                 return RunContinuation::Stop;
             }
         };
@@ -999,17 +988,7 @@ impl GoalContinuationListener {
             // 用量校正可能已经把目标转成了想要的状态：核算时发现预算触顶，目标已经转成了
             // `budget_limited`。这时同一个状态迁移会被拒绝，但目标已经停下，不算失败。
             if !self.already_stopped(session, &error).await {
-                agent_telemetry::event!(
-                    Warn,
-                    "goal change for continuation failed",
-                    session_id = session.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session.as_str(),
-                    error = ?error,
-                    "goal change for continuation failed"
-                );
+                warn_goal!(session, error, "goal change for continuation failed");
             }
         }
         RunContinuation::Stop
@@ -1053,15 +1032,9 @@ impl GoalContinuationListener {
             })
             .await
         {
-            agent_telemetry::event!(
-                Warn,
-                "goal idle round count could not be recorded",
-                session_id = session.as_str(),
-            );
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = session.as_str(),
-                error = ?error,
+            warn_goal!(
+                session,
+                error,
                 "goal idle round count could not be recorded"
             );
             return RunContinuation::Stop;

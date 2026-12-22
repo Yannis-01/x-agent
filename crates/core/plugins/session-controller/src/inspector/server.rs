@@ -102,7 +102,7 @@ impl Page {
 /// Running inspector host. Cloned handles share the same server and registry.
 pub(crate) struct InspectorHost {
     pages: RwLock<BTreeMap<String, Page>>,
-    base_url: String,
+    pub(super) port: u16,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
     /// Small bounded history served by the shell to keep page navigation stable.
@@ -124,25 +124,21 @@ impl InspectorHost {
                 ));
             }
         }
+        let (shutdown, stopped) = oneshot::channel();
         let host = Arc::new(Self {
             pages: RwLock::new(registry),
-            base_url: format!("http://{addr}"),
-            shutdown: Mutex::new(None),
+            port: addr.port(),
+            shutdown: Mutex::new(Some(shutdown)),
             task: Mutex::new(None),
             visits: Mutex::new(VecDeque::new()),
         });
-        let (shutdown, stopped) = oneshot::channel();
-        *host
-            .shutdown
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shutdown);
         let app = router(Arc::clone(&host));
         let task = tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async {
                 let _ = stopped.await;
             });
             if let Err(error) = server.await {
-                eprintln!("CodeAgent inspector server stopped: {error}");
+                tracing::error!({ "error.type" = ?error.kind() }, "CodeAgent inspector server stopped");
             }
         });
         *host
@@ -150,11 +146,6 @@ impl InspectorHost {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
         Ok(host)
-    }
-
-    /// Base URL of the running server.
-    pub(crate) fn base_url(&self) -> String {
-        self.base_url.clone()
     }
 
     /// Signal shutdown and wait for the server task.

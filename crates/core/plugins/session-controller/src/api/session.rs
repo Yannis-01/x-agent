@@ -323,7 +323,11 @@ pub(super) async fn dispatch_info_get_waterfall(
             agent_telemetry::event!(Warn, "session_create_info_get_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_session_controller",
-                error = ?error,
+                { "error.type" = match error {
+                    cordis_plugin_sdk::DispatchError::Callbacks(_) => "listener_failed",
+                    cordis_plugin_sdk::DispatchError::Terminal(_) => "terminal_failed",
+                    _ => "dispatch_failed",
+                } },
                 "session_create_info_get_waterfall_failed"
             );
             terminal_body

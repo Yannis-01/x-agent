@@ -65,8 +65,8 @@ impl LoopEngine {
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     outcome = "completed",
                     is_continue = decision.is_continue,
-                    source = %decision.source,
-                    reason = %decision.reason,
+                    has_source = !decision.source.is_empty(),
+                    has_reason = !decision.reason.is_empty(),
                     has_input,
                     "loop_waterfall_finished"
                 );
