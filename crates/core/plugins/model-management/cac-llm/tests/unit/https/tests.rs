@@ -37,6 +37,7 @@ impl HttpsModelProvider {
             defaults: ModelDefaults::default(),
             extensions: None,
             history: None,
+            custom_output_budget: false,
             configured_output_limit: None,
             usage_mode: UsageMode::Strict,
             profile: HttpsModelProtocol::OpenAiChat.profile().into(),
@@ -1626,6 +1627,66 @@ fn timed_sse<const N: usize>(
         Ok(Frame::data(Bytes::from_static(frame.as_bytes())))
     });
     StreamBody::new(Box::pin(source.chain(stream::pending())))
+}
+
+#[test]
+fn custom_output_budget_respects_environment_model_and_turn_caps() {
+    let gateway = HttpsModelGateway::new("https://gateway.example/v1", "fixture-key").unwrap();
+    for (configured, env, request, expected) in [
+        (None, None, None, 32_000),
+        (None, Some(48_000), None, 48_000),
+        (Some(96_000), None, None, 96_000),
+        (Some(48_000), Some(32_000), None, 32_000),
+        (Some(8192), Some(64_000), None, 8192),
+        (Some(8192), Some(4096), Some(8192), 4096),
+        (None, None, Some(64_000), 64_000),
+        (None, Some(4096), Some(64_000), 4096),
+        (Some(48_000), Some(32_000), Some(128), 128),
+    ] {
+        let model = gateway
+            .model("test-model".into())
+            .unwrap()
+            .with_model_defaults(ModelDefaults::default(), configured)
+            .unwrap();
+        let controls = RequestOverrides {
+            max_output_tokens: request,
+            ..Default::default()
+        };
+        assert_eq!(model.output_budget(&controls, u64::MAX, env), expected);
+        assert_eq!(model.output_budget(&controls, 32, env), 32);
+        assert_eq!(model.output_budget(&controls, 0, env), 0);
+    }
+}
+
+#[test]
+fn custom_model_always_encodes_an_output_budget_in_json_and_sse() {
+    let messages = [KernelMessage::User("hello".to_owned())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: u64::MAX,
+        remaining_cost_micros: 0,
+    };
+    for (protocol, field) in [
+        (HttpsModelProtocol::OpenAiChat, "max_tokens"),
+        (HttpsModelProtocol::OpenAiResponses, "max_output_tokens"),
+    ] {
+        let gateway =
+            HttpsModelGateway::with_protocol("https://gateway.example/v1", "fixture-key", protocol)
+                .unwrap();
+        for (configured, expected) in [(None, 32_000), (Some(8192), 8192), (Some(48_000), 48_000)] {
+            let model = gateway
+                .model("test-model".into())
+                .unwrap()
+                .with_model_defaults(ModelDefaults::default(), configured)
+                .unwrap();
+            for format in [ResponseFormat::Json, ResponseFormat::EventStream] {
+                let body: Value =
+                    serde_json::from_slice(&model.encode(&request, format).unwrap()).unwrap();
+                assert_eq!(body[field], expected);
+                assert!(body.get("max_completion_tokens").is_none());
+            }
+        }
+    }
 }
 
 #[tokio::test]

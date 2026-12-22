@@ -3,6 +3,7 @@
 pub use model_access_contracts::services::ModelProviderService;
 
 use crate::LoopbackModelProvider;
+use agent_model_inference_support::reasoning_history::{self, History};
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
@@ -52,6 +53,7 @@ impl Plugin for LoopbackModelPlugin {
 #[derive(Clone)]
 pub struct LoopbackModelService {
     provider: LoopbackModelProvider,
+    history: Arc<History>,
     generation: GenerationCancellation,
 }
 
@@ -66,6 +68,7 @@ impl LoopbackModelService {
     ) -> Self {
         Self {
             provider,
+            history: Arc::default(),
             generation,
         }
     }
@@ -138,8 +141,11 @@ impl ModelAdapter for LoopbackModelService {
             } else {
                 TransportPreference::NonStream
             });
-            let encoded = match agent_codec_openai_chat::OpenAiChatCodec::encode_with_thinking(
+            let replay = call.purpose == model_access_contracts::inference::CallPurpose::Primary
+                && reasoning_history::enabled(&encode.model, || serde_json::Value::Null);
+            let encoded = match agent_codec_openai_chat::OpenAiChatCodec::encode_with_history(
                 &call, &encode, agent_codec_openai_chat::ChatThinking::Unspecified,
+                |text| replay && service.history.contains(&context, text),
             ) {
                 Ok(value) => value,
                 Err(err) => {yield Chunk::Finish(Err(err));return;}
@@ -166,6 +172,9 @@ impl ModelAdapter for LoopbackModelService {
                     && !call.tools.iter().any(|tool| tool.name == *name) {
                     yield Chunk::Finish(Err(ErrorCategory::Validation.into()));
                     return;
+                }
+                if replay && let Chunk::Finish(Ok(reply)) = &chunk {
+                    service.history.record(&context, &reply.content);
                 }
                 yield chunk;
             }
