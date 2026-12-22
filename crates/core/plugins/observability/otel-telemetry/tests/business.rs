@@ -22,6 +22,7 @@ use tokio::{
 
 #[tokio::test]
 async fn independent_events_match_real_ids_and_stop_on_unload() {
+    const REPLY: &str = "synthetic-trace-only-reply";
     for mode in ["disabled", "memory", "persistent"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -56,6 +57,7 @@ async fn independent_events_match_real_ids_and_stop_on_unload() {
         let run = support::Run::untagged(&ctx, "chat", "run");
         run.before_model("turn/1");
         run.start_reply(1);
+        run.reply_text(1, REPLY);
         tracing::error!(body = support::PRIVATE, "legacy_record_only");
         Scope::run("chat", "run")
             .turn("turn/1")
@@ -110,7 +112,7 @@ async fn independent_events_match_real_ids_and_stop_on_unload() {
                             .spans,
                     ),
                     "/v1/logs" => {
-                        for private in [support::PRIVATE, "legacy_record_only"] {
+                        for private in [support::PRIVATE, "legacy_record_only", REPLY] {
                             assert!(
                                 !bytes
                                     .windows(private.len())
@@ -147,6 +149,18 @@ async fn independent_events_match_real_ids_and_stop_on_unload() {
             .unwrap();
         assert_eq!(business.trace_id, reply.trace_id);
         assert_eq!(business.span_id, reply.span_id);
+        let conversation = reply
+            .attributes
+            .iter()
+            .find(|a| a.key == "gen_ai.conversation.id")
+            .expect("reply span must carry the root conversation ID");
+        assert!(business.attributes.contains(conversation));
+        assert!(
+            reply
+                .attributes
+                .iter()
+                .any(|a| a.key == "gen_ai.output.messages")
+        );
         assert_eq!(business.severity_text, "WARN");
         assert!(business.attributes.iter().any(|a| {
             a.key == "codeagent.model.stream_chunks"

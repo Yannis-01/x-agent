@@ -40,6 +40,31 @@ fn settle(summary: &Summary, outcome: Outcome) -> Span {
 }
 
 #[test]
+fn disabled_capture_and_oversized_arguments_are_distinct() {
+    use crate::content::{Body, LIMIT};
+    let mut tool = open(Kind::Tool { name: None });
+    assert!(!tool.body(BodyField::ToolArguments, &Body::default()));
+    assert!(value(&tool.span.attributes, "codeagent.input.truncated").is_none());
+    let large = Body::json(&serde_json::json!({"data": "a".repeat(LIMIT)}));
+    assert!(!tool.body(BodyField::ToolArguments, &large));
+    assert!(value(&tool.span.attributes, "gen_ai.tool.call.arguments").is_none());
+    check(
+        &tool.span.attributes,
+        attr("codeagent.input.truncated", Value::BoolValue(true)),
+    );
+    let result = Body::json(&serde_json::json!({"api_key": "private", "ok": true}));
+    assert!(tool.body(BodyField::ToolResult, &result));
+    let Some(Value::StringValue(raw)) = value(&tool.span.attributes, "gen_ai.tool.call.result")
+    else {
+        panic!("expected a structured result");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+        serde_json::json!({"api_key": "[REDACTED]", "ok": true})
+    );
+}
+
+#[test]
 fn core_identity_uses_only_safe_build_metadata() {
     let hash = "a123456789b123456789c123456789d123456789";
     for version in [
@@ -168,6 +193,8 @@ fn only_reported_usage_contributes_to_totals() {
     check(&attrs, text("codeagent.run.usage_status", "reported"));
     check(&attrs, count("codeagent.run.prompt_tokens", 17));
     check(&attrs, count("codeagent.run.completion_tokens", 5));
+    check(&attrs, count("gen_ai.usage.input_tokens", 17));
+    check(&attrs, count("gen_ai.usage.output_tokens", 5));
     assert!(value(&attrs, "codeagent.run.known_prompt_tokens").is_none());
     for outcome in [Outcome::Failed, Outcome::Cancelled, Outcome::Completed] {
         summary.error_count = u64::from(outcome == Outcome::Completed);
@@ -177,6 +204,8 @@ fn only_reported_usage_contributes_to_totals() {
         check(&attrs, count("codeagent.run.known_completion_tokens", 5));
         assert!(value(&attrs, "codeagent.run.prompt_tokens").is_none());
         assert!(value(&attrs, "codeagent.run.completion_tokens").is_none());
+        assert!(value(&attrs, "gen_ai.usage.input_tokens").is_none());
+        assert!(value(&attrs, "gen_ai.usage.output_tokens").is_none());
     }
 }
 
