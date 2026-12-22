@@ -329,3 +329,21 @@ fn find_session_agent_file_keeps_the_legacy_own_directory_form() {
     );
     assert_eq!(layout.find_session_agent_file(SESSION_ID), Some(legacy));
 }
+
+#[test]
+fn find_session_agent_file_ignores_non_v2_legacy_files() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    // 旧格式没有 `.v2` 后缀：主后端不得把它认作自己的会话转录。
+    touch(
+        &config_home
+            .path()
+            .join("projects")
+            .join("D--work")
+            .join(SESSION_ID)
+            .join("subagents")
+            .join("agent-a1b2-.jsonl"),
+        at(10),
+    );
+    assert_eq!(layout.find_session_agent_file(SESSION_ID), None);
+}

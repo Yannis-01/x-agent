@@ -2,6 +2,9 @@
 
 pub use context_management_external_contracts::transcript::*;
 
+pub mod list_facts;
+pub use list_facts::{TranscriptListFactsApi, TranscriptListFactsService};
+
 pub mod stream;
 pub use stream::{ReadChunkExt, chunked_entries_stream, empty_entry_stream, error_entry_stream};
 

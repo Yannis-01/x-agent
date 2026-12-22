@@ -1,4 +1,5 @@
 import importlib.util, unittest
+from unittest import mock
 from pathlib import Path
 spec = importlib.util.spec_from_file_location('sd', 'scripts/check_service_dependencies.py')
 sd = importlib.util.module_from_spec(spec); spec.loader.exec_module(sd)
@@ -63,6 +64,25 @@ class ServiceDeps(unittest.TestCase):
         base = [{'plugin': 'p', 'require': ['A'], 'optional': []}]
         reviewed = {'p': {'require': ['A'], 'optional': []}}
         self.assertEqual(sd.base_debt({}, base, reviewed), [])
+
+    def test_main_is_measurement_only_by_default_and_blocks_with_enforce(self):
+        import contextlib, io, json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            baseline = Path(d) / "b.json"
+            baseline.write_text(json.dumps({"plugins": [{"plugin": "p", "require": ["A"], "optional": []}]}), encoding="utf-8")
+            # every git call fails -> resolve_base() finds no base -> strict path,
+            # so the new declaration surfaces as a real finding (not base-debt)
+            fail = mock.Mock(returncode=1, stdout="", stderr="")
+            with mock.patch.object(sd, "measure", return_value={"p": {"require": ["A", "B"], "optional": []}}), \
+                 mock.patch.object(sd, "BASELINE_PATH", baseline), \
+                 mock.patch.object(sd.subprocess, "run", return_value=fail), \
+                 mock.patch.dict(sd.os.environ, {"RATCHET_BASE_REF": ""}), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                rc_default = sd.main([])
+                self.assertIn("[note:new-required-service]", out.getvalue())
+                rc_enforce = sd.main(["--enforce"])
+                self.assertIn("[finding:new-required-service]", out.getvalue())
+            self.assertEqual((rc_default, rc_enforce), (0, 1))
 
     def test_shrink_passes(self):
         base = [{'plugin': 'p', 'require': ['A', 'B'], 'optional': ['C']}]

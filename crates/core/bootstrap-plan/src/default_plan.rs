@@ -90,6 +90,7 @@ use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactPrepareService, CompactRangeService, CompactReactiveService,
     CompactService,
 };
+use context_management_contracts::transcript::list_facts::TranscriptListFactsService;
 use context_management_contracts::transcript::service::TranscriptService;
 use debug_sessions_contracts::DebugSessionsService;
 use fs_contracts::services::FileSystemService;
@@ -268,7 +269,10 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     // 会话与上下文栈。依赖待补全的条目先只登记发布的服务。
     // 转录服务同时发布延迟初始化登记表：`create_session` 只登记 init，第一次写入才落盘。
     plan.push(service::<TranscriptService>(Batch::Domain).provides(PendingInits::NAME));
-    plan.push(PlanEntry::new("transcript-jsonl", Batch::Domain));
+    plan.push(
+        PlanEntry::new("transcript-jsonl", Batch::Domain)
+            .provides(TranscriptListFactsService::NAME),
+    );
     plan.push(service::<SessionMetaService>(Batch::Domain).requires(TranscriptService::NAME));
     plan.push(
         service::<SessionService>(Batch::Domain)
