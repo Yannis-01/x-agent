@@ -25,6 +25,10 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    pub(super) fn has_pending_event(&self) -> bool {
+        self.has_data || self.event.is_some() || !self.line.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn next<T>(
         &mut self,
