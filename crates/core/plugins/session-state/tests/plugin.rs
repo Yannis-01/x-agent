@@ -2,8 +2,11 @@
 mod support;
 
 use codeagent_plugin_session_state::SessionStatePlugin;
+use context_management_contracts::EventEnvelope;
+use context_management_contracts::session::service::SessionCreatedEvent;
+use context_management_contracts::session::session::SessionCreatedPayload;
 use cordis_plugin_sdk::{
-    CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Runtime,
+    CallbackError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Runtime,
     ServiceVisibility, sdk::PropertyContextExt,
 };
 use core_contracts::SessionId;
@@ -84,6 +87,51 @@ async fn mounting_and_retirement_are_generation_scoped() {
     assert!(!current.cancellation_token.is_cancelled());
     new.api.release(current.work_token).unwrap();
     next.dispose().await.unwrap();
+}
+
+/// 新建会话事件会在没有任何 Prompt 时登记可查询的 Idle 状态。
+#[tokio::test]
+async fn session_created_event_registers_idle_session() {
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let fiber = SessionStatePlugin.activate(&context).await.unwrap();
+    fiber.ready().await.unwrap();
+    let service = context
+        .reflect()
+        .get::<SessionStateService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
+
+    context
+        .emit::<SessionCreatedEvent>(
+            EventEnvelope::new(
+                "00000000-0000-7000-8000-000000000000",
+                SessionCreatedEvent::NAME,
+                "1970-01-01T00:00:00.000Z",
+                SessionCreatedPayload {
+                    cwd: std::path::PathBuf::from("."),
+                    params: Default::default(),
+                    parent_session_id: None,
+                    parent_type: Default::default(),
+                },
+            )
+            .with_session_id("session-created"),
+        )
+        .unwrap();
+
+    assert_eq!(
+        service.api.list_sessions().unwrap(),
+        vec![SessionId::from("session-created")]
+    );
+    assert_eq!(
+        service
+            .api
+            .get_status(&SessionId::from("session-created"))
+            .unwrap()
+            .status,
+        session_state_contracts::SessionStatus::Idle
+    );
+    fiber.dispose().await.unwrap();
 }
 
 /// Pending Prompt 由 State 直接删除，并通过 Waterfall 通知 Runtime 结算等待者。

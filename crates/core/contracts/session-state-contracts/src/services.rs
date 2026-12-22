@@ -8,6 +8,10 @@ use std::{future::Future, pin::Pin};
 pub type StateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait SessionStateApi: Send + Sync {
+    /// 登记一个已创建或已恢复的会话，使其在尚未提交工作时也有状态记录。
+    fn register_session(&self, sid: &SessionId) -> StateResult<()>;
+    /// 列出当前代次中仍处于开放状态的会话。
+    fn list_sessions(&self) -> StateResult<Vec<SessionId>>;
     /// 读取会话状态。
     fn get_status(&self, sid: &SessionId) -> StateResult<StatusView>;
     /// 对照原状态提交一次合法迁移。

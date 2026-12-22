@@ -1,4 +1,4 @@
-//! `GET /api/v1|v2/session/status`：返回全部已发布实例所属会话的忙闲状态。
+//! `GET /api/v1|v2/session/status`：返回当前开放会话的忙闲状态。
 
 use super::{
     ApiResult, Generation, agent_error, error_response, runtime_unavailable, unauthenticated,
@@ -10,6 +10,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::responses::session::{
     SessionStatusMap, SessionStatusMapValueValue, SessionStatusMapValueValueBusy,
@@ -18,7 +19,7 @@ use core_wire::responses::session::{
     SessionStatusMapValueValueRequiresActionType,
 };
 use session_state_contracts::SessionStatus;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// 将组合视图中的状态投影到原 HTTP 契约。
 fn status_value(status: SessionStatus) -> SessionStatusMapValueValue {
@@ -49,30 +50,42 @@ fn busy() -> SessionStatusMapValueValue {
     })
 }
 
-/// 由原目录确定查询范围：忙闲状态来自 Session State，活动 Run 单独查询 Runtime。
+/// 合并 Session State 与 Runtime 的会话目录：空闲新会话由 State 登记，活动 Run 仍单独查询 Runtime。
 fn session_statuses(
     generation: &Generation,
     target: Option<&str>,
 ) -> ApiResult<(SessionStatusMap, Option<RunId>)> {
     let snapshots = generation.runtime.api.list().map_err(agent_error)?;
+    let state_sessions = generation
+        .state
+        .call(|state, _| state.api.list_sessions())
+        .map_err(|_| Box::new(runtime_unavailable()))?
+        .map_err(|_| Box::new(runtime_unavailable()))?;
+    let mut session_ids = BTreeSet::new();
+    session_ids.extend(state_sessions.into_iter().map(|sid| sid.to_string()));
+    session_ids.extend(
+        snapshots
+            .iter()
+            .map(|snapshot| snapshot.identity.session_id.to_string()),
+    );
     let mut statuses = SessionStatusMap::default();
     let mut active_run = None;
-    for snapshot in snapshots {
-        let sid = snapshot.identity.session_id;
+    for sid in session_ids {
+        let session_id = SessionId::from(sid);
         let status = generation
             .state
-            .call(|state, _| state.api.get_status(&sid))
+            .call(|state, _| state.api.get_status(&session_id))
             .map_err(|_| Box::new(runtime_unavailable()))?
             .map_err(|_| Box::new(runtime_unavailable()))?
             .status;
-        if target == Some(sid.as_str()) {
-            active_run = match generation.runtime.api.active_run(&sid) {
+        if target == Some(session_id.as_str()) {
+            active_run = match generation.runtime.api.active_run(&session_id) {
                 Ok(run) => run,
                 Err(AgentError::NotFound) => None,
                 Err(error) => return Err(agent_error(error)),
             };
         }
-        statuses.insert(sid.to_string(), status_value(status));
+        statuses.insert(session_id.to_string(), status_value(status));
     }
     Ok((statuses, active_run))
 }
