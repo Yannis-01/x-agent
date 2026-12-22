@@ -235,8 +235,8 @@
     },
     {
       "crate": "crates/core/contracts/permission-contracts",
-      "lines": 1239,
-      "islands": 6
+      "lines": 1322,
+      "islands": 7
     },
     {
       "crate": "crates/core/contracts/plugin-management-contracts",
@@ -315,7 +315,7 @@
     },
     {
       "crate": "crates/core/plugins/agent-permissions-and-security/permission",
-      "lines": 9756,
+      "lines": 9909,
       "islands": 3
     },
     {
@@ -372,7 +372,7 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/subagent",
-      "lines": 11595,
+      "lines": 11614,
       "islands": 3
     },
     {
@@ -648,7 +648,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-ask-user",
-      "lines": 2545,
+      "lines": 2568,
       "islands": 2
     },
     {
@@ -694,7 +694,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-task",
-      "lines": 518,
+      "lines": 543,
       "islands": 1
     },
     {

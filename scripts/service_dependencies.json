@@ -580,6 +580,7 @@
       ],
       "optional": [
         "ModelSelector",
+        "PermissionExemptToolsService",
         "SessionPermissionModeQueryService",
         "SessionWorktreeService"
       ]
@@ -607,6 +608,7 @@
       "require": [],
       "optional": [
         "HttpServerService",
+        "PermissionExemptToolsService",
         "PublicEventMappingService",
         "ToolRuntimeService",
         "ToolSessionDiscoveryService"
@@ -688,6 +690,7 @@
       "plugin": "tool_task",
       "require": [],
       "optional": [
+        "PermissionExemptToolsService",
         "ToolRuntimeService"
       ]
     },
