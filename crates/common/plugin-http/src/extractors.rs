@@ -50,8 +50,19 @@ deref_inner!(Query);
 deref_inner!(Json);
 
 fn invalid(route: Option<&MatchedPath>, fallback: &'static str, details: Validation) -> Response {
-    let code =
-        ApiErrorCode::InvalidRequest.default_error_code(route.map_or("", MatchedPath::as_str));
+    invalid_with_code(route, fallback, details, None)
+}
+
+fn invalid_with_code(
+    route: Option<&MatchedPath>,
+    fallback: &'static str,
+    details: Validation,
+    error_code: Option<&str>,
+) -> Response {
+    let code = error_code.map_or_else(
+        || ApiErrorCode::InvalidRequest.default_error_code(route.map_or("", MatchedPath::as_str)),
+        str::to_owned,
+    );
     let message = if matches!(details.expected, Some(Value::Array(_))) {
         "Invalid option"
     } else {
@@ -251,23 +262,36 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
 }
 
 fn json_error(error: JsonRejection, route: Option<&MatchedPath>) -> Response {
+    json_error_with_code(error, route, None)
+}
+
+fn json_error_with_code(
+    error: JsonRejection,
+    route: Option<&MatchedPath>,
+    invalid_request_code: Option<&str>,
+) -> Response {
     match error {
-        JsonRejection::JsonDataError(error) => invalid(
+        JsonRejection::JsonDataError(error) => invalid_with_code(
             route,
             "Invalid JSON request body",
             serde_details::<serde_json::Error>(&error),
+            invalid_request_code,
         ),
-        JsonRejection::JsonSyntaxError(_) => {
-            invalid(route, "Invalid JSON request body", Validation::default())
-        }
+        JsonRejection::JsonSyntaxError(_) => invalid_with_code(
+            route,
+            "Invalid JSON request body",
+            Validation::default(),
+            invalid_request_code,
+        ),
         other => {
             let status = other.status();
             let (reason, message) = match status {
                 StatusCode::BAD_REQUEST => {
-                    return invalid(
+                    return invalid_with_code(
                         route,
                         "Failed to read JSON request body",
                         Validation::default(),
+                        invalid_request_code,
                     );
                 }
                 StatusCode::UNSUPPORTED_MEDIA_TYPE => (
@@ -295,6 +319,26 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
             .await
             .map(|v| Self(v.0))
             .map_err(|e| json_error(e, route.as_ref()))
+    }
+}
+
+impl<T: DeserializeOwned> Json<T> {
+    /// Parses a JSON request and uses the supplied error code for body validation failures.
+    ///
+    /// This is useful for nested resources whose transport-level validation errors belong to a
+    /// more specific SDK namespace than the route's first path segment.
+    pub async fn from_request_with_error_code<S: Send + Sync>(
+        req: Request,
+        state: &S,
+        invalid_request_code: &str,
+    ) -> Result<Self, Response> {
+        let route = req.extensions().get::<MatchedPath>().cloned();
+        <axum::Json<T> as FromRequest<S>>::from_request(req, state)
+            .await
+            .map(|value| Self(value.0))
+            .map_err(|error| {
+                json_error_with_code(error, route.as_ref(), Some(invalid_request_code))
+            })
     }
 }
 

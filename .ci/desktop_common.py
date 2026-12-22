@@ -9,11 +9,13 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 
 try:
@@ -50,6 +52,16 @@ _SCOPED_REGISTRIES: list[ProcessRegistry] = []
 
 _BUILDER_CACHE_LOCK = threading.Lock()
 _BUILDER_CACHE: dict[tuple[str, Path], object] = {}
+
+# cargo-xwin 每次启动都会在共享缓存目录里先删后建 clang-cl 符号链接；Core 与 TUI 双轨
+# 同时交叉编译 Windows 时两个进程会互相删掉对方刚建的链接，在编译开始前就失败。
+# 该失败发生在任何编译产物写入之前，重试是安全且廉价的。
+XWIN_SETUP_RACE_MARKER = "Failed to setup clang-cl symlink"
+XWIN_SETUP_ATTEMPTS = 3
+
+
+class XwinSetupRace(ReleaseError):
+    """cargo-xwin lost the shared clang-cl symlink to a concurrent cargo-xwin process."""
 
 
 def flock_exclusive(file_obj, *, nonblocking: bool = False) -> None:
@@ -195,22 +207,69 @@ def compile_product(workspace, toolchain, backend, target, packages, env, cache)
         command.extend(("-p", crate, "--bin", name))
     print(f"{workspace.name}: {' '.join(command)}", flush=True)
     cache.mkdir(parents=True, exist_ok=True)
+    build_env = {**env, "CARGO_TARGET_DIR": str(cache)}
+    attempts = XWIN_SETUP_ATTEMPTS if backend[:1] == ("xwin",) else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return _run_compile(command, workspace, build_env, packages, target)
+        except XwinSetupRace:
+            if attempt == attempts:
+                raise
+            delay = random.uniform(1.0, 3.0) * attempt
+            print(
+                f"[xwin] {workspace.name}: clang-cl symlink setup raced with a parallel cargo-xwin; "
+                f"retrying in {delay:.1f}s ({attempt}/{attempts - 1})",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _run_compile(command, workspace, env, packages, target):
+    raced = threading.Event()
+
+    def forward_stderr(stream) -> None:
+        # 保持 cargo 诊断实时输出，同时识别 cargo-xwin 的符号链接竞争。
+        for line in stream:
+            if XWIN_SETUP_RACE_MARKER in line:
+                raced.set()
+            sys.stderr.write(line)
+            sys.stderr.flush()
+
     with subprocess.Popen(
         command,
         cwd=workspace,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         encoding="utf-8",
-        env={**env, "CARGO_TARGET_DIR": str(cache)},
+        errors="replace",
+        env=env,
     ) as process:
+        forwarder = threading.Thread(target=forward_stderr, args=(process.stderr,), daemon=True)
+        forwarder.start()
         with _tracked_process(process):
             try:
                 binaries = cargo_artifacts(process.stdout, packages)
+            except ReleaseError:
+                if process.poll() is None:
+                    if process.stdout is not None:
+                        process.stdout.close()
+                    process.terminate()
+                process.wait()
+                forwarder.join()
+                if raced.is_set():
+                    raise XwinSetupRace(f"{workspace.name} cargo-xwin setup raced for {target}") from None
+                raise
             except BaseException:
                 if process.stdout is not None:
                     process.stdout.close()
                 process.terminate()
                 raise
-        if process.wait():
+        returncode = process.wait()
+        forwarder.join()
+        if returncode:
+            if raced.is_set():
+                raise XwinSetupRace(f"{workspace.name} cargo-xwin setup raced for {target}")
             raise ReleaseError(f"{workspace.name} compilation failed for {target}")
     return binaries
 
