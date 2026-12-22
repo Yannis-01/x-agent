@@ -279,3 +279,85 @@ fn server_snapshot_parents_deferred_work_and_preserves_unsampled_context() {
     assert_eq!(run.tracestate(), Some("vendor=one"));
     finish_run("deferred", "run", "completed");
 }
+
+#[test]
+fn exported_server_run_turn_and_child_spans_keep_journey_attribute() {
+    use agent_observation::{
+        Context, SpanKind, begin_run_with_parent, begin_turn, finish_run, for_run,
+    };
+    use opentelemetry_sdk::{
+        error::OTelSdkResult,
+        trace::{SdkTracerProvider, SpanData, SpanExporter},
+    };
+    use std::sync::{Mutex, Once};
+
+    #[derive(Debug)]
+    struct Capture;
+
+    static SPANS: Mutex<Vec<SpanData>> = Mutex::new(Vec::new());
+    static INSTALL: Once = Once::new();
+
+    impl SpanExporter for Capture {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            SPANS.lock().unwrap().extend(batch);
+            Ok(())
+        }
+    }
+
+    INSTALL.call_once(|| {
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(Capture)
+            .build();
+        agent_observation::install(provider).unwrap();
+    });
+
+    let session = "journey-attribute-session";
+    let run_id = "journey-attribute-run";
+    let turn_id = "journey-attribute-turn";
+    let parent = Context::server(
+        "agent-core",
+        "POST /sessions/{id}",
+        Some(PARENT),
+        None,
+        Some(JOURNEY),
+    );
+    let trace_id = parent.trace_id().to_owned();
+    begin_run_with_parent(session, run_id, Some(parent.as_incoming()));
+    begin_turn(session, run_id, turn_id);
+    let turn = for_run(session, run_id).unwrap();
+    let child = turn.child("model.http", SpanKind::Client);
+    child.finish("completed");
+    finish_run(session, run_id, "completed");
+    parent.finish("completed");
+
+    let captured = SPANS.lock().unwrap();
+    let spans = captured
+        .iter()
+        .filter(|span| span.span_context.trace_id().to_string() == trace_id)
+        .collect::<Vec<_>>();
+    for name in [
+        "POST /sessions/{id}",
+        "agent.run",
+        "agent.turn",
+        "model.http",
+    ] {
+        let span = spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing exported span {name:?}; exported: {:?}",
+                    spans
+                        .iter()
+                        .map(|span| span.name.as_ref())
+                        .collect::<Vec<_>>()
+                )
+            });
+        let journey = span
+            .attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == "journey_id")
+            .map(|attribute| attribute.value.to_string());
+        assert_eq!(journey.as_deref(), Some(JOURNEY), "span {name:?}");
+    }
+}
