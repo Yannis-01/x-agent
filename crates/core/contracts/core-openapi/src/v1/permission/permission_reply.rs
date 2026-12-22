@@ -14,7 +14,7 @@ pub const PERMISSION_REPLY: SdkContract = SdkContract::v1("permission.reply")
         "PermissionReplyRequest",
     ))
     .tags(&["permission"])
-    .summary("Reply to permission")
+    .summary("Reply to permission (idempotent: replying to a missing or already handled request returns true)")
     .returns(Response::json_schema(
         200,
         "BooleanResponse",

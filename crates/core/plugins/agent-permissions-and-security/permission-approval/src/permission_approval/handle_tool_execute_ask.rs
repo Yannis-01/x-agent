@@ -201,6 +201,20 @@ fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
     let mut reasons = Vec::new();
     let _ = reasons.try_reserve(request.reasons.len());
     reasons.extend(request.reasons.iter().cloned());
+    let rule_content = super::danger_marking::rule_content_of(&reasons).map(str::to_owned);
+    let command = request
+        .arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // 危险标记只在创建时算一次，之后随记录持久化，列表和事件都读同一个结果。
+    let is_danger = (matches!(request.tool_name.as_str(), "Bash" | "PowerShell")).then(|| {
+        super::danger_marking::is_dangerous_shell_ask(
+            &request.tool_name,
+            rule_content.as_deref(),
+            command,
+        )
+    });
     AskPresentation {
         title: format!("确认执行工具 {}", request.tool_name),
         message: if reasons.is_empty() {
@@ -217,6 +231,7 @@ fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
                 json!({ "id": agent.id, "name": agent.name, "color": agent.color })
             }),
             "reasons": reasons,
+            "is_danger": is_danger,
         }),
     }
 }

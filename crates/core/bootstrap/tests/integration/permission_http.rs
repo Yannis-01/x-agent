@@ -74,7 +74,7 @@ async fn sdv_sdk_permission_routes() {
     assert_eq!(status, 200, "{result}");
     assert_eq!(result, true, "{result}");
 
-    // 回复一个不存在的请求返回 404。
+    // 回复一个不存在的请求按幂等语义返回 200 true，与 3.2 基线一致。
     let reply = json!({"reply": "once", "message": "ok"});
     let (status, body) = request(
         address,
@@ -84,7 +84,8 @@ async fn sdv_sdk_permission_routes() {
         Some(reply.clone()),
     )
     .await;
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, true, "{body}");
     let (status, _) = request(
         address,
         None,
@@ -93,7 +94,7 @@ async fn sdv_sdk_permission_routes() {
         Some(reply),
     )
     .await;
-    assert_eq!(status, 404);
+    assert_eq!(status, 200);
 
     // 没有令牌的请求被拒绝。
     let (status, _) = request(address, Some(""), "GET", "/api/v1/permission", None).await;
