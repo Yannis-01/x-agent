@@ -373,7 +373,7 @@ fn wrap_write_init_summary(
     Box::pin(SummaryStream {
         inner,
         store,
-        path,
+        path: path.clone(),
         stamp,
         format,
         max_revision: None,
@@ -1283,7 +1283,7 @@ impl JsonlStore {
                     .all(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
             {
                 self.remember_write_init(
-                    path,
+                    path.clone(),
                     stamp,
                     super::write_init::from_records(&records, head.format),
                 );

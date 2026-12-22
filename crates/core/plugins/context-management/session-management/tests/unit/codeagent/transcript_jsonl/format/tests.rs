@@ -565,3 +565,45 @@ fn scan_line_type_prefix_matches_full_scan_for_common_shapes() {
     assert!(scan_line_type_prefix(br#"{"\u0074ype":"user"}"#).is_none());
     assert!(scan_line_type_prefix(b"not json").is_none());
 }
+
+#[test]
+fn parse_record_strips_internal_keys_from_exposed_entry() {
+    let record = parse_record(
+        br#"{"type":"user","uuid":"u","revision":7,"msg_count":1}"#,
+        99,
+    )
+    .expect("record");
+    assert_eq!(record.revision, 7);
+    let fields = record.entry.as_object().unwrap();
+    assert!(!fields.contains_key(INTERNAL_REVISION));
+    assert!(!fields.contains_key(INTERNAL_MESSAGE_COUNT));
+
+    // 行内修订号缺失或非法（null / 负数 / 超出 u64）时按位置回退。
+    for line in [
+        &br#"{"type":"user","uuid":"u2"}"#[..],
+        br#"{"type":"user","uuid":"u2","revision":null}"#,
+        br#"{"type":"user","uuid":"u2","revision":-1}"#,
+        br#"{"type":"user","uuid":"u2","revision":18446744073709551616}"#,
+    ] {
+        let record = parse_record(line, 99).expect("fallback record");
+        assert_eq!(record.revision, 99, "{line:?}");
+    }
+}
+
+#[test]
+fn scan_line_tags_matches_full_parse_on_inline_revision_validity() {
+    // 超出 u64 的数字串与完整解析的 `as_u64()` 同口径：不算有效行内修订号。
+    for line in [
+        &br#"{"type":"user","revision":18446744073709551616}"#[..],
+        br#"{"type":"user","revision":null}"#,
+        br#"{"type":"user","revision":-1}"#,
+    ] {
+        let tags = scan_line_tags(line).expect("line");
+        assert!(!tags.has_inline_revision, "{line:?}");
+        let record = parse_record(line, 3).unwrap();
+        assert_eq!(record.revision, 3);
+    }
+    // u64 上限本身有效。
+    let tags = scan_line_tags(br#"{"type":"user","revision":18446744073709551615}"#).expect("line");
+    assert!(tags.has_inline_revision);
+}
