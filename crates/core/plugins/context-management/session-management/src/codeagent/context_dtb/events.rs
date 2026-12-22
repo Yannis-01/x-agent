@@ -174,6 +174,7 @@ impl ContextDtb {
             // 子代理只计数，不注入预算提醒。
             return None;
         }
+        agent_telemetry::event!(Debug, "dtb_checkpoint_reached");
         tracing::debug!(
             target: LOG_TARGET,
             phase = phase.telemetry_phase(),

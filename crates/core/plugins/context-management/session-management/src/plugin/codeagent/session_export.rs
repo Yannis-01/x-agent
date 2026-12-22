@@ -2,7 +2,7 @@
 //!
 //! 导出的业务实现在 [`codeagent::session_export`](crate::codeagent::session_export)：它只经
 //! `transcript` 读取固定修订的原始历史，并经 `session` / `session-meta` 解析输出目录与标题。
-//! 本插件不发布服务、不持有业务状态，只把 `POST /api/v2/session/{session_id}/export` 注册到当前
+//! 本插件不发布服务、不持有业务状态，只把 `POST /api/v2/session/{sessionID}/export` 注册到当前
 //! 运行代次的路由表，代次退役时随插件一起撤销。
 //!
 //! 依赖：`TranscriptService` 与 `SessionService` 是必需的；`SessionMetaService` 缺席时缺省文件名

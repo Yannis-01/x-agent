@@ -35,7 +35,9 @@ use core_wire::responses::command::{
     CommandDeleteResponse, CommandDetailData, CommandDetailResponse, CommandInfo, CommandInfoScope,
     CommandInfoSource, CommandInfoType,
 };
-use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
+use extension_management_contracts::extensions::{
+    CommandAllResponse, CommandNameParams, CommandRemoveResponse,
+};
 use skill_command_contracts::{
     CommandCatalogService, CommandDefinition, CompatSource, ExtensionError, ExtensionScope,
     PluginScope, RunContext,
@@ -211,13 +213,13 @@ pub(crate) fn register(
         move |principal: Option<Extension<RequestPrincipal>>,
               headers: HeaderMap,
               request: RequestDirectory,
-              path: Path<String>| {
+              Path(CommandNameParams { name }): Path<CommandNameParams>| {
             let detailing = Arc::clone(&detailing);
             async move {
                 if let Err(response) = authorize(principal) {
                     return response;
                 }
-                detail(&detailing, &headers, &request, &path.0)
+                detail(&detailing, &headers, &request, &name)
             }
         },
     )?;
@@ -230,13 +232,13 @@ pub(crate) fn register(
         move |principal: Option<Extension<RequestPrincipal>>,
               headers: HeaderMap,
               request: RequestDirectory,
-              path: Path<String>| {
+              Path(CommandNameParams { name }): Path<CommandNameParams>| {
             let deleting = Arc::clone(&deleting);
             async move {
                 if let Err(response) = authorize(principal) {
                     return response;
                 }
-                delete(&deleting, &headers, &request, &path.0)
+                delete(&deleting, &headers, &request, &name)
             }
         },
     )?;

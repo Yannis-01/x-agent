@@ -299,6 +299,7 @@ pub fn build_memory_prompt(memory_dir: &str, display_name: &str) -> String {
     match fs::read_to_string(&index_path) {
         Ok(content) if !content.trim().is_empty() => {
             let truncation = truncate_entrypoint_content(&content);
+            agent_telemetry::event!(Debug, "memory_entrypoint_loaded");
             tracing::debug!(
                 line_count = truncation.line_count,
                 byte_count = truncation.byte_count,

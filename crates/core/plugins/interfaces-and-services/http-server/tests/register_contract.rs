@@ -313,6 +313,7 @@ async fn contract_handler_serves_under_version_prefix_only() {
                 && line.contains("existing_plugin")
                 && line.contains("probe.contract"))
     );
-    assert!(!output.contains("/api/"));
+    assert!(output.contains("GET /api/v2/probe/failure"));
+    assert!(!output.contains("/sdk/operations/probe.contract"));
     assert!(!output.contains("previous.owner"));
 }

@@ -128,13 +128,13 @@ impl LoopbackModelProvider {
                 controls: protocol::ModelControls::default(),
             },
         )?;
+        let context = CallContext::new(
+            "model-probe".into(),
+            "model-probe".into(),
+            Instant::now() + Duration::from_secs(5),
+            "local-service".into(),
+        );
         let result = if self.streaming {
-            let context = CallContext::new(
-                "model-probe".into(),
-                "model-probe".into(),
-                Instant::now() + Duration::from_secs(5),
-                "local-service".into(),
-            );
             collect_reply(
                 transport::stream(
                     self.address,
@@ -148,12 +148,14 @@ impl LoopbackModelProvider {
             )
             .await
         } else {
-            let response = tokio::time::timeout(
-                Duration::from_secs(5),
-                transport::complete(self.address, bearer, payload, RequestBodyDebug::default()),
+            let response = transport::complete(
+                self.address,
+                bearer,
+                payload,
+                &context,
+                RequestBodyDebug::default(),
             )
-            .await
-            .map_err(|_| ErrorCategory::Timeout)??;
+            .await?;
             protocol::decode(&response, &[])
         };
         match result {
@@ -287,7 +289,7 @@ impl LoopbackModelProvider {
                     yield chunk;
                 }
             } else {
-                let result = transport::within_call(&context, transport::complete(self.address, bearer.as_ref(), payload, debug))
+                let result = transport::complete(self.address, bearer.as_ref(), payload, &context, debug)
                     .await.map_err(ModelFailure::from).and_then(|body| protocol::decode(&body, &self.tools));
                 if let Ok(reply) = &result {
                     yield agent_model_inference_support::completed_block(reply);

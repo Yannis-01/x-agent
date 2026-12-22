@@ -1,4 +1,4 @@
-//! `context-prompt-suggestion` 的 HTTP 端点：`POST /api/v2/session/{session_id}/suggestion`。
+//! `context-prompt-suggestion` 的 HTTP 端点：`POST /api/v2/session/{sessionID}/suggestion`。
 //!
 //! 由 [`super::ContextPromptSuggestionPlugin`] 在 `apply` 中经 `HttpServerService` 注册，随插件
 //! 的运行代次一起生效和退役。契约见 `core-openapi` 的 `session.suggestion`
@@ -25,6 +25,7 @@
 //! 原因码只进日志（`suggestion_suppressed` / `suggestion_request_failed`），不进响应体：
 //! 响应体是面向客户端的稳定契约，`ApiError` 的 detail 也不携带内部原因码。
 
+use core_wire::requests::session::SessionSuggestionPath;
 use std::io;
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ use crate::codeagent::context_prompt_suggestion::is_suppressed_reason;
 const LOG_TARGET: &str = "codeagent_context_prompt_suggestion";
 
 /// `POST /session/{sessionID}/suggestion`：v2 唯一，v1 没有这条路由。
-const SUGGESTION_V2_PATH: &str = "/api/v2/session/{session_id}/suggestion";
+const SUGGESTION_V2_PATH: &str = "/api/v2/session/{sessionID}/suggestion";
 
 /// 把建议端点注册到当前运行代次的 HTTP 路由上。
 pub(super) fn register(
@@ -55,7 +56,7 @@ pub(super) fn register(
     http.register(ctx, Method::POST, SUGGESTION_V2_PATH, {
         let suggestion = Arc::clone(&suggestion);
         let sessions = sessions.clone();
-        move |Path(session_id): Path<String>| {
+        move |Path(SessionSuggestionPath { session_id }): Path<SessionSuggestionPath>| {
             let suggestion = Arc::clone(&suggestion);
             let sessions = sessions.clone();
             async move { suggest(suggestion, sessions, session_id).await }
@@ -106,6 +107,7 @@ async fn suggest(
         })),
         // 门控未过、过滤命中、LLM 失败：设计稿的「200 全 null」。
         Err(SuggestionError(reason)) if is_suppressed_reason(&reason) => {
+            agent_telemetry::event!(Debug, "suggestion_suppressed", session_id = id.as_str());
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = id.as_str(),
@@ -117,6 +119,7 @@ async fn suggest(
         // 会话读取失败与未分类原因码：同样是「本轮没有建议」，按设计稿 200 全 null。
         // 系统错误用 warn 记录，便于与门控抑制（debug）区分。
         Err(SuggestionError(reason)) => {
+            agent_telemetry::event!(Warn, "suggestion_request_failed", session_id = id.as_str());
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = id.as_str(),

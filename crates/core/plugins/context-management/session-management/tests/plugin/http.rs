@@ -28,21 +28,21 @@ use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
+const GET: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}");
 
 /// session 插件注册的端点数：v1 四个（列表/查询/消息/删除）+ v2 五个（多一个 activate）。
 const SESSION_ROUTES: usize = 9_usize;
 const ROUTES: [(Method, &str); 5_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
-    (Method::GET, "/api/v1/session/{session_id}/message"),
-    (Method::DELETE, "/api/v1/session/{session_id}"),
-    (Method::POST, "/api/v2/session/{session_id}/activate"),
+    (Method::GET, "/api/v1/session/{sessionID}/message"),
+    (Method::DELETE, "/api/v1/session/{sessionID}"),
+    (Method::POST, "/api/v2/session/{sessionID}/activate"),
 ];
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
-const DELETE: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
-const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
+const DELETE: (Method, &str) = (Method::DELETE, "/api/v1/session/{sessionID}");
+const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/message");
 
 /// 挂载真实插件栈和记录路由的假 HTTP 服务；返回的临时目录须由调用方持有到测试结束。
 async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) {
@@ -87,7 +87,7 @@ async fn session_plugin_registers_exactly_the_designed_endpoints() {
     assert_eq!(routes.len(), SESSION_ROUTES, "unexpected extra endpoints");
     assert!(
         routes
-            .router(Method::POST, "/api/v1/session/{session_id}/activate")
+            .router(Method::POST, "/api/v1/session/{sessionID}/activate")
             .is_none(),
         "v1 activate is not declared by the v1 contract"
     );
@@ -99,8 +99,8 @@ async fn the_delete_endpoint_is_served_on_both_versions() {
     let (_dir, routes, runtime) = mount().await;
     let id = create_session(&runtime).await;
     for (method, path) in [
-        (Method::DELETE, "/api/v1/session/{session_id}"),
-        (Method::DELETE, "/api/v2/session/{session_id}"),
+        (Method::DELETE, "/api/v1/session/{sessionID}"),
+        (Method::DELETE, "/api/v2/session/{sessionID}"),
     ] {
         assert!(
             routes.router(method, path).is_some(),
@@ -109,7 +109,7 @@ async fn the_delete_endpoint_is_served_on_both_versions() {
     }
     let (status, body) = call(
         &routes,
-        (Method::DELETE, "/api/v2/session/{session_id}"),
+        (Method::DELETE, "/api/v2/session/{sessionID}"),
         &format!("/api/v2/session/{id}"),
         None,
     )
@@ -134,6 +134,47 @@ async fn list_takes_numeric_params_as_numbers_and_rejects_negative_ones() {
         let (status, body) = call(&routes, LIST, &format!("/api/v1/session?{query}"), None).await;
         assert_eq!(status, 400_u16, "{query}: {body}");
         assert_error(&body, "invalid_request", "session.invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn session_queries_keep_explicit_false_and_support_both_versions() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    append_messages(&runtime, &id, vec![support::user_message("m1", "hello")]).await;
+    for version in ["v1", "v2"] {
+        let list = format!("/api/{version}/session");
+        let query = "scope=all&roots=true&includeWorktrees=false&excludeCurrentSession=false&excludeTeam=false&includeArchived=false&withSubSession=false&limit=1&offset=0";
+        let (status, items) = call(
+            &routes,
+            (Method::GET, &list),
+            &format!("{list}?{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{version}: {items}");
+        assert_eq!(items[0]["id"], id.as_str(), "{items}");
+        for key in ["fileSize", "messageCount"] {
+            if let Some(number) = items[0].get(key) {
+                assert!(number.is_u64(), "{key}: {number}");
+            }
+        }
+        serde_json::from_value::<core_wire::responses::session::SessionListResponse200>(items)
+            .unwrap();
+
+        let route = format!("{list}/{{sessionID}}/message");
+        let path = format!("{list}/{id}/message");
+        let (status, baseline) = call(&routes, (Method::GET, &route), &path, None).await;
+        assert_eq!(status, 200, "{baseline}");
+        let (status, filtered) = call(
+            &routes,
+            (Method::GET, &route),
+            &format!("{path}?role=all&skipGlobalScan=false&expandSubagent=false"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{filtered}");
+        assert_eq!(filtered, baseline, "{version}");
     }
 }
 
@@ -163,7 +204,7 @@ async fn list_excludes_the_current_session_without_shortening_the_page() {
     let current = items[0]["id"].as_str().unwrap().to_owned();
     let (status, body) = call(
         &routes,
-        (Method::POST, "/api/v2/session/{session_id}/activate"),
+        (Method::POST, "/api/v2/session/{sessionID}/activate"),
         &format!("/api/v2/session/{current}/activate"),
         None,
     )
@@ -243,6 +284,19 @@ async fn get_and_list_return_the_session_response_shape() {
 }
 
 /// `session.get` 返回前派发 `post/session/get`：订阅方写入的字段出现在响应里。
+#[tokio::test]
+async fn get_accepts_sdk_location_parameters_without_changing_session_lookup() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    for version in ["v1", "v2"] {
+        let route = format!("/api/{version}/session/{{sessionID}}");
+        let path = format!("/api/{version}/session/{id}?directory=%2Ftmp&workspace=demo");
+        let (status, body) = call(&routes, (Method::GET, &route), &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["id"], id.as_str());
+    }
+}
+
 #[tokio::test]
 async fn get_dispatches_the_session_info_get_waterfall() {
     let (_dir, routes, runtime) = mount().await;
@@ -387,6 +441,22 @@ async fn malformed_session_id_is_400_not_500() {
         .await;
         assert_eq!(status, 400_u16, "{route:?}: {body}");
         assert_error(&body, "invalid_request", "session.invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_session_path_reports_the_sdk_parameter_name() {
+    let (_dir, routes, _runtime) = mount().await;
+    for version in ["v1", "v2"] {
+        let template = format!("/api/{version}/session/{{sessionID}}");
+        let uri = format!("/api/{version}/session/%FF");
+        let (status, body) = call(&routes, (Method::GET, &template), &uri, None).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            body["error"]["details"]["validation_errors"][0]["path"],
+            serde_json::json!(["sessionID"]),
+            "{body}"
+        );
     }
 }
 

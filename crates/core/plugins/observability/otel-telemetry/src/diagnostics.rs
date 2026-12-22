@@ -25,6 +25,7 @@ impl Counter {
 pub(crate) struct Diagnostics {
     pub filtered_fields: Counter,
     pub input_overflow: Counter,
+    pub business_overflow: Counter,
     pub unmatched_run_ends: Counter,
     pub failed_run_ends_without_start: Counter,
     pub unpaired_tools: Counter,
@@ -54,6 +55,7 @@ impl Diagnostics {
     // Reset only the counters we report. Never log IDs, endpoint or server text.
     pub fn report(&self) {
         let filtered_fields = self.filtered_fields.take();
+        let business_overflow = self.business_overflow.take();
         let input_overflow = self.input_overflow.take();
         let unmatched_run_ends = self.unmatched_run_ends.take();
         let failed_run_ends_without_start = self.failed_run_ends_without_start.take();
@@ -88,6 +90,7 @@ impl Diagnostics {
         if [
             filtered_fields,
             input_overflow,
+            business_overflow,
             unmatched_run_ends,
             failed_run_ends_without_start,
             unmatched_events,
@@ -101,7 +104,7 @@ impl Diagnostics {
         .iter()
         .any(|&count| count != 0)
         {
-            tracing::warn!(target: LOG_TARGET, filtered_fields, input_overflow, unmatched_run_ends,
+            tracing::warn!(target: LOG_TARGET, filtered_fields, input_overflow, business_overflow, unmatched_run_ends,
                 failed_run_ends_without_start, unmatched_events, state_limits, expired_runs,
                 dropped_roots, dropped_children, failed_batches, partial_batches,
                 "OTel telemetry quality counters");

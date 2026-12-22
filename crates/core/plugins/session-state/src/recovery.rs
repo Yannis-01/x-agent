@@ -107,6 +107,7 @@ impl Store {
             Ok(())
         });
         if result.is_err() || committed.is_err() {
+            agent_telemetry::event!(Error, "命令日志退出失败，会话需复核", session_id = &sid);
             tracing::error!(session_id = %sid,work_id = %id,"命令日志退出失败，会话需复核");
         }
     }

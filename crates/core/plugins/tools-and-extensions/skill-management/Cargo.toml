@@ -10,6 +10,7 @@ plugin_id = "skill_management"
 logical_plugins = ["skill_management"]
 
 [dependencies]
+agent-telemetry.workspace = true
 environment-management-contracts = { workspace = true }
 # A built-in skill can require MCP servers; the registry asks the MCP service which ones are connected.
 mcp-contracts = { workspace = true }

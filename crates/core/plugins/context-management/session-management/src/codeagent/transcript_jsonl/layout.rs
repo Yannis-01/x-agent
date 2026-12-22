@@ -27,6 +27,7 @@ pub(crate) const SUBAGENTS_DIR: &str = "subagents";
 pub fn validate_session_id(session_id: &SessionId) -> Result<(), TranscriptError> {
     let result = context_management_contracts::validate_session_id(session_id);
     if result.is_err() {
+        agent_telemetry::event!(Debug, "invalid session id", session_id = &session_id);
         tracing::debug!(target: LOG_TARGET, %session_id, "invalid session id");
     }
     result
@@ -43,6 +44,7 @@ pub fn validate_agent_id(agent_id: &str) -> Result<(), TranscriptError> {
     if valid {
         Ok(())
     } else {
+        agent_telemetry::event!(Debug, "invalid agent id");
         tracing::debug!(target: LOG_TARGET, %agent_id, "invalid agent id");
         Err(TranscriptError::BackendError {
             session_id: String::new(),

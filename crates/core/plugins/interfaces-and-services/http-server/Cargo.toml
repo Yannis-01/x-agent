@@ -9,6 +9,8 @@ plugin_id = "http_server"
 logical_plugins = ["http_server"]
 
 [dependencies]
+agent-telemetry.workspace = true
+agent-observation = { path = "../../../../common/observability/sdk", features = ["runtime"] }
 tracing = "0.1"
 percent-encoding = "2"
 mime = "0.3"
@@ -19,6 +21,7 @@ cordis-plugin-sdk.workspace = true
 core-contracts = { workspace = true }
 core-wire.workspace = true
 futures-util = "0.3"
+http-body = "1"
 matchit = "=0.8.4"
 socket2 = "0.6"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }

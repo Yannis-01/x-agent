@@ -21,7 +21,7 @@
 //!   去掉。
 //! - [`mod@format]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 //! - [`command`]：`/goal` 斜杠命令的参数解析与执行。
-//! - [`http`]：`POST /api/v2/session/{session_id}/goal` 接口的处理与错误映射。
+//! - [`http`]：`POST /api/v2/session/{sessionID}/goal` 接口的处理与错误映射。
 //!
 //! [`command`]、[`http`] 与两个模型工具都调用 [`service`] 的业务接口，所以几条入口的行为一致。
 //! 事件的载荷类型与事件名在 `goal-contracts` crate 里。
@@ -31,8 +31,8 @@ pub mod attachments;
 pub mod clock;
 pub mod command;
 pub mod continuation;
-mod event_envelope;
 pub mod evaluation;
+mod event_envelope;
 pub mod events;
 pub mod evidence;
 pub mod format;

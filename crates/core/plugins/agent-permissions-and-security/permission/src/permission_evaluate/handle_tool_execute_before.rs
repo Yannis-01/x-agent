@@ -10,16 +10,12 @@ use tool_execution_contracts::{PreToolDecision, ToolPolicyInput};
 
 use super::plan_mode_tools::{EXIT_PLAN_MODE, is_plan_mode_tool};
 
-/// 交互式问答工具名。它本身就是向用户提问的通道：再套一层权限审批只会把提问登记
-/// 推迟到审批之后，用户还要连续确认两次。
-const ASK_USER_QUESTION: &str = "AskUserQuestion";
-
 /// 这个工具是否免于权限审批。
 ///
-/// plan 模式的两个工具由权限插件自己提供，执行前不经过权限判断；交互式问答工具
-/// 本身就是用户作答的通道，也不需要再走权限判断。
+/// plan 模式的两个工具由权限插件自己提供，执行前不经过权限判断。
+/// 其他工具的豁免由工具插件向豁免登记表声明，见 [EvaluatePermission::is_tool_exempt]。
 pub(crate) fn is_exempt_from_permission(name: &str) -> bool {
-    is_plan_mode_tool(name) || name == ASK_USER_QUESTION
+    is_plan_mode_tool(name)
 }
 
 /// 退出 plan 模式之前的拦截结论：没有监听器时直接退出；有监听器时取 waterfall 的最终结论。
@@ -146,6 +142,13 @@ pub async fn handle_tool_execute_before(
     input: &ToolPolicyInput,
 ) -> Result<PreToolDecision, PermissionError> {
     let call = input.call();
+    agent_telemetry::event!(
+        Info,
+        "permission_evaluation_triggered",
+        session_id = input.caller().session_id(),
+        optional_turn_id = input.origin().turn_id().map(|id| id.as_str()),
+        call_id = call.call_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         event = "tool.execute.before",
@@ -169,12 +172,24 @@ pub async fn handle_tool_execute_before(
     if is_exempt_from_permission(call.name.as_str()) {
         return Ok(PreToolDecision::Allow);
     }
+    // 工具插件在装配时登记豁免：命中则跳过权限判断，不进入四层编排，也不触发结论改写。
+    if evaluate.is_tool_exempt(input.registration().source(), call.name.as_str()) {
+        return Ok(PreToolDecision::Allow);
+    }
     let summary = match evaluate
         .evaluate_permission_with_source(tool_call_from_policy(input))
         .await
     {
         Ok(summary) => summary,
         Err(error) => {
+            agent_telemetry::event!(
+                Error,
+                "permission_evaluation_failed",
+                session_id = input.caller().session_id(),
+                optional_turn_id = input.origin().turn_id().map(|id| id.as_str()),
+                call_id = call.call_id.as_str(),
+                error_type = permission_error_type(&error),
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
                 session_id = %input.caller().session_id(),
@@ -187,6 +202,13 @@ pub async fn handle_tool_execute_before(
             return Err(error);
         }
     };
+    agent_telemetry::event!(
+        Info,
+        "permission_decided",
+        session_id = input.caller().session_id(),
+        optional_turn_id = input.origin().turn_id().map(|id| id.as_str()),
+        call_id = call.call_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         session_id = %input.caller().session_id(),

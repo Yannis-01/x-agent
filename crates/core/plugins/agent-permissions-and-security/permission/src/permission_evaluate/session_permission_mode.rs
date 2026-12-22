@@ -3,7 +3,7 @@ use super::config::{ReadPermissionSettings, ReadSessionDirectory, StoreSessionPe
 use crate::contracts::permission::*;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -23,6 +23,8 @@ struct SessionData {
     receipts: BTreeMap<(String, String), (u64, String, SessionSnapshot)>,
     // 创建会话时指定的权限模式：键是会话 ID，建立该会话的权限记录时作为初始模式。
     initial_modes: BTreeMap<String, String>,
+    // 只存在于内存、没有转录的会话：权限模式只保存在内存，不读写会话元数据。
+    in_memory_sessions: BTreeSet<String>,
 }
 
 /// ManageSessionPermissionMode 的具体实现，负责管理本权限插件内的会话权限状态。
@@ -81,6 +83,19 @@ impl SessionPermissionMode {
         }
     }
 
+    /// 记录会话只存在于内存（没有转录）：后续权限状态只保存在内存，不读写会话元数据。
+    /// `initial_mode` 作为首次初始化的候选模式；空白视为未指定。
+    pub fn set_in_memory_session(&self, session_id: &str, initial_mode: Option<&str>) {
+        let Ok(mut data) = self.lock() else {
+            return;
+        };
+        data.in_memory_sessions.insert(session_id.to_owned());
+        if let Some(mode) = initial_mode.map(str::trim).filter(|mode| !mode.is_empty()) {
+            data.initial_modes
+                .insert(session_id.to_owned(), mode.to_owned());
+        }
+    }
+
     /// 设置模式变化后的通知入口。
     pub fn with_mode_listener(mut self, listener: ModeListener) -> Self {
         self.mode_listener = Some(listener);
@@ -115,6 +130,14 @@ impl SessionPermissionMode {
             ));
         }
         Ok(trimmed.to_owned())
+    }
+
+    fn is_in_memory(&self, session_id: &str) -> Result<bool, PermissionError> {
+        Ok(self.lock()?.in_memory_sessions.contains(session_id))
+    }
+
+    fn initial_mode(&self, session_id: &str) -> Result<Option<String>, PermissionError> {
+        Ok(self.lock()?.initial_modes.get(session_id).cloned())
     }
 
     // 读取配置里的默认模式。没有读取入口、未配置或读取失败时都使用 default。
@@ -152,6 +175,10 @@ impl SessionPermissionMode {
 
     // 把内存里的最新模式同步写入会话元数据。内存已经更新；写入失败时把错误返回给调用方。
     async fn persist_mode(&self, snapshot: &SessionSnapshot) -> Result<(), PermissionError> {
+        // 无转录会话没有会话元数据可写，权限模式只留在内存里。
+        if self.is_in_memory(&snapshot.session_id)? {
+            return Ok(());
+        }
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -269,12 +296,41 @@ impl SessionPermissionMode {
     /// 会话此前被明确指定的模式，不建立记录：依次取会话元数据里保存的模式、创建会话时
     /// 指定的模式。两者都没有时返回 `None`，表示会话一直在使用配置的默认模式。
     async fn explicit_mode(&self, session_id: &str) -> Result<Option<String>, PermissionError> {
-        if let Some(store) = &self.store
+        if !self.is_in_memory(session_id)?
+            && let Some(store) = &self.store
             && let Some(mode) = store.load_permission_mode(session_id).await?
         {
             return Ok(Some(mode));
         }
-        Ok(self.lock()?.initial_modes.get(session_id).cloned())
+        self.initial_mode(session_id)
+    }
+
+    // 首次建立记录时的目标模式和是否需要写回会话元数据。
+    // 无转录会话只从创建参数或默认模式确定目标，不读写会话元数据。
+    async fn initial_target(
+        &self,
+        session_id: &str,
+        explicit: Option<&str>,
+        in_memory: bool,
+    ) -> Result<(String, bool), PermissionError> {
+        if let Some(target) = explicit {
+            return Ok((target.to_owned(), !in_memory));
+        }
+        if in_memory {
+            if let Some(mode) = self.initial_mode(session_id)? {
+                return Ok((mode, false));
+            }
+            return Ok((self.read_default_mode().await, false));
+        }
+        if let Some(store) = &self.store
+            && let Some(mode) = store.load_permission_mode(session_id).await?
+        {
+            return Ok((mode, false));
+        }
+        if let Some(mode) = self.initial_mode(session_id)? {
+            return Ok((mode, true));
+        }
+        Ok((self.read_default_mode().await, true))
     }
 
     async fn initialize(
@@ -282,45 +338,27 @@ impl SessionPermissionMode {
         session_id: &str,
         explicit: Option<String>,
     ) -> Result<SessionSnapshot, PermissionError> {
-        // 明确指定初始模式时同样要写入会话元数据，保证内存和保存的值一致。
-        let mut save_needed = explicit.is_some();
-        let target = match &explicit {
-            Some(target) => target.clone(),
-            None => {
-                let stored = match &self.store {
-                    Some(store) => store.load_permission_mode(session_id).await?,
-                    None => None,
-                };
-                let initial = match stored {
-                    Some(mode) => Some(mode),
-                    // 元数据里也没有记录：使用创建会话时指定的模式，并保存。
-                    None => {
-                        save_needed = true;
-                        self.lock()?.initial_modes.get(session_id).cloned()
-                    }
-                };
-                match initial {
-                    Some(mode) => mode,
-                    // 都没有指定：按新会话处理，使用默认模式并保存。
-                    None => {
-                        save_needed = true;
-                        self.read_default_mode().await
-                    }
-                }
-            }
-        };
+        let in_memory = self.is_in_memory(session_id)?;
+        let (target, mut save_needed) = self
+            .initial_target(session_id, explicit.as_deref(), in_memory)
+            .await?;
         let prepared = self.prepare(session_id, None, &target).await;
         let next = match prepared {
             Ok(next) => next,
             Err(_) if explicit.is_none() && target != DEFAULT_MODE_ID => {
                 // 保存的模式当前不可用：回退 default，并把回退结果保存。
+                agent_telemetry::event!(
+                    Error,
+                    "permission_mode_unavailable_fell_back_to_default",
+                    session_id = &session_id,
+                );
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     session_id,
                     mode_id = %target,
                     "permission_mode_unavailable_fell_back_to_default"
                 );
-                save_needed = true;
+                save_needed = !in_memory;
                 self.prepare(session_id, None, DEFAULT_MODE_ID).await?
             }
             Err(error) => return Err(error),
@@ -522,6 +560,7 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
             data.receipts
                 .retain(|(owner, _), _| owner.as_str() != session_id.as_str());
             data.initial_modes.remove(&session_id);
+            data.in_memory_sessions.remove(&session_id);
             Ok(())
         })
     }

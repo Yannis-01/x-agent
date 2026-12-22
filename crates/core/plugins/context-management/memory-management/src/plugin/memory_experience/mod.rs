@@ -4,11 +4,15 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     io,
+    path::Path,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::execution_and_scheduling::InputOrigin;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopLifecycleWaterfall, LoopPromptArgs, LoopPromptOutput, LoopPromptWaterfall,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
@@ -27,8 +31,9 @@ use context_management_contracts::{
         MemoryExperienceInjectCompletedPayload, MemoryExperienceService, MemoryRecallEvent,
         MemoryRecallPayload, MemoryStatsService, MemoryWorkspaceService,
     },
+    session::ParentType,
     session::service::{SessionClosedEvent, SessionService},
-    session::{AttachmentMessage, Message, SessionError},
+    session::{AttachmentMessage, Message, MessageBlock, MessageExt, SessionError},
 };
 use cordis_plugin_sdk::{
     Context, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
@@ -60,6 +65,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_recall_dispatch_failed");
             debug!("memory_experience_recall_dispatch_failed");
         }
     }
@@ -72,6 +78,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_inject_event_dispatch_failed");
             debug!("memory_experience_inject_event_dispatch_failed");
         }
     }
@@ -84,6 +91,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_feedback_event_dispatch_failed");
             debug!("memory_experience_feedback_event_dispatch_failed");
         }
     }
@@ -95,6 +103,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_delete_dispatch_failed");
             debug!("memory_experience_delete_dispatch_failed");
         }
     }
@@ -143,6 +152,13 @@ struct PrefetchRequest {
 struct PrefetchState {
     pending: Mutex<HashMap<SessionId, PendingPrefetch>>,
     memory_dirs: Mutex<HashMap<SessionId, String>>,
+    prompts: Mutex<HashMap<SessionId, RecordedPrompt>>,
+    query_sources: Mutex<HashMap<SessionId, String>>,
+}
+
+struct RecordedPrompt {
+    text: String,
+    started: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -234,6 +250,7 @@ fn start_prefetch(
                 }
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "memory_experience_prefetch_failed");
                 warn!(error = %error.kind(), "memory_experience_prefetch_failed");
                 Vec::new()
             }
@@ -271,10 +288,118 @@ fn take_ready_attachments(state: &PrefetchState, session_id: &SessionId) -> Vec<
 }
 
 fn reset_session(state: &PrefetchState, session_id: &SessionId) {
+    cancel_pending(state, session_id);
+    lock(&state.prompts).remove(session_id);
+    lock(&state.query_sources).remove(session_id);
+}
+
+fn cancel_pending(state: &PrefetchState, session_id: &SessionId) {
     if let Some(pending) = lock(&state.pending).remove(session_id) {
         pending.cancel.cancel();
     }
     lock(&state.memory_dirs).remove(session_id);
+}
+
+fn resolve_memory_dir_for(
+    workspace: Option<&MemoryWorkspaceService>,
+    directory: &str,
+    auto_memory_directory: Option<&str>,
+) -> String {
+    workspace
+        .and_then(|service| service.resolve_memory_dir(directory).ok())
+        .unwrap_or_else(|| default_memory_dir(directory, auto_memory_directory))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_for_directory(
+    experience: &Arc<MemoryExperience>,
+    state: &Arc<PrefetchState>,
+    workspace: Option<&MemoryWorkspaceService>,
+    auto_memory_directory: Option<&str>,
+    session_id: &SessionId,
+    directory: &str,
+    query: &str,
+    messages: &[Message],
+    query_source: &str,
+    parent_cancellation: CancellationToken,
+) -> bool {
+    if !experience.config().auto_memory_enabled {
+        return false;
+    }
+    let memory_dir = resolve_memory_dir_for(workspace, directory, auto_memory_directory);
+    start_prefetch(
+        Arc::clone(experience),
+        Arc::clone(state),
+        PrefetchRequest {
+            session_id: session_id.clone(),
+            memory_dir,
+            query: query.to_owned(),
+            messages: messages.to_vec(),
+            query_source: query_source.to_owned(),
+            parent_cancellation,
+        },
+    )
+}
+
+async fn resolve_query_source(
+    state: &PrefetchState,
+    sessions: Option<&SessionService>,
+    session_id: &SessionId,
+) -> String {
+    if let Some(cached) = lock(&state.query_sources).get(session_id).cloned() {
+        return cached;
+    }
+    let Some(sessions) = sessions else {
+        return "main".to_owned();
+    };
+    match sessions.api.get_session(session_id).await {
+        Ok(response) => {
+            let source = if response.info.parent_type == Some(ParentType::Parent) {
+                "subagent"
+            } else {
+                "main"
+            };
+            lock(&state.query_sources).insert(session_id.clone(), source.to_owned());
+            source.to_owned()
+        }
+        Err(_) => "main".to_owned(),
+    }
+}
+
+async fn try_prompt_prefetch(
+    experience: &Arc<MemoryExperience>,
+    state: &Arc<PrefetchState>,
+    sessions: Option<&SessionService>,
+    workspace: Option<&MemoryWorkspaceService>,
+    auto_memory_directory: Option<&str>,
+    session_id: &SessionId,
+    prompt_text: &str,
+) -> bool {
+    let Some(sessions) = sessions else {
+        return false;
+    };
+    let Ok(directory) = sessions.api.get_cwd(session_id) else {
+        return false;
+    };
+    let directory_text = directory.to_string_lossy().into_owned();
+    let messages = sessions
+        .api
+        .get_session_messages(session_id, None)
+        .map(|view| view.messages)
+        .unwrap_or_default();
+    let query_source = resolve_query_source(state, Some(sessions), session_id).await;
+    start_for_directory(
+        experience,
+        state,
+        workspace,
+        auto_memory_directory,
+        session_id,
+        &directory_text,
+        prompt_text,
+        &messages,
+        &query_source,
+        CancellationToken::new(),
+    )
 }
 
 fn last_user_text(messages: &[core_contracts::KernelMessage]) -> Option<String> {
@@ -284,56 +409,204 @@ fn last_user_text(messages: &[core_contracts::KernelMessage]) -> Option<String> 
     })
 }
 
+fn last_session_user_text(messages: &[Message]) -> Option<String> {
+    messages.iter().rev().find_map(|message| {
+        if !matches!(message, Message::User(_)) {
+            return None;
+        }
+        let text = message
+            .blocks()
+            .iter()
+            .filter_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!text.trim().is_empty()).then_some(text)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_user_prompt(
+    experience: &Arc<MemoryExperience>,
+    state: &Arc<PrefetchState>,
+    workspace: Option<&MemoryWorkspaceService>,
+    auto_memory_directory: Option<&str>,
+    session_id: &SessionId,
+    directory: Option<&Path>,
+    payload_prompt: &str,
+    query_source: &str,
+    messages: &[Message],
+    cancellation: &CancellationToken,
+) {
+    let recorded = lock(&state.prompts).remove(session_id);
+    let effective_prompt = if payload_prompt.trim().is_empty() {
+        recorded
+            .as_ref()
+            .map(|entry| entry.text.clone())
+            .unwrap_or_default()
+    } else {
+        payload_prompt.to_owned()
+    };
+    if effective_prompt.trim().is_empty() {
+        return;
+    }
+    let recorded_started = recorded.as_ref().is_some_and(|entry| entry.started);
+    let allowed = should_prefetch_experience(
+        query_source,
+        &effective_prompt,
+        experience.config().auto_memory_enabled,
+        experience.config().experience_enabled,
+    );
+    if recorded_started && !allowed {
+        cancel_pending(state, session_id);
+        return;
+    }
+    if recorded_started || !allowed {
+        return;
+    }
+    let Some(directory) = directory else {
+        return;
+    };
+    let directory_text = directory.to_string_lossy();
+    start_for_directory(
+        experience,
+        state,
+        workspace,
+        auto_memory_directory,
+        session_id,
+        &directory_text,
+        &effective_prompt,
+        messages,
+        query_source,
+        cancellation.clone(),
+    );
+}
+
 fn register_listeners(
     context: &PluginRunContext,
     experience: Arc<MemoryExperience>,
     session_opt: Option<Arc<SessionService>>,
     workspace_opt: Option<Arc<MemoryWorkspaceService>>,
+    auto_memory_directory: Option<String>,
 ) -> io::Result<()> {
     let state = Arc::new(PrefetchState::default());
-    let collect_experience = Arc::clone(&experience);
-    let collect_sessions = session_opt;
-    let collect_workspace = workspace_opt;
-    let collect_state = Arc::clone(&state);
+    register_prompt_listener(
+        context,
+        &experience,
+        &state,
+        session_opt.clone(),
+        workspace_opt.clone(),
+        auto_memory_directory.clone(),
+    )?;
+    register_attachment_collect_listener(
+        context,
+        &experience,
+        &state,
+        session_opt.clone(),
+        workspace_opt,
+        auto_memory_directory,
+    )?;
+    register_feedback_listener(context, &experience, &state, session_opt)?;
+    register_session_closed_listener(context, &state)?;
+    Ok(())
+}
+
+fn register_prompt_listener(
+    context: &PluginRunContext,
+    experience: &Arc<MemoryExperience>,
+    state: &Arc<PrefetchState>,
+    sessions: Option<Arc<SessionService>>,
+    workspace: Option<Arc<MemoryWorkspaceService>>,
+    auto_memory_directory: Option<String>,
+) -> io::Result<()> {
+    let prompt_experience = Arc::clone(experience);
+    let prompt_state = Arc::clone(state);
+    let prompt_sessions = sessions;
+    let prompt_workspace = workspace;
+    let prompt_auto_dir = auto_memory_directory;
+    context
+        .on(
+            Listener::<LoopPromptWaterfall>::around(move |_, args: LoopPromptArgs, next| {
+                let experience = Arc::clone(&prompt_experience);
+                let state = Arc::clone(&prompt_state);
+                let sessions = prompt_sessions.clone();
+                let workspace = prompt_workspace.clone();
+                let auto_dir = prompt_auto_dir.clone();
+                Box::pin(async move {
+                    let session_id = args.session_id.clone();
+                    let user_origin = matches!(args.origin, InputOrigin::User);
+                    lock(&state.prompts).remove(&session_id);
+                    let output = next.run(args).await;
+                    if user_origin
+                        && let Ok(LoopPromptOutput::Continue { prompt }) = &output
+                        && !prompt.text.trim().is_empty()
+                    {
+                        let started = try_prompt_prefetch(
+                            &experience,
+                            &state,
+                            sessions.as_deref(),
+                            workspace.as_deref(),
+                            auto_dir.as_deref(),
+                            &session_id,
+                            &prompt.text,
+                        )
+                        .await;
+                        lock(&state.prompts).insert(
+                            session_id,
+                            RecordedPrompt {
+                                text: prompt.text.clone(),
+                                started,
+                            },
+                        );
+                    }
+                    output
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn register_attachment_collect_listener(
+    context: &PluginRunContext,
+    experience: &Arc<MemoryExperience>,
+    state: &Arc<PrefetchState>,
+    sessions: Option<Arc<SessionService>>,
+    workspace: Option<Arc<MemoryWorkspaceService>>,
+    auto_memory_directory: Option<String>,
+) -> io::Result<()> {
+    let collect_experience = Arc::clone(experience);
+    let collect_state = Arc::clone(state);
     context
         .on(Listener::<AttachmentCollectEvent>::mapper(
             move |_, mut payload: AttachmentCollectPayload| {
                 let experience = Arc::clone(&collect_experience);
-                let sessions = collect_sessions.clone();
-                let workspace = collect_workspace.clone();
                 let state = Arc::clone(&collect_state);
+                let sessions = sessions.clone();
+                let workspace = workspace.clone();
+                let auto_dir = auto_memory_directory.clone();
                 async move {
                     let session_id = payload.session_id.clone();
                     match &payload.phase {
                         AttachmentCollectPhase::UserPromptSubmit { prompt } => {
-                            if !prompt.text.trim().is_empty() {
-                                let directory = sessions
-                                    .as_ref()
-                                    .and_then(|sessions| sessions.api.get_cwd(&session_id).ok());
-                                if let Some(directory) = directory {
-                                    let directory_text = directory.to_string_lossy().into_owned();
-                                    if experience.config().auto_memory_enabled {
-                                        let memory_dir = workspace
-                                            .as_ref()
-                                            .and_then(|service| {
-                                                service.resolve_memory_dir(&directory_text).ok()
-                                            })
-                                            .unwrap_or_else(|| default_memory_dir(&directory_text));
-                                        start_prefetch(
-                                            Arc::clone(&experience),
-                                            Arc::clone(&state),
-                                            PrefetchRequest {
-                                                session_id: session_id.clone(),
-                                                memory_dir,
-                                                query: prompt.text.clone(),
-                                                messages: payload.messages.clone(),
-                                                query_source: payload.query_source.0.clone(),
-                                                parent_cancellation: payload.cancellation.clone(),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
+                            let directory = sessions
+                                .as_ref()
+                                .and_then(|service| service.api.get_cwd(&session_id).ok());
+                            process_user_prompt(
+                                &experience,
+                                &state,
+                                workspace.as_deref(),
+                                auto_dir.as_deref(),
+                                &session_id,
+                                directory.as_deref(),
+                                &prompt.text,
+                                &payload.query_source.0,
+                                &payload.messages,
+                                &payload.cancellation,
+                            );
                             payload
                                 .attachments
                                 .extend(take_ready_attachments(&state, &session_id));
@@ -352,17 +625,40 @@ fn register_listeners(
         )
         .options(ListenerOptions::global()))
         .map_err(io::Error::other)?;
+    Ok(())
+}
 
-    let feedback_experience = Arc::clone(&experience);
-    let feedback_state = Arc::clone(&state);
+fn register_feedback_listener(
+    context: &PluginRunContext,
+    experience: &Arc<MemoryExperience>,
+    state: &Arc<PrefetchState>,
+    sessions: Option<Arc<SessionService>>,
+) -> io::Result<()> {
+    let feedback_experience = Arc::clone(experience);
+    let feedback_state = Arc::clone(state);
+    let feedback_sessions = sessions;
     context
         .on(
             Listener::<LoopLifecycleWaterfall>::around(move |_, args: LoopLifecycleHook, next| {
                 let experience = Arc::clone(&feedback_experience);
                 let state = Arc::clone(&feedback_state);
+                let sessions = feedback_sessions.clone();
                 Box::pin(async move {
-                    if matches!(args.stage, LoopLifecycleStage::AfterTurnEnd)
-                        && let Some(user_text) = last_user_text(&args.payload.turn.messages)
+                    let last_user = if matches!(args.stage, LoopLifecycleStage::AfterTurnEnd) {
+                        sessions
+                            .as_ref()
+                            .and_then(|sessions| {
+                                sessions
+                                    .api
+                                    .get_session_messages(&args.session_id, None)
+                                    .ok()
+                            })
+                            .and_then(|view| last_session_user_text(&view.messages))
+                            .or_else(|| last_user_text(&args.payload.turn.messages))
+                    } else {
+                        None
+                    };
+                    if let Some(user_text) = last_user
                         && let Some(feedback_result) = experience.detect_feedback(&user_text)
                     {
                         let hit_paths = experience
@@ -375,6 +671,7 @@ fn register_listeners(
                             if let Err(error) =
                                 experience.apply_feedback(&memory_dir, hit_paths, feedback_result)
                             {
+                                agent_telemetry::event!(Warn, "memory_experience_feedback_failed");
                                 warn!(error = %error.kind(), "memory_experience_feedback_failed");
                             }
                             let _ = experience.set_last_experience_hit_paths(Vec::new());
@@ -386,12 +683,19 @@ fn register_listeners(
             .options(ListenerOptions::global()),
         )
         .map_err(io::Error::other)?;
+    Ok(())
+}
 
+fn register_session_closed_listener(
+    context: &PluginRunContext,
+    state: &Arc<PrefetchState>,
+) -> io::Result<()> {
+    let closed_state = Arc::clone(state);
     context
         .on(
             Listener::<SessionClosedEvent>::observer(move |_, envelope: EventEnvelope<_>| {
                 let session_id: SessionId = SessionEventEnvelope::session_id(&envelope);
-                reset_session(&state, &session_id);
+                reset_session(&closed_state, &session_id);
                 async { Ok(()) }
             })
             .options(ListenerOptions::global()),
@@ -400,50 +704,30 @@ fn register_listeners(
     Ok(())
 }
 
-fn default_memory_dir(directory: &str) -> String {
+fn default_memory_dir(directory: &str, auto_memory_directory: Option<&str>) -> String {
     if let Some(override_dir) =
         crate::memory_experience::env_access::var("CODEAGENT3_MEMORY_DIR_OVERRIDE")
     {
         return override_dir;
     }
     let home = std::env::home_dir().unwrap_or_default();
+    if let Some(settings_dir) = auto_memory_directory
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return crate::memory_workspace::expand_tilde(settings_dir, &home)
+            .to_string_lossy()
+            .into_owned();
+    }
     let base = crate::memory_experience::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| home.join(".cac"));
-    let root = canonical_git_root_for(directory);
+    let root = crate::memory_workspace::canonical_git_root(Path::new(directory));
     base.join("projects")
-        .join(sanitize_project(&root))
+        .join(crate::memory_workspace::sanitize_path(&root))
         .join("memory")
         .to_string_lossy()
         .into_owned()
-}
-
-fn canonical_git_root_for(directory: &str) -> std::path::PathBuf {
-    let start = std::path::PathBuf::from(directory);
-    for ancestor in start.ancestors() {
-        if ancestor.join(".git").exists() {
-            return ancestor.to_path_buf();
-        }
-    }
-    start
-}
-
-fn sanitize_project(path: &std::path::Path) -> String {
-    let mut sanitized: String = path
-        .to_string_lossy()
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
-                char::from(byte)
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() {
-        sanitized.push('-');
-    }
-    sanitized
 }
 
 fn register_attachment_serializer(context: &PluginRunContext) {
@@ -458,6 +742,7 @@ fn register_attachment_serializer(context: &PluginRunContext) {
         )
         .is_err()
     {
+        agent_telemetry::event!(Warn, "memory_experience_serializer_register_failed");
         warn!(
             attachment_subtype = ATTACHMENT_RELEVANT_EXPERIENCES,
             "memory_experience_serializer_register_failed"
@@ -507,6 +792,7 @@ impl Plugin for MemoryExperiencePlugin {
                 [FieldSpec::boolean("experienceEnabled")],
             );
             if let Err(error) = registry.register_fields(registration) {
+                agent_telemetry::event!(Warn, "memory_experience_settings_registration_failed");
                 warn!(error = %error, "memory_experience_settings_registration_failed");
             }
         }
@@ -520,6 +806,7 @@ impl Plugin for MemoryExperiencePlugin {
             resolved.auto_memory_enabled = false;
         }
         let settings_provider = context.service_snapshot::<SettingsProvider>().ok();
+        let mut auto_memory_directory: Option<String> = None;
         if let Some(provider) = settings_provider.as_ref()
             && let Ok(layer) = provider.read_user().await
             && let Some(values) = layer.values.as_ref()
@@ -536,6 +823,14 @@ impl Plugin for MemoryExperiencePlugin {
             {
                 resolved.auto_memory_enabled = value;
             }
+            if let Some(value) = values
+                .get("autoMemoryDirectory")
+                .and_then(SettingsValue::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                auto_memory_directory = Some(value.to_owned());
+            }
         }
         let stats = context.service_snapshot::<MemoryStatsService>().ok();
         let mut experience =
@@ -548,7 +843,13 @@ impl Plugin for MemoryExperiencePlugin {
         let experience = Arc::new(experience);
         let sessions = context.service_snapshot::<SessionService>().ok();
         let workspace = context.service_snapshot::<MemoryWorkspaceService>().ok();
-        register_listeners(&context, Arc::clone(&experience), sessions, workspace)?;
+        register_listeners(
+            &context,
+            Arc::clone(&experience),
+            sessions,
+            workspace,
+            auto_memory_directory,
+        )?;
         register_attachment_serializer(&context);
         context
             .provide(Arc::new(MemoryExperienceService::new(Box::new(

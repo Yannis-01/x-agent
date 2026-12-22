@@ -36,6 +36,11 @@ impl Context {
         let view = match inner.messages(session_id, None) {
             Ok(view) => view,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "context_usage_messages_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -118,6 +123,11 @@ impl Context {
         if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(
             public_envelope_for::<ContextUsageEvent, _>(session_id, payload).with_tags(tags),
         ) {
+            agent_telemetry::event!(
+                Warn,
+                "context_usage_publish_failed",
+                session_id = &session_id
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

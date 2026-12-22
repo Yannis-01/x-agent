@@ -25,7 +25,7 @@ use context_management_contracts::{
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
 use core_runtime_services::recovery::{TurnBoundary, TurnPoint, with_turn_boundary};
-use model_access_contracts::inference::{ContentBlock, ModelUsage};
+use model_access_contracts::inference::{ContentBlock, ModelUsage, StopReason};
 use serde_json::Value;
 
 /// 助手消息扩展元数据里的提供方标识：转录落盘时搬进消息体的 `providerId`。
@@ -349,6 +349,7 @@ pub(in crate::v2::loop_runtime) async fn append_completed_block(
     message_id: &str,
     block: &ContentBlock,
     usage: Option<ModelUsage>,
+    stop: Option<&StopReason>,
     (provider_id, model_id): (&str, &str),
 ) -> Result<(), String> {
     let Some(message) = block_message(block, message_id) else {
@@ -358,10 +359,41 @@ pub(in crate::v2::loop_runtime) async fn append_completed_block(
         Some(usage) => with_usage(message, usage),
         None => message,
     };
+    // 只有本次回复的最后一个可写块带停止原因；成功、失败、中止、断流与被重试取代
+    // 都要留下可区分的终态，读侧据此决定 finish 是 completed 还是 error。
+    let message = match stop {
+        Some(reason) => with_stop_reason(message, reason),
+        None => message,
+    };
     let message = with_model_identity(message, provider_id, model_id);
     append_message(sessions, session_id, message)
         .await
         .map(|_| ())
+}
+
+/// 把模型停止原因写到助手消息上；供应方自定义值原样保留。
+fn with_stop_reason(mut message: Message, reason: &StopReason) -> Message {
+    if let Some(body) = message.conversation_mut() {
+        body.stop_reason = Some(finish_name(reason));
+    }
+    message
+}
+
+/// 与调用记录使用相同的模型终止原因；供应方自定义的值不能折叠成 `other`。
+fn finish_name(reason: &StopReason) -> String {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::ToolUse => "tool_use",
+        StopReason::PauseTurn => "pause_turn",
+        StopReason::Compaction => "compaction",
+        StopReason::Refusal => "refusal",
+        StopReason::ContextWindowExceeded => "context_window_exceeded",
+        StopReason::Other(value) => return value.clone(),
+        other => return format!("{other:?}"),
+    }
+    .to_owned()
 }
 
 /// 给助手消息挂上产出它的提供方与模型标识：转录落盘时搬进消息体的 `providerId` / `modelId`。

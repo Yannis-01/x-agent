@@ -125,11 +125,27 @@ fn reply_text() -> Vec<ContentBlock> {
 
 /// 回复的结束分片：带上这次回复的全部内容块。
 fn finish_chunk(content: Vec<ContentBlock>) -> Chunk {
+    let tool = content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
     Chunk::Finish(Ok(ModelReply {
         message_id: None,
         content,
-        finish: StopReason::EndTurn,
-        usage: ModelUsage::default(),
+        finish: if tool {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        },
+        usage: if tool {
+            ModelUsage {
+                input_tokens: 16,
+                cached_input_tokens: 4,
+                output_tokens: 3,
+                ..Default::default()
+            }
+        } else {
+            ModelUsage::default()
+        },
     }))
 }
 

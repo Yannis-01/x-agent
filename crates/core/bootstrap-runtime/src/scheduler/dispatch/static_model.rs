@@ -1,15 +1,14 @@
 //! 固定 Provider 的作业通过绑定的 Kernel 工厂创建执行器。
 
-use super::{DispatchRuntime, Renewal, TurnRunOutcome, TurnRunner, TurnRunnerError};
+use super::{DispatchRuntime, Renewal, TurnRunner, TurnRunnerError};
 use crate::mock_runtime::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+    CheckpointSealKey, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
     ServerState, model_inference::BoundTurnRuntime, scheduler::model_observation::TextObservation,
     turn_runner::selected_store,
 };
-use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
+use codeagent_plugin_session_management::storage::ApprovalRenewalReceipt;
 use tokio::{sync::watch, task::spawn_blocking};
 
 pub(in crate::scheduler) struct StaticDispatch<'a, P, G> {
@@ -30,7 +29,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> StaticDispatch<'_, P, G> {
         &self,
         state: &ServerState,
     ) -> Result<TurnRunner<'_, P, G>, TurnRunnerError> {
-        // 普通派发、业务重试和续跑在创建执行器时核对绑定的内核代次。
+        // 续期前核对绑定的内核代次。
         let mut runner = state.turn_runner(self.provider, self.gateway)?;
         if let Some(observer) = self.observer {
             runner = runner.with_model_observer(observer);
@@ -46,26 +45,6 @@ impl<P: KernelModelProvider, G: KernelTextGateway> StaticDispatch<'_, P, G> {
 }
 
 impl<P: KernelModelProvider, G: KernelTextGateway> DispatchRuntime for StaticDispatch<'_, P, G> {
-    async fn execute(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        context: KernelContext,
-        approval: Option<LinkedApprovalState>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-        // 未进入执行器时拒绝不可用的代次，保留队列版本和原持久绑定。
-        // 否决、撤销等只关闭等待状态的操作不需要调用 Provider。
-        if approval.is_none_or(|outcome| outcome == LinkedApprovalState::Approved)
-            && !self.provider_is_ready()
-        {
-            return Err(TurnRunnerError::KernelUnavailable);
-        }
-        self.runner(state)?
-            .execute(state, turn, context, approval, shutdown)
-            .await
-    }
-
     async fn renew(
         &self,
         state: &ServerState,

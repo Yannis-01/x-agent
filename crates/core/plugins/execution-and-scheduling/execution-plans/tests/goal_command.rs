@@ -756,15 +756,14 @@ async fn run_command(harness: &Harness, raw_args: &str) -> String {
 }
 
 #[tokio::test]
-async fn resubmitting_the_same_objective_without_a_budget_keeps_the_current_budget() {
-    // 用户重新提交同一段目标文本，通常是想继续推进这个目标。没有写 `--tokens` 表示不改动预算，
-    // 不能把之前设的预算清掉。
+async fn resubmitting_the_same_objective_without_a_budget_clears_the_current_budget() {
+    // 用户重新提交同一段目标文本时，没有写 `--tokens` 按 3.2 覆盖语义清除之前的预算。
     let harness = Harness::new().with_goal(sample_goal()).await;
     run_command(&harness, "迁移到 Y").await;
     assert_eq!(
         harness.goal().await.unwrap().token_budget,
-        Some(1_000),
-        "resubmitting the objective without --tokens keeps the budget"
+        None,
+        "resubmitting the objective without --tokens clears the budget"
     );
 }
 

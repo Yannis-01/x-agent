@@ -1,7 +1,7 @@
 //! `session-revert` 的 Cordis 适配入口：把 SessionRevert 绑定进 `SessionRevertService`，把
 //! `RevertEventPort` 映射到 `session-management/message/removed` 与 `session-management/session/reverted` 事件总线，并接线三处触发方：
 //! engine Stop hook（`agent-runtime/loop-stage` 的 `TurnEnd`）、compact 开始/结束事件（切换
-//! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{session_id}/revert`。
+//! 压缩期门控）与 HTTP `POST /api/v1|v2/session/{sessionID}/revert`。
 //!
 //! 服务类型由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明依赖 → `apply` 装配业务实例并发布服务；调用方只依赖
@@ -20,6 +20,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use super::session_view::{SessionProjection, session_projection};
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, StatusCode};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     EventEnvelope, LoopStageEvent,
@@ -50,7 +51,10 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
-use core_wire::requests::session::{SessionRevertBody, SessionRevertRequestOperation};
+use core_wire::requests::session::{
+    SessionRevertBody, SessionRevertPath, SessionRevertRequestOperation,
+};
+use core_wire::responses::session::SessionRevert as WireRevert;
 use model_selection_contracts::services::ModelSelector;
 use subagent_contracts::SubagentService;
 
@@ -227,7 +231,7 @@ fn mount_session_cleanup(
     Ok(())
 }
 
-/// 注册 `POST /api/v{1,2}/session/{session_id}/revert`：body 为 `SessionRevertRequest`，
+/// 注册 `POST /api/v{1,2}/session/{sessionID}/revert`：body 为 `SessionRevertRequest`，
 /// 响应为契约的 `Session`（`revert` 嵌套在会话对象内）。
 fn register_http(
     ctx: &PluginRunContext,
@@ -235,13 +239,14 @@ fn register_http(
     revert: Arc<SessionRevert>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let path = format!("{prefix}/session/{{session_id}}/revert");
+        let path = format!("{prefix}/session/{{sessionID}}/revert");
         let revert = Arc::clone(&revert);
         http.register(
             ctx,
             Method::POST,
             &path,
-            move |Path(session_id): Path<String>, Json(body): Json<SessionRevertBody>| {
+            move |Path(SessionRevertPath { session_id }): Path<SessionRevertPath>,
+                  Json(body): Json<SessionRevertBody>| {
                 let revert = Arc::clone(&revert);
                 async move { revert_endpoint(revert, session_id, body).await }
             },
@@ -258,7 +263,7 @@ async fn revert_endpoint(
     revert: Arc<SessionRevert>,
     session_id: String,
     body: SessionRevertBody,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<SessionProjection>, ApiError> {
     let session_id = SessionId::from(session_id);
     if revert.is_busy(&session_id) {
         return Err(busy_error());
@@ -274,7 +279,7 @@ async fn revert_endpoint(
         })
         .await
         .map_err(revert_error)?;
-    Ok(Json(revert_response(&result, part_id.as_deref())))
+    Ok(Json(revert_response(result, part_id)))
 }
 
 /// 忙会话的 HTTP 错误：409 conflict。
@@ -288,30 +293,25 @@ fn busy_error() -> ApiError {
 }
 
 /// 回退结果的响应投影：契约响应是 `Session`，回退详情放在会话对象的 `revert` 字段。
-fn revert_response(result: &RevertResult, part_id: Option<&str>) -> serde_json::Value {
-    let mut session = super::session_view::session_json(&result.session);
-    session["revert"] = revert_info_response(&result.revert, part_id);
-    session
+fn revert_response(result: RevertResult, part_id: Option<String>) -> SessionProjection {
+    session_projection(&result.session).with_revert(revert_info_response(result.revert, part_id))
 }
 
-/// 契约 `Session.revert` 的投影；可选字段没有值时省略，符合契约的 `present` 解析。
-fn revert_info_response(info: &RevertInfo, part_id: Option<&str>) -> serde_json::Value {
-    let mut value = serde_json::json!({
-        "messageID": info.message_id.0,
-        "operation": operation_wire_name(info.operation),
-        "removedMessageIds": info
-            .removed_message_ids
-            .iter()
-            .map(|message_id| message_id.0.as_str())
-            .collect::<Vec<&str>>(),
-    });
-    if let Some(part_id) = part_id.filter(|id| !id.is_empty()) {
-        value["partID"] = serde_json::json!(part_id);
+fn revert_info_response(info: RevertInfo, part_id: Option<String>) -> WireRevert {
+    WireRevert {
+        message_id: info.message_id.0,
+        part_id: part_id.filter(|id| !id.is_empty()),
+        operation: Some(operation_wire_name(info.operation).into()),
+        removed_message_ids: Some(
+            info.removed_message_ids
+                .into_iter()
+                .map(|id| id.0)
+                .collect(),
+        ),
+        diff: info.diff.as_ref().map(diff_wire_text),
+        snapshot: None,
+        summary_message_ids: None,
     }
-    if let Some(diff) = info.diff.as_ref() {
-        value["diff"] = serde_json::json!(diff_wire_text(diff));
-    }
-    value
 }
 
 /// 契约的 `revert.diff` 是字符串；把文件变更统计序列化为 JSON 字符串，保留结构化统计。
@@ -373,6 +373,7 @@ struct CordisRevertEvents {
 impl CordisRevertEvents {
     fn emit<E: Event>(&self, payload: E::Args) {
         if let Err(error) = self.ctx.emit::<E>(payload) {
+            agent_telemetry::event!(Warn, "session_revert_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = E::NAME,
@@ -409,3 +410,7 @@ impl RevertEventPort for CordisRevertEvents {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session_revert/http.rs"]
+mod http_tests;

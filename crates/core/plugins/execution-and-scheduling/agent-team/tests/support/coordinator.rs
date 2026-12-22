@@ -32,8 +32,8 @@ use subagent_contracts::{BoxFuture, CallerContext};
 
 use codeagent_plugin_agent_team::team::{
     AgentTeamForCaller, IdentityResolver, LifecycleLayer, MemberLedger, OrphanSweeper,
-    ProbingLocation, ShutdownCoordinator, TeamArchive, TeamContextAttachment, TeamContextSource,
-    TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts,
+    ProbingLocation, ShutdownCoordinator, TaskHistoryLayer, TeamArchive, TeamContextAttachment,
+    TeamContextSource, TeamCoordinator, TeamEventSink, TeamPaths, TeamPorts, TeamProgress,
 };
 
 use super::fake_services::{
@@ -108,6 +108,11 @@ impl CoordinatorHarness {
         let session_service = Arc::new(session_service(session.clone()));
         let archive = team.archive_service();
         let mailbox = team.mailbox_service();
+        let history = Arc::new(TaskHistoryLayer::new(
+            team.fs_service(),
+            team.paths().clone(),
+            signal.clone(),
+        ));
         let identity: Arc<dyn IdentityResolver> = Arc::new(team.identity());
         // 生命周期层与关闭协调器共用同一份台账：终止成员会取消本层派生出来的在途轮次。
         let ledger = Arc::new(Mutex::new(MemberLedger::new(
@@ -123,6 +128,7 @@ impl CoordinatorHarness {
             ledger.clone(),
             Arc::new(tasks.clone()),
             TeamEventSink::disabled(),
+            Arc::clone(&history),
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             runtime_service.clone(),
@@ -157,6 +163,8 @@ impl CoordinatorHarness {
             session: session_service,
             settings: None,
             permission_rules,
+            progress: Arc::new(TeamProgress::new()),
+            history,
             paths: team.paths().clone(),
         }));
         Self {
@@ -398,6 +406,22 @@ impl CoordinatorHarness {
             .members
             .into_iter()
             .find(|member| member.name == member_name)
+    }
+
+    /// 提供计划模式所需的权限查询与切换替身。
+    pub fn set_permission_modes(
+        &self,
+        query: Arc<dyn permission_contracts::QuerySessionPermissionMode>,
+        switch: Arc<dyn permission_contracts::SwitchSessionPermissionMode>,
+    ) {
+        self.lifecycle.set_permission_modes(
+            Some(Arc::new(
+                permission_contracts::SessionPermissionModeQueryService::new(query),
+            )),
+            Some(Arc::new(
+                permission_contracts::SessionPermissionModeSwitchService::new(switch),
+            )),
+        );
     }
 
     /// 一个成员当前活跃的轮次数。

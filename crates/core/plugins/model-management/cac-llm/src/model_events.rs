@@ -315,6 +315,12 @@ pub(crate) fn report_streaming_fallback() {
         if call.fallback.swap(true, Ordering::Relaxed) {
             return;
         }
+        agent_telemetry::event!(
+            Warn,
+            "model_streaming_fallback",
+            session_id = call.session_id.as_str(),
+            model = true,
+        );
         let event = envelope::<StreamingFallbackEvent, _>(
             "cac-llm",
             StreamingFallback {
@@ -390,6 +396,14 @@ impl SessionModelEvents {
             )
             .with_visibility(SessionRetryScheduledEvent::VISIBILITY)
             .with_session_id(call.session_id.to_string());
+            agent_telemetry::event!(
+                Warn,
+                "model_retry_scheduled",
+                session_id = call.session_id.as_str(),
+                retry_number = event.properties.retry_number,
+                retry_delay_ms = event.properties.delay_ms,
+                model = true,
+            );
             let event = tag_model_session(event, call.notifications.binding.as_ref());
             let _ = call
                 .notifications

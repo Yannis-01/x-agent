@@ -33,6 +33,7 @@ where
         let mut fields = ModelFields::default();
         event.record(&mut fields);
         let mut fields = fields.0;
+        agent_observation::enrich(&mut fields);
         for key in ["ttft", "stopReason", "enable_thinking"] {
             fields.entry(key).or_insert(Value::Null);
         }

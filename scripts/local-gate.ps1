@@ -11,7 +11,8 @@
 [CmdletBinding()]
 param(
     [string]$Base = "",
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,6 +59,17 @@ Invoke-Step "Python: test layout" { python -B scripts/check_test_layout.py }
 Invoke-Step "Python: schema contracts" { python -B -m unittest discover -s contracts/schemas/tests }
 Invoke-Step "Python: proto contracts" { python -B -m unittest discover -s contracts/proto/tests }
 Invoke-Step "Python: plugin boundaries" { python -B scripts/check_plugin_boundaries.py }
+$principlesArgs = @("-B", "scripts/check_architecture_principles.py")
+if ($Offline) { $principlesArgs += "--offline" }
+Invoke-Step "Python: architecture principles" { python @principlesArgs }
+Invoke-Step "Python: architecture constraints" { python -B scripts/check_architecture_constraints.py }
+Invoke-Step "Python: domain purity" { python -B scripts/check_domain_purity.py }
+Invoke-Step "Python: architecture ratchet" { python -B scripts/check_architecture_ratchet.py }
+Invoke-Step "Python: service dependencies" { python -B scripts/check_service_dependencies.py }
+Invoke-Step "Python: product definitions" { python -B scripts/check_product_definition.py --self-test }
+Invoke-Step "Python: SBOM provenance" { python -B scripts/check_sbom_provenance.py }
+Invoke-Step "Python: design authority" { python -B scripts/check_design_authority.py }
+Invoke-Step "Python: spec-test traceability" { python -B scripts/check_spec_test_traceability.py }
 Invoke-Step "Rust: clippy" { cargo clippy --workspace --all-targets --locked }
 
 if (-not $SkipTests) {

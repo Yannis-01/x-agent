@@ -1812,6 +1812,12 @@ async fn send(router: axum::Router, path: &str, body: &str) -> (u16, serde_json:
 
 #[tokio::test]
 async fn http_revert_endpoint_returns_the_reverted_session() {
+    for version in ["v1", "v2"] {
+        assert_revert_response(version).await;
+    }
+}
+
+async fn assert_revert_response(version: &str) {
     use agent_plugin_http::Method;
 
     let (runtime, context) = runtime();
@@ -1856,14 +1862,14 @@ async fn http_revert_endpoint_returns_the_reverted_session() {
         support::http::wait_for_routes(&routes, 2).await,
         "v1 与 v2 各注册一条回退路由"
     );
-    let v2 = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/revert")
-        .expect("v2 回退路由");
-    let v1 = routes
-        .router(Method::POST, "/api/v1/session/{session_id}/revert")
-        .expect("v1 回退路由");
-
-    let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
+    let router = routes
+        .router(
+            Method::POST,
+            &format!("/api/{version}/session/{{sessionID}}/revert"),
+        )
+        .expect("回退路由");
+    let path = format!("/api/{version}/session/s/revert");
+    let (status, body) = send(router.clone(), &path, r#"{"messageID":"m2"}"#).await;
     assert_eq!(status, 200, "{body}");
     let parsed: core_wire::responses::session::SessionRevertResponse200 =
         serde_json::from_value(body.clone()).expect("response matches the revert contract");
@@ -1889,18 +1895,13 @@ async fn http_revert_endpoint_returns_the_reverted_session() {
     assert_eq!(history.revert_calls(), vec![(MessageId("m2".into()), None)]);
 
     // 目标消息不存在 → 404。
-    let (status, body) = send(
-        v1.clone(),
-        "/api/v1/session/s/revert",
-        r#"{"operation":"conversation"}"#,
-    )
-    .await;
+    let (status, body) = send(router.clone(), &path, r#"{"operation":"conversation"}"#).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(
         body["error"]["details"]["validation_errors"][0]["path"][0], "messageID",
         "{body}"
     );
-    let (status, body) = send(v1, "/api/v1/session/s/revert", r#"{"messageID":"missing"}"#).await;
+    let (status, body) = send(router, &path, r#"{"messageID":"missing"}"#).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
 
@@ -1964,7 +1965,7 @@ async fn http_revert_endpoint_maps_busy_to_conflict() {
 
     assert!(support::http::wait_for_routes(&routes, 2).await);
     let v2 = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/revert")
+        .router(Method::POST, "/api/v2/session/{sessionID}/revert")
         .expect("v2 回退路由");
     let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
     assert_eq!(status, 409, "{body}");

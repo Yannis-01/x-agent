@@ -113,6 +113,11 @@ impl Inner {
         {
             Ok(sections) => sections,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "context_analysis_prompt_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -204,6 +209,11 @@ impl Inner {
             Ok(usage) => usage.is_some(),
             Err(_) => {
                 // 查询失败按"无锚点"处理，与返回 `None` 的语义一致；错误只记稳定分类。
+                agent_telemetry::event!(
+                    Warn,
+                    "context_api_usage_anchor_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -271,6 +281,11 @@ impl Inner {
     ) -> TokenDetails {
         let Some(meter) = meter else {
             // NOTE(provider): 明细的提供方随计量服务缺席；提供方已发布，此分支是 fail-open。
+            agent_telemetry::event!(
+                Debug,
+                "context_token_details_meter_absent",
+                session_id = &session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -284,6 +299,11 @@ impl Inner {
                 // 明细由 meter 逐项取：skill_info / agents 读已发布的目录服务（逐条 name+tokens）；
                 // memory_files 依赖记忆文件加载器、mcp_tools 依赖异步的 MCP 工具清单，两项当前为空。
                 // 取不到时按空明细返回并留痕，不伪造条目。
+                agent_telemetry::event!(
+                    Debug,
+                    "context_token_details_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,

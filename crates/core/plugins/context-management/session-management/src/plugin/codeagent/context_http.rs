@@ -6,32 +6,33 @@
 //! 会话上下文句柄、请求上下文组装与用量读取是进程内接口，经 `ContextService` 调用，不对外提供 HTTP。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
+use crate::codeagent::context_token_meter::BreakdownByType;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::context::context::{ContextData, ViewError};
-use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::{ContextQueryResultEvent, ContextService};
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, SessionError};
 use context_management_contracts::validate_session_id;
 use core_contracts::{ModelRef, SessionId};
-use serde::Deserialize;
+use core_wire::requests::session::{SessionContextPath, SessionContextQuery};
+use core_wire::responses::session::{
+    SessionContextAttachment, SessionContextCompact, SessionContextResponse200,
+    SessionContextResponseAgentsItem as Agent, SessionContextResponseApiUsage as ApiUsage,
+    SessionContextResponseCategoriesItem as Category,
+    SessionContextResponseMcpToolsItem as McpTool,
+    SessionContextResponseMemoryFilesItem as MemoryFile,
+    SessionContextResponseMessageBreakdown as MessageBreakdown,
+    SessionContextResponseMessageBreakdownAttachmentsByTypeItem as AttachmentUsage,
+    SessionContextResponseMessageBreakdownToolCallsByTypeItem as ToolUsage,
+    SessionContextResponseSkills as Skills, SessionContextTokenBudget,
+};
+use serde_json::Value;
 use std::{io, sync::Arc};
 
 /// `GET /session/{sessionID}/context` 的 V1 与 V2 路径，处理相同。
-const CONTEXT_V1: &str = "/api/v1/session/{session_id}/context";
-const CONTEXT_V2: &str = "/api/v2/session/{session_id}/context";
-
-/// `GET /session/{sessionID}/context` 的 query param；字段名与对外 API 一致，全部可选。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ContextQuery {
-    // 上游会带这两个参数，本端点按会话 ID 计量，暂不消费。
-    #[allow(dead_code)]
-    directory: Option<String>,
-    #[allow(dead_code)]
-    workspace: Option<String>,
-}
+const CONTEXT_V1: &str = "/api/v1/session/{sessionID}/context";
+const CONTEXT_V2: &str = "/api/v2/session/{sessionID}/context";
 
 /// 把上下文端点注册到当前运行代次的 HTTP 路由上。
 pub(crate) fn register(
@@ -48,7 +49,8 @@ pub(crate) fn register(
             let breakdown = Arc::clone(&breakdown);
             let root = root.clone();
             let session = session.clone();
-            move |Path(session_id): Path<String>, Query(_): Query<ContextQuery>| {
+            move |Path(SessionContextPath { session_id }): Path<SessionContextPath>,
+                  Query(_): Query<SessionContextQuery>| {
                 let context = Arc::clone(&context);
                 let breakdown = Arc::clone(&breakdown);
                 let root = root.clone();
@@ -151,24 +153,21 @@ async fn get(
     let by_type = breakdown
         .and_then(|breakdown| breakdown.breakdown_by_type(&id, &model).ok())
         .unwrap_or_default();
-    let mut body = response_json(&session_id, &model, &data, &by_type);
-    // 会话层的两个字段：最后一段压缩摘要，以及落在转录里的附件清单。
+    let mut body = context_json(session_id, model, &data, &by_type);
+    // 按原顺序追加转录字段；读到空转录时附件是空数组，读取失败则省略。
     if let Some(view) = session.and_then(|session| session.api.get_session_messages(&id, None).ok())
     {
         if let Some(summary) = last_compact_summary(&view.messages) {
-            body["summary"] = serde_json::Value::from(summary);
+            body["summary"] = summary.into();
         }
-        if let Some(compacted_at) = last_compacted_at(&view.messages) {
-            let mut compact = body
-                .get("compact")
-                .cloned()
-                .filter(serde_json::Value::is_object)
-                .unwrap_or_else(|| serde_json::json!({}));
-            compact["last_compacted_at"] = serde_json::Value::from(compacted_at);
-            body["compact"] = compact;
+        if let Some(timestamp) = last_compacted_at(&view.messages) {
+            body["compact"] = serde_json::json!(SessionContextCompact {
+                last_compacted_at: Some(timestamp),
+                available: None,
+                reason: None,
+            });
         }
-        // 附件是数组型字段：没有附件时给空数组，保持键一直在。
-        body["attachments"] = serde_json::Value::Array(attachment_entries(&view.messages));
+        body["attachments"] = serde_json::json!(attachment_entries(&view.messages));
     }
     Ok(Json(dispatch_query_waterfall(root, body).await))
 }
@@ -209,25 +208,25 @@ fn last_compact_summary(messages: &[Message]) -> Option<String> {
 
 /// 转录中的附件消息 → 契约里的 `{type, path?, uri?}` 清单：`type` 取附件的提供方类型，
 /// `path` 与 `uri` 取自附件元数据里的同名字段。
-fn attachment_entries(messages: &[Message]) -> Vec<serde_json::Value> {
+fn attachment_entries(messages: &[Message]) -> Vec<SessionContextAttachment> {
     messages
         .iter()
         .filter_map(|message| match message {
             Message::Attachment(body) => Some(body),
             _ => None,
         })
-        .map(|body| {
-            let mut entry = serde_json::Map::new();
-            entry.insert(
-                "type".to_owned(),
-                serde_json::Value::from(body.subtype.clone()),
-            );
-            for key in ["path", "uri"] {
-                if let Some(field) = body.content.get(key).and_then(serde_json::Value::as_str) {
-                    entry.insert(key.to_owned(), serde_json::Value::from(field));
-                }
-            }
-            serde_json::Value::Object(entry)
+        .map(|body| SessionContextAttachment {
+            field_type: body.subtype.clone(),
+            path: body
+                .content
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            uri: body
+                .content
+                .get("uri")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
         .collect()
 }
@@ -246,6 +245,7 @@ async fn dispatch_query_waterfall(
     {
         Ok(body) => body,
         Err(error) => {
+            agent_telemetry::event!(Warn, "context_query_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_context",
                 error = ?error,
@@ -269,79 +269,161 @@ fn view_error(error: ViewError) -> ApiError {
     }
 }
 
-/// 对外的 `/context` 响应，字段与 `core-openapi` 的 `SessionContextResponse` 一致。
-///
-/// 字段名按契约：`session_id`、`token_budget` 与 `apiUsage` 内部字段是 snake_case，其余是
-/// camelCase——契约本身就是这样混排的，客户端按契约解码。
-///
-/// 会话层的字段由调用方补齐：`summary`、`attachments` 由 `get` 从会话视图补，
-/// `autoCompactThreshold`/`autoCompactBuffer`/`isAutoCompactEnabled`/`compact` 由
-/// compact-auto 经 `post/context/query` waterfall 补。
-fn response_json(
-    session_id: &str,
-    model: &ModelRef,
+/// v1、v2 共用同一份 SDK 契约。压缩插件在 post/context/query 补充阈值和可用状态。
+fn context_json(
+    session_id: String,
+    model: ModelRef,
     data: &ContextData,
-    by_type: &crate::codeagent::context_token_meter::BreakdownByType,
-) -> serde_json::Value {
-    let usage: NormalizedTokenUsage = data.api_usage;
+    by_type: &BreakdownByType,
+) -> Value {
+    let usage = data.api_usage;
+    let breakdown = &data.message_breakdown;
     let skill_tokens: u64 = data.skill_info.iter().map(|skill| skill.tokens).sum();
-    serde_json::json!({
-        "session_id": session_id,
-        "token_budget": {
-            "used": data.total_tokens,
-            "available": data.max_tokens.saturating_sub(data.total_tokens),
-            "percentage": data.percentage,
-        },
-        "totalTokens": data.total_tokens,
-        "maxTokens": data.max_tokens,
-        // 上下文窗口没有单独的原始值来源，按契约填同一个上限。
-        "rawMaxTokens": data.max_tokens,
-        "percentage": data.percentage,
-        "model": model.model_id,
-        "categories": data.categories.iter().map(|item| serde_json::json!({
-            "name": item.name,
-            "tokens": item.tokens,
-        })).collect::<Vec<_>>(),
-        "memoryFiles": data.memory_files.iter().map(|file| serde_json::json!({
-            "type": file.r#type,
-            "path": file.path,
-            "tokens": file.tokens,
-        })).collect::<Vec<_>>(),
-        "mcpTools": data.mcp_tools.iter().filter(|tool| tool.is_loaded).map(|tool| serde_json::json!({
-            "name": tool.name,
-            "tokens": tool.tokens,
-        })).collect::<Vec<_>>(),
-        "agents": data.agents.iter().map(|agent| serde_json::json!({
-            "agentType": agent.agent_type,
-            "tokens": agent.tokens,
-        })).collect::<Vec<_>>(),
-        "skills": {
-            "tokens": skill_tokens,
-            "skillCount": data.skill_info.len(),
-        },
-        "autoCompactThreshold": data.auto_compact_threshold,
-        "messageBreakdown": {
-            "toolCallTokens": data.message_breakdown.tool_call_tokens,
-            "toolResultTokens": data.message_breakdown.tool_result_tokens,
-            "attachmentTokens": data.message_breakdown.attachment_tokens,
-            "assistantMessageTokens": data.message_breakdown.assistant_message_tokens,
-            "userMessageTokens": data.message_breakdown.user_message_tokens,
-            // 与上面五个汇总值同源：按工具名 / 附件类型拆开的明细。
-            "toolCallsByType": by_type.tool_calls.iter().map(|item| serde_json::json!({
-                "name": item.name,
-                "callTokens": item.call_tokens,
-                "resultTokens": item.result_tokens,
-            })).collect::<Vec<_>>(),
-            "attachmentsByType": by_type.attachments.iter().map(|item| serde_json::json!({
-                "name": item.name,
-                "tokens": item.tokens,
-            })).collect::<Vec<_>>(),
-        },
-        "apiUsage": {
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cache_creation_input_tokens": usage.cache_creation_input_tokens,
-            "cache_read_input_tokens": usage.cache_read_input_tokens,
-        },
-    })
+    let response = SessionContextResponse200 {
+        session_id: Some(session_id),
+        token_budget: Some(SessionContextTokenBudget {
+            used: Some(data.total_tokens as f64),
+            available: Some(data.max_tokens.saturating_sub(data.total_tokens) as f64),
+            percentage: Some(data.percentage.into()),
+        }),
+        total_tokens: Some(data.total_tokens as f64),
+        max_tokens: Some(data.max_tokens as f64),
+        raw_max_tokens: Some(data.max_tokens as f64),
+        percentage: Some(data.percentage.into()),
+        model: Some(model.model_id),
+        categories: Some(
+            data.categories
+                .iter()
+                .map(|item| Category {
+                    name: item.name.clone(),
+                    tokens: item.tokens as f64,
+                })
+                .collect(),
+        ),
+        memory_files: Some(
+            data.memory_files
+                .iter()
+                .map(|file| MemoryFile {
+                    field_type: file.r#type.clone(),
+                    path: file.path.clone(),
+                    tokens: file.tokens as f64,
+                })
+                .collect(),
+        ),
+        mcp_tools: Some(
+            data.mcp_tools
+                .iter()
+                .filter(|tool| tool.is_loaded)
+                .map(|tool| McpTool {
+                    name: tool.name.clone(),
+                    tokens: tool.tokens as f64,
+                })
+                .collect(),
+        ),
+        agents: Some(
+            data.agents
+                .iter()
+                .map(|agent| Agent {
+                    agent_type: agent.agent_type.clone(),
+                    tokens: agent.tokens as f64,
+                })
+                .collect(),
+        ),
+        skills: Some(Some(Skills {
+            tokens: skill_tokens as f64,
+            skill_count: data.skill_info.len() as f64,
+        })),
+        // 未提供阈值时保留显式 null。
+        auto_compact_threshold: Some(data.auto_compact_threshold.map(|n| n as f64)),
+        auto_compact_buffer: None,
+        is_auto_compact_enabled: None,
+        compact: None,
+        summary: None,
+        attachments: None,
+        message_breakdown: Some(Some(MessageBreakdown {
+            tool_call_tokens: breakdown.tool_call_tokens as f64,
+            tool_result_tokens: breakdown.tool_result_tokens as f64,
+            attachment_tokens: breakdown.attachment_tokens as f64,
+            assistant_message_tokens: breakdown.assistant_message_tokens as f64,
+            user_message_tokens: breakdown.user_message_tokens as f64,
+            tool_calls_by_type: Some(
+                by_type
+                    .tool_calls
+                    .iter()
+                    .map(|item| ToolUsage {
+                        name: item.name.clone(),
+                        call_tokens: item.call_tokens as f64,
+                        result_tokens: item.result_tokens as f64,
+                    })
+                    .collect(),
+            ),
+            attachments_by_type: Some(
+                by_type
+                    .attachments
+                    .iter()
+                    .map(|item| AttachmentUsage {
+                        name: item.name.clone(),
+                        tokens: item.tokens as f64,
+                    })
+                    .collect(),
+            ),
+        })),
+        api_usage: Some(Some(ApiUsage {
+            input_tokens: usage.input_tokens as f64,
+            output_tokens: usage.output_tokens as f64,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens as f64,
+            cache_read_input_tokens: usage.cache_read_input_tokens as f64,
+        })),
+    };
+    // SDK 数值是 f64，compact-auto 按 u64 读取 maxTokens。派发前用原始整数还原计数，
+    // 避免大于 2^53 的值经过浮点往返后失真。订阅方补充的字段不再经过转换。
+    let mut body = serde_json::json!(response);
+    body["totalTokens"] = data.total_tokens.into();
+    body["maxTokens"] = data.max_tokens.into();
+    body["rawMaxTokens"] = data.max_tokens.into();
+    body["percentage"] = data.percentage.into();
+    body["token_budget"]["used"] = data.total_tokens.into();
+    body["token_budget"]["available"] = data.max_tokens.saturating_sub(data.total_tokens).into();
+    body["token_budget"]["percentage"] = data.percentage.into();
+    if let Some(n) = data.auto_compact_threshold {
+        body["autoCompactThreshold"] = n.into();
+    }
+    for (i, item) in data.categories.iter().enumerate() {
+        body["categories"][i]["tokens"] = item.tokens.into();
+    }
+    for (i, file) in data.memory_files.iter().enumerate() {
+        body["memoryFiles"][i]["tokens"] = file.tokens.into();
+    }
+    for (i, tool) in data
+        .mcp_tools
+        .iter()
+        .filter(|tool| tool.is_loaded)
+        .enumerate()
+    {
+        body["mcpTools"][i]["tokens"] = tool.tokens.into();
+    }
+    for (i, agent) in data.agents.iter().enumerate() {
+        body["agents"][i]["tokens"] = agent.tokens.into();
+    }
+    body["skills"]["tokens"] = skill_tokens.into();
+    body["skills"]["skillCount"] = data.skill_info.len().into();
+    let counts = &mut body["messageBreakdown"];
+    counts["toolCallTokens"] = breakdown.tool_call_tokens.into();
+    counts["toolResultTokens"] = breakdown.tool_result_tokens.into();
+    counts["attachmentTokens"] = breakdown.attachment_tokens.into();
+    counts["assistantMessageTokens"] = breakdown.assistant_message_tokens.into();
+    counts["userMessageTokens"] = breakdown.user_message_tokens.into();
+    for (i, item) in by_type.tool_calls.iter().enumerate() {
+        counts["toolCallsByType"][i]["callTokens"] = item.call_tokens.into();
+        counts["toolCallsByType"][i]["resultTokens"] = item.result_tokens.into();
+    }
+    for (i, item) in by_type.attachments.iter().enumerate() {
+        counts["attachmentsByType"][i]["tokens"] = item.tokens.into();
+    }
+    body["apiUsage"] = serde_json::json!(usage);
+    body
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/context/http.rs"]
+mod tests;

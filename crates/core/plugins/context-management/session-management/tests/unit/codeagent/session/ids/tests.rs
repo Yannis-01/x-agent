@@ -52,3 +52,27 @@ fn iso_timestamp_is_utc_with_millisecond_precision() {
     assert!(iso.ends_with('Z') && iso.len() == 24, "{iso}");
     assert!(now_epoch_ms() > 1_700_000_000_000);
 }
+
+/// 快速 SHA-256/UUID 格式化必须与原始 Sha256 + Uuid::to_string 输出逐字节一致。
+#[test]
+fn legacy_message_id_matches_sha256_reference() {
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+    let session = SessionId::new("sess-legacy-check".to_owned());
+    for index in [0_usize, 1, 9, 10, 999, 1000, 123_456_789] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"codeagent.message-id.v1\0");
+        hasher.update(session.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(index.to_string().as_bytes());
+        let digest = hasher.finalize();
+        let mut raw = [0_u8; 16];
+        raw.copy_from_slice(&digest[..16]);
+        raw[6] = (raw[6] & 0x0f) | 0x40;
+        raw[8] = (raw[8] & 0x3f) | 0x80;
+        assert_eq!(
+            legacy_message_id(&session, index),
+            MessageId(Uuid::from_bytes(raw).to_string())
+        );
+    }
+}

@@ -18,8 +18,12 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::prompt::PermissionModeInput;
-use core_wire::requests::session::SessionCreateRequestModel;
-use core_wire::responses::session::SessionParentType as WireSessionParentType;
+use core_wire::requests::session::{
+    SessionCreateQuery, SessionCreateRequest, SessionCreateRequestModel,
+};
+use core_wire::responses::session::{
+    Session, SessionModel, SessionParentType as WireSessionParentType, SessionTime,
+};
 use model_access_contracts::ModelSelectionError;
 use model_selection_contracts::TranscriptModelWriter;
 use serde::Deserialize;
@@ -28,15 +32,7 @@ use std::{collections::BTreeMap, io, sync::Arc};
 /// 创建会话的 V1 与 V2 路径，处理相同。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
-/// `POST /session` 的 query param；字段名与对外 API 一致。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionQuery {
-    directory: Option<String>,
-    workspace: Option<String>,
-}
-
-/// `POST /session` 的 body；字段名与对外 API 一致，全部可选。
+/// 创建参数与旧客户端的兼容解码。标准请求由 SessionCreateRequest 解析。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateBody {
@@ -65,6 +61,37 @@ struct CreateBody {
     disable_persistence: bool,
 }
 
+impl CreateBody {
+    fn decode(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        // 仅对象走 SDK 契约。旧别名、字符串模型及 disablePersistence 等扩展沿用原解析。
+        // 枚举也能反序列化对象形式，但原接口只允许字符串模式。
+        if value.is_object()
+            && value
+                .get("permission_mode")
+                .is_none_or(serde_json::Value::is_string)
+            && let Ok(request) = SessionCreateRequest::deserialize(&value)
+        {
+            return Ok(Self {
+                session_id: request.session_id,
+                parent_id: request.parent_id,
+                agent: request.agent,
+                metadata: request.metadata,
+                model: request.model.map(CreateModel::Selection),
+                permission: value.get("permission").cloned(),
+                permission_mode: value
+                    .get("permission_mode")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                workspace_id: request.workspace_id,
+                set_current_as_parent: request.set_current_as_parent.unwrap_or_default(),
+                dispose_session_id: request.dispose_session_id,
+                disable_persistence: false,
+            });
+        }
+        serde_json::from_value(value)
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/api/session/tests.rs"]
 mod tests;
@@ -91,7 +118,7 @@ pub fn register(
             let sessions = Arc::clone(&sessions);
             let context = context.clone();
             move |principal: Option<Extension<RequestPrincipal>>,
-                  Query(query): Query<SessionQuery>,
+                  Query(query): Query<SessionCreateQuery>,
                   Json(body): Json<serde_json::Value>| {
                 let sessions = Arc::clone(&sessions);
                 let context = context.clone();
@@ -117,7 +144,7 @@ async fn create(
     sessions: &SessionService,
     context: &Context,
     principal: Option<RequestPrincipal>,
-    query: SessionQuery,
+    query: SessionCreateQuery,
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let mut params: BTreeMap<String, serde_json::Value> = body
@@ -136,8 +163,7 @@ async fn create(
     {
         return Err(invalid_request("metadata must be an object"));
     }
-    let body: CreateBody =
-        serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
+    let body = CreateBody::decode(body).map_err(|_| invalid_request("invalid request body"))?;
     if let Some(metadata) = body.metadata {
         params.insert(
             "metadata".to_owned(),
@@ -237,6 +263,7 @@ async fn create(
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "session_creation_cleanup_failed");
                 tracing::warn!("session_creation_cleanup_failed");
             }
             return Err(model_selection_unavailable());
@@ -250,32 +277,32 @@ async fn create(
         .get_session(&created.context.session_id)
         .await
         .map_err(session_error)?;
-    let mut response = session_json(&response);
+    let mut response = session_projection(response);
     if let Some(workspace_id) = sessions
         .api
         .get_workspace_id(&created.context.session_id)
         .ok()
         .flatten()
     {
-        response["workspaceID"] = serde_json::json!(workspace_id.as_str());
+        response.session.workspace_id = Some(workspace_id.as_str().to_owned());
     }
     if let Some(model) = selected_model
-        && model.provider_id.is_some()
+        && let Some(provider_id) = model.provider_id
     {
-        response["model"] =
-            serde_json::json!({ "providerID": model.provider_id, "id": model.model_id });
+        response.session.model = Some(SessionModel {
+            provider_id,
+            id: model.model_id,
+            variant: None,
+        });
     }
     if let Some(serde_json::Value::String(title)) = title
         && !title.trim().is_empty()
     {
-        response["title"] = serde_json::json!(title);
+        response.session.title = title;
     }
-    // 响应带上会话当前生效的权限模式：创建时指定的模式已由权限插件记下，这里向它查询实际
-    // 生效的值。权限插件没有挂载、查询失败，或模式不是契约里已知的模式时省略这个键。
-    if let Some(mode) = effective_permission_mode(context, &created.context.session_id).await {
-        response["permission_mode"] = serde_json::Value::String(mode);
-    }
-    let response = dispatch_info_get_waterfall(&context.root(), response).await;
+    response.session.permission_mode =
+        effective_permission_mode(context, &created.context.session_id).await;
+    let response = dispatch_info_get_waterfall(&context.root(), serde_json::json!(response)).await;
     Ok(Json(response))
 }
 
@@ -293,6 +320,7 @@ pub(super) async fn dispatch_info_get_waterfall(
     {
         Ok(body) => body,
         Err(error) => {
+            agent_telemetry::event!(Warn, "session_create_info_get_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_session_controller",
                 error = ?error,
@@ -304,12 +332,13 @@ pub(super) async fn dispatch_info_get_waterfall(
 }
 
 /// 会话当前生效的权限模式，由权限插件提供；只保留契约里已知的模式。
-async fn effective_permission_mode(context: &Context, session_id: &SessionId) -> Option<String> {
+async fn effective_permission_mode(
+    context: &Context,
+    session_id: &SessionId,
+) -> Option<PermissionModeInput> {
     let mode = permission_contracts::query_session_permission_mode(context, session_id.to_string())
         .await?;
-    serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode))
-        .ok()
-        .map(|_| mode)
+    serde_json::from_value::<PermissionModeInput>(serde_json::json!(mode)).ok()
 }
 
 pub(super) fn model_selection_unavailable() -> ApiError {
@@ -368,58 +397,81 @@ pub(super) fn session_error(error: SessionError) -> ApiError {
     }
 }
 
-pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
-    let time = &item.info.time;
-    let mut time_json = serde_json::json!({
-        "created": time.created.map(|millis| millis as f64).unwrap_or_default(),
-    });
-    if let Some(updated) = time.updated {
-        time_json["updated"] = serde_json::json!(updated as f64);
-    }
-    // 归档时间是转录的修改时间（epoch 毫秒）；未归档或无法解析时省略，不输出 null。
-    if let Some(archived) = time
-        .archived
-        .as_deref()
-        .and_then(|millis| millis.parse::<f64>().ok())
-    {
-        time_json["archived"] = serde_json::json!(archived);
-    }
-    let mut value = serde_json::json!({
-        "id": item.info.id.to_string(),
+/// SDK 计数使用 f64，这三个端点保留历史整数格式及 u64 精度。
+#[derive(serde::Serialize)]
+pub(super) struct SessionProjection {
+    #[serde(flatten)]
+    pub session: Session,
+    #[serde(rename = "fileSize", skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    #[serde(rename = "messageCount", skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<u64>,
+    // PATCH 返回权限插件实际应用的模式，允许契约枚举之外的自定义名称。
+    #[serde(rename = "permission_mode", skip_serializing_if = "Option::is_none")]
+    pub custom_mode: Option<String>,
+}
+
+pub(super) fn session_projection(detail: SessionResponse) -> SessionProjection {
+    let time = detail.info.time;
+    let file_size = detail.file_size;
+    let message_count = detail.message_count;
+    let session = Session {
+        id: detail.info.id.to_string(),
         // `slug` 在契约里是必填字符串；用会话 ID 派生的短标识填充。
-        "slug": session_slug(item.info.id.as_str()),
-        "directory": item.info.directory.to_string_lossy(),
-        "projectID": item.info.project_id,
-        "version": item.info.version.clone().unwrap_or_default(),
-        "time": time_json,
+        slug: session_slug(detail.info.id.as_str()),
+        project_id: detail.info.project_id,
+        workspace_id: None,
+        directory: detail.info.directory.to_string_lossy().into_owned(),
+        path: None,
+        parent_id: detail.info.parent_id.map(|id| id.to_string()),
+        parent_type: detail.info.parent_type.map(wire_parent_type),
+        summary: None,
+        cost: None,
+        tokens: None,
+        share: None,
         // 契约的 title 是必填字符串。
-        "title": item.title.clone().unwrap_or_default(),
-        // 契约的 metadata 总是对象（可能为空）。
-        "metadata": item.metadata,
-    });
-    // 契约用 `present` 解析可选字段：键缺席是“没有值”，显式 `null` 反而是类型错误，所以没有值的
-    // 可选字段一律省略，不写 `null`。
-    if let Some(tag) = item.tag.as_ref() {
-        value["tag"] = serde_json::json!(tag);
+        title: detail.title.unwrap_or_default(),
+        agent: None,
+        model: None,
+        version: detail.info.version.unwrap_or_default(),
+        metadata: Some(detail.metadata.into_iter().collect()),
+        time: SessionTime {
+            created: time
+                .created
+                .map(|created| created as f64)
+                .unwrap_or_default(),
+            // 会话契约只有 `time.updated`，没有单独的 `modified`。
+            updated: time.updated.map(|modified| modified as f64),
+            compacting: None,
+            archived: time
+                .archived
+                .as_deref()
+                .and_then(|archived| archived.parse::<f64>().ok()),
+        },
+        permission: None,
+        permission_mode: None,
+        revert: None,
+        first_prompt: None,
+        custom_title: None,
+        git_branch: None,
+        // `tag` 在契约里是可空值：有标签时 `Some(Some(_))`，没有标签时省略整个键。
+        tag: detail.tag.map(Some),
+        status: None,
+        active_prompt_id: None,
+        active_message_id: None,
+        file_size: None,
+        message_count: None,
+    };
+    SessionProjection {
+        session,
+        file_size,
+        message_count,
+        custom_mode: None,
     }
-    if let Some(file_size) = item.file_size {
-        value["fileSize"] = serde_json::json!(file_size);
-    }
-    if let Some(message_count) = item.message_count {
-        value["messageCount"] = serde_json::json!(message_count);
-    }
-    if let Some(parent) = item.info.parent_id.as_ref() {
-        value["parentID"] = serde_json::json!(parent.to_string());
-    }
-    if let Some(parent_type) = item.info.parent_type {
-        value["parentType"] = serde_json::to_value(wire_parent_type(parent_type))
-            .expect("session parent type serializes");
-    }
-    value
 }
 
 /// 把契约的父子关系形态投影成 wire 类型。
-pub(super) fn wire_parent_type(parent_type: ParentType) -> WireSessionParentType {
+fn wire_parent_type(parent_type: ParentType) -> WireSessionParentType {
     match parent_type {
         ParentType::Root => WireSessionParentType::Root,
         ParentType::ForkRoot => WireSessionParentType::ForkRoot,

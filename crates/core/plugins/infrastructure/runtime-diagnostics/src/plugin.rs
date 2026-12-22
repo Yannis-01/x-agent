@@ -39,6 +39,7 @@ impl Plugin for PrimaryWatchPlugin {
             if let Ok(task) = task.await
                 && let Err(error) = task.await
             {
+                agent_telemetry::event!(Warn, "primary storage watcher interrupted");
                 tracing::warn!(
                     panic = error.is_panic(),
                     "primary storage watcher interrupted"
@@ -112,6 +113,7 @@ async fn watch_primary(
         }
         if let Some(fault) = fault {
             stop_primary.send_replace(true);
+            agent_telemetry::event!(Error, "primary storage requires maintenance");
             tracing::error!(target: "codeagent_observability", ?fault,
                 severity = "P1", scope = "primary_storage", state = "read_only_maintenance",
                 suggested_action = "inspect_local_storage_and_backups_then_restart",

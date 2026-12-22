@@ -113,13 +113,65 @@ fn collect_paths(value: &serde_json::Value, output: &mut HashSet<String>) {
     }
 }
 
+const MIN_PATH_TOKEN_LEN: usize = 3_usize;
+
+fn is_path_char(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || matches!(character, '_' | '-' | '.' | '/' | '\\' | '~' | ':')
+}
+
+fn trim_path_token(token: &str) -> &str {
+    let trimmed = token.trim_matches(|character: char| {
+        matches!(
+            character,
+            '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+    });
+    trimmed.trim_end_matches('.')
+}
+
+fn is_path_candidate(token: &str) -> bool {
+    token.len() >= MIN_PATH_TOKEN_LEN
+        && (token.contains('/') || token.contains('\\') || token.contains('.'))
+}
+
+fn extract_path_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, character) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        if is_path_char(character) {
+            if start.is_none() {
+                start = Some(index);
+            }
+            continue;
+        }
+        let Some(begin) = start.take() else {
+            continue;
+        };
+        let token = trim_path_token(&text[begin..index]);
+        if is_path_candidate(token) && !tokens.iter().any(|existing| existing == token) {
+            tokens.push(token.to_owned());
+        }
+    }
+    tokens
+}
+
 pub(crate) fn read_file_paths(messages: &[Message]) -> HashSet<String> {
     let mut paths = HashSet::new();
     for message in messages {
+        let is_user_message = matches!(message, Message::User(_));
         for block in message.blocks() {
             match block {
                 MessageBlock::ToolUse { input, .. } => collect_paths(input, &mut paths),
                 MessageBlock::ToolResult { content, .. } => collect_paths(content, &mut paths),
+                MessageBlock::Text { text } if is_user_message => {
+                    for token in extract_path_tokens(text) {
+                        paths.insert(path_key(Path::new(&token)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -130,18 +182,10 @@ pub(crate) fn read_file_paths(messages: &[Message]) -> HashSet<String> {
 /// Collect context paths mentioned in messages and the user query.
 pub(crate) fn context_paths_from_turn(query: &str, messages: &[Message]) -> Vec<String> {
     let mut paths: Vec<String> = read_file_paths(messages).into_iter().collect();
-    for token in query.split_whitespace() {
-        let cleaned = token.trim_matches(|character: char| {
-            matches!(
-                character,
-                '"' | '\'' | ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-        });
-        if cleaned.len() > 2_usize
-            && (cleaned.contains('/') || cleaned.contains('\\') || cleaned.contains('.'))
-            && !paths.iter().any(|path| path == cleaned)
-        {
-            paths.push(cleaned.to_owned());
+    let mut seen: HashSet<String> = paths.iter().map(|path| path_key(Path::new(path))).collect();
+    for token in extract_path_tokens(query) {
+        if seen.insert(path_key(Path::new(&token))) {
+            paths.push(token);
         }
     }
     paths

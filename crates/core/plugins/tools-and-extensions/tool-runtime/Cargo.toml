@@ -14,6 +14,11 @@
 "source_components" = ["agent-plugins-tool"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
+
+[ "dependencies"."agent-observation" ]
+"path" = "../../../../common/observability/sdk"
+"features" = ["runtime"]
 
 [ "dependencies"."core-contracts" ]
 "workspace" = true
@@ -37,6 +42,11 @@
 "workspace" = true
 
 [ "dev-dependencies" ]
+
+[ "dev-dependencies"."opentelemetry_sdk" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["trace"]
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

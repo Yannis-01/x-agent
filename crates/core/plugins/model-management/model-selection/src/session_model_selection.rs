@@ -67,6 +67,7 @@ impl TranscriptModelStore {
         .with_visibility(SessionModelChangedEvent::VISIBILITY)
         .with_session_id(id.to_string());
         if publisher.emit::<SessionModelChangedEvent>(event).is_err() {
+            agent_telemetry::event!(Warn, "failed to emit session model change");
             tracing::warn!("failed to emit session model change");
         }
     }

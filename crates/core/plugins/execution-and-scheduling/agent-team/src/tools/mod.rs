@@ -128,6 +128,10 @@ pub(crate) fn denial_reason(code: &str) -> &'static str {
         "catalogue_unavailable" => "the subagent catalogue is unavailable",
         "nested_depth_exceeded" => "the nested subagent depth limit was exceeded",
         "concurrency_exceeded" => "too many subagents are already running for this session",
+        "instance_limit" => {
+            "the agent runtime is at its instance limit, so another agent cannot start now; \
+             do not keep retrying, finish the task yourself or report the limit to the caller"
+        }
         "nested_async_subagent_not_allowed" => "a nested subagent cannot run in the background",
         "background_unavailable" => "background execution is unavailable in this host",
         "inherit_fork_not_interactive" => "inherited subagents require an interactive session",

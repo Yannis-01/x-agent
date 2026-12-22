@@ -61,6 +61,13 @@ fn log_approval_fact(event: &ApprovalEvent) {
         ApprovalEvent::Resolved(view) => ("approval_resolved", view),
         ApprovalEvent::EffectResolved(view) => ("approval_effect_resolved", view),
     };
+    agent_telemetry::event!(
+        Info,
+        "approval_fact",
+        approval_id = &view.id,
+        optional_session_id = view.scope.session.as_deref(),
+        call_id = view.correlation.operation_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         event = name,
@@ -84,6 +91,7 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
     {
         Ok(dispatch) => dispatch,
         Err(_) => {
+            agent_telemetry::event!(Error, "approval_event_publish_failed");
             tracing::error!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
@@ -94,6 +102,7 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
         }
     };
     if let Err(_) = dispatch.emit_contained(|_| {}) {
+        agent_telemetry::event!(Error, "approval_event_publish_failed");
         tracing::error!(
             target: crate::LOG_TARGET,
             event = E::NAME,
@@ -136,6 +145,7 @@ fn extend_ask(context: Context) -> ExtendAsk {
             {
                 Ok(result) => result.extras,
                 Err(_) => {
+                    agent_telemetry::event!(Warn, "approval_ask_extras_unavailable");
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         event = PermissionRequestWillAsk::NAME,
@@ -279,6 +289,7 @@ impl Plugin for PermissionApprovalPlugin {
             if let Err(_) = registry.register_fields(
                 codeagent_plugin_permission::permission_evaluate::read_permission_settings::permission_field_registration(),
             ) {
+                agent_telemetry::event!(Error, "approval_config_fields_registration_failed");
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     "approval_config_fields_registration_failed"
@@ -415,6 +426,7 @@ impl Plugin for PermissionApprovalPlugin {
             loop {
                 ticker.tick().await;
                 if let Err(_) = maintenance.maintenance().await {
+                    agent_telemetry::event!(Error, "approval_maintenance_failed");
                     tracing::error!(
                         target: crate::LOG_TARGET,
                         "approval_maintenance_failed"

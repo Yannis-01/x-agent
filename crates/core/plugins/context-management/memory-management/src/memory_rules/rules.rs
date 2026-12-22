@@ -1,13 +1,16 @@
 //! Rule memory service implementation.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use context_management_contracts::memory::{
     IoError, MemoryError, MemoryFileInfo, MemoryLayer, MemoryRulesApi, MemoryType,
 };
+use tracing::warn;
 
 use crate::memory_rules::{
     config::MemoryRulesConfig,
@@ -19,12 +22,16 @@ use crate::memory_rules::{
 #[derive(Debug, Clone)]
 pub struct MemoryRules {
     config: MemoryRulesConfig,
+    warned_parse_failures: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl MemoryRules {
     /// Create a service with configuration.
     pub fn new(config: MemoryRulesConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            warned_parse_failures: Arc::default(),
+        }
     }
 
     /// Current configuration.
@@ -36,7 +43,7 @@ impl MemoryRules {
     pub fn list_rule_memories(&self, directory: &str) -> Result<Vec<MemoryFileInfo>, MemoryError> {
         let mut files = Vec::new();
         for (rule_dir, memory_type) in self.rule_dirs(directory) {
-            scan_rule_dir(&rule_dir, memory_type, &mut files);
+            scan_rule_dir(self, &rule_dir, memory_type, &mut files);
         }
         Ok(files)
     }
@@ -99,6 +106,7 @@ impl MemoryRules {
                 continue;
             };
             let Ok(frontmatter) = parse_frontmatter(&raw) else {
+                self.warn_parse_failure_once(Path::new(&file.path));
                 continue;
             };
             let Some(globs) = frontmatter.globs else {
@@ -163,6 +171,24 @@ impl MemoryRules {
         }
         dirs
     }
+
+    fn warn_parse_failure_once(&self, path: &Path) {
+        let inserted = {
+            let mut warned = self
+                .warned_parse_failures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            warned.insert(path.to_path_buf())
+        };
+        if inserted {
+            let rule = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            agent_telemetry::event!(Warn, "memory_rule_frontmatter_parse_failed");
+            warn!(rule = %rule, "memory_rule_frontmatter_parse_failed");
+        }
+    }
 }
 
 impl MemoryRulesApi for MemoryRules {
@@ -191,7 +217,12 @@ impl MemoryRulesApi for MemoryRules {
     }
 }
 
-fn scan_rule_dir(directory: &Path, memory_type: MemoryType, files: &mut Vec<MemoryFileInfo>) {
+fn scan_rule_dir(
+    rules: &MemoryRules,
+    directory: &Path,
+    memory_type: MemoryType,
+    files: &mut Vec<MemoryFileInfo>,
+) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
@@ -208,10 +239,13 @@ fn scan_rule_dir(directory: &Path, memory_type: MemoryType, files: &mut Vec<Memo
         .collect();
     paths.sort();
     for path in paths {
-        if !files.iter().any(|file| file.path == path.to_string_lossy())
-            && let Ok(file) = read_rule_file(&path, memory_type)
-        {
-            files.push(file);
+        if files.iter().any(|file| file.path == path.to_string_lossy()) {
+            continue;
+        }
+        match read_rule_file(&path, memory_type) {
+            Ok(file) => files.push(file),
+            Err(MemoryError::Internal(_)) => rules.warn_parse_failure_once(&path),
+            Err(_) => {}
         }
     }
 }

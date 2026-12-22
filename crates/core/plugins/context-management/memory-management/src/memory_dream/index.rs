@@ -21,17 +21,18 @@ fn now_ms() -> i64 {
 }
 
 fn split_frontmatter(text: &str) -> Option<&str> {
-    let mut lines = text.lines();
+    let mut lines = text.split_inclusive('\n');
     let first = lines.next()?;
-    if first.trim() != "---" {
+    if first.trim_end_matches(['\r', '\n']).trim() != "---" {
         return None;
     }
-    let start = first.len() + 1_usize;
+    let start = first.len();
     let mut offset = start;
     for line in lines.take(200_usize) {
-        offset += line.len() + 1_usize;
-        if line.trim() == "---" {
-            let end = offset - line.len() - 1_usize;
+        let line_start = offset;
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']).trim() == "---" {
+            let end = line_start;
             return text.get(start..end);
         }
     }

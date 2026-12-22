@@ -1,20 +1,23 @@
 //! Session memory template, prompts, empty detection, compact truncation and notes files.
 //!
-//! TODO(memory-external: 无通用 session post-sampling hook 专用事件)：
-//! 设计依据《详细设计-内核-上下文-记忆管理.md》3.1.6.3 sr.memory-auto-workspace.inject_first_turn /
-//! AR-AWS-I04（session-memory 由 post-sampling hook 触发）；当前以
-//! `LoopLifecycleWaterfall::AfterTurnEnd` 等价接入并按设计将 `SESSION_MEMORY_GATE_ENABLED`
-//! 硬编码为 false（休眠特性无磁盘副作用）。解除阻塞需宿主提供 post-sampling 事件点，再按既有
-//! 阈值判定与笔记读写逻辑启用该通道。
+//! 首轮注入经现有 `AttachmentCollectEvent`（`UserPromptSubmit`）附件 waterfall 完成：
+//! 每个会话首次主线程用户提交时注入 `load_session_memory_prompt`，按会话去重并在
+//! `SessionClosedEvent` 时清理。
+//!
+//! 休眠特性：`SESSION_MEMORY_GATE_ENABLED` 按设计硬编码为 false（无磁盘副作用）；首轮模板注入
+//! 与 compact 笔记截断是独立通道，不受该休眠开关影响。
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 use context_management_contracts::memory::{
     MemoryError, SESSION_MEMORY_CHAPTERS, TruncationResult,
 };
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use tracing::warn;
 
 /// Session memory feature gate is hardcoded off (sleeping feature per design).
@@ -25,6 +28,8 @@ pub const COMPACT_SECTION_CHAR_LIMIT: usize = 8_000_usize;
 pub const SECTION_TOKEN_LIMIT: u32 = 2_000_u32;
 /// Total token limit before CRITICAL compaction reminder.
 pub const TOTAL_TOKEN_LIMIT: u32 = 12_000_u32;
+/// Attachment subtype for the first-turn session memory prompt.
+pub const ATTACHMENT_SESSION_MEMORY_PROMPT: &str = "session_memory_prompt";
 
 /// Built-in 10-section session memory template.
 pub const DEFAULT_SESSION_MEMORY_TEMPLATE: &str = "\
@@ -103,6 +108,7 @@ pub fn load_session_memory_prompt(home_dir: Option<&str>) -> String {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
+                agent_telemetry::event!(Warn, "session_memory_template_read_failed");
                 warn!(
                     target: "codeagent_memory_auto_workspace",
                     error_kind = ?error.kind(),
@@ -112,6 +118,44 @@ pub fn load_session_memory_prompt(home_dir: Option<&str>) -> String {
         }
     }
     DEFAULT_SESSION_MEMORY_TEMPLATE.to_owned()
+}
+
+/// Build the muted first-turn attachment carrying the session memory prompt.
+pub fn session_memory_prompt_attachment(home_dir: Option<&str>) -> AttachmentMessage {
+    AttachmentMessage::text(
+        ATTACHMENT_SESSION_MEMORY_PROMPT,
+        load_session_memory_prompt(home_dir),
+    )
+    .with_is_mute(true)
+}
+
+/// Per-session dedup state for the first-turn session memory attachment.
+#[derive(Debug, Default)]
+pub struct SessionMemoryInjectionState {
+    injected: Mutex<HashSet<String>>,
+}
+
+fn lock_injected(mutex: &Mutex<HashSet<String>>) -> MutexGuard<'_, HashSet<String>> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl SessionMemoryInjectionState {
+    /// Claim the first-turn injection slot; returns true only for the first claim.
+    pub fn claim(&self, session_id: &str) -> bool {
+        lock_injected(&self.injected).insert(session_id.to_owned())
+    }
+
+    /// Clear dedup state when a session closes.
+    pub fn clear(&self, session_id: &str) {
+        lock_injected(&self.injected).remove(session_id);
+    }
+
+    /// Whether the session already received its first-turn injection.
+    pub fn contains(&self, session_id: &str) -> bool {
+        lock_injected(&self.injected).contains(session_id)
+    }
 }
 
 /// Replace placeholders in a single pass (unknown variables remain unchanged).

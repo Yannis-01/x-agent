@@ -1,4 +1,4 @@
-//! `PATCH /api/v{1,2}/session/{session_id}`（`session.update`）：识别请求里的更新字段，分发给
+//! `PATCH /api/v{1,2}/session/{sessionID}`（`session.update`）：识别请求里的更新字段，分发给
 //! 拥有该字段的领域服务，再把会话和各服务的实际结果组装成响应。
 //!
 //! 有写入路径的字段：
@@ -30,7 +30,7 @@ use context_management_contracts::session::session_meta_title::TitleSource;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::{NativeResidentClient, RequestPrincipal};
 use core_wire::requests::prompt::PermissionModeInput;
-use core_wire::requests::session::SessionUpdateBody;
+use core_wire::requests::session::{SessionUpdateBody, SessionUpdatePath};
 use model_selection_contracts::SessionUpdateV2;
 use permission_contracts::{
     SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
@@ -52,11 +52,11 @@ pub fn register(
     context: cordis_plugin_sdk::Context,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let item = format!("{prefix}/session/{{session_id}}");
+        let item = format!("{prefix}/session/{{sessionID}}");
         http.register(ctx, Method::PATCH, &item, {
             let sessions = Arc::clone(&sessions);
             let context = context.clone();
-            move |Path(session_id): Path<String>,
+            move |Path(SessionUpdatePath { session_id }): Path<SessionUpdatePath>,
                   principal: Option<Extension<RequestPrincipal>>,
                   native: Option<Extension<NativeResidentClient>>,
                   Json(body): Json<serde_json::Value>| {
@@ -110,7 +110,7 @@ async fn update(
     context: &cordis_plugin_sdk::Context,
     session_id: &str,
     request: SessionUpdateBody,
-) -> Result<serde_json::Value, ApiError> {
+) -> Result<super::session::SessionProjection, ApiError> {
     if request.metadata.is_some() || request.permission.is_some() {
         return Err(invalid_request("session update field is not supported"));
     }
@@ -161,9 +161,13 @@ async fn update(
     }
     // 写入之后重新读取会话：响应里的标题必须是写入后的实际显示值（占位标题按无操作处理）。
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
-    let mut response = super::session::session_json(&session);
+    let mut response = super::session::session_projection(session);
+    // 服务返回实际生效的模式，可能是插件定义的扩展值。
     if let Some(mode) = mode {
-        response["permission_mode"] = serde_json::Value::String(mode);
+        match serde_json::from_value(serde_json::json!(mode)) {
+            Ok(known) => response.session.permission_mode = Some(known),
+            Err(_) => response.custom_mode = Some(mode),
+        }
     }
     Ok(response)
 }

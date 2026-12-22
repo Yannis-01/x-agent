@@ -11,12 +11,12 @@
 //! implementation with three-state checks/initialization. Unblock by adding the
 //! load hook and snapshot port to agentloader/agent-runtime contracts and wiring
 //! custom-agent loading to `initialize_agent_memory_snapshots`.)
-//! TODO(memory-external: AR-AGM-T01/T03 — pane teammate spawn env
-//! forwarding lives in agent-team/subagent spawn paths; this plugin exports
+//! Teammate spawn environment (AR-AGM-T01/T03): in-process teammates share the
+//! process environment, and agent-team currently implements only in-process
+//! teammates (no split-pane member host is wired). This plugin exports
 //! `TEAMMATE_INHERITED_ENV`, `inherited_spawn_env` and canonical-git-root
-//! auto-memory resolution. Current workaround: helpers are available for
-//! callers but host spawn paths are outside context-management. Unblock by
-//! forwarding `CODEAGENT3_REMOTE_MEMORY_DIR` in agent-team/subagent spawn.)
+//! auto-memory resolution for any future pane/tmux spawn path to forward
+//! `CODEAGENT3_REMOTE_MEMORY_DIR`.
 //! TODO(memory-external: AR-AGM-S01..S04 — custom-agent definition
 //! loading and subagent system-prompt closure wiring lie in subagent/
 //! agent-runtime; this plugin provides `inject_memory_tools`,

@@ -10,9 +10,13 @@ mod support;
 
 use agent_team_contracts::AgentTeamError;
 use agent_team_contracts::team::{MemberOperationStatus, MemberStatus, StructuredMessage};
+use context_management_contracts::session::session_worktree::WorktreeExitAction;
+use core_contracts::SessionId;
 use fs_contracts::FsErrorCode;
 use subagent_contracts::ports::{CancelOrigin, TaskId};
-use support::shutdown::{LEADER_MAILBOX, MEMBER, MEMBER_TASK, ShutdownHarness, TEAM};
+use support::shutdown::{
+    LEADER_MAILBOX, MEMBER, MEMBER_SESSION, MEMBER_TASK, ShutdownHarness, TEAM,
+};
 
 /// 成员的归属指针是否还在会话元数据里。
 fn has_membership_pointer(harness: &ShutdownHarness) -> bool {
@@ -389,6 +393,7 @@ async fn an_absent_member_is_terminated_even_after_the_generation_exited() {
 #[tokio::test]
 async fn a_forced_termination_cancels_then_aborts_then_disposes_then_stops() {
     let harness = ShutdownHarness::new();
+    let worktree_exits = harness.set_worktree();
     harness
         .seed_member(harness.member_with_task(Some(TaskId::new(MEMBER_TASK))))
         .await;
@@ -410,6 +415,16 @@ async fn a_forced_termination_cancels_then_aborts_then_disposes_then_stops() {
     assert!(
         !has_membership_pointer(&harness),
         "the terminated member keeps no membership pointer"
+    );
+    assert_eq!(
+        harness.session.closed_sessions(),
+        vec![SessionId::from(MEMBER_SESSION)],
+        "the terminated member session is closed"
+    );
+    assert_eq!(
+        *worktree_exits.lock().unwrap(),
+        vec![(SessionId::from(MEMBER_SESSION), WorktreeExitAction::Remove)],
+        "the member worktree is removed before the session is closed"
     );
     harness.wait_rounds(MEMBER, 0).await;
     assert_eq!(

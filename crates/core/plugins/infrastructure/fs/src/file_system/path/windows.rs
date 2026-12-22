@@ -183,6 +183,7 @@ impl Drop for StagedFile<'_> {
         if !self.committed
             && let Err(error) = remove_staged_file(&self.file)
         {
+            agent_telemetry::event!(Warn, "could not clean filesystem staging entry");
             tracing::warn!(
                 target: "codeagent_observability",
                 kind = ?error.kind(),

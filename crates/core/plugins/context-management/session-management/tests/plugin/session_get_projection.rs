@@ -21,8 +21,8 @@ use core_contracts::SessionId;
 use super::support::http::call;
 use super::support::mount::mount_stack_with_http;
 
-/// `/api/v1/session/{session_id}` 的路由键。
-const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
+/// `/api/v1/session/{sessionID}` 的路由键。
+const GET: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}");
 
 /// 写一项会话元数据（离线写入：会话可能尚未在本进程打开）。
 async fn write_meta(

@@ -1,18 +1,13 @@
-//! 调度周期共用同一上限、排空和审批状态机，具体运行时由每个作业选定。
+//! 审批续期按持久化绑定选择 Provider，重复请求重放已有回执。
 
-use crate::mock_runtime::agent_loop::{
-    KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
-};
-use crate::mock_runtime::application::TurnSnapshot;
+use crate::mock_runtime::agent_loop::{KernelLimits, KernelModelProvider, KernelTextGateway};
 use crate::{
     ServerState,
     approval::renewal::Renewal,
-    turn_runner::{
-        TurnRunOutcome, TurnRunner, TurnRunnerError, read_context_error, selected_store,
-    },
+    turn_runner::{TurnRunner, TurnRunnerError, read_context_error, selected_store},
 };
 use agent_runtime_contracts::{TurnContextReadError, TurnDispatchRequest, TurnProviderBinding};
-use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
+use codeagent_plugin_session_management::storage::ApprovalRenewalReceipt;
 use std::future::Future;
 use tokio::{sync::watch, task::spawn_blocking};
 
@@ -26,26 +21,6 @@ mod catalog;
 pub(super) use catalog::CatalogDispatch;
 use codeagent_plugin_cac_llm::matches_provider_binding as matches_binding;
 
-async fn load_pin(
-    state: &ServerState,
-    turn: &TurnSnapshot,
-) -> Result<Option<TurnProviderBinding>, TurnRunnerError> {
-    let state = state.clone();
-    let turn = turn.clone();
-    spawn_blocking(move || {
-        read_dispatch_binding(
-            &state,
-            TurnDispatchRequest {
-                turn_id: turn.turn_id.as_str(),
-                session_id: turn.session_id.as_str(),
-                expected_state_version: turn.state_version,
-            },
-        )
-    })
-    .await
-    .map_err(TurnRunnerError::Background)?
-}
-
 fn read_dispatch_binding(
     state: &ServerState,
     request: TurnDispatchRequest<'_>,
@@ -55,7 +30,7 @@ fn read_dispatch_binding(
         .ok_or(TurnRunnerError::KernelUnavailable)?
         .read_dispatch_binding(request)
         .map_err(|error| match error {
-            // 派发尚未领取执行权。保持原版本等待可用端口，避免回退到默认模型。
+            // 无法读取原绑定时拒绝续期，避免回退到默认模型。
             TurnContextReadError::Unavailable => TurnRunnerError::KernelUnavailable,
             other => read_context_error(other),
         })
@@ -103,15 +78,7 @@ async fn renewal_binding(
 }
 
 pub(super) trait DispatchRuntime: Sync {
-    fn execute(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        context: KernelContext,
-        approval: Option<LinkedApprovalState>,
-        shutdown: watch::Receiver<bool>,
-    ) -> impl Future<Output = Result<Option<TurnRunOutcome>, TurnRunnerError>> + Send;
-
+    /// 校验原始绑定并处理一次审批续期。
     fn renew(
         &self,
         state: &ServerState,
@@ -122,26 +89,6 @@ pub(super) trait DispatchRuntime: Sync {
 }
 
 impl<P: KernelModelProvider, G: KernelTextGateway> DispatchRuntime for TurnRunner<'_, P, G> {
-    async fn execute(
-        &self,
-        state: &ServerState,
-        turn: &TurnSnapshot,
-        context: KernelContext,
-        approval: Option<LinkedApprovalState>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
-        match approval {
-            Some(outcome) => {
-                self.run_scheduled_approval(state, turn, context, outcome, shutdown)
-                    .await
-            }
-            None => self
-                .run_scheduled(state, turn, context, &shutdown)
-                .await
-                .map(Some),
-        }
-    }
-
     async fn renew(
         &self,
         state: &ServerState,

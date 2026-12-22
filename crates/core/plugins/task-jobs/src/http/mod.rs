@@ -1,8 +1,8 @@
 //! 运行时任务接口的 HTTP 边界，与 `core-openapi` 的 `v2/task` 契约对齐：
 //!
 //! GET    /api/v2/task                        任务列表（`task.list`）
-//! GET    /api/v2/task/{task_id}              任务详情（`task.get`）
-//! POST   /api/v2/task/{task_id}/cancel       取消任务（`task.cancel`）
+//! GET    /api/v2/task/{taskId}              任务详情（`task.get`）
+//! POST   /api/v2/task/{taskId}/cancel       取消任务（`task.cancel`）
 //!
 //! 令牌与作用域由宿主访问中间件统一校验：GET 要求 read，POST 要求 write。处理器
 //! 只读取请求扩展里的 `RequestPrincipal`，不重复校验令牌。任务注册表随本插件同代次
@@ -19,7 +19,7 @@ use axum::{
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
-use core_wire::requests::task::{TaskListQuery, TaskListQueryStatus};
+use core_wire::requests::task::{TaskCancelPath, TaskGetPath, TaskListQuery, TaskListQueryStatus};
 use core_wire::responses::task::{TaskResource, TaskResourceStatus};
 use std::io;
 use task_jobs_contracts::{
@@ -27,8 +27,8 @@ use task_jobs_contracts::{
 };
 
 const LIST_PATH: &str = "/api/v2/task";
-const GET_PATH: &str = "/api/v2/task/{task_id}";
-const CANCEL_PATH: &str = "/api/v2/task/{task_id}/cancel";
+const GET_PATH: &str = "/api/v2/task/{taskId}";
+const CANCEL_PATH: &str = "/api/v2/task/{taskId}/cancel";
 
 /// 任务接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
 pub const HTTP_ROUTES: &[DeclaredRoute] = &[
@@ -90,7 +90,7 @@ impl HttpState {
         ([(header::CACHE_CONTROL, "no-store")], Json(resources)).into_response()
     }
 
-    /// `GET /api/v2/task/{task_id}`（`task.get`）。
+    /// `GET /api/v2/task/{taskId}`（`task.get`）。
     async fn get_task(&self, principal: Option<RequestPrincipal>, task_id: String) -> Response {
         if let Err(response) = require_read(principal) {
             return response;
@@ -104,7 +104,7 @@ impl HttpState {
         ([(header::CACHE_CONTROL, "no-store")], Json(resource(view))).into_response()
     }
 
-    /// `POST /api/v2/task/{task_id}/cancel`（`task.cancel`）。
+    /// `POST /api/v2/task/{taskId}/cancel`（`task.cancel`）。
     async fn cancel(&self, principal: Option<RequestPrincipal>, task_id: String) -> Response {
         if let Err(response) = require_write(principal) {
             return response;
@@ -236,7 +236,8 @@ pub(crate) fn register(
         ctx,
         Method::GET,
         GET_PATH,
-        move |principal: Option<Extension<RequestPrincipal>>, Path(task_id): Path<String>| {
+        move |principal: Option<Extension<RequestPrincipal>>,
+              Path(TaskGetPath { task_id }): Path<TaskGetPath>| {
             let jobs = jobs.clone();
             async move {
                 jobs.get_task(principal.map(|Extension(principal)| principal), task_id)
@@ -250,7 +251,8 @@ pub(crate) fn register(
         ctx,
         Method::POST,
         CANCEL_PATH,
-        move |principal: Option<Extension<RequestPrincipal>>, Path(task_id): Path<String>| {
+        move |principal: Option<Extension<RequestPrincipal>>,
+              Path(TaskCancelPath { task_id }): Path<TaskCancelPath>| {
             let jobs = jobs.clone();
             async move {
                 jobs.cancel(principal.map(|Extension(principal)| principal), task_id)

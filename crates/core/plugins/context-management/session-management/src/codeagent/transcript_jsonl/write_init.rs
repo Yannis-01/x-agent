@@ -21,6 +21,7 @@ use super::format::{
 use super::identity::IdentityState;
 use super::load::{READ_CHUNK_BYTES, STREAMING_THRESHOLD_BYTES};
 use super::raw_scan::{parse_u64, plain_string, skip_json_value, skip_ws};
+use super::uuid_bloom::UuidBloom;
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -35,8 +36,11 @@ pub(super) struct WriteInit {
     /// 截至盘上最后一条记录的累积消息数（写入端逐条写进内部字段 `msg_count`）。
     pub(super) message_count: u64,
     pub(super) identity: IdentityState,
-    /// 是否已经建立完整 uuid 去重索引（仅首次需要按显式 uuid 去重时加载）。
+    /// 是否已经建立完整 uuid 去重索引（仅测试/兼容字段保留；生产不再建立全量索引）。
     pub(super) identity_loaded: bool,
+    /// 历史 uuid 的 Bloom 预筛；`bloom_loaded` 为真时可用于 O(1) 排除不存在的 uuid。
+    pub(super) bloom: UuidBloom,
+    pub(super) bloom_loaded: bool,
 }
 
 /// 文件身份快照：只有大小与 mtime 都没变，复用读路径算出的写侧初始化状态才安全。
@@ -70,6 +74,8 @@ impl WriteInit {
             message_count: 0,
             identity: IdentityState::default(),
             identity_loaded: false,
+            bloom: UuidBloom::default(),
+            bloom_loaded: false,
         }
     }
 }
@@ -80,9 +86,11 @@ impl WriteInit {
 pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> WriteInit {
     let mut max_revision: Option<Revision> = None;
     let mut message_count = 0_u64;
+    let mut bloom = UuidBloom::for_records(records.len());
     for record in records {
         max_revision = Some(max_revision.map_or(record.revision, |max| max.max(record.revision)));
         message_count = message_count.saturating_add(entry_message_count(&record.entry));
+        bloom.add_entry(&record.entry);
     }
     WriteInit {
         format,
@@ -93,6 +101,8 @@ pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> Writ
         message_count,
         identity: IdentityState::default(),
         identity_loaded: false,
+        bloom,
+        bloom_loaded: true,
     }
 }
 
@@ -104,12 +114,35 @@ pub(super) async fn scan(path: std::path::PathBuf) -> WriteInit {
     }
 }
 
-/// 按显式 uuid 追加前补建完整去重索引（仅在历史里确有需要时执行）。
-pub(super) async fn scan_identity(path: std::path::PathBuf) -> IdentityState {
-    match tokio::task::spawn_blocking(move || scan_blocking_impl(&path, true)).await {
-        Ok(init) => init.identity,
-        Err(_) => IdentityState::default(),
+/// 按目标显式 uuid 精确扫描历史，返回首个匹配修订号（仅 Bloom 命中时执行）。
+///
+/// 读取失败或扫描任务异常必须作为错误返回，不能当成“历史不存在”，否则会重复写入显式 uuid。
+pub(super) async fn find_uuid(
+    path: std::path::PathBuf,
+    target: String,
+) -> Result<Option<Revision>, ()> {
+    tokio::task::spawn_blocking(move || scan_target_blocking(&path, &target))
+        .await
+        .map_err(|_| ())?
+}
+
+fn scan_target_blocking(path: &Path, target: &str) -> Result<Option<Revision>, ()> {
+    let size = fs::metadata(path).map_err(|_| ())?.len();
+    let mut file = File::open(path).map_err(|_| ())?;
+    let mut state = ScanState {
+        target: Some(target.to_owned()),
+        collect_bloom: false,
+        ..ScanState::default()
+    };
+    let failed = if size > STREAMING_THRESHOLD_BYTES {
+        scan_streaming(&mut file, &mut state)
+    } else {
+        scan_whole(&mut file, &mut state)
+    };
+    if failed {
+        return Err(());
     }
+    Ok(state.target_found)
 }
 
 fn scan_blocking(path: &Path) -> WriteInit {
@@ -121,6 +154,10 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == ErrorKind::NotFound => return WriteInit::empty(false),
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "transcript stat failed before write init; refusing to initialize write state",
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -134,6 +171,10 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return WriteInit::empty(false),
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "transcript open failed before write init; refusing to initialize write state",
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -145,6 +186,8 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
     };
     let mut state = ScanState {
         collect_identity,
+        collect_bloom: true,
+        bloom: UuidBloom::for_file_len(size),
         ..ScanState::default()
     };
     let read_failed = if size > STREAMING_THRESHOLD_BYTES {
@@ -163,12 +206,18 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
         message_count: state.message_count,
         identity: state.identity,
         identity_loaded: collect_identity,
+        bloom: state.bloom,
+        bloom_loaded: true,
     }
 }
 
 fn scan_whole(file: &mut File, state: &mut ScanState) -> bool {
     let mut bytes = Vec::new();
     if let Err(error) = file.read_to_end(&mut bytes) {
+        agent_telemetry::event!(
+            Warn,
+            "transcript read failed before write init; keeping records parsed so far",
+        );
         tracing::warn!(
             target: LOG_TARGET,
             error = %error,
@@ -192,6 +241,10 @@ fn scan_streaming(file: &mut File, state: &mut ScanState) -> bool {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "transcript read failed before write init; keeping records parsed so far",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = %error,
@@ -239,6 +292,10 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 #[derive(Default)]
 struct ScanState {
     collect_identity: bool,
+    collect_bloom: bool,
+    bloom: UuidBloom,
+    target: Option<String>,
+    target_found: Option<Revision>,
     records: u64,
     message_count: u64,
     first_is_branch: bool,
@@ -260,10 +317,16 @@ fn process_line(line: &[u8], state: &mut ScanState) {
             state.records += 1;
             state.message_count = state.message_count.saturating_add(scanned.message_count);
             state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
-            if state.collect_identity
-                && let Some(uuid) = scanned.uuid
-            {
-                state.identity.insert_first(&uuid, revision);
+            if let Some(uuid) = scanned.uuid {
+                if state.collect_bloom {
+                    state.bloom.add_uuid(&uuid);
+                }
+                if state.target.as_deref() == Some(uuid.as_str()) && state.target_found.is_none() {
+                    state.target_found = Some(revision);
+                }
+                if state.collect_identity {
+                    state.identity.insert_first(&uuid, revision);
+                }
             }
             return;
         }
@@ -295,14 +358,21 @@ fn process_line(line: &[u8], state: &mut ScanState) {
     if !is_branch {
         state.max_revision = Some(state.max_revision.map_or(revision, |max| max.max(revision)));
     }
-    if state.collect_identity
-        && let Some(uuid) = record
-            .entry
-            .get(UUID)
-            .and_then(Value::as_str)
-            .filter(|uuid| !uuid.is_empty())
+    if let Some(uuid) = record
+        .entry
+        .get(UUID)
+        .and_then(Value::as_str)
+        .filter(|uuid| !uuid.is_empty())
     {
-        state.identity.insert_first(uuid, revision);
+        if state.collect_bloom {
+            state.bloom.add_uuid(uuid);
+        }
+        if state.target.as_deref() == Some(uuid) && state.target_found.is_none() {
+            state.target_found = Some(revision);
+        }
+        if state.collect_identity {
+            state.identity.insert_first(uuid, revision);
+        }
     }
 }
 

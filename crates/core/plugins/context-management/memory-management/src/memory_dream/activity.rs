@@ -237,6 +237,7 @@ pub fn write_report(memory_dir: &str, date: &str, report: &str) -> Result<(), Me
             content.push('\n');
         }
         if let Err(error) = fs::write(&path, content) {
+            agent_telemetry::event!(Warn, "memory_dream_report_append_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = ?error.kind(),

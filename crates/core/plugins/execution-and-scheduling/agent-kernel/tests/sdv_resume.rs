@@ -94,6 +94,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-012, AK-F-013
 sdv_dual!(old_fence_gate_is_stale_before_receipt_lookup, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
@@ -175,6 +176,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-003, AK-F-013
 sdv_dual!(resume_terminated_run_is_rejected, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     store
@@ -200,6 +202,7 @@ sdv_dual!(resume_terminated_run_is_rejected, store, {
     assert_eq!(error.code, KernelErrorCode::RunTerminated);
 });
 
+// covers: AK-F-013, AK-F-012
 sdv_dual!(resume_revision_conflict_keeps_fence, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     let error = store
@@ -215,6 +218,7 @@ sdv_dual!(resume_revision_conflict_keeps_fence, store, {
     assert_eq!(resumed.fencing_token, FencingToken(2));
 });
 
+// covers: AK-F-013
 sdv_dual!(resume_rejects_binding_and_subject_drift, store, {
     admit(&store, "turn-1", "run-1", "op-admit").await;
     let mut wrong_binding = resume_request("turn-1", "run-1", "op-resume", 1);

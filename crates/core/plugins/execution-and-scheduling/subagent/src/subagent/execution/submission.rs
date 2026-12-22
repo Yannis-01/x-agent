@@ -20,6 +20,10 @@ pub(crate) async fn record_submission(
         .attach_submission(&plan.agent_id, submission_id.as_str().to_owned())
         .await
     {
+        agent_telemetry::event!(
+            Warn,
+            "the accepted submission could not be recorded in the dispatch ledger",
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             agent_id = %plan.agent_id,

@@ -16,7 +16,6 @@ use permission_contracts::events::{
     PermissionRequestResolvedProperties, PermissionRequestTimedOut,
     PermissionRequestTimedOutProperties,
 };
-use permission_contracts::permission_routing_session_id;
 
 /// 询问消息归属查询：按会话与工具调用定位所属的助手消息，查不到时返回 `None`。
 /// 实现由插件侧提供，会话服务缺席时保持缺失。
@@ -62,17 +61,6 @@ fn reply(choice: Option<ReplyChoice>) -> Option<PermissionReply> {
         Some(ReplyChoice::Reject) => Some(PermissionReply::Reject),
         None => None,
     }
-}
-
-/// 事件的对外路由会话：子代理发起的按身份里的主会话，根代理自己发起的保持原会话。
-/// 没有原始会话的询问没有对外接收者，返回 `None`，调用方不发事件。
-fn routing_session(view: &AskRequestView) -> Option<String> {
-    let origin = view.scope.session.as_deref()?;
-    Some(
-        permission_routing_session_id(view.identity.as_ref())
-            .map(str::to_owned)
-            .unwrap_or_else(|| origin.to_owned()),
-    )
 }
 
 fn asked(
@@ -150,7 +138,7 @@ pub fn permission_events_for(
     };
     let mut events = Vec::new();
     // 没有原始会话的询问没有对外接收者：旧投影静默跳过，这里同样不发事件。
-    let Some(routing) = routing_session(view) else {
+    let Some(routing) = routing_session(view).map(str::to_owned) else {
         return events;
     };
     match event {

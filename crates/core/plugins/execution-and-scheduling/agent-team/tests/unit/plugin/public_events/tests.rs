@@ -232,6 +232,49 @@ async fn process_events_reach_the_publisher_as_global_delivery() {
     assert_eq!(deleted.properties, json!({"team_name": "refactor"}));
 }
 
+/// 新增的 6 类团队事件按标准信封全局发布，不带会话路由字段。
+#[tokio::test]
+async fn extended_team_events_are_global_and_typed() {
+    let (_root, recording, sink) = mounted().await;
+    sink.plan_approval_request("refactor", "explorer", "plan-1", "do the work");
+    sink.plan_approval_response("refactor", "lead", "plan-1", true);
+    sink.permission_request(
+        "refactor",
+        "agent-1",
+        "ask-1",
+        "Bash",
+        "call-1",
+        Some("explorer"),
+        Some("blue"),
+        None,
+    );
+    sink.permission_response("refactor", "agent-1", "ask-1", "allow");
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert("content".to_owned(), json!("D:/work/**"));
+    sink.permission_update("refactor", "Read", rules, "allow");
+    sink.mode_set_request("refactor", "acceptEdits");
+
+    let envelopes = wait_envelopes(&recording, 6).await;
+    let types: Vec<&str> = envelopes.iter().map(|(e, _)| e.r#type.as_str()).collect();
+    assert_eq!(
+        types,
+        vec![
+            "team.plan_approval_request",
+            "team.plan_approval_response",
+            "team.permission_request",
+            "team.permission_response",
+            "team.permission_update",
+            "team.mode_set_request",
+        ]
+    );
+    for (envelope, delivery) in &envelopes {
+        assert_eq!(*delivery, EventDelivery::Global);
+        assert!(envelope.session_id.is_none());
+        assert_eq!(envelope.source.as_deref(), Some("agent-team"));
+        assert_eq!(envelope.visibility, EnvelopeVisibility::Public);
+    }
+}
+
 /// 无路由会话的会话级事件在发射出口保持静默：不产生任何发布调用（不降级成
 /// 全局发）。守卫在发射点，因此不会有迟到的信封。
 #[tokio::test]

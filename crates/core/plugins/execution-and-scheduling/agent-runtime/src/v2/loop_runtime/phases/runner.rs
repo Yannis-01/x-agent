@@ -20,7 +20,11 @@ impl LoopEngine {
     /// 执行上下文装配阶段。
     pub(in crate::v2::loop_runtime) async fn run_context_assembly(&self, ctx: &mut LoopContext) {
         self.run_phase(ctx, Phase::ContextAssembly, |engine, ctx| {
-            Box::pin(engine.context_assembly(ctx))
+            Box::pin(
+                agent_telemetry::Scope::current()
+                    .context()
+                    .during(engine.context_assembly(ctx)),
+            )
         })
         .await;
     }
@@ -31,7 +35,11 @@ impl LoopEngine {
             ctx.check_model_budget();
         }
         self.run_phase(ctx, Phase::ModelRequest, |engine, ctx| {
-            Box::pin(engine.llm_request(ctx))
+            Box::pin(
+                agent_telemetry::Scope::current()
+                    .model()
+                    .during(engine.llm_request(ctx)),
+            )
         })
         .await;
     }
@@ -47,11 +55,21 @@ impl LoopEngine {
     /// 模型未返回工具调用时，只记录阶段结果；前后仍然留下阶段日志。
     pub(in crate::v2::loop_runtime) fn skip_tool_execution(&self, ctx: &mut LoopContext) {
         let skipped = self.skip_reason(ctx);
+        agent_telemetry::event!(
+            Debug,
+            "phase_started",
+            turn_id = &ctx.current_turn().turn_id
+        );
         tracing::debug!(
             target: LOG_TARGET,
             phase = ?Phase::ToolExecution,
             turn_id = %ctx.turn().summary.turn_id,
             "phase_started"
+        );
+        agent_telemetry::event!(
+            Debug,
+            "phase_finished",
+            turn_id = &ctx.current_turn().turn_id
         );
         tracing::debug!(
             target: LOG_TARGET,
@@ -71,6 +89,11 @@ impl LoopEngine {
     /// 否则依次执行：前置扩展、前置 waterfall、阶段开始事件、业务调用、
     /// 后置扩展、后置 waterfall、阶段结果事件。
     async fn run_phase(&self, ctx: &mut LoopContext, phase: Phase, handler: PhaseHandlerFactory) {
+        agent_telemetry::event!(
+            Debug,
+            "phase_started",
+            turn_id = &ctx.current_turn().turn_id
+        );
         tracing::debug!(
             target: LOG_TARGET,
             phase = ?phase,
@@ -78,6 +101,11 @@ impl LoopEngine {
             "phase_started"
         );
         if let Some(skipped) = self.skip_reason(ctx) {
+            agent_telemetry::event!(
+                Debug,
+                "phase_finished",
+                turn_id = &ctx.current_turn().turn_id
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 phase = ?phase,
@@ -117,6 +145,11 @@ impl LoopEngine {
                 (result, None)
             }
         };
+        agent_telemetry::event!(
+            Debug,
+            "phase_finished",
+            turn_id = &ctx.current_turn().turn_id
+        );
         tracing::debug!(
             target: LOG_TARGET,
             phase = ?phase,
@@ -129,6 +162,12 @@ impl LoopEngine {
         if phase == Phase::ModelRequest {
             // 请求提交后只留下摘要：记录这次逻辑请求的标识，便于关联模型服务的调用记录。
             if let Some(request_id) = ctx.turn().llm.request.request_id() {
+                agent_telemetry::event!(
+                    Debug,
+                    "model_request_submitted",
+                    model = true,
+                    turn_id = &ctx.current_turn().turn_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     turn_id = %ctx.turn().summary.turn_id,

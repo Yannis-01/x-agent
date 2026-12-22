@@ -59,6 +59,7 @@ fn start() -> StartRunRequest {
 /// SDV for semantic admission conflicts while the original writer is still registered.
 /// # Brief
 /// Same-key retries return the original receipt, but changed input or binding must conflict.
+// covers: AK-F-002
 #[tokio::test]
 async fn sdv_registered_admission_still_validates_request_digest() {
     let (kernel, scheduled) = kernel();
@@ -82,6 +83,7 @@ async fn sdv_registered_admission_still_validates_request_digest() {
 /// SDV for idempotent resume scheduling.
 /// # Brief
 /// Retrying one takeover operation must not reset its active flag or spawn a second driver.
+// covers: AK-F-002, AK-F-013
 #[tokio::test]
 async fn sdv_replayed_resume_does_not_schedule_the_same_fence_twice() {
     let (kernel, scheduled) = kernel();

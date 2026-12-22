@@ -127,6 +127,7 @@ pub async fn observe(
     {
         Ok(record) => record,
         Err(error) => {
+            agent_telemetry::event!(Warn, "backup recovery timing history unavailable");
             tracing::warn!(kind = ?error.kind(), "backup recovery timing history unavailable");
             None
         }

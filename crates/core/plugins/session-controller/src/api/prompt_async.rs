@@ -1,7 +1,9 @@
-//! `POST /api/v2/session/{session_id}/prompt_async`：受理一条输入并返回受理回执。
+//! `POST /api/v2/session/{sessionID}/prompt_async`：受理一条输入并返回受理回执。
 //!
 //! 请求里的 `permission_mode` 不经实例配置表达：有值时在受理前经共享契约交给权限插件，
 //! 切换这个会话的权限模式，本次输入的工具调用就按新模式裁决。
+
+mod submission;
 
 use super::{
     ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem,
@@ -28,7 +30,7 @@ use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
     PermissionModeInput, PromptAsyncRequest, PromptAsyncRequestInputType, PromptAsyncRequestModel,
-    PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
+    PromptAsyncRequestPartsItem, SessionPromptAsyncPath, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use model_selection_contracts::TranscriptModelWriter;
@@ -365,7 +367,8 @@ async fn submit_prompt(
     check_workspace(generation, session_id)?;
     ensure_session_ready(generation, &request).await?;
     apply_permission_mode(generation, session_id, permission_mode).await?;
-    let receipt = match generation.runtime.api.run_agent(request).await {
+    let result = submission::observe(|| generation.runtime.api.run_agent(request)).await;
+    let receipt = match result {
         Ok(receipt) => receipt,
         Err(error) => {
             // 预检后并发写入可能触发隔离。仅在运行时拒绝接纳时复核，不重试输入。
@@ -406,6 +409,11 @@ async fn persist_requested_model(
         return;
     }
     let Ok(writer) = generation.root.get::<TranscriptModelWriter>() else {
+        agent_telemetry::event!(
+            Debug,
+            "prompt_model_selection_service_unavailable",
+            session_id = &session_id,
+        );
         tracing::debug!(session_id, "prompt_model_selection_service_unavailable");
         return;
     };
@@ -419,12 +427,26 @@ async fn persist_requested_model(
         .await;
     match written {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(
-            session_id,
-            error = ?error,
-            "prompt_model_selection_not_persisted"
-        ),
-        Err(_) => tracing::warn!(session_id, "prompt_model_selection_service_unavailable"),
+        Ok(Err(error)) => {
+            agent_telemetry::event!(
+                Warn,
+                "prompt_model_selection_not_persisted",
+                session_id = &session_id,
+            );
+            tracing::warn!(
+                session_id,
+                error = ?error,
+                "prompt_model_selection_not_persisted"
+            )
+        }
+        Err(_) => {
+            agent_telemetry::event!(
+                Warn,
+                "prompt_model_selection_service_unavailable",
+                session_id = &session_id,
+            );
+            tracing::warn!(session_id, "prompt_model_selection_service_unavailable")
+        }
     }
 }
 
@@ -517,7 +539,7 @@ fn write_system_prompt_request(
 pub async fn prompt_async(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
-    Path(session_id): Path<String>,
+    Path(SessionPromptAsyncPath { session_id }): Path<SessionPromptAsyncPath>,
     Query(request_query): Query<SessionPromptAsyncQuery>,
     body: Body,
 ) -> Response {

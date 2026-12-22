@@ -138,6 +138,7 @@ pub(super) async fn register(
                             if let Err(_error) =
                                 engine.0.deliver_notification(&hook, batch.clone()).await
                             {
+                                agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
                                 tracing::warn!("hook.notification_delivery_failed");
                             }
                             engine.0.pending_stops.record(&hook_session, &batch);
@@ -333,6 +334,7 @@ fn register_permission_request(
                 let cwd = hook.cwd.to_string_lossy().into_owned();
                 let batch = run_tool_hook(&engine, &hook).await;
                 if let Err(_error) = engine.0.deliver_notification(&hook, batch.clone()).await {
+                    agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
                     tracing::warn!("hook.notification_delivery_failed");
                 }
                 engine.0.pending_stops.record(&session_id, &batch);
@@ -365,6 +367,10 @@ fn register_permission_request(
                                         })
                                         .await;
                                     if !matches!(outcome, Ok(Ok(()))) {
+                                        agent_telemetry::event!(
+                                            Warn,
+                                            "hook.permissions_not_persisted",
+                                        );
                                         tracing::warn!("hook.permissions_not_persisted");
                                     }
                                 }
@@ -445,6 +451,7 @@ async fn handle_result(
     if event == "PermissionDenied" {
         let batch = run_tool_hook(engine, &request).await;
         if let Err(_error) = engine.0.deliver_notification(&request, batch.clone()).await {
+            agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
             tracing::warn!("hook.notification_delivery_failed");
         }
         if permission_denial_allows_retry(
@@ -483,7 +490,10 @@ async fn handle_result(
         Ok((Ok(()), extra)) => {
             engine.0.hook_contexts.record(&session, event, &extra);
         }
-        _ => tracing::warn!("hook.notification_delivery_failed"),
+        _ => {
+            agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
+            tracing::warn!("hook.notification_delivery_failed")
+        }
     }
 }
 
@@ -520,7 +530,10 @@ async fn run_tool_hook(
         .prepare_settings(Some(&request.session_id), &request.cwd, false);
     match tokio::time::timeout(request.budget, preparation).await {
         Ok(Ok(())) => {}
-        Ok(Err(_)) => tracing::warn!("hook.session_settings_preparation_failed"),
+        Ok(Err(_)) => {
+            agent_telemetry::event!(Warn, "hook.session_settings_preparation_failed");
+            tracing::warn!("hook.session_settings_preparation_failed")
+        }
         Err(_) => return HookBatchResult::default(),
     }
     let Some(remaining) = request.budget.checked_sub(started.elapsed()) else {
@@ -741,6 +754,7 @@ async fn tool_after_handler(
             apply_output_replacement(&mut draft.result, &batch, execution.call().name.as_str());
         }
         if let Err(_error) = engine.0.deliver_notification(&request, batch.clone()).await {
+            agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
             tracing::warn!("hook.notification_delivery_failed");
         }
         engine.0.pending_stops.record(&hook_session, &batch);
@@ -948,6 +962,7 @@ fn apply_output_replacement(result: &mut ToolResult, batch: &HookBatchResult, to
     if let Some(patch) = pick_output_replacement(batch, tool_name) {
         if apply_tool_output_patch(result, patch).is_some() {
             // 替换发生在钩子批次发出之后，诊断进不了批次输出，只能记告警。
+            agent_telemetry::event!(Warn, "hook.output_shape_unknown");
             tracing::warn!("hook.output_shape_unknown");
         }
     }

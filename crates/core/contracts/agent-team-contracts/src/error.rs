@@ -106,6 +106,14 @@ pub enum AgentTeamError {
     #[error("background execution is unavailable in this host")]
     BackgroundUnavailable,
 
+    /// 代理运行时的实例容量已满，新建实例被拒绝；已有实例继续运行。
+    ///
+    /// 与 `SubagentError::InstanceLimit` 共享语义：后者是子代理派发的容量拒绝，这里是
+    /// 团队派生/唤醒的容量拒绝。工具按 `code()` 给模型一句可执行说明，而不是把它当成
+    /// 可重试的运行失败。
+    #[error("the agent runtime instance limit was reached")]
+    InstanceLimit,
+
     /// 团队特性被特性开关关闭，相关工具未注册，建队与派生一律失败。
     #[error("the team feature is disabled")]
     FeatureDisabled,
@@ -220,6 +228,7 @@ impl AgentTeamError {
             Self::SessionNotFound { .. } => "session_not_found",
             Self::AgentNotFound { .. } => "agent_not_found",
             Self::BackgroundUnavailable => "background_unavailable",
+            Self::InstanceLimit => "instance_limit",
             Self::FeatureDisabled => "feature_disabled",
             Self::Archive { .. } => "archive",
             Self::ArchiveCorrupt { .. } => "archive_corrupt",

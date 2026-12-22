@@ -32,7 +32,7 @@ use crate::support::{FakeSession, FakeSessionPlugin};
 const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 /// 端点路径（与会话端点同前缀）。
-const PATH: &str = "/api/v2/session/{session_id}/side-question";
+const PATH: &str = "/api/v2/session/{sessionID}/side-question";
 
 /// 上下文句柄与会话服务的装配形态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -185,6 +185,10 @@ impl SyncExecution {
             Ok(receipt) => Some(receipt.handle),
             Err(error) => {
                 let error = crate::error::task_error(error);
+                agent_telemetry::event!(
+                    Warn,
+                    "the foreground task could not be registered in the task registry",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %plan.agent_id,
@@ -344,6 +348,10 @@ fn settle_foreground(
         usage: None,
     };
     if task_runtime.finish(handle, result).is_err() {
+        agent_telemetry::event!(
+            Warn,
+            "the settled foreground task could not be written to the task registry",
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,"the settled foreground task could not be written to the task registry");
     }
@@ -477,6 +485,7 @@ fn log_dispatch_failure(
     failure_reason: Option<&str>,
     duration_ms: u64,
 ) {
+    agent_telemetry::event!(Warn, "the subagent dispatch failed");
     tracing::warn!(
         target: crate::LOG_TARGET,
         agent_id = %plan.agent_id,

@@ -18,7 +18,8 @@ use cordis_plugin_sdk::{Context, PluginRunContext};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::events::question::{QuestionInfo, QuestionOption, QuestionTool};
 use core_wire::requests::question::{
-    QuestionListQuery, QuestionRejectQuery, QuestionReplyBody, QuestionReplyQuery,
+    QuestionListQuery, QuestionRejectPath, QuestionRejectQuery, QuestionReplyBody,
+    QuestionReplyPath, QuestionReplyQuery,
 };
 use core_wire::responses::question::{
     QuestionListResponse200, QuestionRejectResponse200, QuestionReplyResponse200, QuestionRequest,
@@ -29,13 +30,13 @@ use std::{io, sync::Arc};
 const LIST_PATHS: [&str; 2] = ["/api/v1/question", "/api/v2/question"];
 /// `question.reply`：`POST /question/{requestID}/reply`，v1 和 v2 的定义相同。
 const REPLY_PATHS: [&str; 2] = [
-    "/api/v1/question/{request_id}/reply",
-    "/api/v2/question/{request_id}/reply",
+    "/api/v1/question/{requestID}/reply",
+    "/api/v2/question/{requestID}/reply",
 ];
 /// `question.reject`：`POST /question/{requestID}/reject`，v1 和 v2 的定义相同。
 const REJECT_PATHS: [&str; 2] = [
-    "/api/v1/question/{request_id}/reject",
-    "/api/v2/question/{request_id}/reject",
+    "/api/v1/question/{requestID}/reject",
+    "/api/v2/question/{requestID}/reject",
 ];
 
 /// 问答接口在插件未挂载时仍然对外声明，返回与迁移前一致的 503。
@@ -54,25 +55,25 @@ pub const HTTP_ROUTES: &[DeclaredRoute] = &[
     },
     DeclaredRoute {
         method: Method::POST,
-        path: "/api/v1/question/{request_id}/reply",
+        path: "/api/v1/question/{requestID}/reply",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "question service is unavailable",
     },
     DeclaredRoute {
         method: Method::POST,
-        path: "/api/v2/question/{request_id}/reply",
+        path: "/api/v2/question/{requestID}/reply",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "question service is unavailable",
     },
     DeclaredRoute {
         method: Method::POST,
-        path: "/api/v1/question/{request_id}/reject",
+        path: "/api/v1/question/{requestID}/reject",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "question service is unavailable",
     },
     DeclaredRoute {
         method: Method::POST,
-        path: "/api/v2/question/{request_id}/reject",
+        path: "/api/v2/question/{requestID}/reject",
         plugin_id: crate::PLUGIN_ID,
         unavailable_message: "question service is unavailable",
     },
@@ -110,7 +111,7 @@ pub(crate) fn register(
             Method::POST,
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
-                  request_id: Path<String>,
+                  request_id: Path<QuestionReplyPath>,
                   query: Query<QuestionReplyQuery>,
                   body: Json<QuestionReplyBody>| {
                 let routes = Arc::clone(&routes);
@@ -125,7 +126,7 @@ pub(crate) fn register(
             Method::POST,
             path,
             move |principal: Option<Extension<RequestPrincipal>>,
-                  request_id: Path<String>,
+                  request_id: Path<QuestionRejectPath>,
                   query: Query<QuestionRejectQuery>| {
                 let routes = Arc::clone(&routes);
                 async move { routes.reject(principal, request_id, query).await }
@@ -169,7 +170,7 @@ impl QuestionRoutes {
     async fn reply(
         &self,
         principal: Option<Extension<RequestPrincipal>>,
-        Path(request_id): Path<String>,
+        Path(QuestionReplyPath { request_id }): Path<QuestionReplyPath>,
         Query(query): Query<QuestionReplyQuery>,
         body: Json<QuestionReplyBody>,
     ) -> Response {
@@ -210,7 +211,7 @@ impl QuestionRoutes {
     async fn reject(
         &self,
         principal: Option<Extension<RequestPrincipal>>,
-        Path(request_id): Path<String>,
+        Path(QuestionRejectPath { request_id }): Path<QuestionRejectPath>,
         Query(query): Query<QuestionRejectQuery>,
     ) -> Response {
         let Some(owner) = owner(principal) else {

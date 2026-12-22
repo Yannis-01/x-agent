@@ -1,6 +1,6 @@
-//! 团队事件的唯一发射出口。
+﻿//! 团队事件的唯一发射出口。
 //!
-//! 本轮真正发射的 5 类 `team.*` 事件都从这里发出：成员状态变化、成员模式变化、成员终止、收件箱
+//! 团队事件都从这里发出：成员状态变化、成员模式变化、成员终止、收件箱
 //! 消息、团队删除。协调器的各层（生命周期层、关闭协调器、团队协调器）只调用 [`TeamEventSink`] 的
 //! 方法，不直接持有 `Context` 或调用 `ctx.emit`——"插件内只有一个发射模块"因此是结构性的，而不是
 //! 约定。
@@ -45,6 +45,7 @@
 //! 方法：方法的入参必须能由某个调用点的既有领域事实填满，凭空造一个"永远没人调用"的发射方法只会
 //! 让缺口更难发现。缺口的归因与落地条件见契约 crate 的模块文档。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -54,8 +55,13 @@ use agent_team_contracts::team::events::{
     EventTeamDeletedProperties, EventTeamInboxMessageProperties,
     EventTeamMemberModeChangedProperties, EventTeamMemberStatusChangedProperties,
     EventTeamMemberStatusChangedPropertiesMemberStatus, EventTeamMemberTerminatedProperties,
+    EventTeamModeSetRequestProperties, EventTeamPermissionRequestProperties,
+    EventTeamPermissionResponseProperties, EventTeamPermissionUpdateProperties,
+    EventTeamPlanApprovalRequestProperties, EventTeamPlanApprovalResponseProperties,
     TeamDeletedEvent, TeamInboxMessageEvent, TeamMemberModeChangedEvent,
-    TeamMemberStatusChangedEvent, TeamMemberTerminatedEvent,
+    TeamMemberStatusChangedEvent, TeamMemberTerminatedEvent, TeamModeSetRequestEvent,
+    TeamPermissionRequestEvent, TeamPermissionResponseEvent, TeamPermissionUpdateEvent,
+    TeamPlanApprovalRequestEvent, TeamPlanApprovalResponseEvent,
 };
 use cordis_plugin_sdk::{Context, Event, PluginRunContext};
 use core_domain_events::{EventEnvelope, EventVisibility};
@@ -174,6 +180,7 @@ impl TeamEventSink {
             )
             .await
         {
+            agent_telemetry::event!(Warn, "a teammate idle hook could not be dispatched");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 event = hook_management_contracts::services::TeammateIdleHook::NAME,
@@ -236,6 +243,128 @@ impl TeamEventSink {
         ));
     }
 
+    /// 成员提交计划、等待 leader 审批：一条全局事件。
+    pub fn plan_approval_request(
+        &self,
+        team_name: &str,
+        from: &str,
+        request_id: &str,
+        plan_content: &str,
+    ) {
+        self.emit::<TeamPlanApprovalRequestEvent>(envelope(
+            TeamPlanApprovalRequestEvent::NAME,
+            None,
+            EventTeamPlanApprovalRequestProperties {
+                team_name: team_name.to_owned(),
+                from: from.to_owned(),
+                request_id: request_id.to_owned(),
+                plan_content: plan_content.to_owned(),
+            },
+        ));
+    }
+
+    /// leader 对计划给出结论：一条全局事件。
+    pub fn plan_approval_response(
+        &self,
+        team_name: &str,
+        from: &str,
+        request_id: &str,
+        approved: bool,
+    ) {
+        self.emit::<TeamPlanApprovalResponseEvent>(envelope(
+            TeamPlanApprovalResponseEvent::NAME,
+            None,
+            EventTeamPlanApprovalResponseProperties {
+                team_name: team_name.to_owned(),
+                from: from.to_owned(),
+                request_id: request_id.to_owned(),
+                approved,
+            },
+        ));
+    }
+
+    /// 成员发起工具权限询问：一条全局事件。
+    #[allow(clippy::too_many_arguments)]
+    pub fn permission_request(
+        &self,
+        team_name: &str,
+        agent_id: &str,
+        request_id: &str,
+        tool_name: &str,
+        tool_use_id: &str,
+        worker_name: Option<&str>,
+        worker_color: Option<&str>,
+        input: Option<BTreeMap<String, serde_json::Value>>,
+    ) {
+        self.emit::<TeamPermissionRequestEvent>(envelope(
+            TeamPermissionRequestEvent::NAME,
+            None,
+            EventTeamPermissionRequestProperties {
+                team_name: team_name.to_owned(),
+                agent_id: agent_id.to_owned(),
+                request_id: request_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+                tool_use_id: tool_use_id.to_owned(),
+                worker_name: worker_name.map(str::to_owned),
+                worker_color: worker_color.map(str::to_owned),
+                description: None,
+                input,
+            },
+        ));
+    }
+
+    /// 成员权限询问得到答复：一条全局事件。
+    pub fn permission_response(
+        &self,
+        team_name: &str,
+        agent_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) {
+        self.emit::<TeamPermissionResponseEvent>(envelope(
+            TeamPermissionResponseEvent::NAME,
+            None,
+            EventTeamPermissionResponseProperties {
+                team_name: team_name.to_owned(),
+                agent_id: agent_id.to_owned(),
+                request_id: request_id.to_owned(),
+                decision: decision.to_owned(),
+            },
+        ));
+    }
+
+    /// 团队权限规则更新：一条全局事件。
+    pub fn permission_update(
+        &self,
+        team_name: &str,
+        tool_name: &str,
+        rules: BTreeMap<String, serde_json::Value>,
+        behavior: &str,
+    ) {
+        self.emit::<TeamPermissionUpdateEvent>(envelope(
+            TeamPermissionUpdateEvent::NAME,
+            None,
+            EventTeamPermissionUpdateProperties {
+                team_name: team_name.to_owned(),
+                tool_name: tool_name.to_owned(),
+                rules,
+                behavior: behavior.to_owned(),
+            },
+        ));
+    }
+
+    /// 请求把成员切到指定权限档位：一条全局事件。
+    pub fn mode_set_request(&self, team_name: &str, mode: &str) {
+        self.emit::<TeamModeSetRequestEvent>(envelope(
+            TeamModeSetRequestEvent::NAME,
+            None,
+            EventTeamModeSetRequestProperties {
+                team_name: team_name.to_owned(),
+                mode: mode.to_owned(),
+            },
+        ));
+    }
+
     /// 团队删除：团队目录与会话指针删除之后一条。
     ///
     /// 载荷的 `sessionID` 是**可选**字段（DTO 带 `Option<String>`），删除之后不再依赖 leader 会话，
@@ -281,6 +410,7 @@ impl TeamEventSink {
             return;
         };
         if let Err(error) = context.emit::<E>(payload) {
+            agent_telemetry::event!(Warn, "a team event could not be emitted");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,

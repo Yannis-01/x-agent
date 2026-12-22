@@ -18,6 +18,8 @@ use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use core_runtime_services::inspector::InspectorConfig;
 use core_runtime_services::inspector::InspectorConfigService;
 use core_runtime_services::public_events::PublicEventMappingService;
+use core_wire::requests::prompt::{SessionAbortPath, SessionPromptAsyncPath};
+use core_wire::requests::session::SessionChildrenPath;
 use model_selection_contracts::services::ModelSelector;
 use model_selection_contracts::{TranscriptModelSelector, TranscriptModelWriter};
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
@@ -165,7 +167,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  path: Path<String>,
+                  path: Path<SessionPromptAsyncPath>,
                   query: Query<core_wire::requests::prompt::SessionPromptAsyncQuery>,
                   body: axum::body::Body| {
                 let generation = Arc::clone(&generation);
@@ -184,13 +186,13 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, ABORT_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  path: Path<String>, headers: axum::http::HeaderMap| {
+                  path: Path<SessionAbortPath>, headers: axum::http::HeaderMap| {
                 let generation = Arc::clone(&generation);
                 async move { api::abort::abort(generation.active(), principal, path, headers).await }
             }
         })?;
         // 只读查询没有请求体与路径参数：鉴权后的调用者直接拿到全部实例的忙闲投影。
-        // v1 与 v2 各注册一次，避免 `status` 被同前缀的 `{session_id}` 路由吞掉。
+        // v1 与 v2 各注册一次，避免 `status` 被同前缀的 `{sessionID}` 路由吞掉。
         for path in SESSION_STATUS_PATHS {
             registrar.register(&ctx, agent_plugin_http::Method::GET, path, {
                 let generation = Arc::clone(&generation);
@@ -210,13 +212,13 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             registrar.register(&ctx, agent_plugin_http::Method::GET, &path, {
                 let generation = Arc::clone(&generation);
                 move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                      path: Path<String>| {
+                      path: Path<SessionChildrenPath>| {
                     let generation = Arc::clone(&generation);
                     async move {
                         api::session_children::session_children(
                             generation.active(),
                             principal,
-                            path.0,
+                            path.0.session_id,
                         )
                         .await
                     }

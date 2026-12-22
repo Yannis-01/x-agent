@@ -1,4 +1,4 @@
-//! session-export 的 HTTP 端点：`POST /api/v2/session/{session_id}/export`（v2-only）。
+//! session-export 的 HTTP 端点：`POST /api/v2/session/{sessionID}/export`（v2-only）。
 //!
 //! 端点由 `session-export` 插件在自己的运行代次里注册，导出能力来自
 //! `codeagent::session_export`；本模块只做传输映射：query 的 `directory` 兼作输出目录，`workspace`
@@ -16,7 +16,7 @@ use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Pat
 use axum::http::StatusCode;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{SessionId, WorkspaceId};
-use core_wire::requests::session::{SessionExportBody, SessionExportQuery};
+use core_wire::requests::session::{SessionExportBody, SessionExportPath, SessionExportQuery};
 use core_wire::responses::session::SessionExportResponse200;
 use serde_json::Value;
 
@@ -26,7 +26,7 @@ use crate::codeagent::session_export::{
 };
 
 /// 导出端点的路径；按设计只在 v2 提供。
-const ROUTE: &str = "/api/v2/session/{session_id}/export";
+const ROUTE: &str = "/api/v2/session/{sessionID}/export";
 
 /// 把导出端点注册到当前运行代次的 HTTP 路由上。
 pub(super) fn register(
@@ -36,7 +36,7 @@ pub(super) fn register(
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, ROUTE, {
         let export = Arc::clone(&export);
-        move |Path(session_id): Path<String>,
+        move |Path(SessionExportPath { session_id }): Path<SessionExportPath>,
               Query(query): Query<SessionExportQuery>,
               Json(body): Json<SessionExportBody>| {
             let export = Arc::clone(&export);

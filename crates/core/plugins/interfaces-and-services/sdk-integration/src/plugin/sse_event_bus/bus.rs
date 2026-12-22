@@ -1,6 +1,6 @@
 use super::write_queue::{
     BoundedQueue, CommitObserver, CreditController, ReplySink, WriteEntry, WriterStats,
-    approx_request_bytes, park_blocking,
+    park_blocking,
 };
 use super::{epoch::EpochManager, service::SseEventBusBackend};
 use agent_event_journal::{BatchAppend, EventJournal, JournalError};
@@ -9,7 +9,7 @@ use core_contracts::sse_event::{
 };
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -206,12 +206,7 @@ impl EventBus {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
         }
-        let entry = WriteEntry {
-            approx_bytes: approx_request_bytes(&request),
-            request,
-            reply,
-            on_commit,
-        };
+        let entry = WriteEntry::new(request, reply, on_commit);
         // 等待容量是设计好的背压；调用方负责在 tokio 环境下先腾挪任务。
         self.queue.push_blocking(entry)
     }
@@ -335,6 +330,7 @@ fn commit_batch(
         });
         if !keep {
             // 只记事件类型，不记载荷（日志红线）。
+            agent_telemetry::event!(Warn, "publication_filtered_by_write_filter");
             tracing::warn!(
                 target: "codeagent_sse_event_bus",
                 event_type = %entry.request.input.event_type,
@@ -343,13 +339,13 @@ fn commit_batch(
             reply(entry.reply, Err(EventAppendError::Filtered));
             continue;
         }
-        requests.push(entry.request);
+        requests.push((entry.request, entry.traceparent));
         replies.push((entry.reply, entry.on_commit));
     }
     // 过滤判定完成后立即释放读守卫:注册(含监听器/观察者回调里发起的)不被
     // 整批刷盘与回执阻塞,同线程读→写的死锁窗口也随之消失。
     drop(filters);
-    let results = journal.append_batch(requests);
+    let results = journal.append_traced_batch(requests);
     let mut committed = 0;
     for ((entry_reply, on_commit), result) in replies.into_iter().zip(results) {
         let receipt = result.map_err(map_journal_error);
@@ -362,6 +358,7 @@ fn commit_batch(
             if let Some(observe) = on_commit
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(observe)).is_err()
             {
+                agent_telemetry::event!(Warn, "progress_observer_panicked");
                 tracing::warn!(target: "codeagent_sse_event_bus", "progress_observer_panicked");
             }
             notify(broadcast, listeners, &receipt.event);
@@ -410,6 +407,7 @@ fn notify(
         .clone();
     for listener in listeners {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(event))).is_err() {
+            agent_telemetry::event!(Warn, "event_listener_panicked");
             tracing::warn!(target: "codeagent_sse_event_bus", "event_listener_panicked");
         }
     }
@@ -451,12 +449,7 @@ impl SseEventBusBackend for EventBus {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EventAppendError>> + Send>>
     {
         let queue = self.queue.clone();
-        let entry = WriteEntry {
-            approx_bytes: approx_request_bytes(&request),
-            request,
-            reply,
-            on_commit: None,
-        };
+        let entry = WriteEntry::new(request, reply, None);
         Box::pin(async move { queue.push_async(entry).await })
     }
     fn write_queue_stats(&self) -> WriteQueueStats {

@@ -98,6 +98,7 @@ impl std::error::Error for TrustUnavailable {}
 /// 提供了端口但当前解析不到信任服务，属于需要留痕的降级）。
 pub async fn directory_trusted(trust: Option<&dyn DirectoryTrust>, directory: &Path) -> bool {
     let Some(trust) = trust else {
+        agent_telemetry::event!(Debug, "workspace_trust_source_absent");
         tracing::debug!(
             target: LOG_TARGET,
             "workspace_trust_source_absent"
@@ -107,6 +108,7 @@ pub async fn directory_trusted(trust: Option<&dyn DirectoryTrust>, directory: &P
     match trust.is_trusted(directory).await {
         Ok(trusted) => trusted,
         Err(error) => {
+            agent_telemetry::event!(Warn, "workspace_trust_query_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 reason = error.reason(),
@@ -123,6 +125,7 @@ pub async fn trust_directory(
     directory: &Path,
 ) -> Result<(), TrustUnavailable> {
     let Some(trust) = trust else {
+        agent_telemetry::event!(Debug, "workspace_trust_source_absent");
         tracing::debug!(
             target: LOG_TARGET,
             "workspace_trust_source_absent"

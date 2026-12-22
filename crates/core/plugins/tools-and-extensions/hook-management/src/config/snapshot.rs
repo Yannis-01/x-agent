@@ -245,6 +245,7 @@ fn normalize_definition(
     if !matches!(definition.handler, HookHandler::Command { .. })
         && (definition.background || definition.async_rewake)
     {
+        agent_telemetry::event!(Warn, "hook.async_type_unsupported");
         tracing::warn!("hook.async_type_unsupported");
         diagnostics.push("hook.async_type_unsupported".into());
         return Ok(false);

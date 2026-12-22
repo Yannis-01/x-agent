@@ -9,6 +9,7 @@ plugin_id = "model_custom"
 logical_plugins = ["model_custom"]
 
 [dependencies]
+agent-telemetry.workspace = true
 cac-llm-contracts = { workspace = true }
 agent-model-inference-support = { path = "../../../../common/model-management/model-inference-support" }
 agent-plugin-http = { path = "../../../../common/plugin-http" }

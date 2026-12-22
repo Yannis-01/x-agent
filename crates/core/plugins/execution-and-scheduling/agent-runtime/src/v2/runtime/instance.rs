@@ -67,6 +67,8 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
+    /// 与首项一起移交 worker；故障隔离时活动槽可能保留，但不能保留未结束的 Run。
+    pub pending_observation: Option<crate::v2::observation::Observation>,
     /// 当前 Run 冻结的选项。
     pub options: AgentOptions,
     /// 允许接收相同配置的后续输入。
@@ -302,13 +304,24 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             }
         }
     }
-    /// 发布一组迁移事件；调用方必须已释放状态锁。
-    pub(super) fn publish_transitions(&self, outcomes: &[events::TransitionOutcome]) {
+    /// 在锁外依次发布生命周期迁移及派生的对外状态变化。
+    pub(super) fn publish_transitions(
+        &self,
+        outcomes: &[events::TransitionOutcome],
+        change: Option<events::StatusChange>,
+    ) {
         let mut runtime_events = Vec::new();
         for outcome in outcomes {
             runtime_events.extend(events::project_transition(outcome));
         }
         events::emit(&self.ctx, &self.identity, &runtime_events);
+        if let Some(change) = change {
+            events::emit(
+                &self.ctx,
+                &self.identity,
+                &events::project_status_change(&change),
+            );
+        }
     }
     /// 发布一次 Run 的结算事件；调用方必须已释放状态锁。
     pub(super) fn publish_settlement(&self, settlement: &events::RunSettlement) {
@@ -496,6 +509,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             })
             .await
             .unwrap_or_else(|error| {
+                agent_telemetry::event!(
+                    Warn,
+                    "run_continuation_inquiry_failed",
+                    session_id = &self.session_id,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %self.session_id,
@@ -546,6 +564,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             self.identity.agent_instance_id, state.next_submission_seq
         ));
         Some(PromptData {
+            incoming: None,
             source: WorkSource::Internal,
             options: active_run.options.clone(),
             submission_id,
@@ -614,7 +633,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let change = self.publish_state(&mut state);
         drop(state);
         drop(_serial);
-        self.publish_wait_transition(outcome, change);
+        self.publish_transitions(outcome.as_slice(), change);
         true
     }
     /// 在同一串行区采样 Run 和等待序号，旧 Run 的查询结果不得恢复新 Run。
@@ -670,25 +689,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let change = self.publish_state(&mut state);
         drop(state);
         drop(_serial);
-        self.publish_wait_transition(outcome, change);
+        self.publish_transitions(outcome.as_slice(), change);
         true
-    }
-    /// 在锁外发布权限等待的迁移及其派生的对外状态变化。
-    fn publish_wait_transition(
-        &self,
-        outcome: Option<events::TransitionOutcome>,
-        change: Option<events::StatusChange>,
-    ) {
-        if let Some(outcome) = &outcome {
-            self.publish_transitions(std::slice::from_ref(outcome));
-        }
-        if let Some(change) = change {
-            events::emit(
-                &self.ctx,
-                &self.identity,
-                &events::project_status_change(&change),
-            );
-        }
     }
     /// 等待空闲时的结算事实：关闭与故障提前报错，活动 Run 表示尚未空闲。
     pub fn idle_state(&self) -> Result<bool, AgentError> {
@@ -798,14 +800,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             change = self.publish_state(&mut state);
         }
         drop(state);
-        self.publish_transitions(&outcomes);
-        if let Some(change) = change {
-            events::emit(
-                &self.ctx,
-                &self.identity,
-                &events::project_status_change(&change),
-            );
-        }
+        self.publish_transitions(&outcomes, change);
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
         }
@@ -871,14 +866,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         drop(state);
         self.cancel_pending();
         drop(_serial);
-        self.publish_transitions(&outcomes);
-        if let Some(change) = change {
-            events::emit(
-                &self.ctx,
-                &self.identity,
-                &events::project_status_change(&change),
-            );
-        }
+        self.publish_transitions(&outcomes, change);
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
         }
@@ -912,14 +900,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 change = self.publish_state(&mut state);
             }
             drop(state);
-            self.publish_transitions(&outcomes);
-            if let Some(change) = change {
-                events::emit(
-                    &self.ctx,
-                    &self.identity,
-                    &events::project_status_change(&change),
-                );
-            }
+            self.publish_transitions(&outcomes, change);
             Ok(())
         })
         .await

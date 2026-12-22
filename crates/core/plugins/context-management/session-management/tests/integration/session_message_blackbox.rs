@@ -65,7 +65,7 @@ const SESSION_ROUTES: usize = 4 * 2;
 /// 测试收集器使用的提供方类型。
 const NOTE_SUBTYPE: &str = "note";
 
-const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
+const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/message");
 
 /// 当前视图里每条消息的简写。
 async fn describe_live(process: &Process, session_id: &SessionId) -> Vec<String> {
@@ -393,7 +393,7 @@ async fn every_message_kind_keeps_its_shape_on_disk_and_after_a_restart() {
     let live = describe_live(&first, &session_id).await;
     first.shutdown().await;
 
-    // 磁盘形态：init 记录排第一；每类消息有自己的 `type`；内容块带 `part_type`；来源细分、
+    // 磁盘形态：init 记录排第一；每类消息有自己的 `type`；内容块带 `type`；来源细分、
     // 提供方类型与元数据写在条目顶层；附件与扩展没有 `message` 信封；旧格式的字段不再出现。
     let file = session_file(home.path(), &workspace, &session_id);
     let raw = fs::read_to_string(&file).expect("the session file exists");
@@ -1404,6 +1404,17 @@ async fn mount_collector(process: &mut Process) {
     register_serializer(process, NOTE_SUBTYPE, Box::new(NoteSerializer));
 }
 
+async fn mount_runtime(process: &mut Process) {
+    mount(
+        process,
+        codeagent_plugin_session_state::SessionStatePlugin,
+        (),
+    )
+    .await;
+    mount(process, AgentRuntimePlugin, None).await;
+    process.assert_started();
+}
+
 #[tokio::test]
 async fn a_turn_reaches_the_model_again_after_a_restart() {
     let home = tempfile::tempdir().unwrap();
@@ -1417,13 +1428,7 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     create_session(&first, &session_id, &workspace).await;
     mount_collector(&mut first).await;
     support::loop_model::mount_block_model(&first.root, &Arc::default()).await;
-    mount(
-        &mut first,
-        codeagent_plugin_session_state::SessionStatePlugin,
-        (),
-    )
-    .await;
-    mount(&mut first, AgentRuntimePlugin, None).await;
+    mount_runtime(&mut first).await;
     run_turn(&first, &session_id, "hello").await;
     first.shutdown().await;
 
@@ -1474,13 +1479,7 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
     let mut second = boot(home.path(), None).await;
     register_serializer(&second, NOTE_SUBTYPE, Box::new(NoteSerializer));
     support::loop_model::mount_block_model(&second.root, &calls).await;
-    mount(
-        &mut second,
-        codeagent_plugin_session_state::SessionStatePlugin,
-        (),
-    )
-    .await;
-    mount(&mut second, AgentRuntimePlugin, None).await;
+    mount_runtime(&mut second).await;
     run_turn(&second, &session_id, "again").await;
     let ours = first_request_labels(&calls);
     assert_eq!(
@@ -1494,6 +1493,166 @@ async fn a_turn_reaches_the_model_again_after_a_restart() {
         ],
         "the request after the restart carries the stored conversation in session order, then \
          the new prompt"
+    );
+    second.shutdown().await;
+}
+
+/// 同一轮的思考、正文、工具调用分行保存，重开后读侧仍能按回复标识归到一起。
+#[tokio::test]
+async fn streamed_tool_reply_keeps_block_order_and_usage_after_restart() {
+    use model_access_contracts::inference::ContentBlock;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let mut first = boot(home.path(), None).await;
+    create_session(&first, &session_id, &workspace).await;
+    let blocks = vec![
+        ContentBlock::Thinking {
+            thinking: "先看文件".into(),
+            signature: None,
+        },
+        ContentBlock::Text {
+            text: "我来读".into(),
+            citations: None,
+            cache_control: None,
+        },
+        ContentBlock::ToolUse {
+            id: "call-a".into(),
+            name: "read".into(),
+            input: json!({"path":"a.txt"}),
+            caller: None,
+            cache_control: None,
+        },
+    ];
+    support::loop_model::mount_scripted_model(&first.root, &Arc::default(), vec![blocks]).await;
+    mount_runtime(&mut first).await;
+    // 显式声明模型身份：Runtime 把它写进回复的 modelId / providerId，与生产调用方一致。
+    support::real_process::run_turn_with_model(
+        &first,
+        &session_id,
+        "hello",
+        Some(
+            agent_runtime_contracts::execution_and_scheduling::ModelRef::new("test", "test-model"),
+        ),
+    )
+    .await;
+    let live = describe_live(&first, &session_id).await;
+    first.shutdown().await;
+
+    // 直接解析每个物理行，不能让兼容读取器帮忙去掉独立版本头或合并记录。
+    let file = session_file(home.path(), &workspace, &session_id);
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(raw.ends_with('\n'));
+    let entries: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries[0]["type"], "system");
+    assert_eq!(entries[0]["subtype"], "init");
+    assert_eq!(entries[0]["format"], 2);
+    let mut uuids = BTreeSet::new();
+    for row in &entries {
+        // !828 起行内不再写 _codeagentRevision：物理行序即修订号，读侧按行序恢复。
+        assert!(row.get("_codeagentRevision").is_none());
+        assert_eq!(row["sessionId"], SESSION_ID);
+        assert!(chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap()).is_ok());
+        let uuid = uuid::Uuid::parse_str(row["uuid"].as_str().unwrap()).unwrap();
+        assert!(uuids.insert(uuid));
+    }
+    let entries = entries_without_injected_date(entries);
+    let [_, user, thinking, text, call, result, answer] = entries.as_slice() else {
+        panic!("应当只有 init、用户输入、三行助手回复、工具结果和最后一条回复");
+    };
+    assert_eq!(user["isUserPrompt"], true);
+    assert_eq!(user["message"]["content"], "hello");
+    assert_eq!(result["type"], "user");
+    assert!(result.get("isUserPrompt").is_none());
+    assert_eq!(
+        result["message"]["content"],
+        json!([{
+            "type":"tool_result", "tool_use_id":"call-a", "is_error":true, "content":"unsupported tool"
+        }])
+    );
+    assert_eq!(answer["type"], "assistant");
+    assert_ne!(answer["message"]["id"].as_str().unwrap(), "reply-1");
+    assert_eq!(answer["message"]["stopReason"], "end_turn");
+    assert_eq!(
+        answer["message"]["usage"],
+        json!({
+            "input_tokens":0, "cache_read_input_tokens":0, "cache_creation_input_tokens":0, "output_tokens":0
+        })
+    );
+    let rows = [thinking, text, call];
+    for row in &rows {
+        assert_eq!(row["type"], "assistant");
+        assert_eq!(row["message"]["role"], "assistant");
+        assert_eq!(row["message"]["type"], "message");
+        assert_eq!(row["message"]["id"], "reply-1");
+        assert_eq!(row["message"]["modelId"], "test-model");
+        assert_eq!(row["message"]["providerId"], "test");
+        assert_eq!(row["message"]["content"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(
+        rows[0]["message"]["content"][0],
+        json!({"type":"thinking", "thinking":"先看文件"})
+    );
+    assert_eq!(
+        rows[1]["message"]["content"][0],
+        json!({"type":"text", "text":"我来读"})
+    );
+    assert_eq!(
+        rows[2]["message"]["content"][0],
+        json!({
+            "type":"tool_use", "id":"call-a", "name":"read", "input":{"path":"a.txt"}
+        })
+    );
+    for row in &rows[..2] {
+        assert!(row["message"].get("usage").is_none());
+        assert!(row["message"].get("stopReason").is_none());
+    }
+    assert_eq!(
+        rows[2]["message"]["usage"],
+        json!({
+            "input_tokens":12, "cache_read_input_tokens":4, "cache_creation_input_tokens":0, "output_tokens":3
+        })
+    );
+    assert_eq!(rows[2]["message"]["stopReason"], "tool_use");
+
+    let routes = support::http::RecordedRoutes::default();
+    let second = boot(home.path(), Some(routes.clone())).await;
+    assert_eq!(describe_restored(&second, &session_id).await, live);
+    assert!(support::http::wait_for_routes(&routes, SESSION_ROUTES).await);
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    let replies: Vec<_> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["info"]["id"] == "reply-1")
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let parts = replies[0]["parts"].as_array().unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| p["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reasoning", "text", "tool"]
+    );
+    assert_eq!(parts[0]["text"], "先看文件");
+    let info = &replies[0]["info"];
+    let user = &body["data"][0]["info"];
+    assert_eq!(user["role"], "user");
+    assert!(user["id"].is_string());
+    assert_eq!(info["parentID"], user["id"]);
+    assert_eq!(info["modelID"], "test-model");
+    assert_eq!(info["providerID"], "test");
+    assert_eq!(info["finish"], "completed");
+    assert_eq!(
+        info["tokens"],
+        json!({"input":12,"output":3,"cacheRead":4,"cacheWrite":0})
     );
     second.shutdown().await;
 }
@@ -1529,18 +1688,17 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
     )
     .await;
     // 运行时的写入方式：思考块先落盘，正文与用量在流结束时再落一条，两条共用回复标识。
-    append(
-        &process,
-        &session_id,
-        support::message(
-            "reply-1",
-            Message::Assistant,
-            vec![MessageBlock::Thinking {
-                thinking: "先看文件".into(),
-            }],
-        ),
-    )
-    .await;
+    let mut thought = support::message(
+        "reply-1",
+        Message::Assistant,
+        vec![MessageBlock::Thinking {
+            thinking: "先看文件".into(),
+        }],
+    );
+    let meta = &mut thought.conversation_mut().unwrap().head.meta;
+    meta.insert("modelId".into(), json!("first-model"));
+    meta.insert("providerId".into(), json!("first-provider"));
+    append(&process, &session_id, thought).await;
     let mut reply = support::message(
         "reply-1",
         Message::Assistant,
@@ -1583,6 +1741,8 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
     assert_eq!(parts[0]["id"], "reply-1-0");
     assert_eq!(parts[1]["id"], "reply-1-1");
     // 用量与结束原因来自后写入的块。
+    assert_eq!(merged[0]["info"]["modelID"], "first-model");
+    assert_eq!(merged[0]["info"]["providerID"], "first-provider");
     assert_eq!(merged[0]["info"]["tokens"]["input"], 12);
     assert_eq!(merged[0]["info"]["finish"], "completed");
     // 助手消息带父消息：它回复的那条用户侧消息。客户端按 `parentID` 把正文挂到那一轮。
@@ -1594,7 +1754,7 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
 /// 主转录，但消息视图照常可读、父会话照常登记。
 #[tokio::test]
 async fn the_fork_endpoint_keeps_an_in_memory_child_out_of_the_transcripts() {
-    const FORK: (Method, &str) = (Method::POST, "/api/v1/session/{session_id}/fork");
+    const FORK: (Method, &str) = (Method::POST, "/api/v1/session/{sessionID}/fork");
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
@@ -1656,5 +1816,213 @@ async fn the_fork_endpoint_keeps_an_in_memory_child_out_of_the_transcripts() {
         !session_file(home.path(), &workspace, &full_child).exists(),
         "full does not make the child persist"
     );
+    process.shutdown().await;
+}
+
+/// 固定的历史文件独立于当前写入器，防止读写两侧同时改错却仍能往返。
+/// 半行模拟的是下一条消息写到一半，已完成回复的末块不能被连带截断。
+#[tokio::test]
+async fn frozen_v2_history_survives_recovery_append_and_another_restart() {
+    for partial_tail in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let id = SessionId::from(SESSION_ID);
+        let first = boot(home.path(), None).await;
+        create_session(&first, &id, &workspace).await;
+        append(&first, &id, support::user_message("seed", "seed")).await;
+        first.shutdown().await;
+
+        let file = session_file(home.path(), &workspace, &id);
+        let prefix = include_str!("../fixtures/runtime_history.v2.jsonl").replace(
+            "\"$WORKSPACE\"",
+            &serde_json::to_string(&support::stored_cwd(&workspace)).unwrap(),
+        );
+        assert!(prefix.ends_with('\n'));
+        let tail = if partial_tail {
+            r#"{"type":"user","message":{"id":"torn"#
+        } else {
+            ""
+        };
+        fs::write(&file, format!("{prefix}{tail}")).unwrap();
+        let routes = support::http::RecordedRoutes::default();
+        let second = boot(home.path(), Some(routes.clone())).await;
+        describe_restored(&second, &id).await;
+        assert_eq!(
+            view_ids(&second, &id),
+            [
+                "user-1", "reply-1", "reply-1", "reply-1", "result-1", "reply-2", "reply-2"
+            ]
+        );
+        let view = second
+            .sessions()
+            .api
+            .get_session_messages(&id, None)
+            .unwrap();
+        let replies: Vec<_> = view
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::Assistant(_)))
+            .map(|m| m.conversation().unwrap())
+            .collect();
+        assert_eq!(replies.len(), 5);
+        for (i, reply) in replies.iter().enumerate() {
+            let stop = match i {
+                2 => Some("tool_use"),
+                4 => Some("end_turn"),
+                _ => None,
+            };
+            assert_eq!(reply.stop_reason.as_deref(), stop);
+            assert_eq!(reply.usage.is_some(), stop.is_some());
+        }
+        assert!(support::http::wait_for_routes(&routes, SESSION_ROUTES).await);
+        let (status, body) = list_messages(&routes, &id).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            endpoint_ids(&body),
+            ["user-1", "reply-1", "result-1", "reply-2"]
+        );
+        let messages = body["data"].as_array().unwrap();
+        for (index, parent, model, provider, tokens) in [
+            (
+                1,
+                "user-1",
+                "test-model",
+                "test",
+                json!({"input":12,"output":3,"cacheRead":4,"cacheWrite":2}),
+            ),
+            (
+                3,
+                "result-1",
+                "second-model",
+                "second-provider",
+                json!({"input":23,"output":9,"cacheRead":5,"cacheWrite":7}),
+            ),
+        ] {
+            let info = &messages[index]["info"];
+            assert_eq!(info["parentID"], parent);
+            assert_eq!(info["modelID"], model);
+            assert_eq!(info["providerID"], provider);
+            assert_eq!(info["tokens"], tokens);
+            assert_eq!(info["finish"], "completed");
+            let parts = messages[index]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), if index == 1 { 3 } else { 2 });
+            for (ordinal, part) in parts.iter().enumerate() {
+                assert_eq!(
+                    part["id"],
+                    format!("{}-{ordinal}", info["id"].as_str().unwrap())
+                );
+                assert_eq!(part["messageID"], info["id"]);
+                assert_eq!(part["type"], ["reasoning", "text", "tool"][ordinal]);
+            }
+        }
+        let parts = &messages[1]["parts"];
+        assert_eq!(parts[0]["text"], "先看文件");
+        assert_eq!(parts[1]["text"], "我来读");
+        assert_eq!(parts[2]["callID"], "call-a");
+        assert_eq!(parts[2]["state"]["input"], json!({"path":"a.txt"}));
+        assert_eq!(parts[2]["state"]["status"], "error");
+        assert_eq!(parts[2]["state"]["error"], "unsupported tool");
+        assert_eq!(messages[3]["parts"][0]["text"], "工具失败，不能编造内容");
+        assert_eq!(
+            messages[3]["parts"][1]["text"],
+            "未读到文件。\n请检查工具配置。"
+        );
+        append(&second, &id, support::user_message("user-2", "继续")).await;
+        second.shutdown().await;
+
+        let disk = fs::read_to_string(&file).unwrap();
+        let suffix = disk.strip_prefix(&prefix).expect("续写不改动完整的历史行");
+        let next: Value = serde_json::from_str(suffix).unwrap();
+        // !828 起行内不再写 _codeagentRevision；续写只追加一行，前缀不变已经证明行序完整。
+        assert!(next.get("_codeagentRevision").is_none());
+        assert_eq!(next["message"]["id"], "user-2");
+        let routes = support::http::RecordedRoutes::default();
+        let third = boot(home.path(), Some(routes.clone())).await;
+        describe_restored(&third, &id).await;
+        assert!(support::http::wait_for_routes(&routes, SESSION_ROUTES).await);
+        let (status, reread) = list_messages(&routes, &id).await;
+        assert_eq!(status, 200);
+        let (last, history) = reread["data"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(history, messages);
+        assert_eq!(last["info"]["id"], "user-2");
+        assert_eq!(last["parts"][0]["text"], "继续");
+        third.shutdown().await;
+    }
+}
+
+/// Runtime 把非成功终态（取消、断流、失败、被重试取代）也写成 stopReason。磁盘上原样保留，
+/// 消息接口不能把它们投影成 `completed`——否则读历史时一次失败会显示成正常完成，等于在 wire
+/// 层再次丢失停止原因。
+#[tokio::test]
+async fn non_success_stop_reasons_are_kept_on_disk_and_projected_as_error_on_the_wire() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_id = SessionId::from(SESSION_ID);
+    let routes = support::http::RecordedRoutes::default();
+    let process = boot(home.path(), Some(routes.clone())).await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "the session plugin registers its endpoints"
+    );
+    create_session(&process, &session_id, &workspace).await;
+
+    let cases: [(&str, &str, &str); 5] = [
+        ("reply-ok", "end_turn", "completed"),
+        ("reply-cancelled", "cancelled", "error"),
+        ("reply-truncated", "truncated", "error"),
+        ("reply-failed", "error:Internal", "error"),
+        ("reply-abandoned", "abandoned", "error"),
+    ];
+    for (id, stop_reason, _) in cases {
+        let mut message = support::message(
+            id,
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: format!("body of {id}"),
+            }],
+        );
+        message.conversation_mut().unwrap().stop_reason = Some(stop_reason.to_owned());
+        append(&process, &session_id, message).await;
+    }
+
+    // 存储：stopReason 逐字保留，不被改写成别的值。
+    // !736 之后会话存储写 mmap 分段而不是单个 .v2.jsonl，因此通过会话服务读取持久化事实，
+    // 不再断言原始文件布局（那是存储实现细节，不属于兼容契约）。
+    let stored = process
+        .sessions()
+        .api
+        .get_session_messages(&session_id, None)
+        .expect("the session is readable");
+    for (id, stop_reason, _) in cases {
+        let message = stored
+            .messages
+            .iter()
+            .find(|m| m.head().id.0 == id)
+            .unwrap_or_else(|| panic!("{id} must be persisted"));
+        assert_eq!(
+            message.conversation().unwrap().stop_reason.as_deref(),
+            Some(stop_reason),
+            "the stored stop reason must survive verbatim for {id}"
+        );
+    }
+
+    // 线上：成功终态是 completed，四种非成功终态都是 error。
+    let (status, body) = list_messages(&routes, &session_id).await;
+    assert_eq!(status, 200, "{body}");
+    let data = body["data"]
+        .as_array()
+        .expect("the endpoint returns a list");
+    for (id, _, expected_finish) in cases {
+        let item = data
+            .iter()
+            .find(|entry| entry["info"]["id"] == id)
+            .unwrap_or_else(|| panic!("{id} must be listed: {body}"));
+        assert_eq!(
+            item["info"]["finish"], expected_finish,
+            "wire finish for {id}"
+        );
+    }
     process.shutdown().await;
 }

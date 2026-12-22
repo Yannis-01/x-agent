@@ -147,6 +147,7 @@ pub fn read_local_cache() -> DynamicTurnConfigPatch {
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => DynamicTurnConfigPatch::from_value(&value),
         Err(_) => {
+            agent_telemetry::event!(Warn, "dtb_local_cache_unparsable");
             tracing::warn!(
                 target: super::LOG_TARGET,
                 "dtb_local_cache_unparsable"

@@ -1,14 +1,16 @@
-//! `GET /session/{session_id}/message` 的处理：参数解析、会话归属断言、子代理展开、
+//! `GET /session/{sessionID}/message` 的处理：参数解析、会话归属断言、子代理展开、
 //! 角色过滤、消息 ID 游标分页，以及既有的消息投影与合并。
 //!
 //! 契约是 `core-wire` 的 `SessionMessagesQuery` 与 `MessageWithPartsArrayWithCursor`；
 //! 缺省参数下的响应与分页前保持逐字段一致。
 
+#[path = "messages_page.rs"]
+mod page;
 #[path = "messages_stream.rs"]
 mod stream;
 
 use super::super::super::session_view::{check_session_id, ensure_session_open, session_error};
-use super::invalid_request;
+use super::{QueryFlag, invalid_request};
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::view;
@@ -23,74 +25,57 @@ use context_management_contracts::session::{
 use context_management_contracts::transcript::SubSessionSummary;
 use context_management_contracts::transcript::service::TranscriptService;
 use core_contracts::SessionId;
-use serde::Deserialize;
+use core_wire::requests::session::{SessionMessagesQuery, SessionMessagesQueryRole};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// `limit` 契约上限（OpenAPI 的 `9007199254740991`）。
 const LIMIT_MAX: i64 = 9_007_199_254_740_991_i64;
 
-/// `GET /session/{session_id}/message` 的 query param；字段名与对外 API 一致。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct MessagesQuery {
-    /// 契约保留参数：接受但不参与定位或归属校验。
-    #[serde(rename = "directory")]
-    _directory: Option<String>,
-    /// 契约保留参数：接受但不参与定位或归属校验。
-    #[serde(rename = "workspace")]
-    _workspace: Option<String>,
-    /// 页大小；缺省返回全量。
-    limit: Option<i64>,
-    /// 取该消息之前的消息（开区间）。
-    before: Option<String>,
-    /// 取该消息之后的消息（开区间）。
-    after: Option<String>,
-    /// 以该消息为锚点取窗口（包含锚点）。
-    around: Option<String>,
-    /// `user` 只返回投影后的用户侧消息，`all` 返回全部。
-    role: Option<String>,
-    /// 为真时不通过全局转录扫描恢复未登记会话。
-    skip_global_scan: Option<bool>,
-    /// 为真时把下级子代理会话的消息并入结果。
-    expand_subagent: Option<bool>,
-    /// 父会话 ID：给出即表示这条会话挂在它的 `subagents/` 下。
-    parent_session_id: Option<String>,
-}
-
-impl MessagesQuery {
-    /// 缺省参数且不展开子代理：走槽位快照流式渲染，保持原默认响应逐字段一致。
-    fn is_streaming_default(&self) -> bool {
-        self._directory.is_none()
-            && self._workspace.is_none()
-            && self.limit.is_none()
-            && self.before.is_none()
-            && self.after.is_none()
-            && self.around.is_none()
-            && self.role.is_none()
-            && self.skip_global_scan.is_none()
-            && self.expand_subagent.is_none()
-            && self.parent_session_id.is_none()
-    }
-}
-
-/// 读取会话消息并投影为线上结构：缺省查询走流式快路径，带参数查询沿用完整查询实现。
+/// 读取会话消息并投影为线上结构：常规查询走槽位快照流式快路径（含分页与角色过滤），
+/// 仅子代理展开或 `skipGlobalScan` 等需要跨会话/特殊恢复语义的查询回退完整查询实现。
 pub(super) async fn handle_messages(
     sessions: &SessionService,
     local_sessions: &Session,
     transcripts: &TranscriptService,
     settings: Option<&SettingsProvider>,
     session_id: String,
-    query: MessagesQuery,
+    query: SessionMessagesQuery,
 ) -> Result<Response, ApiError> {
-    if query.is_streaming_default() {
+    let expand = query
+        .expand_subagent
+        .as_ref()
+        .is_some_and(|value| value.clone().into_bool());
+    let skip_global_scan = query
+        .skip_global_scan
+        .as_ref()
+        .is_some_and(|value| value.clone().into_bool());
+    if !expand && !skip_global_scan {
+        let parent_session_id = parse_parent(query.parent_session_id.clone())?;
+        let limit = limit_param(query.limit)?;
+        let role_user = query.role.as_ref() == Some(&SessionMessagesQueryRole::User);
+        let cursor = parse_cursor(
+            query.before.clone(),
+            query.after.clone(),
+            query.around.clone(),
+        )?;
+        let page = if role_user || limit.is_some() || cursor.is_some() {
+            Some(stream::PageQuery {
+                role_user,
+                limit,
+                cursor,
+            })
+        } else {
+            None
+        };
         return stream::messages(
             sessions,
             local_sessions,
             transcripts,
             settings,
             session_id,
-            None,
+            parent_session_id.map(|parent| parent.as_str().to_owned()),
+            page,
         )
         .await;
     }
@@ -99,17 +84,11 @@ pub(super) async fn handle_messages(
 }
 
 /// 消息游标：在最终列表上定位窗口。
+#[derive(Clone)]
 enum Cursor {
     Before(String),
     After(String),
     Around(String),
-}
-
-/// 角色过滤。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RoleFilter {
-    All,
-    User,
 }
 
 /// 读取会话消息并投影为线上结构。
@@ -118,19 +97,18 @@ pub(super) async fn messages(
     transcripts: &TranscriptService,
     settings: Option<&SettingsProvider>,
     session_id: String,
-    query: MessagesQuery,
+    query: SessionMessagesQuery,
 ) -> Result<Json<Value>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     let parent_session_id = parse_parent(query.parent_session_id)?;
     let limit = limit_param(query.limit)?;
-    let role = parse_role(query.role)?;
     let cursor = parse_cursor(query.before, query.after, query.around)?;
     let mut view = load_view(
         sessions,
         &session_id,
         parent_session_id.as_ref(),
-        query.skip_global_scan == Some(true),
+        query.skip_global_scan.is_some_and(QueryFlag::into_bool),
     )
     .await?;
     let messages = display_messages(
@@ -143,14 +121,14 @@ pub(super) async fn messages(
     )
     .await;
     let mut data = render_session(session_id.as_str(), &messages);
-    if query.expand_subagent == Some(true) {
+    if query.expand_subagent.is_some_and(QueryFlag::into_bool) {
         let mut expanded = expand_subagents(sessions, transcripts, settings, &session_id).await?;
         for (child_id, child_messages) in expanded.drain(..) {
             data.extend(render_session(child_id.as_str(), &child_messages));
         }
         sort_by_created(&mut data);
     }
-    if role == RoleFilter::User {
+    if query.role == Some(SessionMessagesQueryRole::User) {
         data.retain(|entry| entry["info"]["role"] == "user");
     }
     let (data, previous, next) = paginate(data, limit, cursor)?;
@@ -161,7 +139,7 @@ pub(super) async fn messages(
 }
 
 /// 父会话断言就是会话 ID：形状非法按 400，不拿它去拼路径。
-fn parse_parent(parent: Option<String>) -> Result<Option<SessionId>, ApiError> {
+pub(super) fn parse_parent(parent: Option<String>) -> Result<Option<SessionId>, ApiError> {
     match parent {
         Some(parent) => {
             check_session_id(&parent)?;
@@ -172,7 +150,7 @@ fn parse_parent(parent: Option<String>) -> Result<Option<SessionId>, ApiError> {
 }
 
 /// 条数参数：契约是 `i64`，最小 0、最大 `9007199254740991`。
-fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
+pub(super) fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -186,16 +164,8 @@ fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
         .map_err(|_| invalid_request("limit is out of range"))
 }
 
-fn parse_role(role: Option<String>) -> Result<RoleFilter, ApiError> {
-    match role.as_deref() {
-        None | Some("all") => Ok(RoleFilter::All),
-        Some("user") => Ok(RoleFilter::User),
-        Some(_) => Err(invalid_request("role must be one of: user, all")),
-    }
-}
-
 /// `before` / `after` / `around` 至多给出一个。
-fn parse_cursor(
+pub(super) fn parse_cursor(
     before: Option<String>,
     after: Option<String>,
     around: Option<String>,
@@ -435,7 +405,7 @@ fn window_bounds(
     })
 }
 
-fn centered_bounds(index: usize, limit: usize, len: usize) -> (usize, usize) {
+pub(super) fn centered_bounds(index: usize, limit: usize, len: usize) -> (usize, usize) {
     if limit == 0_usize {
         return (index, index);
     }
@@ -498,7 +468,7 @@ fn assistant_parents<'a>(messages: &'a [Message]) -> HashMap<&'a str, &'a str> {
 fn merge_message_entries(entries: Vec<Value>) -> Vec<Value> {
     let mut positions: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<Value> = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for mut entry in entries {
         let id = entry["info"]["id"].as_str().unwrap_or_default().to_owned();
         match positions.get(&id).copied() {
             Some(position) => {
@@ -510,7 +480,15 @@ fn merge_message_entries(entries: Vec<Value>) -> Vec<Value> {
                     target.extend(extra.iter().cloned());
                 }
                 merged[position]["parts"] = parts;
-                merged[position]["info"] = entry["info"].clone();
+                // 早期分块可能只在首块记录模型身份，末块只记录用量和结束原因。
+                for field in ["modelID", "providerID"] {
+                    if entry["info"].get(field).is_none()
+                        && merged[position]["info"][field].is_string()
+                    {
+                        entry["info"][field] = merged[position]["info"][field].take();
+                    }
+                }
+                merged[position]["info"] = entry["info"].take();
                 merged[position]["info"]["time"]["created"] = created;
             }
             None => {
@@ -562,6 +540,11 @@ async fn display_messages(
         Ok(messages) if !messages.is_empty() => messages,
         Ok(_) => model_view,
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "session_display_messages_read_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: "codeagent_session",
                 session_id = session_id.as_str(),
@@ -641,6 +624,17 @@ fn message_info(session_id: &str, message: &Message, parent_id: Option<&str>) ->
             if let Some(parent_id) = parent_id {
                 info["parentID"] = serde_json::json!(parent_id);
             }
+            // 转录把模型身份放在消息头 meta 里；线上结构要求出现在 info 上，缺失会导致历史回复丢失模型信息。
+            for (key, field) in [("modelId", "modelID"), ("providerId", "providerID")] {
+                if let Some(id) = head
+                    .meta
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    info[field] = serde_json::json!(id);
+                }
+            }
             if let Some(usage) = body.usage {
                 info["tokens"] = serde_json::json!({
                     "input": usage.input_tokens,
@@ -676,15 +670,25 @@ fn text_of(message: &Message) -> String {
         .join("\n")
 }
 
-/// 结束原因。API 出错按契约记 `error`，正常结束记 `completed`。
+/// 结束原因。API 出错与非成功终态按契约记 `error`，正常结束记 `completed`。
+///
+/// Runtime 会把中止、断流、失败和被重试取代的尝试分别写成 `cancelled` / `truncated` /
+/// `error:<类别>` / `abandoned`。这些也是"有 stopReason"，但不能投影成 `completed`：
+/// 否则 TUI 读历史时会把一次失败的回复显示成正常完成，等于在 wire 层再次丢失停止原因。
 fn finish_of(body: &ConversationMessage) -> Option<&'static str> {
     if body.is_api_error {
-        Some("error")
-    } else if body.stop_reason.is_some() {
-        Some("completed")
-    } else {
-        None
+        return Some("error");
     }
+    match body.stop_reason.as_deref() {
+        None => None,
+        Some(reason) if is_non_success_stop(reason) => Some("error"),
+        Some(_) => Some("completed"),
+    }
+}
+
+/// 判断落盘的停止原因是否表示"没有正常完成"。与 Runtime 写入侧的四个常量保持一致。
+fn is_non_success_stop(reason: &str) -> bool {
+    matches!(reason, "cancelled" | "truncated" | "abandoned") || reason.starts_with("error:")
 }
 
 /// 时间戳转毫秒（`core-wire` 用 `f64` 秒级 Unix 毫秒）。解析失败时用 0。

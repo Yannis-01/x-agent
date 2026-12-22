@@ -32,7 +32,7 @@ supply-chain = 300
 
 [custom]
 mode = "explicit"
-tasks = ["test-layout", "ssot-layout", "plugin-catalog", "plugin-boundaries", "schema-contracts", "proto-contracts"]
+tasks = ["test-layout", "ssot-layout", "plugin-catalog", "plugin-boundaries", "schema-contracts", "proto-contracts", "architecture-principles", "architecture-constraints", "domain-purity", "product-definitions", "architecture-ratchet", "service-dependencies", "design-authority", "sbom-provenance", "spec-test-traceability"]
 
 [[tasks]]
 name = "ssot-layout"
@@ -75,3 +75,66 @@ program = "python3"
 args = ["-B", "scripts/check_plugin_boundaries.py"]
 blocking = true
 timeout = 180
+
+[[tasks]]
+name = "architecture-principles"
+program = "python3"
+args = ["-B", "scripts/check_architecture_principles.py"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "architecture-constraints"
+program = "python3"
+args = ["-B", "scripts/check_architecture_constraints.py"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "domain-purity"
+program = "python3"
+args = ["-B", "scripts/check_domain_purity.py"]
+blocking = true
+timeout = 120
+
+[[tasks]]
+name = "product-definitions"
+program = "python3"
+args = ["-B", "scripts/check_product_definition.py", "--self-test"]
+blocking = true
+timeout = 120
+
+[[tasks]]
+name = "architecture-ratchet"
+program = "python3"
+args = ["-B", "scripts/check_architecture_ratchet.py"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "service-dependencies"
+program = "python3"
+args = ["-B", "scripts/check_service_dependencies.py"]
+blocking = true
+timeout = 120
+
+[[tasks]]
+name = "design-authority"
+program = "python3"
+args = ["-B", "scripts/check_design_authority.py"]
+blocking = true
+timeout = 60
+
+[[tasks]]
+name = "sbom-provenance"
+program = "python3"
+args = ["-B", "scripts/check_sbom_provenance.py"]
+blocking = true
+timeout = 120
+
+[[tasks]]
+name = "spec-test-traceability"
+program = "python3"
+args = ["-B", "scripts/check_spec_test_traceability.py"]
+blocking = true
+timeout = 60

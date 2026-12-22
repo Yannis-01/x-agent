@@ -1,4 +1,4 @@
-use super::Captured;
+use super::{Captured, LevelFilter};
 use crate::observability;
 use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime, model_catalog};
 use core_contracts::{
@@ -41,31 +41,12 @@ impl ModelAdapter for ModelFixture {
 }
 
 #[tokio::test]
-async fn model_calls_write_json_lines_only_to_the_model_management_file() {
+async fn model_calls_keep_their_tokens_format_in_the_core_log() {
     let logs = tempfile::tempdir().unwrap();
     let local = Captured::default();
-    let runtime = Captured::default();
-    let context = Captured::default();
-    let (model_writer, guard) =
-        observability::buffered_log_writer(logs.path(), "model-management.log");
-    let subscriber = observability::subscriber(
-        None,
-        {
-            let local = local.clone();
-            move || local.clone()
-        },
-        {
-            let runtime = runtime.clone();
-            move || runtime.clone()
-        },
-        {
-            let context = context.clone();
-            move || context.clone()
-        },
-        model_writer,
-        std::io::sink,
-        std::io::sink,
-    );
+    let (writer, guard) = observability::core_log::writer(logs.path()).unwrap();
+    let subscriber =
+        observability::subscriber(None, writer, Some(local.writer()), LevelFilter::INFO);
 
     async {
         tracing::debug!(target: codeagent_plugin_agent_runtime::LOG_TARGET, "runtime fixture");
@@ -177,22 +158,41 @@ async fn model_calls_write_json_lines_only_to_the_model_management_file() {
     drop(guard);
 
     assert!(local.lines().is_empty());
-    assert_eq!(runtime.lines().len(), 1);
-    assert_eq!(context.lines().len(), 1);
-    let mut files = fs::read_dir(logs.path()).unwrap();
-    let file = files.next().unwrap().unwrap();
-    assert!(files.next().is_none());
-    assert!(
-        file.file_name()
-            .to_string_lossy()
-            .starts_with("model-management.log.")
+    let files: Vec<_> = fs::read_dir(logs.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!files.is_empty());
+    let mut files = files;
+    files.sort_by_key(|file| file.file_name());
+    let mut records = Vec::new();
+    for file in files {
+        assert!(file.file_name().to_string_lossy().starts_with("core.log."));
+        let raw = fs::read_to_string(file.path()).unwrap();
+        assert!(!raw.contains("fixture prompt"));
+        assert!(!raw.contains("fixture response"));
+        records.extend(
+            raw.lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()),
+        );
+    }
+    assert_eq!(
+        records
+            .iter()
+            .filter(|line| line["fields"]["message"] == "runtime fixture")
+            .count(),
+        1
     );
-    let raw = fs::read_to_string(file.path()).unwrap();
-    assert!(!raw.contains("fixture prompt"));
-    assert!(!raw.contains("fixture response"));
-    let lines: Vec<serde_json::Value> = raw
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    assert_eq!(
+        records
+            .iter()
+            .filter(|line| line["fields"]["message"] == "context fixture")
+            .count(),
+        1
+    );
+    let lines: Vec<_> = records
+        .into_iter()
+        .filter(|line| line["fields"]["message"] == "model_api_call")
         .collect();
     assert_eq!(lines.len(), 3);
     for line in &lines {
@@ -210,6 +210,7 @@ async fn model_calls_write_json_lines_only_to_the_model_management_file() {
         assert!(fields["duration"].is_u64());
         assert!(fields["enable_thinking"].is_null());
         assert!(fields.get("tier").is_none());
+        assert!(fields.get("token_in").is_none());
     }
     assert_eq!(lines[0]["fields"]["source"], "sdk");
     let ttft = lines[0]["fields"]["ttft"].as_u64().unwrap();

@@ -13,6 +13,7 @@
 "source_components" = ["agent-turn-storage", "agent-sessions", "agent-storage-sqlite"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
 
 [ "dependencies"."environment-management-contracts" ]
 "workspace" = true
@@ -261,3 +262,6 @@ workspace = true
 
 [dependencies.rmp-serde]
 workspace = true
+
+[dependencies.ring]
+version = "0.17"

@@ -90,25 +90,31 @@ impl DtbTelemetrySink for TracingDtbTelemetry {
         let budget = telemetry.budget;
         let phase = telemetry.phase;
         match event {
-            "dtb.session_start" => tracing::info!(
-                target: LOG_TARGET,
-                event,
-                conversation_id,
-                tool_turns,
-                conversation_turns,
-                budget,
-                "dtb_telemetry_session_start"
-            ),
-            _ => tracing::debug!(
-                target: LOG_TARGET,
-                event,
-                conversation_id,
-                tool_turns,
-                conversation_turns,
-                budget,
-                phase,
-                "dtb_telemetry_checkpoint"
-            ),
+            "dtb.session_start" => {
+                agent_telemetry::event!(Info, "dtb_telemetry_session_start");
+                tracing::info!(
+                    target: LOG_TARGET,
+                    event,
+                    conversation_id,
+                    tool_turns,
+                    conversation_turns,
+                    budget,
+                    "dtb_telemetry_session_start"
+                )
+            }
+            _ => {
+                agent_telemetry::event!(Debug, "dtb_telemetry_checkpoint");
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    event,
+                    conversation_id,
+                    tool_turns,
+                    conversation_turns,
+                    budget,
+                    phase,
+                    "dtb_telemetry_checkpoint"
+                )
+            }
         }
     }
 }

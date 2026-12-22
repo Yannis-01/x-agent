@@ -47,6 +47,10 @@ pub(crate) fn cancel_hook(
     let parent_session = plan.parent_session_id.clone();
     Arc::new(move |_origin| {
         let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
+            agent_telemetry::event!(
+                Warn,
+                "the cancel hook ran outside a tokio runtime; the run keeps going",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %agent_id,
@@ -65,6 +69,10 @@ pub(crate) fn cancel_hook(
                 Ok(_) => {}
                 // 读不到记录：没有可中断的对象，也没有可结算的台账。
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the cancelled subagent has no dispatch record; nothing to interrupt",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %agent_id,
@@ -76,6 +84,7 @@ pub(crate) fn cancel_hook(
             }
             let session_id = SessionId::from(agent_id.as_str());
             if let Err(error) = runtime.api.abort(&session_id).await {
+                agent_telemetry::event!(Warn, "the cancelled subagent's run could not be aborted");
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %agent_id,
@@ -84,6 +93,10 @@ pub(crate) fn cancel_hook(
                 );
             }
             if let Err(error) = runtime.api.dispose(&session_id).await {
+                agent_telemetry::event!(
+                    Warn,
+                    "the cancelled subagent's instance could not be disposed",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %agent_id,
@@ -99,6 +112,10 @@ pub(crate) fn cancel_hook(
                 )
                 .await
             {
+                agent_telemetry::event!(
+                    Warn,
+                    "the cancelled subagent could not be settled in the dispatch ledger",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %agent_id,

@@ -145,6 +145,12 @@ impl LoopEngine {
         let Some((call, block)) = self.tool_call_site(ctx, index) else {
             return;
         };
+        agent_telemetry::event!(
+            Debug,
+            "tool_result_input_source",
+            call_id = call.id,
+            effective_input = effective.is_some(),
+        );
         let input = effective.unwrap_or(call.input);
         let payload = ev::ToolCallCompleted {
             session_id: ctx.input.session_id.clone(),
@@ -243,7 +249,10 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         index: usize,
         call: &ToolCallRef<'_>,
     ) -> Preparation {
-        let slot = self.runtime.prepare(self.ctx, call).await;
+        let slot = agent_telemetry::Scope::current()
+            .tool(call.id)
+            .during(self.runtime.prepare(self.ctx, call))
+            .await;
         let Some(slot) = slot else {
             self.fill_from(slots, index, unavailable_result());
             return Preparation::Unavailable;

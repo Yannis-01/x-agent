@@ -80,6 +80,11 @@ impl TeamPaths {
         self.team_dir(team_name).join(MANIFEST_FILE)
     }
 
+    /// 返回一支团队的任务历史路径：`{root}/<team>/task_history.jsonl`。
+    pub fn task_history_path(&self, team_name: &str) -> PathBuf {
+        self.team_dir(team_name).join("task_history.jsonl")
+    }
+
     /// 返回一个收件人的邮箱目录：`{root}/<team>/mailbox/<recipient>`。
     ///
     /// 目录下每个 `<sender>.jsonl` 是一个发送者到该收件人的分片；分片路径请用

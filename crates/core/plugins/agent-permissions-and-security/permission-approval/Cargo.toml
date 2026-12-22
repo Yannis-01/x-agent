@@ -12,6 +12,7 @@ logical_plugins = ["permission_approval"]
 source_components = ["agent-permission-approval"]
 
 [dependencies]
+agent-telemetry.workspace = true
 
 [ "dependencies"."codeagent-plugin-permission" ]
 "path" = "../permission"

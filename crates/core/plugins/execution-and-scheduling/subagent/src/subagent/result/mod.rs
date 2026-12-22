@@ -617,6 +617,7 @@ impl ResultLayer {
             }
         }
         if let Some(error) = last {
+            agent_telemetry::event!(Warn, "the dispatch ledger record could not be persisted");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %record.plan.agent_id,
@@ -651,6 +652,7 @@ impl ResultLayer {
             .prune(parent_session, LEDGER_CAP_PER_SESSION, &live)
             .await
         {
+            agent_telemetry::event!(Warn, "the dispatch ledger eviction pass failed");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 code = error.code(),
@@ -956,6 +958,10 @@ impl SubagentResults for ResultLayer {
                         agent_id: agent_id.to_string(),
                     }),
                     Some(Err(())) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "a terminal notification arrived for an agent that had already reached a terminal state",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             agent_id = %agent_id,
@@ -988,6 +994,10 @@ impl SubagentResults for ResultLayer {
                         agent_id: agent_id.to_string(),
                     }),
                     Some(Err(())) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "a terminal notification arrived for an agent that had already reached a terminal state",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             agent_id = %agent_id,
@@ -1007,6 +1017,10 @@ impl SubagentResults for ResultLayer {
                 // 收场类入口只接受本进程内存里的活记录：记录已经离开内存说明它早在别处收场了。
                 let mut record = self.live(agent_id)?;
                 if record_is_terminal(&record) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a terminal notification arrived for an agent that had already reached a terminal state",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %agent_id,
@@ -1124,6 +1138,10 @@ impl SubagentResults for ResultLayer {
                         }
                     }
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the persisted dispatch records could not be listed",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             code = error.code(),
@@ -1303,6 +1321,10 @@ impl SubagentResults for ResultLayer {
             match ledger.read(&parent_session, from).await {
                 Ok(Some(_)) => {
                     if let Err(error) = ledger.write(&record).await {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the dispatch ledger record could not be rekeyed",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             agent_id = %record.plan.agent_id,
@@ -1312,6 +1334,10 @@ impl SubagentResults for ResultLayer {
                         return;
                     }
                     if let Err(error) = ledger.delete(&parent_session, from).await {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the old dispatch ledger record could not be removed after rekey",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             agent_id = %from,
@@ -1322,6 +1348,10 @@ impl SubagentResults for ResultLayer {
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "the dispatch ledger record could not be read before rekey",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %from,

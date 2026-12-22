@@ -351,6 +351,7 @@ impl Agent {
                 "session/fork" if replay_fork => match self.history(&id, cwd).await {
                     Ok(messages) => Some((messages, cwd.to_owned())),
                     Err(error) => {
+                        agent_telemetry::event!(Warn, "acp_history_read_failed");
                         tracing::warn!(kind = ?error.kind(), "acp_history_read_failed");
                         None
                     }

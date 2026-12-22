@@ -179,6 +179,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, AgentPresenter, LoopOutcome,
@@ -195,6 +196,10 @@ use chrono::{DateTime, Utc};
 use context_management_contracts::session::CreateSessionParams;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, SessionId};
+use permission_contracts::{
+    QuerySessionPermissionMode, SessionModeSwitch, SessionPermissionModeQueryService,
+    SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
+};
 use serde_json::Value;
 use subagent_contracts::BoxFuture;
 use subagent_contracts::ports::{
@@ -204,10 +209,12 @@ use subagent_contracts::ports::{
 
 use super::archive::TeamArchive;
 use super::events::TeamEventSink;
+use super::history::{TaskHistoryLayer, TaskHistoryOutcome, TaskHistoryRecord};
 use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
 use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
+use super::observe;
 use super::state::{MemberTrigger, transition};
 use crate::util::permission_mode;
 use crate::util::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
@@ -449,6 +456,7 @@ impl LifecycleLayer {
         ledger: Arc<Mutex<MemberLedger>>,
         task_runtime: Arc<dyn TaskRuntimePort>,
         events: TeamEventSink,
+        history: Arc<TaskHistoryLayer>,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
@@ -460,9 +468,24 @@ impl LifecycleLayer {
                 ledger,
                 task_runtime,
                 events,
+                history,
                 leader_options: Mutex::new(BTreeMap::new()),
+                permission_modes: Mutex::new(None),
             }),
         }
+    }
+
+    /// 提供计划模式所需的权限服务；只有两项都在场时才启用“先建请求模式、再切到 plan”的流程。
+    pub fn set_permission_modes(
+        &self,
+        query: Option<Arc<SessionPermissionModeQueryService>>,
+        switch: Option<Arc<SessionPermissionModeSwitchService>>,
+    ) {
+        let modes = match (query, switch) {
+            (Some(query), Some(switch)) => Some(PermissionModes { query, switch }),
+            _ => None,
+        };
+        *lock(&self.inner.permission_modes) = modes;
     }
 
     /// 由协调器按**团队名**提供 leader 的冻结 `AgentOptions`（唤醒 leader 的唯一来路）。
@@ -549,6 +572,19 @@ struct LifecycleInner {
     events: TeamEventSink,
     /// 按团队名索引的 leader 冻结选项；没有条目的团队结算不唤醒。
     leader_options: Mutex<BTreeMap<String, AgentOptions>>,
+    /// 计划模式所需的权限模式查询与切换服务；缺任一项时 `force_plan` 退回直接以 `plan` 建会话。
+    permission_modes: Mutex<Option<PermissionModes>>,
+    /// 团队任务历史：每轮结算追加一条。
+    history: Arc<TaskHistoryLayer>,
+}
+
+/// 进入计划模式并记录“进入前模式”所需的两项权限服务。
+#[derive(Clone)]
+struct PermissionModes {
+    /// 查询当前会话模式；首次查询会建立权限插件的会话记录。
+    query: Arc<SessionPermissionModeQueryService>,
+    /// 切换到目标模式；从已有记录切换到 `plan` 时记录进入前模式。
+    switch: Arc<SessionPermissionModeSwitchService>,
 }
 
 impl LifecycleInner {
@@ -586,17 +622,50 @@ impl LifecycleInner {
         //    `initial_task` 有意不参与（成员与 leader 共用目录；初始任务走本轮的 prompt.text），
         //    见模块文档。
         let session_id = SessionId::from(member.member_agent_id.as_str());
+        // 强制计划：先以“进入计划前的模式”建会话，再切到 plan。权限插件在从已有记录切到 plan 时
+        // 会保存 pre_plan_mode，成员批准 ExitPlanMode 后才能恢复到这个模式。直接以 plan 建会话会
+        // 让权限插件的 pre_plan_mode 为空，批准后只能退回 default。
+        let permission_modes = if member.force_plan {
+            lock(&self.permission_modes).clone()
+        } else {
+            None
+        };
+        let initial_mode = if permission_modes.is_some() {
+            member
+                .pre_plan_mode
+                .as_deref()
+                .or(member.permission_mode.as_deref())
+        } else {
+            member.permission_mode.as_deref()
+        };
         self.session
             .api
             .create_session(CreateSessionParams {
                 session_id: Some(session_id.clone()),
                 parent_session_id: Some(caller_session),
                 agent: Some(TEAMMATE_AGENT.to_owned()),
-                permission_mode: permission_mode(member.permission_mode.as_deref()),
+                permission_mode: permission_mode(initial_mode),
                 ..CreateSessionParams::default()
             })
             .await
             .map_err(|error| crate::error::session_error(&member.member_agent_id, error))?;
+        if let Some(modes) = permission_modes {
+            // 第一次查询建立该会话的权限记录（从创建会话时指定的模式开始），随后这次切换才会把
+            // “进入计划前的模式”写进 pre_plan_mode。
+            modes
+                .query
+                .get_session_permission_mode(session_id.as_str().to_owned())
+                .await
+                .map_err(|_| plan_mode_error())?;
+            modes
+                .switch
+                .switch_session_permission_mode(SessionModeSwitch {
+                    session: session_id.as_str().to_owned(),
+                    mode: "plan".to_owned(),
+                })
+                .await
+                .map_err(|_| plan_mode_error())?;
+        }
         // 4. 归属指针：先有档案、后写指针（见身份层模块文档）。失败时会话已经建好，尽力撤掉指针，
         //    不让"指针在、成员没跑起来"的半成品留在会话上。
         if let Err(error) = self
@@ -635,9 +704,21 @@ impl LifecycleInner {
             }
         };
         // 6. 任务登记：只在这一轮已受理之后登记，端口不可用时完全跳过（保持降级行为）。
+        let register_started = Instant::now();
         let task_id = self
             .register_round_task(&team_name, &member, &leader_session)
             .await;
+        observe::round_registered(
+            &team_name,
+            &member.name,
+            if task_id.is_some() {
+                "registered"
+            } else {
+                "unavailable"
+            },
+            u64::try_from(register_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            None,
+        );
         // 7. 事件：`run_agent` 已经受理，发 `running`。放在登记台账之前：此刻结算 future 还没
         //    被创建，事件顺序因此必然是 `running` → `idle`（多线程运行时上也不会倒序）。代价是
         //    不对称：若紧随其后的 `ledger.spawn` 失败（代次恰在此刻退出），事件流会留下一条没有
@@ -657,6 +738,7 @@ impl LifecycleInner {
             session_id,
             submission_id: receipt.submission_id.to_string(),
             task_id: task_id.clone(),
+            started_at: Utc::now(),
         };
         let settle = settle_future(&self, &round);
         // 锁不跨 `await`：登记是同步动作，之后函数直接返回。
@@ -674,6 +756,10 @@ impl LifecycleInner {
                 &member.name,
                 task_id.as_ref(),
                 CancelOrigin::Shutdown,
+            );
+            agent_telemetry::event!(
+                Warn,
+                "an accepted member round could not be registered in the ledger",
             );
             tracing::warn!(
                 target: crate::LOG_TARGET,
@@ -741,6 +827,10 @@ impl LifecycleInner {
         let task_id = match self.task_runtime.register(registration, None) {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "a member round could not be registered in the task registry",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     team_name,
@@ -754,6 +844,10 @@ impl LifecycleInner {
         if let Err(error) =
             write_member_task(&*self.archive, team_name, &member.name, &task_id).await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the task id of a member round could not be written back to the roster",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -772,6 +866,10 @@ impl LifecycleInner {
     /// 收场属于成员终止与代次退出路径。
     async fn discard_pointer(&self, team_name: &str, member: &Member, session_id: &SessionId) {
         if let Err(error) = self.identity.unbind(session_id).await {
+            agent_telemetry::event!(
+                Warn,
+                "the membership pointer of a member that never started could not be removed",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -829,6 +927,8 @@ impl LifecycleInner {
                     summary.clone(),
                     Some(run.usage),
                 );
+                self.record_history(round, TaskHistoryOutcome::Completed)
+                    .await;
                 let settled = self
                     .finish(
                         &round.team_name,
@@ -850,6 +950,8 @@ impl LifecycleInner {
                     summary.clone(),
                     Some(run.usage),
                 );
+                self.record_history(round, TaskHistoryOutcome::Stopped)
+                    .await;
                 let settled = self
                     .finish(
                         &round.team_name,
@@ -874,6 +976,7 @@ impl LifecycleInner {
     /// 任务登记簿同样先结算成 `Failed`（摘要与用量都为 `None`：失败轮次没有可交付的结果）。
     async fn settle_failed(&self, round: &MemberRound, reason: &str) {
         self.settle_task(round, TaskTerminalStatus::Failed, None, None);
+        self.record_history(round, TaskHistoryOutcome::Failed).await;
         let settled = self
             .finish(
                 &round.team_name,
@@ -885,6 +988,28 @@ impl LifecycleInner {
             .await;
         if let Err(error) = settled {
             log_settle_failure(round, &error);
+        }
+    }
+
+    /// 追加一轮任务历史；失败只 WARN，不影响结算。
+    async fn record_history(&self, round: &MemberRound, outcome: TaskHistoryOutcome) {
+        let record = TaskHistoryRecord {
+            team_name: round.team_name.clone(),
+            member_name: round.member_name.clone(),
+            task_id: round.task_id.as_ref().map(|task| task.as_str().to_owned()),
+            submission_id: round.submission_id.clone(),
+            started_at: round.started_at,
+            finished_at: Utc::now(),
+            outcome,
+        };
+        if self.history.record(&record).await.is_err() {
+            agent_telemetry::event!(Warn, "the task history entry could not be appended");
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                team_name = %round.team_name,
+                member_name = %round.member_name,
+                "the task history entry could not be appended"
+            );
         }
     }
 
@@ -914,6 +1039,10 @@ impl LifecycleInner {
             },
             result,
         ) {
+            agent_telemetry::event!(
+                Warn,
+                "the task of a settled member round could not be finished in the task registry",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %round.team_name,
@@ -1011,6 +1140,10 @@ impl LifecycleInner {
     /// 会话由 `wake_leader` 从档案读（裁决 96），这里不再先看一遍名册里的 `leader_session`。
     async fn wake_settled_leader(&self, manifest: &TeamManifest, member_name: &str, prompt: &str) {
         let Some(options) = lock(&self.leader_options).get(&manifest.name).cloned() else {
+            agent_telemetry::event!(
+                Warn,
+                "the coordinator has not supplied the leader options of this team; the idle report waits for the leader's next turn",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %manifest.name,
@@ -1021,6 +1154,10 @@ impl LifecycleInner {
         };
         // 结算路径没有异步接收方：唤醒失败只记日志（直接调 `wake_leader` 的调用方仍拿到错误）。
         if let Err(error) = self.wake_leader(&manifest.name, options, prompt).await {
+            agent_telemetry::event!(
+                Warn,
+                "the leader could not be woken after a member round settled",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %manifest.name,
@@ -1047,6 +1184,10 @@ impl LifecycleInner {
     ) -> Result<bool, AgentTeamError> {
         let manifest = self.archive.load(team_name).await?;
         let Some(leader_session) = manifest.leader_session else {
+            agent_telemetry::event!(
+                Warn,
+                "the team archive does not record the leader session; the idle report waits for the leader's next turn",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -1083,6 +1224,11 @@ impl LifecycleInner {
             Ok(_) => Ok(true),
             // 排队输入已满：本轮不唤醒，汇报仍在邮箱里等 leader 下次空闲（设计约定的降级）。
             Err(AgentError::QueueFull) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the leader input queue is full; the wake-up is skipped and the report stays in the mailbox",
+                    session_id = &leader_session,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %leader_session,
@@ -1094,6 +1240,11 @@ impl LifecycleInner {
             // 别的形状。这是一次装配口径不一致，不是本轮结算的失败——汇报仍在邮箱里，记一条固定
             // WARN 后按"本轮不唤醒"处理（装配契约见设计 §14.1）。
             Err(AgentError::AgentOptionsConflict) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the leader instance was assembled with different agent options; the wake-up is skipped and the report stays in the mailbox",
+                    session_id = &leader_session,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %leader_session,
@@ -1151,6 +1302,10 @@ impl LifecycleInner {
             return Ok(false);
         }
         let Some(leader_session) = manifest.leader_session.clone() else {
+            agent_telemetry::event!(
+                Warn,
+                "the team archive does not record the leader session; the member wake-up is skipped",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -1171,6 +1326,10 @@ impl LifecycleInner {
         {
             Ok(receipt) => receipt,
             Err(AgentError::QueueFull) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the member input queue is full; the message stays in the mailbox",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     team_name,
@@ -1185,6 +1344,10 @@ impl LifecycleInner {
             .set_status(team_name, &member.name, MemberStatus::Running)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the member status could not be set to running after a wake-up",
+            );
             tracing::warn!(
                 target = crate::LOG_TARGET,
                 team_name,
@@ -1193,9 +1356,21 @@ impl LifecycleInner {
                 "the member status could not be set to running after a wake-up"
             );
         }
+        let register_started = Instant::now();
         let task_id = self
             .register_round_task(team_name, &member, &leader_session)
             .await;
+        observe::round_registered(
+            team_name,
+            &member.name,
+            if task_id.is_some() {
+                "registered"
+            } else {
+                "unavailable"
+            },
+            u64::try_from(register_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            None,
+        );
         self.events.member_status_changed(
             team_name,
             &member.name,
@@ -1209,6 +1384,7 @@ impl LifecycleInner {
             session_id,
             submission_id: receipt.submission_id.to_string(),
             task_id: task_id.clone(),
+            started_at: Utc::now(),
         };
         let settle = settle_future(&self, &round);
         let mut ledger = lock(&self.ledger);
@@ -1663,6 +1839,10 @@ fn outcome_reason(outcome: LoopOutcome) -> &'static str {
 
 /// 记一条结算失败：结算没有接收方，日志是唯一出口；属性只放稳定错误码与两个名字。
 fn log_settle_failure(round: &MemberRound, error: &AgentTeamError) {
+    agent_telemetry::event!(
+        Warn,
+        "a settled member round could not be written back to the team"
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         team_name = %round.team_name,
@@ -1699,4 +1879,11 @@ fn run_request(
     let mut request = RunAgentRequest::new(session_id, prompt, agent_options);
     request.steer = Some(true);
     request
+}
+
+/// 成员会话无法进入计划模式时的固定错误；上游细节不进入调用方载荷。
+fn plan_mode_error() -> AgentTeamError {
+    AgentTeamError::Internal {
+        detail: "the member session could not enter plan mode".to_owned(),
+    }
 }

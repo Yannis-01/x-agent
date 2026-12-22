@@ -5,6 +5,7 @@ mod catalog;
 mod encode;
 mod epoch;
 mod ingress;
+mod observation;
 mod routing;
 mod service;
 mod sse_stream;

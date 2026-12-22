@@ -36,6 +36,7 @@ async fn admitted_with_reply(store: &SqliteRunStore) -> u64 {
     lease.fencing_token.0
 }
 
+// covers: AK-F-013, AK-F-012
 #[tokio::test]
 async fn reopen_restores_committed_facts_revision_and_fence() {
     let db = temp_db();
@@ -73,6 +74,7 @@ async fn reopen_restores_committed_facts_revision_and_fence() {
         .unwrap();
 }
 
+// covers: AK-F-012, AK-F-013
 #[tokio::test]
 async fn reopen_old_fence_is_stale_even_replaying_a_successful_operation() {
     let db = temp_db();
@@ -123,6 +125,7 @@ async fn reopen_old_fence_is_stale_even_replaying_a_successful_operation() {
     assert_eq!(facts(&reopened, "turn-1").await.len(), 3);
 }
 
+// covers: AK-F-012
 #[tokio::test]
 async fn reopen_operation_idempotency_returns_the_original_receipt() {
     let db = temp_db();
@@ -145,6 +148,7 @@ async fn reopen_operation_idempotency_returns_the_original_receipt() {
     assert_eq!(facts(&reopened, "turn-1").await.len(), 2);
 }
 
+// covers: AK-F-009, AK-F-012
 #[tokio::test]
 async fn reopen_gate_receipt_is_fence_bound() {
     let db = temp_db();
@@ -221,6 +225,7 @@ async fn reopen_gate_receipt_is_fence_bound() {
     assert_eq!(consumed.code, KernelErrorCode::GrantConsumed);
 }
 
+// covers: AK-F-009, AK-F-013
 #[tokio::test]
 async fn reopen_mirror_allow_persists_the_active_grant() {
     let db = temp_db();
@@ -264,6 +269,7 @@ async fn reopen_mirror_allow_persists_the_active_grant() {
         .unwrap();
 }
 
+// covers: AK-F-003, AK-F-013
 #[tokio::test]
 async fn reopen_terminal_run_rejects_new_writes() {
     let db = temp_db();
@@ -317,6 +323,7 @@ async fn reopen_terminal_run_rejects_new_writes() {
     );
 }
 
+// covers: AK-F-013
 #[tokio::test]
 async fn reopen_recovery_scan_lists_non_terminated_runs() {
     let db = temp_db();
@@ -367,6 +374,7 @@ async fn reopen_recovery_scan_lists_non_terminated_runs() {
     assert_eq!(first.next, Some("run-a".into()));
 }
 
+// covers: AK-F-011, AK-F-013
 #[tokio::test]
 async fn reopen_barrier_passes_with_durable_evidence() {
     let db = temp_db();
@@ -425,6 +433,7 @@ async fn reopen_barrier_passes_with_durable_evidence() {
     assert_eq!(facts(&reopened, "turn-1").await.len(), before);
 }
 
+// covers: AK-F-006, AK-F-012
 #[tokio::test]
 async fn reopen_failed_batch_left_no_partial_state() {
     let db = temp_db();
@@ -463,6 +472,7 @@ async fn reopen_failed_batch_left_no_partial_state() {
     assert_eq!(receipt.committed_revision.0, 2);
 }
 
+// covers: AK-F-012, AK-F-013
 #[tokio::test]
 async fn two_instances_arbitrate_the_turn_head() {
     let db = temp_db();
@@ -516,6 +526,7 @@ async fn two_instances_arbitrate_the_turn_head() {
     assert_eq!(revision(&alpha, "turn-1", "run-1").await, 3);
 }
 
+// covers: AK-F-009, AK-F-012
 #[tokio::test]
 async fn concurrent_connections_race_one_grant_to_a_single_permit() {
     let db = temp_db();
@@ -575,6 +586,7 @@ async fn concurrent_connections_race_one_grant_to_a_single_permit() {
 /// Child-process entry of the cross-process case: with KERNEL_SDV_ROLE set the
 /// test performs one writer role against KERNEL_SDV_DB and exits; without it
 /// the same test orchestrates the children from the parent process.
+// covers: AK-F-012, AK-F-013
 #[tokio::test]
 async fn cross_process_commit_takeover_and_stale_rejection() {
     let role = std::env::var("KERNEL_SDV_ROLE").ok();
@@ -675,6 +687,7 @@ async fn cross_process_commit_takeover_and_stale_rejection() {
         .unwrap();
 }
 
+// covers: AK-F-012, AK-F-013
 #[tokio::test]
 async fn reopen_mint_counters_never_reuse_permits_or_system_facts() {
     let db = temp_db();
@@ -751,6 +764,7 @@ async fn reopen_mint_counters_never_reuse_permits_or_system_facts() {
     assert!(system_seqs.len() >= 4);
 }
 
+// covers: AK-F-010, AK-F-013
 #[tokio::test]
 async fn reopen_unknown_outcome_and_resolution_stay_blocked() {
     let db = temp_db();
@@ -840,6 +854,7 @@ async fn reopen_unknown_outcome_and_resolution_stay_blocked() {
     );
 }
 
+// covers: AK-F-014, AK-F-013
 #[tokio::test]
 async fn reopen_publish_scan_resumes_from_a_commit_seq_position() {
     let db = temp_db();
@@ -892,6 +907,7 @@ async fn reopen_publish_scan_resumes_from_a_commit_seq_position() {
     assert_eq!(rest.next, None);
 }
 
+// covers: AK-F-012
 #[tokio::test]
 async fn corrupt_durable_payload_fails_closed() {
     let db = temp_db();
@@ -918,6 +934,7 @@ async fn corrupt_durable_payload_fails_closed() {
     assert_eq!(error.code, KernelErrorCode::Internal);
 }
 
+// covers: AK-F-012
 #[tokio::test]
 async fn migration_ledger_is_stable_across_reopen() {
     let db = temp_db();
@@ -939,6 +956,7 @@ async fn migration_ledger_is_stable_across_reopen() {
     assert_eq!(version, 1);
 }
 
+// covers: AK-F-012
 #[tokio::test]
 async fn changed_migration_checksum_fails_closed() {
     let db = temp_db();
@@ -955,6 +973,7 @@ async fn changed_migration_checksum_fails_closed() {
     assert_eq!(error.code, KernelErrorCode::SchemaUnsupported);
 }
 
+// covers: AK-F-012, AK-F-013
 #[tokio::test]
 async fn fence_high_water_is_monotonic_across_reopens() {
     let db = temp_db();

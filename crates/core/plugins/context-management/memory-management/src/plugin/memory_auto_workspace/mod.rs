@@ -1,16 +1,15 @@
 //! Cordis adapter for memory-auto-workspace.
 //!
-//! TODO(memory-external: 结构化 observability writeStructuredEvent 端口缺失)：
-//! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.7（auto_gate /
-//! memory.scan.* 遥测）；当前以 tracing 固定事件名/字段等价承载。解除阻塞需
-//! observability-service-contracts 提供通用结构化事件端口并替换 emit 逻辑。
+//! 遥测经 tracing 固定事件名与字段承载（如 `auto_gate`）。
 
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration};
 use context_management_contracts::context::context_prompt::PromptSection;
-use context_management_contracts::context::service::ContextPromptService;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPromptService,
+};
 use context_management_contracts::memory::{
     MemoryAutoWorkspaceService, MemoryDeleteEvent, MemoryDeletePayload, MemoryEliminateService,
     MemoryStatsService, MemoryWorkspaceService, MemoryWriteEvent, MemoryWritePayload,
@@ -55,6 +54,7 @@ impl MemoryAutoWorkspaceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_workspace_write_event_dispatch_failed");
             debug!("memory_auto_workspace_write_event_dispatch_failed");
         }
     }
@@ -66,6 +66,7 @@ impl MemoryAutoWorkspaceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_workspace_delete_event_dispatch_failed");
             debug!("memory_auto_workspace_delete_event_dispatch_failed");
         }
     }
@@ -95,6 +96,7 @@ impl SessionSystemMessageEmitter for ContextMessageEmitter {
             let message = Message::System(body);
             let target = SessionId::from(session_id);
             if let Err(error) = sessions.api.append_message(&target, message, None).await {
+                agent_telemetry::event!(Warn, "memory_auto_workspace_system_message_failed");
                 warn!(
                     target: "codeagent_memory_auto_workspace",
                     error_kind = ?error,
@@ -109,9 +111,7 @@ fn field_registration() -> Registration {
     Registration::new(
         REGISTRANT,
         [
-            FieldSpec::boolean("autoMemoryEnabled"),
             FieldSpec::boolean("memoryExtractEnabled"),
-            FieldSpec::string("autoMemoryDirectory"),
             FieldSpec::integer("memoryExtractInterval"),
             FieldSpec::integer("autoCompactThreshold"),
             FieldSpec::object("autoMemoryGate").properties([
@@ -157,6 +157,7 @@ impl Plugin for MemoryAutoWorkspacePlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SessionService>()
+            .optional::<ContextAttachmentsService>()
             .optional::<SubagentService>()
             .optional::<MemoryWorkspaceService>()
             .optional::<LaunchContextService>()
@@ -177,6 +178,7 @@ impl Plugin for MemoryAutoWorkspacePlugin {
         if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>()
             && let Err(error) = registry.register_fields(field_registration())
         {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_settings_registration_failed");
             warn!(error = %error, "memory_auto_workspace_settings_registration_failed");
         }
         let mut resolved = config.clone();
@@ -283,6 +285,10 @@ fn register_prompt_section(
             context
                 .defer("memory auto workspace section", move || async move {
                     if let Err(error) = prompt.api.unregister_section(handle) {
+                        agent_telemetry::event!(
+                            Warn,
+                            "memory_auto_workspace_section_unregister_failed",
+                        );
                         warn!(
                             error = ?error,
                             "memory_auto_workspace_section_unregister_failed"
@@ -293,6 +299,7 @@ fn register_prompt_section(
                 .map_err(io::Error::other)?;
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_section_register_failed");
             warn!(error = ?error, "memory_auto_workspace_section_register_failed");
         }
     }

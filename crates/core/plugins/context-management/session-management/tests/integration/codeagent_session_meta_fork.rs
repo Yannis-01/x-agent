@@ -198,6 +198,7 @@ impl Harness {
             ForkRequestParams {
                 title: None,
                 disable_persistence,
+                permission_mode: None,
             },
         )
     }

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agent_runtime_contracts::execution_and_scheduling::Phase;
@@ -15,6 +16,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use cac_llm_contracts::{ModelRequestFinishedArgs, ModelRequestFinishedEvent};
 use context_management_contracts::ToolCatalogService;
 use context_management_contracts::context::ContextContextApi;
 use context_management_contracts::context::message_adapter::{
@@ -29,7 +31,7 @@ use context_management_contracts::context::system_prompt_request::{
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionInfoGetEvent,
-    SessionService, SessionStateRestoredEvent,
+    SessionService, SessionStateRestoredEvent, SessionViewLogService,
 };
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
@@ -39,8 +41,10 @@ use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
+use crate::codeagent::context::usage_store::{SqliteUsageStore, UsageRow};
 use crate::codeagent::context::{Context, MessageAdapters, SessionPublicFacts, ToolPhaseTracker};
 use crate::codeagent::event_envelope::unpack;
+use crate::codeagent::session::config::config_home;
 use context_management_contracts::session::session::ParentType;
 
 /// 日志 target。
@@ -63,9 +67,36 @@ pub enum ContextPluginError {
 /// 挂载 `ContextService` 的 Cordis 插件。
 pub struct ContextPlugin;
 
+/// `ContextPlugin` 的运行配置。
+#[derive(Clone, Debug)]
+pub struct ContextPluginConfig {
+    /// 会话配置根目录；`usage.db` 落在其下。
+    pub config_home: PathBuf,
+}
+
+impl ContextPluginConfig {
+    /// 使用指定配置根目录构造配置。
+    pub fn new(config_home: impl Into<PathBuf>) -> Self {
+        Self {
+            config_home: config_home.into(),
+        }
+    }
+
+    /// 解析用量数据库文件：`{config_home}/usage.db`。
+    pub fn resolve_usage_db_path(&self) -> PathBuf {
+        self.config_home.join("usage.db")
+    }
+}
+
+impl Default for ContextPluginConfig {
+    fn default() -> Self {
+        Self::new(config_home())
+    }
+}
+
 impl Plugin for ContextPlugin {
-    type Config = ();
-    type Input = ();
+    type Config = ContextPluginConfig;
+    type Input = ContextPluginConfig;
     type PrepareError = Infallible;
     type ApplyError = ContextPluginError;
 
@@ -73,8 +104,8 @@ impl Plugin for ContextPlugin {
         ContextService::NAME
     }
 
-    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(())
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
@@ -83,6 +114,7 @@ impl Plugin for ContextPlugin {
             .require::<ContextPromptService>()
             .optional::<HttpServerService>()
             .optional::<ContextTokenMeterService>()
+            .optional::<SessionViewLogService>()
             .optional::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
@@ -95,7 +127,7 @@ impl Plugin for ContextPlugin {
     async fn apply(
         &self,
         context: PluginRunContext,
-        (): &Self::Input,
+        config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let session = context.service_snapshot::<SessionService>()?;
         let prompt = context.service_snapshot::<ContextPromptService>()?;
@@ -116,6 +148,7 @@ impl Plugin for ContextPlugin {
         register_tool_phase(&context, &api)?;
         register_system_prompt(&context, &api)?;
         register_session_usage(&context, &session)?;
+        register_model_request_usage(&context, config.resolve_usage_db_path())?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
         });
@@ -133,6 +166,7 @@ impl Plugin for ContextPlugin {
             )?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            agent_telemetry::event!(Info, "session_http_endpoints_not_registered");
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = ContextService::NAME,
@@ -145,6 +179,82 @@ impl Plugin for ContextPlugin {
         context.provide(service)?;
         Ok(())
     }
+}
+
+/// 订阅模型请求成功结束事件，把本次请求用量写入独立的 `usage` SQLite 表。
+///
+/// 存储按需打开；写入失败只记固定日志，不影响下游 hook 决策。
+fn register_model_request_usage(
+    context: &PluginRunContext,
+    db_path: PathBuf,
+) -> Result<(), ResourceError> {
+    let store = Arc::new(Mutex::new(None::<SqliteUsageStore>));
+    context.on(Listener::<ModelRequestFinishedEvent>::around(
+        move |_ctx, args: ModelRequestFinishedArgs, next| {
+            let store = Arc::clone(&store);
+            let db_path = db_path.clone();
+            Box::pin(async move {
+                record_usage(&store, &db_path, usage_row(&args));
+                next.run(args).await
+            })
+        },
+    )
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}
+
+/// 把事件载荷映射成 `usage` 表的一行。
+fn usage_row(args: &ModelRequestFinishedArgs) -> UsageRow {
+    let metadata = args.call.as_ref().map(|call| &call.metadata);
+    UsageRow {
+        session_id: metadata.and_then(|metadata| non_empty(metadata.session_id.as_ref())),
+        agent_id: metadata.and_then(|metadata| non_empty(metadata.agent_id.as_ref())),
+        provider: args.model.provider_id.clone().unwrap_or_default(),
+        model: args.model.model_id.clone(),
+        input_token: args.reply.usage.input_tokens,
+        output_token: args.reply.usage.output_tokens,
+        cache_read: args.reply.usage.cached_input_tokens,
+        cache_create: 0_u64,
+        request_id: args.reply.message_id.clone().unwrap_or_default(),
+    }
+}
+
+fn non_empty(value: Option<&String>) -> Option<String> {
+    value.filter(|value| !value.is_empty()).cloned()
+}
+
+fn record_usage(store: &Mutex<Option<SqliteUsageStore>>, db_path: &Path, row: UsageRow) {
+    let mut guard = match store.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            log_usage_write_failed("lock");
+            return;
+        }
+    };
+    if guard.is_none() {
+        match SqliteUsageStore::open(db_path) {
+            Ok(opened) => *guard = Some(opened),
+            Err(_) => {
+                log_usage_write_failed("open");
+                return;
+            }
+        }
+    }
+    if guard
+        .as_ref()
+        .is_some_and(|store| store.insert(&row).is_err())
+    {
+        log_usage_write_failed("write");
+    }
+}
+
+fn log_usage_write_failed(stage: &'static str) {
+    agent_telemetry::event!(Warn, "context_usage_record_failed");
+    tracing::warn!(
+        target: LOG_TARGET,
+        stage,
+        "context_usage_record_failed"
+    );
 }
 
 /// 订阅轮次阶段，在轮次结束补发 `session-management/context/usage`：此时本轮模型回复已落库，可以读到最新的
@@ -222,6 +332,7 @@ fn register_system_prompt(
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(Warn, "system_prompt_write_failed_at_loop_start");
                     tracing::warn!(target: LOG_TARGET, "system_prompt_write_failed_at_loop_start");
                 }
                 Ok(())
@@ -290,15 +401,13 @@ fn register_session_usage(
     sessions: &Arc<SessionService>,
 ) -> Result<(), ResourceError> {
     let sessions = Arc::clone(sessions);
-    let lookup = context
-        .service_snapshot::<crate::plugin::codeagent::session::SessionDirectoryLookup>()
-        .ok();
+    let view_log = context.service_snapshot::<SessionViewLogService>().ok();
     context.on(Listener::<SessionInfoGetEvent>::around(
         move |_ctx, mut body: serde_json::Value, next| {
             let sessions = Arc::clone(&sessions);
-            let lookup = lookup.clone();
+            let view_log = view_log.clone();
             Box::pin(async move {
-                fill_session_usage(&sessions, lookup.as_ref(), &mut body);
+                fill_session_usage(&sessions, view_log.as_ref(), &mut body).await;
                 next.run(body).await
             })
         },
@@ -308,9 +417,9 @@ fn register_session_usage(
 }
 
 /// 把累计用量写进会话响应体；响应体没有 `id` 或读不到消息时不做任何事。
-fn fill_session_usage(
+async fn fill_session_usage(
     sessions: &SessionService,
-    lookup: Option<&Arc<crate::plugin::codeagent::session::SessionDirectoryLookup>>,
+    view_log: Option<&Arc<SessionViewLogService>>,
     body: &mut serde_json::Value,
 ) {
     if body.get("tokens").is_some() {
@@ -323,19 +432,33 @@ fn fill_session_usage(
     else {
         return;
     };
-    if let Some(lookup) = lookup {
-        match lookup.session_usage_totals(&session_id) {
-            Ok(Some(tokens)) => body["tokens"] = tokens,
-            Ok(None) => {}
+    if let Some(service) = view_log {
+        let outcome = match service.api.view_log(&session_id).await {
+            Ok(view) => {
+                crate::codeagent::context::session_usage::sum_session_usage_from_view(view.as_ref())
+            }
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(Some(tokens)) => {
+                body["tokens"] = tokens;
+                return;
+            }
+            Ok(None) => return,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_usage_view_log_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
+                    session_id = %session_id,
                     error = ?error,
-                    "session_usage_unavailable"
+                    "session_usage_view_log_unavailable"
                 );
             }
         }
-        return;
     }
     match sessions.api.get_session_messages(&session_id, None) {
         Ok(view) => {
@@ -346,6 +469,7 @@ fn fill_session_usage(
             }
         }
         Err(error) => {
+            agent_telemetry::event!(Debug, "session_usage_unavailable", session_id = &session_id);
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,

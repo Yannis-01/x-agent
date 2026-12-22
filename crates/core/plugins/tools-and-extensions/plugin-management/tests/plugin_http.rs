@@ -7,6 +7,7 @@ use axum::{
     http::{Method, StatusCode},
     response::Response,
 };
+use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_http_server::HttpServerPlugin;
 use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
@@ -38,6 +39,10 @@ fn write_marketplace(root: &Path) {
 
 /// 启动真实 HTTP 服务与插件管理插件，返回只包含插件路由的路由器。
 async fn start() -> Fixture {
+    start_with_settings(false).await
+}
+
+async fn start_with_settings(with_settings: bool) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("project");
     fs::create_dir_all(&project).unwrap();
@@ -55,6 +60,21 @@ async fn start() -> Fixture {
         .await
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
+    if with_settings {
+        let home_dir = directory.path().join("user");
+        let settings = context
+            .plugin(
+                SettingsPlugin,
+                Some(SettingsPaths {
+                    user_dir: home_dir.join(".cac"),
+                    additional_dir: None,
+                    home_dir,
+                }),
+            )
+            .await
+            .unwrap();
+        settings.ready().await.unwrap();
+    }
     let config = PluginConfig::new(directory.path().join("root"), &project);
     let plugin = context
         .plugin(PluginManagementPlugin, config)
@@ -195,6 +215,37 @@ async fn the_launcher_reads_and_writes_plugin_management() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["success"], true);
+}
+
+#[tokio::test]
+async fn enabling_a_builtin_keeps_the_scope_and_empty_reverse_dependents() {
+    for request_body in [
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true}),
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true,"directory":null}),
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true,"scope":"project","workspace":"demo"}),
+        json!({"pluginId":"gopls-lsp@builtin", "enabled":true,"scope":"legacy","workspace":null}),
+    ] {
+        let fixture = start_with_settings(true).await;
+        let (status, body) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/v2/plugin/enable",
+            Some(RequestPrincipal::Launcher),
+            Some(request_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "success": true,
+                "message": "gopls-lsp@builtin enabled at user scope",
+                "pluginId": "gopls-lsp@builtin",
+                "scope": "user",
+                "reverseDependents": []
+            })
+        );
+    }
 }
 
 #[tokio::test]

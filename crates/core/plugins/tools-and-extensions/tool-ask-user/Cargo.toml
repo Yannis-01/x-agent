@@ -22,6 +22,7 @@
 "agent-plugin-http" = { path = "../../../../common/plugin-http" }
 "core-runtime-services" = { path = "../../../contracts/core-runtime-services" }
 "core-wire" = { workspace = true }
+"permission-contracts" = { workspace = true }
 
 [dependencies.axum]
 version = "0.8"

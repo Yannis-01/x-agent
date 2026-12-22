@@ -65,13 +65,13 @@ pub(crate) fn parse_frontmatter(text: &str) -> Result<AgentFrontmatter, String> 
 }
 
 pub(crate) fn strip_frontmatter(text: &str) -> &str {
-    let mut lines = text.lines();
+    let mut lines = text.split_inclusive('\n');
     match lines.next() {
-        Some(first) if first.trim_end_matches('\r').trim() == "---" => {
-            let mut offset = first.len() + 1;
+        Some(first) if first.trim_end_matches(['\r', '\n']).trim() == "---" => {
+            let mut offset = first.len();
             for line in lines.take(30_usize) {
-                offset += line.len() + 1;
-                if line.trim_end_matches('\r').trim() == "---" {
+                offset += line.len();
+                if line.trim_end_matches(['\r', '\n']).trim() == "---" {
                     return text.get(offset.min(text.len())..).unwrap_or("");
                 }
             }
@@ -178,6 +178,7 @@ pub(crate) fn spawn_background_maintenance(memory_dir: PathBuf) {
         .name("agent-memory-maintenance".into())
         .spawn(move || {
             if let Err(error) = ensure_memory_dir(&memory_dir) {
+                agent_telemetry::event!(Warn, "agent_memory_maintenance_dir_create_failed");
                 warn!(
                     error = error.kind(),
                     "agent_memory_maintenance_dir_create_failed"
@@ -185,6 +186,7 @@ pub(crate) fn spawn_background_maintenance(memory_dir: PathBuf) {
                 return;
             }
             if let Err(error) = validate_memory_index(&memory_dir) {
+                agent_telemetry::event!(Warn, "agent_memory_maintenance_index_validate_failed");
                 warn!(
                     error = error.kind(),
                     "agent_memory_maintenance_index_validate_failed"
@@ -192,6 +194,7 @@ pub(crate) fn spawn_background_maintenance(memory_dir: PathBuf) {
             }
         });
     if let Err(error) = result {
+        agent_telemetry::event!(Warn, "agent_memory_maintenance_thread_spawn_failed");
         warn!(
             error = ?error.kind(),
             "agent_memory_maintenance_thread_spawn_failed"

@@ -31,15 +31,23 @@ use codeagent_plugin_lightweight_memory_monitor::{
     LightweightMemoryMonitorPlugin, MemoryMonitorConfig,
 };
 use codeagent_plugin_memory_management::memory_agents::{MemoryAgentsConfig, MemoryAgentsPlugin};
-use codeagent_plugin_memory_management::memory_auto_experience::{AutoExperienceConfig, MemoryAutoExperiencePlugin};
-use codeagent_plugin_memory_management::memory_auto_workspace::{AutoWorkspaceConfig, MemoryAutoWorkspacePlugin};
+use codeagent_plugin_memory_management::memory_auto_experience::{
+    AutoExperienceConfig, MemoryAutoExperiencePlugin,
+};
+use codeagent_plugin_memory_management::memory_auto_workspace::{
+    AutoWorkspaceConfig, MemoryAutoWorkspacePlugin,
+};
 use codeagent_plugin_memory_management::memory_dream::{DreamConfig, MemoryDreamPlugin};
 use codeagent_plugin_memory_management::memory_eliminate::MemoryEliminatePlugin;
-use codeagent_plugin_memory_management::memory_experience::{MemoryExperienceConfig, MemoryExperiencePlugin};
+use codeagent_plugin_memory_management::memory_experience::{
+    MemoryExperienceConfig, MemoryExperiencePlugin,
+};
 use codeagent_plugin_memory_management::memory_global::{MemoryGlobalConfig, MemoryGlobalPlugin};
 use codeagent_plugin_memory_management::memory_index::MemoryIndexPlugin;
 use codeagent_plugin_memory_management::memory_index_fts5::MemoryIndexFts5Plugin;
-use codeagent_plugin_memory_management::memory_migration::{MemoryMigrationConfig, MemoryMigrationPlugin};
+use codeagent_plugin_memory_management::memory_migration::{
+    MemoryMigrationConfig, MemoryMigrationPlugin,
+};
 use codeagent_plugin_memory_management::memory_rules::{MemoryRulesConfig, MemoryRulesPlugin};
 use codeagent_plugin_memory_management::memory_stats::{MemoryStatsConfig, MemoryStatsPlugin};
 use codeagent_plugin_memory_management::memory_workspace::MemoryWorkspacePlugin;
@@ -63,7 +71,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_range::{
     CompactRangeConfig, CompactRangePlugin,
 };
 use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context::{
+    ContextPlugin, ContextPluginConfig,
+};
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_dtb::ContextDtbPlugin;
@@ -815,6 +825,7 @@ pub(super) async fn mount_context(
         .tool_runtime
         .as_ref()
         .map(|tools| tools.authority.root_scope());
+    let context_config = ContextPluginConfig::new(config_home.clone());
     let mut actions: core_bootstrap_plan::MountActions<PlanRuntime> = HashMap::new();
     actions.insert(
         PluginId::from(ContextPromptService::NAME),
@@ -869,10 +880,10 @@ pub(super) async fn mount_context(
     );
     actions.insert(
         PluginId::from(ContextService::NAME),
-        core_bootstrap_plan::plan_executor::action::<PlanRuntime, _>(|runtime| {
+        core_bootstrap_plan::plan_executor::action::<PlanRuntime, _>(move |runtime| {
             Box::pin(async move {
                 runtime
-                    .mount_service::<_, ContextService>(ContextPlugin, ())
+                    .mount_service::<_, ContextService>(ContextPlugin, context_config)
                     .await?;
                 Ok(())
             })

@@ -57,7 +57,7 @@ fn routes(url: &str, secret: &str) -> Keys {
     })
     .unwrap()
     .unwrap();
-    let Source::Explicit(target) = config.0 else {
+    let Source::Explicit(target) = config.source else {
         panic!()
     };
     Keys::from(&Routes::build(vec![*target]))

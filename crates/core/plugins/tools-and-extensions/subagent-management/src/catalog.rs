@@ -167,6 +167,10 @@ impl FileSystemAgentProvider {
                         .iter()
                         .any(|known| known.definition.name == definition.name)
                     {
+                        agent_telemetry::event!(
+                            Warn,
+                            "subagent definition skipped because an earlier file declares the same name",
+                        );
                         tracing::warn!(
                             source = %self.source,
                             entry = ?entry,
@@ -182,6 +186,7 @@ impl FileSystemAgentProvider {
                 // 没有声明名称的 Markdown 不是子代理定义。
                 Ok(None) => {}
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "subagent definition skipped");
                     tracing::warn!(
                         source = %self.source,
                         entry = ?entry,
@@ -1071,11 +1076,14 @@ impl SubagentCatalogBackend for AgentCatalog {
                         merged.entry(agent.name.clone()).or_insert(agent);
                     }
                 }
-                Err(error) => tracing::warn!(
-                    source = %provider.source(),
-                    error = %error,
-                    "subagent provider skipped"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(Warn, "subagent provider skipped");
+                    tracing::warn!(
+                        source = %provider.source(),
+                        error = %error,
+                        "subagent provider skipped"
+                    )
+                }
             }
         }
         Ok(merged.into_values().collect())
@@ -1187,6 +1195,7 @@ impl SubagentCatalogBackend for AgentCatalog {
                     skipped.extend(scan.skipped);
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "subagent provider skipped");
                     tracing::warn!(
                         source = %provider.source(),
                         error = %error,

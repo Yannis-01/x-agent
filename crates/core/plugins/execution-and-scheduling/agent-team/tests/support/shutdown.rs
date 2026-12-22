@@ -22,6 +22,10 @@ use agent_team_contracts::team::{
     TeamRole,
 };
 use chrono::Utc;
+use context_management_contracts::session::service::SessionWorktreeService;
+use context_management_contracts::session::session_worktree::{
+    SessionWorktreeApi, WorktreeError, WorktreeExitAction, WorktreeExitResponse, WorktreeSession,
+};
 use core_contracts::{AgentId, CancellationToken, SessionId};
 use subagent_contracts::ports::TaskId;
 
@@ -55,6 +59,82 @@ pub const LEADER_MAILBOX: &str = "leader";
 const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
 /// 轮次轮询间隔。
 const ROUND_POLL: Duration = Duration::from_millis(2);
+
+/// 记录工作副本退出请求的替身。
+pub struct RecordingWorktree {
+    /// 收到的退出请求：会话与退出的动作。
+    exits: Arc<Mutex<Vec<(SessionId, WorktreeExitAction)>>>,
+}
+
+impl RecordingWorktree {
+    /// 空记录。
+    pub fn new() -> Self {
+        Self {
+            exits: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// 共享记录句柄；装配后用它断言退出请求。
+    pub fn exits(&self) -> Arc<Mutex<Vec<(SessionId, WorktreeExitAction)>>> {
+        Arc::clone(&self.exits)
+    }
+}
+
+impl Default for RecordingWorktree {
+    /// 与 [`RecordingWorktree::new`] 相同。
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionWorktreeApi for RecordingWorktree {
+    /// 测试不创建 worktree。
+    fn create_worktree_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _name: Option<String>,
+    ) -> context_management_contracts::BoxFuture<'a, Result<WorktreeSession, WorktreeError>> {
+        Box::pin(async { Err(WorktreeError::NoActiveWorktree) })
+    }
+
+    /// 记录退出请求并返回一个 Remove 响应。
+    fn exit_worktree<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        action: WorktreeExitAction,
+        _discard_changes: bool,
+    ) -> context_management_contracts::BoxFuture<'a, Result<WorktreeExitResponse, WorktreeError>>
+    {
+        self.exits
+            .lock()
+            .unwrap()
+            .push((session_id.clone(), action));
+        Box::pin(async move {
+            Ok(WorktreeExitResponse {
+                action,
+                original_cwd: PathBuf::from("/work"),
+                worktree_path: PathBuf::from("/work"),
+                worktree_branch: None,
+                tmux_session_name: None,
+                discarded_files: None,
+                discarded_commits: None,
+                message: "removed".to_owned(),
+            })
+        })
+    }
+
+    /// 测试没有陈旧 worktree。
+    fn cleanup_stale_worktrees(
+        &self,
+    ) -> context_management_contracts::BoxFuture<'_, Result<(), WorktreeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// 测试不解析 PR 引用。
+    fn parse_pr_reference(&self, _input: &str) -> Result<Option<u32>, WorktreeError> {
+        Ok(None)
+    }
+}
 
 /// 一次关闭收敛测试用的装配；替身句柄与服务句柄共享同一份状态。
 pub struct ShutdownHarness {
@@ -128,6 +208,17 @@ impl ShutdownHarness {
     /// 被测的协调器（克隆；用例直接调 `request_shutdown`/`terminate`/`converge`）。
     pub fn coordinator(&self) -> ShutdownCoordinator {
         self.coordinator.clone()
+    }
+
+    /// 装配一个记录退出请求的工作副本服务；返回共享记录句柄。
+    pub fn set_worktree(&self) -> Arc<Mutex<Vec<(SessionId, WorktreeExitAction)>>> {
+        let worktree = RecordingWorktree::new();
+        let exits = worktree.exits();
+        self.coordinator
+            .set_worktree(Some(Arc::new(SessionWorktreeService {
+                api: Box::new(worktree),
+            })));
+        exits
     }
 
     /// 独立成员台账：用例可以用它登记合成轮次，观察 `cancel_member` 的效果。
@@ -288,6 +379,7 @@ impl ShutdownHarness {
             session_id: SessionId::from(MEMBER_SESSION),
             submission_id: "submission-0".to_owned(),
             task_id: Some(TaskId::new(MEMBER_TASK)),
+            started_at: Utc::now(),
         };
         let settle: SettleFuture = Box::pin(std::future::pending::<()>());
         self.ledger

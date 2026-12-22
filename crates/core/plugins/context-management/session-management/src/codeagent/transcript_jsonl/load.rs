@@ -230,6 +230,10 @@ impl LoadCache {
         {
             Ok(result) => result,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "transcript load task failed; returning empty transcript",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     path = %path.display(),
@@ -244,18 +248,27 @@ impl LoadCache {
         }
         match stat(path).await {
             Ok(after) if after == before => self.store(path, after, Arc::clone(&result)),
-            Ok(after) => tracing::debug!(
-                target: LOG_TARGET,
-                path = %path.display(),
-                size = after.size,
-                "transcript changed during load; result not cached"
-            ),
-            Err(error) => tracing::debug!(
-                target: LOG_TARGET,
-                path = %path.display(),
-                error = %error,
-                "transcript stat failed after load; result not cached"
-            ),
+            Ok(after) => {
+                agent_telemetry::event!(Debug, "transcript changed during load; result not cached");
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    path = %path.display(),
+                    size = after.size,
+                    "transcript changed during load; result not cached"
+                )
+            }
+            Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "transcript stat failed after load; result not cached",
+                );
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    path = %path.display(),
+                    error = %error,
+                    "transcript stat failed after load; result not cached"
+                )
+            }
         }
         result
     }
@@ -301,12 +314,17 @@ async fn stat(path: &Path) -> io::Result<Stat> {
 /// 只记 `debug`；其他错误（权限、路径非法、阻塞任务失败）才是故障，记 `warn`。
 fn log_stat_failure(path: &Path, error: &io::Error) {
     if error.kind() == ErrorKind::NotFound {
+        agent_telemetry::event!(
+            Debug,
+            "transcript file not found; returning empty transcript"
+        );
         tracing::debug!(
             target: LOG_TARGET,
             path = %path.display(),
             "transcript file not found; returning empty transcript"
         );
     } else {
+        agent_telemetry::event!(Warn, "transcript stat failed; returning empty transcript");
         tracing::warn!(
             target: LOG_TARGET,
             path = %path.display(),
@@ -322,6 +340,10 @@ pub(super) fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == ErrorKind::NotFound => return LoadedTranscript::empty(),
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "transcript stat failed before read; returning empty transcript",
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -381,6 +403,7 @@ fn read_whole_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return (Vec::new(), false),
         Err(error) => {
+            agent_telemetry::event!(Warn, "transcript read failed; returning empty transcript");
             tracing::warn!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -409,6 +432,7 @@ fn read_streaming_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return (Vec::new(), false),
         Err(error) => {
+            agent_telemetry::event!(Warn, "transcript open failed; returning empty transcript");
             tracing::warn!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -428,6 +452,10 @@ fn read_streaming_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "transcript read failed; keeping records parsed so far",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     path = %path.display(),
@@ -481,18 +509,28 @@ fn parse_complete_lines(
 fn parse_line(records: &mut Vec<EntryRecord>, path: &Path, line: &[u8], line_no: usize) {
     match parse_record(line, records.len() as Revision) {
         Some(record) => records.push(record),
-        None => tracing::debug!(
-            target: LOG_TARGET,
-            path = %path.display(),
-            line = line_no,
-            bytes = line.len(),
-            "skipped transcript line: blank, corrupt or unknown entry type"
-        ),
+        None => {
+            agent_telemetry::event!(
+                Debug,
+                "skipped transcript line: blank, corrupt or unknown entry type",
+            );
+            tracing::debug!(
+                target: LOG_TARGET,
+                path = %path.display(),
+                line = line_no,
+                bytes = line.len(),
+                "skipped transcript line: blank, corrupt or unknown entry type"
+            )
+        }
     }
 }
 
 /// 末尾半行（没有 `\n` 结尾的残留字节）被丢弃的诊断日志。
 fn log_partial_tail(path: &Path, line_no: usize, bytes: usize) {
+    agent_telemetry::event!(
+        Debug,
+        "dropped trailing partial transcript line (not newline-terminated)",
+    );
     tracing::debug!(
         target: LOG_TARGET,
         path = %path.display(),

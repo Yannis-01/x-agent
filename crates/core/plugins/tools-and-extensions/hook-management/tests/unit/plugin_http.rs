@@ -48,7 +48,13 @@ fn ut_entry_json_omits_null_optionals() {
     assert!(!object.contains_key("matcher"));
     assert!(!object.contains_key("pluginName"));
     assert!(!object.contains_key("unavailableReason"));
-    for key in ["id", "handlerType", "originId", "enabled", "triggerAvailable"] {
+    for key in [
+        "id",
+        "handlerType",
+        "originId",
+        "enabled",
+        "triggerAvailable",
+    ] {
         assert!(!object.contains_key(key), "{key} must stay private");
     }
     assert_eq!(object["event"], "PreToolUse");
@@ -73,7 +79,13 @@ fn ut_entry_json_keeps_present_optionals() {
     assert_eq!(object["matcher"], "Read");
     assert_eq!(object["pluginName"], "demo");
     assert!(!object.contains_key("unavailableReason"));
-    for key in ["id", "handlerType", "originId", "enabled", "triggerAvailable"] {
+    for key in [
+        "id",
+        "handlerType",
+        "originId",
+        "enabled",
+        "triggerAvailable",
+    ] {
         assert!(!object.contains_key(key), "{key} must stay private");
     }
 }
@@ -142,7 +154,13 @@ fn ut_hooks_list_document_satisfies_the_openapi_contract() {
             can_block: false,
         })
         .collect();
+    let names = catalog
+        .iter()
+        .map(|event| event.event.as_str())
+        .collect::<Vec<_>>();
+    assert!(wire_catalog(&entries, false, &event_metadata_json(&catalog), &names).is_some());
     let document = list_document(&entries, false, &catalog);
+    assert_eq!(document["total"].as_u64(), Some(entries.len() as u64));
     let decoded: core_wire::responses::hooks::HooksListResponse200 =
         serde_json::from_value(document).expect("hooks.list must satisfy its OpenAPI contract");
     assert_eq!(decoded.total, entries.len() as f64);
@@ -192,15 +210,54 @@ fn ut_event_metadata_json_exposes_matcher_field_and_empty_display_text() {
 /// UT: hooks.list requires an authenticated principal, like other extension reads.
 #[test]
 fn ut_hooks_list_authorization_matches_extension_reads() {
-    assert!(authorize(
-        Some(core_runtime_services::http_server::RequestPrincipal::Launcher),
-    )
-    .is_ok());
-    assert!(authorize(
-        Some(core_runtime_services::http_server::RequestPrincipal::Device {
-            owner_id: "local-user".into(),
-        }),
-    )
-    .is_ok());
+    assert!(
+        authorize(Some(
+            core_runtime_services::http_server::RequestPrincipal::Launcher
+        ),)
+        .is_ok()
+    );
+    assert!(
+        authorize(Some(
+            core_runtime_services::http_server::RequestPrincipal::Device {
+                owner_id: "local-user".into(),
+            }
+        ),)
+        .is_ok()
+    );
     assert!(authorize(None).is_err());
+}
+
+#[test]
+fn hooks_list_preserves_unrecognized_events_and_config() {
+    let mut entry = info();
+    entry.event = "CustomEvent".into();
+    entry.config = json!({"type":"command","command":"echo test","timeout":5,"custom":true});
+    let document = list_document(&[entry.clone()], true, &[]);
+    assert_eq!(document["events"]["CustomEvent"][0]["config"], entry.config);
+    assert_eq!(document["hooksDisabled"], true);
+}
+
+#[test]
+fn hooks_query_preserves_session_selection_and_sdk_directory() {
+    for (query, expected) in [
+        ("directory=demo&workspace=main", None),
+        ("directory=demo&sessionId=s1&workspace=main", Some("s1")),
+    ] {
+        let uri = format!("/api/v2/hooks?{query}").parse().unwrap();
+        let Query(parsed) = Query::<HooksQuery>::try_from_uri(&uri).unwrap();
+        let (directory, session) = parsed.location();
+        assert_eq!(directory.as_deref(), Some("demo"));
+        assert_eq!(session.as_deref(), expected);
+    }
+}
+
+#[test]
+fn hooks_list_keeps_integer_timeout_on_known_events() {
+    let mut entry = info();
+    entry.config["timeout"] = json!(5);
+    let document = list_document(&[entry], false, &[]);
+    assert_eq!(
+        document["events"]["PreToolUse"][0]["config"]["timeout"].as_u64(),
+        Some(5)
+    );
 }

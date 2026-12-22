@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use context_management_contracts::ORIGINAL_UUID_META;
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageExt, MessageId, MessageRevision,
-};
+use context_management_contracts::session::{Message, MessageExt, MessageId, MessageRevision};
 
 use super::message_store::{MessageStore, MessageStoreError, SlotId, SlotKind, SlotMeta};
 
@@ -224,6 +222,7 @@ impl ViewLog {
     pub(crate) fn restored(store: Arc<MessageStore>, view_slots: Vec<SlotId>) -> Self {
         let mut log = Self::with_store(store);
         if let Err(error) = log.store.set_slots_live(&view_slots, true) {
+            agent_telemetry::event!(Warn, "message_view_restore_mark_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = %error,
@@ -245,6 +244,11 @@ impl ViewLog {
         Ok(())
     }
 
+    /// 冷启动直写路径已经把消息写入 store，这里只登记视图槽位。
+    pub(crate) fn replay_append_slot(&mut self, slot: SlotId) {
+        self.view.push(slot);
+    }
+
     /// 把临时重放视图固化为冷启动基线视图：附上前缀（pinned）与尾部（metadata）槽位。
     pub(crate) fn finish_restored(
         mut self,
@@ -252,6 +256,7 @@ impl ViewLog {
         trailing_slots: Vec<SlotId>,
     ) -> Self {
         if let Err(error) = self.store.set_slots_live(&prefix_slots, true) {
+            agent_telemetry::event!(Warn, "message_view_restore_prefix_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = %error,
@@ -259,6 +264,7 @@ impl ViewLog {
             );
         }
         if let Err(error) = self.store.set_slots_live(&trailing_slots, true) {
+            agent_telemetry::event!(Warn, "message_view_restore_trailing_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = %error,
@@ -587,49 +593,6 @@ impl ViewLog {
             }
         }
         None
-    }
-
-    /// 累加当前视图里 assistant 消息的 usage（无 assistant 槽位时不加载任何消息，避免整份物化）。
-    pub(crate) fn usage_totals(&self) -> Result<Option<serde_json::Value>, MessageStoreError> {
-        let assistant_slots: Vec<SlotId> = self
-            .view
-            .iter()
-            .copied()
-            .filter(|slot| {
-                self.store
-                    .slot_meta(*slot)
-                    .is_some_and(|meta| meta.flags.is_assistant())
-            })
-            .collect();
-        if assistant_slots.is_empty() {
-            return Ok(None);
-        }
-        let mut input = 0_u64;
-        let mut output = 0_u64;
-        let mut cache_read = 0_u64;
-        let mut cache_write = 0_u64;
-        let mut seen = false;
-        for slot in assistant_slots {
-            let message = self.store.load(slot)?;
-            let Message::Assistant(body) = message else {
-                continue;
-            };
-            let Some(usage) = body.usage else {
-                continue;
-            };
-            seen = true;
-            input = input.saturating_add(usage.input_tokens);
-            output = output.saturating_add(usage.output_tokens);
-            cache_read = cache_read.saturating_add(usage.cache_read_input_tokens);
-            cache_write = cache_write.saturating_add(usage.cache_creation_input_tokens);
-        }
-        Ok(seen.then(|| {
-            serde_json::json!({
-                "input": input,
-                "output": output,
-                "cache": { "read": cache_read, "write": cache_write },
-            })
-        }))
     }
 }
 

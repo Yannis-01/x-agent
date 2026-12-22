@@ -71,7 +71,7 @@ use crate::subagent::{
     MetadataStoreLayer, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
     SubagentProgress, SubagentResults, SyncExecution,
 };
-use crate::tools::{agent_tool, message_tool, tool_source_id};
+use crate::tools::{AGENT_TOOL, SEND_MESSAGE_TOOL, agent_tool, message_tool, tool_name, tool_source_id};
 
 /// 代次清理的标签：每一代只登记这一个 defer。
 const DEFER_LABEL: &str = "subagent";
@@ -119,6 +119,7 @@ impl Plugin for SubagentPlugin {
             .require::<HttpServerService>()
             .require::<TaskJobsService>()
             .optional::<SessionPermissionModeQueryService>()
+            .optional::<permission_contracts::PermissionExemptToolsService>()
             .optional::<ModelSelector>()
             .optional::<context_management_contracts::session::service::SessionWorktreeService>()
     }
@@ -173,6 +174,10 @@ impl Plugin for SubagentPlugin {
         if crate::subagent::execution::task::progress::register(&context, Arc::clone(&progress))
             .is_err()
         {
+            agent_telemetry::event!(
+                Warn,
+                "the subagent progress listeners could not be registered",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,"the subagent progress listeners could not be registered");
         }
@@ -319,6 +324,16 @@ impl Plugin for SubagentPlugin {
             retire_tools(&tool_runtime, &registrations).await;
             return Err(error);
         }
+        // 派发与投递是子代理域的自身能力，不访问用户文件：向权限插件登记豁免。
+        // 登记表缺席时照常进入权限判断。豁免句柄随工具一起退役。
+        let exempt_receipt = optional::<permission_contracts::PermissionExemptToolsService>(&context)
+            .map(|registry| {
+                permission_contracts::ManagePermissionExemptTools::register(
+                    registry.as_ref(),
+                    source.clone(),
+                    Some(vec![tool_name(AGENT_TOOL), tool_name(SEND_MESSAGE_TOOL)]),
+                )
+            });
 
         // 6. 两条 REST：挂在 HTTP 服务器的本次代次上，代次退役即不可达（不需要注销回执）。
         //    失败时按工具注册的同一方式回滚：外部注册表不能留下"半个装配"。
@@ -337,10 +352,22 @@ impl Plugin for SubagentPlugin {
         let cleanup_registrations = registrations.clone();
         let cleanup_background = activations;
         let cleanup_signal = signal;
+        let cleanup_registry = optional::<permission_contracts::PermissionExemptToolsService>(&context);
         let deferred = context.defer(DEFER_LABEL, move || async move {
+            // (0) 撤回权限豁免登记：工具即将注销，豁免不能比工具活得久。
+            if let (Some(registry), Some(receipt)) = (cleanup_registry, exempt_receipt) {
+                permission_contracts::ManagePermissionExemptTools::unregister(
+                    registry.as_ref(),
+                    &receipt,
+                );
+            }
             // (a) 注销两个工具：先撤注册面，新的调用不再被受理。
             for registration in &cleanup_registrations {
                 if cleanup_runtime.unregister(registration).is_err() {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a subagent tool registration could not be withdrawn on dispose",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         "a subagent tool registration could not be withdrawn on dispose"
@@ -354,6 +381,10 @@ impl Plugin for SubagentPlugin {
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a subagent tool registration could not be drained on dispose",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         "a subagent tool registration could not be drained on dispose"
@@ -428,6 +459,10 @@ fn register_tool(
 async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistration]) {
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "a subagent tool registration could not be withdrawn after a failed assembly",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 "a subagent tool registration could not be withdrawn after a failed assembly"
@@ -436,6 +471,10 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     }
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "a subagent tool registration could not be drained after a failed assembly",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 "a subagent tool registration could not be drained after a failed assembly"

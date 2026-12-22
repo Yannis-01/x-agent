@@ -14,6 +14,7 @@
 //! | [`FORK_AGENT_ID`] | 子代理形态的标识，只在给出时出现 |
 //! | [`FORK_TITLE`] | 分叉请求给出的自定义标题，只在给出时出现 |
 //! | [`DISABLE_PERSISTENCE_PARAM`] | 新会话不落盘时为真；与创建请求的同名字段一致 |
+//! | [`FORK_PERMISSION_MODE`] | 分叉继承的权限模式，只在能确定时出现；与创建请求的同名参数一致 |
 
 use std::collections::BTreeMap;
 
@@ -36,6 +37,8 @@ pub const FORK_AGENT_ID: &str = "agentId";
 pub const FORK_TITLE: &str = "title";
 /// 不落盘标记的键，与创建请求的 `disablePersistence` 同名：这类会话没有转录，也就没有元数据事实。
 pub const DISABLE_PERSISTENCE_PARAM: &str = "disablePersistence";
+/// 权限模式的键，与创建请求的 `permission_mode` 同名：权限插件据此初始化新会话的模式。
+pub const FORK_PERMISSION_MODE: &str = "permission_mode";
 
 /// 分叉会话的来源：`session/created` 附带参数的类型化形态。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,6 +60,8 @@ pub struct ForkRequestParams<'a> {
     pub title: Option<&'a str>,
     /// 新会话是否不落盘。
     pub disable_persistence: bool,
+    /// 来源会话当前生效的权限模式；空白视为未给出。
+    pub permission_mode: Option<&'a str>,
 }
 
 impl ForkOrigin {
@@ -102,6 +107,16 @@ impl ForkOrigin {
         }
         if request.disable_persistence {
             params.insert(DISABLE_PERSISTENCE_PARAM.to_owned(), Value::Bool(true));
+        }
+        if let Some(permission_mode) = request
+            .permission_mode
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            params.insert(
+                FORK_PERMISSION_MODE.to_owned(),
+                Value::String(permission_mode.to_owned()),
+            );
         }
         params
     }

@@ -135,6 +135,10 @@ impl Coordinator {
             state.pending.contains_key(&scope)
         };
         if !force && !pending && refresh(scope, CatalogTrigger::List).await.is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "Model catalog read retained the last available snapshot",
+            );
             tracing::warn!("Model catalog read retained the last available snapshot");
         }
     }
@@ -237,6 +241,7 @@ impl Coordinator {
             Ok::<(), io::Error>(())
         };
         if !matches!(tokio::time::timeout(INTERVAL, catalog).await, Ok(Ok(()))) {
+            agent_telemetry::event!(Warn, "Model catalog refresh failed");
             tracing::warn!("Model catalog refresh failed");
             return;
         }
@@ -265,6 +270,7 @@ impl Coordinator {
                 publish().await;
             }
         } else {
+            agent_telemetry::event!(Warn, "Auxiliary model catalog refresh failed");
             tracing::warn!("Auxiliary model catalog refresh failed");
         }
     }
