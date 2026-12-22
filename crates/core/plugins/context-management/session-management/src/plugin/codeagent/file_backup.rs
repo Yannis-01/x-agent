@@ -130,6 +130,7 @@ impl Plugin for FileBackupPlugin {
             &db_path,
         );
         // 只记来源，不记路径（本机绝对路径不进日志）。
+        agent_telemetry::event!(Debug, "file_backup_backup_root_resolved");
         tracing::debug!(
             target: LOG_TARGET,
             source = backup_root_source.as_str(),
@@ -137,6 +138,7 @@ impl Plugin for FileBackupPlugin {
         );
         let store = FileHistoryStore::open(&db_path).map_err(|_| {
             // 诊断只记「打不开」，不带路径与存储层细节（本机绝对路径不进日志）。
+            agent_telemetry::event!(Warn, "file_backup_database_open_failed");
             tracing::warn!(target: LOG_TARGET, "file_backup_database_open_failed");
             FileBackupPluginError::Database
         })?;
@@ -191,6 +193,7 @@ fn mount_post_tool_use(ctx: &PluginRunContext, backup: FileBackup) -> Result<(),
         let backup = backup.clone();
         async move {
             if let Err(error) = backup.on_post_tool_use(request).await {
+                agent_telemetry::event!(Warn, "file_backup_post_tool_use_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = ?error,
@@ -214,6 +217,7 @@ fn mount_tool_result(ctx: &PluginRunContext, backup: FileBackup) -> Result<(), R
             let backup = backup.clone();
             async move {
                 if let Err(error) = backup.on_tool_result(&notice.result).await {
+                    agent_telemetry::event!(Warn, "file_backup_tool_result_failed");
                     tracing::warn!(
                         target: LOG_TARGET,
                         error = ?error,
@@ -243,6 +247,7 @@ impl FileBackupEvents for CordisFileBackupEvents {
                 FileHistoryUpdatedPayload {},
             ))
         {
+            agent_telemetry::event!(Warn, "file_backup_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = FileHistoryUpdatedEvent::NAME,

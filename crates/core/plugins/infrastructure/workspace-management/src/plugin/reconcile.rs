@@ -100,6 +100,7 @@ pub(crate) async fn run(state: Arc<WorkspaceState>, source: Arc<dyn SessionDirec
     }
     .await;
     if let Err(error) = result {
+        agent_telemetry::event!(Warn, "workspace_reconciliation_stopped");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = crate::error_type(&error),
@@ -109,6 +110,7 @@ pub(crate) async fn run(state: Arc<WorkspaceState>, source: Arc<dyn SessionDirec
         );
     } else {
         // 对账是后台维护任务，正常完成只记 DEBUG。
+        agent_telemetry::event!(Debug, "workspace_reconciliation_completed");
         tracing::debug!(
             target: LOG_TARGET,
             attached,

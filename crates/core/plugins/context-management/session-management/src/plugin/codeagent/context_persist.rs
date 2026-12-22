@@ -94,6 +94,7 @@ impl Plugin for ContextPersistPlugin {
         // 容量策略在装配期注册一次（注册即立即执行）。失败只降级为「落盘照常、容量不受控」，
         // 由后续每次扫描重试注册。
         if let Err(error) = persist.register_capacity_control().await {
+            agent_telemetry::event!(Warn, "context_persist_capacity_control_registration_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 failure_stage = error.failure_stage,

@@ -34,7 +34,7 @@ use std::{
 mod dispatch;
 mod extensions;
 mod reasoning;
-mod reasoning_history;
+use agent_model_inference_support::reasoning_history;
 mod registry;
 mod thinking;
 use registry::RegisteredCodec;
@@ -106,6 +106,7 @@ pub struct HttpsModelProvider {
     defaults: ModelDefaults,
     extensions: Option<Arc<RequestExtensions>>,
     history: Option<Arc<reasoning_history::History>>,
+    custom_output_budget: bool,
     configured_output_limit: Option<u32>,
     usage_mode: UsageMode,
     profile: Arc<str>,
@@ -195,16 +196,50 @@ impl HttpsModelProvider {
                 "the model protocol does not support thinking controls",
             ));
         }
-        self.history = (self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat)
-            && defaults.replay_reasoning == Some(true))
-        .then(Default::default);
         self.defaults = defaults;
+        self.custom_output_budget = self.codec.builtin.is_some();
         self.configured_output_limit = output_limit;
         Ok(self)
     }
 
+    fn output_budget(
+        &self,
+        overrides: &RequestOverrides,
+        budget: u64,
+        env_limit: Option<u32>,
+    ) -> u64 {
+        // 32000 只是自定义模型的缺省值，不作为续写上限。保留调用方更小的预算。
+        let requested = overrides
+            .max_output_tokens
+            .or(env_limit)
+            .or(self.defaults.max_output_tokens)
+            .or(self.configured_output_limit);
+        let fallback = if self.custom_output_budget {
+            overrides
+                .remaining_context_tokens
+                .unwrap_or(u64::MAX)
+                .min(32_000)
+        } else {
+            budget
+        };
+        let mut limit = requested.map_or(fallback, u64::from).min(budget);
+        if let Some(cap) = self.configured_output_limit {
+            limit = limit.min(u64::from(cap));
+        }
+        if let Some(cap) = env_limit {
+            limit = limit.min(u64::from(cap));
+        }
+        limit
+    }
+
     fn wire_controls(&self, budget: u64) -> Result<WireModelControls, ModelFailure> {
         let overrides = RequestOverrides::current();
+        let env_limit = if self.custom_output_budget {
+            crate::env_access::max_output_tokens()
+        } else {
+            None
+        };
+        let limit = self.output_budget(&overrides, budget, env_limit);
         let chat = self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat);
         let explicit_thinking = overrides
             .thinking
@@ -239,14 +274,6 @@ impl HttpsModelProvider {
             .top_p
             .or(self.defaults.top_p)
             .or(self.request_options.top_p);
-        let limit = overrides
-            .max_output_tokens
-            .or(self.defaults.max_output_tokens)
-            .or(self.configured_output_limit)
-            .map_or(budget, |tokens| u64::from(tokens).min(budget));
-        let limit = self
-            .configured_output_limit
-            .map_or(limit, |cap| limit.min(u64::from(cap)));
         if limit != u64::MAX
             && overrides
                 .remaining_context_tokens
@@ -269,8 +296,7 @@ impl HttpsModelProvider {
             output_tokens: (limit != u64::MAX).then_some(limit),
             enable_thinking,
             reasoning_effort,
-            modern_chat_budget: self.defaults.max_output_tokens.is_some()
-                || self.configured_output_limit.is_some(),
+            modern_chat_budget: self.defaults.max_output_tokens.is_some(),
         })
     }
 
@@ -595,7 +621,9 @@ impl HttpsModelGateway {
             disable_thinking: false,
             defaults: ModelDefaults::default(),
             extensions: None,
-            history: None,
+            history: (self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat))
+                .then(Default::default),
+            custom_output_budget: false,
             configured_output_limit: None,
             usage_mode: UsageMode::GatewayFinal,
             profile: self.profile.clone(),
@@ -704,7 +732,7 @@ impl CustomModelGateway for HttpsModelGateway {
     }
 
     fn model_adapter(&self, id: &str) -> io::Result<Arc<dyn ModelAdapter>> {
-        Ok(Arc::new(self.model(id.to_owned())?))
+        self.model_with_defaults(id, ModelDefaults::default(), None)
     }
 }
 
@@ -777,6 +805,10 @@ fn parse_model_list(
         }
         if let Some(protocol) = protocol.filter(|protocol| entry.excludes(*protocol)) {
             if configured.contains(&entry.id) {
+                agent_telemetry::event!(
+                    Warn,
+                    "keeping a configured model that does not advertise the selected protocol",
+                );
                 tracing::warn!(
                     target: transport::HTTPS_MODEL_REQUEST_TARGET,
                     model_id = %entry.id,

@@ -9,6 +9,8 @@ plugin_id = "session_controller"
 logical_plugins = ["session_controller"]
 
 [dependencies]
+agent-telemetry.workspace = true
+agent-observation = { path = "../../../common/observability/sdk", features = ["runtime"] }
 session-state-contracts.workspace = true
 uuid = { version = "1", features = ["v4"] }
 core-openapi = { path = "../../contracts/core-openapi" }

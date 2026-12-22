@@ -34,6 +34,12 @@ impl LoopEngine {
         };
 
         let started = Instant::now();
+        agent_telemetry::event!(
+            Debug,
+            "loop_waterfall_started",
+            run_id = ctx.run_id(),
+            session_id = &ctx.input.session_id,
+        );
         tracing::debug!(
             target: LOG_TARGET,
             waterfall = LoopPromptWaterfall::NAME,
@@ -52,6 +58,12 @@ impl LoopEngine {
         match result {
             Ok(LoopPromptOutput::Continue { prompt }) => {
                 ctx.set_prompt(prompt);
+                agent_telemetry::event!(
+                    Debug,
+                    "loop_waterfall_completed",
+                    run_id = ctx.run_id(),
+                    session_id = &ctx.input.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     waterfall = LoopPromptWaterfall::NAME,
@@ -64,6 +76,12 @@ impl LoopEngine {
             }
             Ok(LoopPromptOutput::Abort { reason }) => {
                 reject_prompt(ctx, reason);
+                agent_telemetry::event!(
+                    Debug,
+                    "loop_waterfall_completed",
+                    run_id = ctx.run_id(),
+                    session_id = &ctx.input.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     waterfall = LoopPromptWaterfall::NAME,
@@ -76,6 +94,12 @@ impl LoopEngine {
             }
             Err(error) => {
                 fail_prompt_waterfall(ctx, error.to_string());
+                agent_telemetry::event!(
+                    Debug,
+                    "loop_waterfall_failed",
+                    run_id = ctx.run_id(),
+                    session_id = &ctx.input.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     waterfall = LoopPromptWaterfall::NAME,

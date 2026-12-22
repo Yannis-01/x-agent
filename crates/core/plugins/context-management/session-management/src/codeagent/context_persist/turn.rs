@@ -87,6 +87,11 @@ impl ContextPersist {
         let view = match session.api.get_session_messages(session_id, None) {
             Ok(view) => view,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "context_persist_session_view_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -113,6 +118,11 @@ impl ContextPersist {
                 Ok(persisted) => summary.persisted += persisted,
                 Err(error) => {
                     summary.failed += 1_u32;
+                    agent_telemetry::event!(
+                        Warn,
+                        "context_persist_write_back_failed",
+                        session_id = &session_id,
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = %session_id,
@@ -210,6 +220,11 @@ impl ContextPersist {
         session_id: &SessionId,
     ) -> Result<&Arc<SessionMediaService>, PersistToolResultError> {
         self.media_service().ok_or_else(|| {
+            agent_telemetry::event!(
+                Warn,
+                "context_persist_media_service_unavailable",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -262,6 +277,11 @@ pub(super) async fn write_back(
         .await
         .map(|_| ())
         .map_err(|error| {
+            agent_telemetry::event!(
+                Warn,
+                "context_persist_replace_message_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

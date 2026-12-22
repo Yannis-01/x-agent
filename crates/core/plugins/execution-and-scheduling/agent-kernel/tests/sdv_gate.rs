@@ -128,6 +128,7 @@ sdv_dual!(
     }
 );
 
+// covers: AK-F-008, AK-F-009
 sdv_dual!(revoked_grant_is_rejected_at_the_gate, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
@@ -166,6 +167,7 @@ sdv_dual!(revoked_grant_is_rejected_at_the_gate, store, {
     assert_eq!(error.code, KernelErrorCode::GrantRevoked);
 });
 
+// covers: AK-F-008, AK-F-009
 sdv_dual!(expired_grant_is_rejected_at_the_gate, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     store
@@ -211,6 +213,7 @@ sdv_dual!(expired_grant_is_rejected_at_the_gate, store, {
     assert_eq!(error.code, KernelErrorCode::GrantExpired);
 });
 
+// covers: AK-F-008, AK-F-009
 sdv_dual!(gate_requires_an_approved_call, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     store
@@ -243,6 +246,7 @@ sdv_dual!(gate_requires_an_approved_call, store, {
     assert_eq!(error.code, KernelErrorCode::CallNotApproved);
 });
 
+// covers: AK-F-009, AK-F-008
 sdv_dual!(gate_rejects_drifted_arguments_and_unknown_grants, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;
@@ -273,6 +277,7 @@ sdv_dual!(gate_rejects_drifted_arguments_and_unknown_grants, store, {
     assert_eq!(unknown.code, KernelErrorCode::GrantNotFound);
 });
 
+// covers: AK-F-009, AK-F-012
 sdv_dual!(gate_expected_revision_conflict_writes_nothing, store, {
     let (lease, mirror_revision) =
         setup_approved_call(&store, "turn-1", "run-1", "call-1", "grant-1").await;

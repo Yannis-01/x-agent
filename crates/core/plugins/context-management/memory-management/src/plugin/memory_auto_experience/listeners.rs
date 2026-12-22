@@ -146,6 +146,7 @@ fn spawn_experience_extraction(
     tokio::spawn(async move {
         let _guard = guard;
         let Some(executor) = executor else {
+            agent_telemetry::event!(Warn, "memory_auto_experience_subagent_unavailable");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 "memory_auto_experience_subagent_unavailable"
@@ -169,6 +170,7 @@ fn spawn_experience_extraction(
             signal: context_management_contracts::CancellationToken::new(),
         };
         if let Err(error) = workspace.run_extraction(request, executor.as_ref()).await {
+            agent_telemetry::event!(Warn, "memory_auto_experience_turn_extraction_failed");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 error_kind = error.kind(),

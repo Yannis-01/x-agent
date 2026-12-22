@@ -240,6 +240,7 @@ fn replay_from(records: &[EntryRecord], keep_pre_compact: bool) -> Replayed {
     }
 
     for diagnostic in &out.diagnostics {
+        agent_telemetry::event!(Debug, "transcript replay diagnostic");
         tracing::debug!(
             target: LOG_TARGET,
             revision = diagnostic.revision,
@@ -328,6 +329,7 @@ fn replay_from_owned(records: Vec<EntryRecord>, keep_pre_compact: bool) -> Vec<E
     }
 
     for diagnostic in &diagnostics {
+        agent_telemetry::event!(Debug, "transcript replay diagnostic");
         tracing::debug!(
             target: LOG_TARGET,
             revision = diagnostic.revision,

@@ -119,6 +119,11 @@ impl SessionMetaGitBranch {
             Ok(Some(_)) => {}
             Ok(None) => self.refresh_locked(session_id, directory).await,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_git_branch_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -138,6 +143,7 @@ impl SessionMetaGitBranch {
         match git.resolve_repo(directory).await {
             Ok(repo) => Some(repo.and_then(|repo| repo.current_branch)),
             Err(error) => {
+                agent_telemetry::event!(Debug, "session_git_branch_lookup_failed");
                 tracing::debug!(
                     target: LOG_TARGET,
                     reason = "resolve_repo",
@@ -158,6 +164,11 @@ impl SessionMetaGitBranch {
             Ok(Some(current)) if current == next => return,
             Ok(_) => {}
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_git_branch_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -177,6 +188,11 @@ impl SessionMetaGitBranch {
             expected_metadata_projection_revision: None,
         };
         if let Err(error) = self.meta.api.set_session_meta_detached(params).await {
+            agent_telemetry::event!(
+                Warn,
+                "session_git_branch_write_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),

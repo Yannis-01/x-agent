@@ -87,6 +87,7 @@ impl CatalogDatabase {
     pub(super) async fn ensure_schema(&self) {
         let mut state = self.state.lock().await;
         if self.handle(&mut state).await.is_err() {
+            agent_telemetry::event!(Warn, "could not open the custom model catalog");
             tracing::warn!("could not open the custom model catalog");
         }
     }

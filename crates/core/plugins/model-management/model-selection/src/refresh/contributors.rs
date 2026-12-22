@@ -132,6 +132,7 @@ fn schedule_active(sources: &CatalogContributorService) {
     for source in &sources.0 {
         for scope in source.refresh_scopes().into_iter().collect::<BTreeSet<_>>() {
             if source.refresh(request(scope, Trigger::IdleTimer)) == RefreshDisposition::Failed {
+                agent_telemetry::event!(Warn, "Periodic catalog contributor refresh failed");
                 tracing::warn!("Periodic catalog contributor refresh failed");
             }
         }
@@ -192,6 +193,7 @@ impl super::Coordinator {
         })
         .await;
         if !matches!(result, Ok(Ok(()))) {
+            agent_telemetry::event!(Warn, "Catalog contributor scheduling failed");
             tracing::warn!("Catalog contributor scheduling failed");
         }
     }

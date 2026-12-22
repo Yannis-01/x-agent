@@ -138,6 +138,11 @@ impl SessionMeta {
             Err(_) => {
                 // 投影表读失败会被当成"没有基线"，回退成从修订 1 全量重放。这里在会话写锁内，
                 // 只记已算好的稳定分类，不格式化错误。
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_baseline_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -299,6 +304,51 @@ impl SessionMeta {
             })
     }
 
+    /// 批量读取列表场景的 projection-cache：只有水位已覆盖扫描到的 transcript 尾部、
+    /// 且行版本可信的会话才返回快照；其余由调用方回退完整 reconcile。
+    pub(super) async fn cached_batch(
+        &self,
+        sessions: &[(SessionId, Revision)],
+    ) -> Result<HashMap<SessionId, MetaSnapshot>, MetaError> {
+        if sessions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let store = Arc::clone(&self.inner.store);
+        let ids: Vec<SessionId> = sessions
+            .iter()
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        let loaded = run_blocking_positional(move || store.load_cached_batch(&ids))
+            .await
+            .map_err(|reason| persist_error("session_meta_batch", reason))?;
+        let mut by_id: HashMap<SessionId, (Vec<MetaRow>, Option<u64>)> = loaded
+            .into_iter()
+            .map(|(session_id, rows, watermark)| (session_id, (rows, watermark)))
+            .collect();
+        let mut out = HashMap::new();
+        for (session_id, expected) in sessions {
+            let Some((rows, watermark)) = by_id.remove(session_id) else {
+                continue;
+            };
+            if watermark.unwrap_or(0) < *expected {
+                continue;
+            }
+            if rows.is_empty() {
+                out.insert(session_id.clone(), MetaSnapshot::new());
+                continue;
+            }
+            if !rows_are_trusted(&rows) {
+                continue;
+            }
+            let values = rows
+                .into_iter()
+                .map(|row| ((row.plugin_name, row.name), row.value))
+                .collect();
+            out.insert(session_id.clone(), values);
+        }
+        Ok(out)
+    }
+
     /// 从存储读取一个会话持久化的投影水位；空投影也有水位，读取失败时视为未知（`None`）。
     pub(super) async fn persisted_checkpoint(&self, session_id: &SessionId) -> Option<u64> {
         let stored = run_blocking_positional({
@@ -310,6 +360,11 @@ impl SessionMeta {
         match stored {
             Ok(checkpoint) => checkpoint,
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_baseline_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),

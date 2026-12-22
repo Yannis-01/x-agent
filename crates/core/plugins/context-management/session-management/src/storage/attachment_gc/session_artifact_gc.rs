@@ -30,6 +30,10 @@ impl SqliteStore {
         })?;
         if reset > 0 {
             // 事务已结束，只记录受影响行数。
+            agent_telemetry::event!(
+                Info,
+                "session_artifact_gc_claims_reset_from_interrupted_batch",
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 attachment_gc_jobs = reset,

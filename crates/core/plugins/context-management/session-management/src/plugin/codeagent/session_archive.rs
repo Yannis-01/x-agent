@@ -128,6 +128,7 @@ impl Plugin for SessionArchivePlugin {
 /// 定期清理只是保持关闭）。
 fn register_config_fields(context: &PluginRunContext) {
     let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>() else {
+        agent_telemetry::event!(Debug, "session_archive_settings_registry_unavailable");
         tracing::debug!(
             target: LOG_TARGET,
             owner = cleanup::SETTINGS_OWNER,
@@ -137,6 +138,7 @@ fn register_config_fields(context: &PluginRunContext) {
         return;
     };
     if let Err(error) = cleanup::register_fields(&registry) {
+        agent_telemetry::event!(Warn, "session_archive_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
             owner = cleanup::SETTINGS_OWNER,
@@ -152,6 +154,7 @@ fn cleanup_period_source(context: &PluginRunContext) -> Option<Arc<dyn CleanupPe
     match context.service_snapshot::<SettingsProvider>() {
         Ok(provider) => Some(Arc::new(GlobalCleanupPeriod::new((*provider).clone()))),
         Err(error) => {
+            agent_telemetry::event!(Debug, "session_archive_settings_unavailable");
             tracing::debug!(
                 target: LOG_TARGET,
                 error = %error,

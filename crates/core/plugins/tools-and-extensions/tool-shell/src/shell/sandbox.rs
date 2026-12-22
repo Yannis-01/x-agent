@@ -81,6 +81,12 @@ pub(crate) async fn start(
     // the call on there did not settle it.
     if let Some(handle) = terminal.lock().expect("sandbox terminal poisoned").take() {
         if !matches!(answer, ShellSandboxReturn::Local) {
+            agent_telemetry::event!(
+                Warn,
+                "shell_sandbox_answered_after_local_start",
+                optional_session_id = session,
+                optional_call_id = call,
+            );
             tracing::warn!(
                 target: "codeagent_shell_sandbox",
                 session_id = session,
@@ -94,6 +100,12 @@ pub(crate) async fn start(
     match answer {
         ShellSandboxReturn::Local => started(offered).map(Started::Local),
         ShellSandboxReturn::Finished(outcome) => {
+            agent_telemetry::event!(
+                Info,
+                "shell_sandbox_settled",
+                optional_session_id = session,
+                optional_call_id = call,
+            );
             tracing::info!(
                 target: "codeagent_shell_sandbox",
                 session_id = session,

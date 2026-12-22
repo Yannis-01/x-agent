@@ -69,6 +69,11 @@ impl CheckpointManager {
 
         // 压缩期为半替换的消息数组窗口：非用户消息检查点跳过（user_message 恒放行）。
         if self.is_compact_in_progress() && request.reason != USER_MESSAGE_REASON {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_checkpoint_skipped_compact",
+                session_id = request.session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = request.session_id.as_str(),
@@ -99,6 +104,11 @@ impl CheckpointManager {
         {
             Ok(()) => Ok(()),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_revert_checkpoint_failed",
+                    session_id = request.session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = request.session_id.as_str(),

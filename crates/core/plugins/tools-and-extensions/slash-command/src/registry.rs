@@ -286,6 +286,7 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
                 Ok(content) => content,
                 Err(error) => {
                     // 挂点出错时保留处理程序给出的内容，不让扩展故障吞掉这次调用。
+                    agent_telemetry::event!(Warn, "slash before-submit hook failed");
                     tracing::warn!(
                         command = %name,
                         error = %error,

@@ -42,6 +42,7 @@ impl ReleaseInstall {
         // process stops between the two writes, the old generation cannot activate.
         self.finish_activation(state.generation)?;
         self.save(state)?;
+        agent_telemetry::event!(Info, "update preparation superseded by a forced target");
         tracing::info!(target: "codeagent_updates", generation = state.generation, "update preparation superseded by a forced target");
         self.clear_silent_stage();
         if let Some(installer) = installer {

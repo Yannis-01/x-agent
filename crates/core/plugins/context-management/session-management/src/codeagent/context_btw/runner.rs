@@ -154,6 +154,7 @@ impl ContextBtw {
     /// 设计把这条路径称为「同一问题的响应被同步恢复」：恢复的是完整响应，`usage` 原样返回。
     fn cached_reply(&self, session_id: &SessionId, question: &str) -> Option<BtwReply> {
         let reply = self.cache.get(session_id, question)?;
+        agent_telemetry::event!(Debug, "btw_cache_hit", session_id = session_id.as_str());
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -173,6 +174,7 @@ impl ContextBtw {
             .run
             .service_snapshot::<ContextService>()
             .map_err(|error| {
+                agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -185,6 +187,7 @@ impl ContextBtw {
         let handle = self.open_context(&contexts, session_id).await?;
         let Some(model) = session_model_or_transcript(&self.run.context().root(), session_id).await
         else {
+            agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -203,6 +206,7 @@ impl ContextBtw {
             )
             .await
             .map_err(|error| {
+                agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -232,6 +236,7 @@ impl ContextBtw {
             Ok(Some(handle)) => return Ok(handle),
             Ok(None) => {}
             Err(error) => {
+                agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -247,6 +252,7 @@ impl ContextBtw {
         }
         // 没有会话服务时无法确认会话是否存在：不能代建上下文，按会话不可用返回。
         let Ok(sessions) = self.run.service_snapshot::<SessionService>() else {
+            agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -260,6 +266,7 @@ impl ContextBtw {
             .open_session(session_id, None, None)
             .await
             .map_err(|error| {
+                agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -283,6 +290,7 @@ impl ContextBtw {
                 .flatten()
                 .ok_or(BtwFailure::SessionUnavailable),
             Err(error) => {
+                agent_telemetry::event!(Debug, "btw_skipped", session_id = session_id.as_str());
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -326,6 +334,11 @@ impl ContextBtw {
             }),
             // 违规调工具不算失败：把设计稿的提示文案当作回答交付，用户可据此改述。
             ReplyExtract::ToolAttempt(name) => {
+                agent_telemetry::event!(
+                    Info,
+                    "btw_tool_attempt_rejected",
+                    session_id = session_id.as_str(),
+                );
                 tracing::info!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -338,6 +351,7 @@ impl ContextBtw {
                 })
             }
             ReplyExtract::Empty => {
+                agent_telemetry::event!(Info, "btw_no_response", session_id = session_id.as_str());
                 tracing::info!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -460,6 +474,7 @@ impl ContextBtwApi for ContextBtw {
         self.cache.forget(session_id);
         // AR-BTW-07：命令预处理递增 `btwUseCount`（用户级全局配置）。
         let count = self.use_count.record(&self.run);
+        agent_telemetry::event!(Debug, "btw_call_prepared", session_id = session_id.as_str());
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),

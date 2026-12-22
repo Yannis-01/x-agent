@@ -1,5 +1,8 @@
 //! OTLP encoding and GenAI attributes live here, outside the event adapters.
 mod attributes;
+mod content;
+
+pub(crate) use content::{BodyField, is_body, omit_bodies};
 
 pub(crate) use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_proto::tonic::{
@@ -24,19 +27,29 @@ pub(crate) fn text(key: &str, value: &str) -> KeyValue {
     attr(key, Value::StringValue(value.into()))
 }
 
-fn count(key: &str, value: u64) -> KeyValue {
+pub(crate) fn count(key: &str, value: u64) -> KeyValue {
     attr(
         key,
         Value::IntValue(i64::try_from(value).unwrap_or(i64::MAX)),
     )
 }
 
-fn nanos(time: SystemTime) -> u64 {
+pub(crate) fn nanos(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && !value.starts_with('/')
+        && !value.contains("..")
+        && !value.contains(":/")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
 }
 
 fn random_id<const N: usize>() -> Vec<u8> {
@@ -59,6 +72,7 @@ impl OpenSpan {
         let root_session = parent.map_or(&run.session, |p| &p.root_session).clone();
         let mut attributes = vec![
             text("session.id", &root_session),
+            text("gen_ai.conversation.id", &root_session),
             text("codeagent.run.id", &run.id),
         ];
         if root_session != run.session {
@@ -103,6 +117,10 @@ impl OpenSpan {
         Self { span, root_session }
     }
 
+    pub(crate) fn as_span(&self) -> &Span {
+        &self.span
+    }
+
     /// Called only at admission, before any content is attached.
     pub(crate) fn checkpoint(&self) -> Span {
         self.span.clone()
@@ -120,28 +138,6 @@ impl OpenSpan {
         span.attributes
             .push(text("codeagent.recovery", "unclean_exit"));
         span
-    }
-
-    pub(crate) fn body(&mut self, input: bool, body: &crate::content::Body, json: bool) {
-        let (key, trunc) = if input {
-            ("langfuse.observation.input", "codeagent.input.truncated")
-        } else {
-            ("langfuse.observation.output", "codeagent.output.truncated")
-        };
-        let value = body
-            .render(json)
-            .filter(|s| s.len() <= crate::content::LIMIT);
-        let omitted = value.is_none();
-        if let Some(value) = value {
-            self.span
-                .attributes
-                .push(attr(key, Value::StringValue(value)));
-        }
-        if omitted || body.truncated {
-            self.span
-                .attributes
-                .push(attr(trunc, Value::BoolValue(true)));
-        }
     }
 
     pub(crate) fn source(&mut self, key: &str, source: &str) {

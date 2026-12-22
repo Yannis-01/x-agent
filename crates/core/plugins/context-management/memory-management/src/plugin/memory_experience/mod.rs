@@ -65,6 +65,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_recall_dispatch_failed");
             debug!("memory_experience_recall_dispatch_failed");
         }
     }
@@ -77,6 +78,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_inject_event_dispatch_failed");
             debug!("memory_experience_inject_event_dispatch_failed");
         }
     }
@@ -89,6 +91,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             >(payload))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_feedback_event_dispatch_failed");
             debug!("memory_experience_feedback_event_dispatch_failed");
         }
     }
@@ -100,6 +103,7 @@ impl MemoryExperienceEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_experience_delete_dispatch_failed");
             debug!("memory_experience_delete_dispatch_failed");
         }
     }
@@ -246,6 +250,7 @@ fn start_prefetch(
                 }
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "memory_experience_prefetch_failed");
                 warn!(error = %error.kind(), "memory_experience_prefetch_failed");
                 Vec::new()
             }
@@ -666,6 +671,7 @@ fn register_feedback_listener(
                             if let Err(error) =
                                 experience.apply_feedback(&memory_dir, hit_paths, feedback_result)
                             {
+                                agent_telemetry::event!(Warn, "memory_experience_feedback_failed");
                                 warn!(error = %error.kind(), "memory_experience_feedback_failed");
                             }
                             let _ = experience.set_last_experience_hit_paths(Vec::new());
@@ -736,6 +742,7 @@ fn register_attachment_serializer(context: &PluginRunContext) {
         )
         .is_err()
     {
+        agent_telemetry::event!(Warn, "memory_experience_serializer_register_failed");
         warn!(
             attachment_subtype = ATTACHMENT_RELEVANT_EXPERIENCES,
             "memory_experience_serializer_register_failed"
@@ -785,6 +792,7 @@ impl Plugin for MemoryExperiencePlugin {
                 [FieldSpec::boolean("experienceEnabled")],
             );
             if let Err(error) = registry.register_fields(registration) {
+                agent_telemetry::event!(Warn, "memory_experience_settings_registration_failed");
                 warn!(error = %error, "memory_experience_settings_registration_failed");
             }
         }

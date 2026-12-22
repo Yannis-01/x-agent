@@ -110,6 +110,7 @@ fn one_tool_tools() -> Arc<MockToolPort> {
 }
 
 /// FI-07/FI-08：跨门后崩溃接管 → OutcomeUnknown，不盲重跑。
+// covers: AK-F-010, AK-F-013, UC-AK-04
 #[tokio::test]
 async fn post_gate_takeover_persists_unknown_without_rerun() {
     let store = Arc::new(MemoryRunStore::new());
@@ -203,6 +204,7 @@ async fn post_gate_takeover_persists_unknown_without_rerun() {
 }
 
 /// FI-10：新 Run 激活后旧 Run/旧 fence 写入全部 StaleRun。
+// covers: AK-F-012, UC-AK-03
 #[tokio::test]
 async fn stale_fence_writes_rejected_after_successor() {
     let store = Arc::new(MemoryRunStore::new());
@@ -279,6 +281,7 @@ async fn stale_fence_writes_rejected_after_successor() {
 }
 
 /// FI-08：未提交结果/异文结果使屏障拒绝，模型发送不增加。
+// covers: AK-F-011
 #[tokio::test]
 async fn barrier_blocks_uncommitted_and_mismatched_results() {
     let store = Arc::new(MemoryRunStore::new());
@@ -375,6 +378,7 @@ async fn barrier_blocks_uncommitted_and_mismatched_results() {
 }
 
 /// FI-06（门前）：裁决期间取消 → Cancelled，执行入口为零。
+// covers: UC-AK-03
 #[tokio::test]
 async fn cancel_before_gate_no_execution() {
     let store = Arc::new(MemoryRunStore::new());
@@ -419,6 +423,7 @@ async fn cancel_before_gate_no_execution() {
 }
 
 /// FI-06（门后）：执行期间取消且无可信回执 → OutcomeUnknown，不伪写 Cancelled。
+// covers: UC-AK-03, AK-F-010, UC-AK-04
 #[tokio::test]
 async fn cancel_after_gate_unknown_not_rewritten() {
     let store = Arc::new(MemoryRunStore::new());
@@ -472,6 +477,7 @@ async fn cancel_after_gate_unknown_not_rewritten() {
 }
 
 /// FI-09：正文增量曝光后断开（不支持续传）→ 不自动完整重发。
+// covers: AK-F-005, AK-F-011
 #[tokio::test]
 async fn exposed_partial_response_not_replayed() {
     let store = Arc::new(MemoryRunStore::new());
@@ -534,6 +540,7 @@ impl ContextAssembler for WrongRevisionAssembler {
 }
 type KernelError2 = core_contracts::agent_kernel::KernelError;
 
+// covers: AK-F-016
 #[tokio::test]
 async fn malicious_assembler_fails_closed() {
     let store = Arc::new(MemoryRunStore::new());
@@ -568,6 +575,7 @@ async fn malicious_assembler_fails_closed() {
 }
 
 /// FI-16：工具结果后达到轮次预算 → BudgetExceeded，无后续模型。
+// covers: AK-F-017
 #[tokio::test]
 async fn budget_exhaustion_after_tools_no_next_model() {
     let store = Arc::new(MemoryRunStore::new());
@@ -611,6 +619,7 @@ async fn budget_exhaustion_after_tools_no_next_model() {
 }
 
 /// 转向 Redirect：取消并收束旧 Run（RunSuperseded＋Cancelled），建立新 run_id＋新 fence。
+// covers: UC-AK-03, AK-F-012
 #[tokio::test]
 async fn redirect_supersedes_parked_run_with_new_fence() {
     let store = Arc::new(MemoryRunStore::new());
@@ -677,6 +686,7 @@ async fn redirect_supersedes_parked_run_with_new_fence() {
 
 /// 停泊 Run 取消收束（PR-7 缺口修复）：WaitingExternal 停泊后 abort 持久化 CancelRequested，
 /// resume 的新驱动必须从持久取消请求收束为 Cancelled（待审批 call 零执行），不回到 WaitingExternal。
+// covers: UC-AK-03, AK-F-013
 #[tokio::test]
 async fn parked_run_cancel_converges_on_resume() {
     let store = Arc::new(MemoryRunStore::new());
@@ -761,6 +771,7 @@ fn succeeded_receipt(call: &str, permit: &str) -> ToolReceipt {
 
 /// B1：门后取消必须先对账已跨门 call（可信回执→真实结果），再 Cancelled 终态；
 /// 跨门 call 不得记 Cancelled(permit=None)。
+// covers: UC-AK-03, AK-F-010
 #[tokio::test]
 async fn cancel_after_gate_settles_crossed_call_before_terminal() {
     let store = Arc::new(MemoryRunStore::new());
@@ -818,6 +829,7 @@ async fn cancel_after_gate_settles_crossed_call_before_terminal() {
 }
 
 /// M1：Pending 回执＝仍在执行→保持等待，不持久化 OutcomeUnknown；后续 Confirmed 才结算。
+// covers: AK-F-010, UC-AK-04
 #[tokio::test]
 async fn pending_receipt_waits_without_persisting_unknown() {
     let store = Arc::new(MemoryRunStore::new());
@@ -903,6 +915,7 @@ impl ContextAssembler for SpyAssembler {
     }
 }
 
+// covers: AK-F-016, UC-AK-03
 #[tokio::test]
 async fn successor_run_assembly_sees_prior_run_history() {
     let store = Arc::new(MemoryRunStore::new());
@@ -1038,6 +1051,7 @@ impl RunStore for BarrierConflictStore {
     }
 }
 
+// covers: AK-F-011, AK-F-012
 #[tokio::test]
 async fn barrier_revision_conflict_retries_then_completes() {
     let inner = Arc::new(MemoryRunStore::new());
@@ -1074,6 +1088,7 @@ async fn barrier_revision_conflict_retries_then_completes() {
 }
 
 /// M2：resume 从 RunStore 已提交事实读回用户输入（不用易失注册表）。
+// covers: AK-F-013
 #[tokio::test]
 async fn resume_reads_durable_input_from_store() {
     let store = Arc::new(MemoryRunStore::new());
@@ -1131,6 +1146,7 @@ async fn resume_reads_durable_input_from_store() {
 }
 
 /// M3：完整回复事实持久化全部工具意图（call_id+tool_name+arguments），接管可据此重核验。
+// covers: AK-F-006
 #[tokio::test]
 async fn reply_fact_persists_full_tool_intents() {
     let store = Arc::new(MemoryRunStore::new());

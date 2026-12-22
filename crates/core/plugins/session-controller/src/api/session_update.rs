@@ -110,7 +110,7 @@ async fn update(
     context: &cordis_plugin_sdk::Context,
     session_id: &str,
     request: SessionUpdateBody,
-) -> Result<serde_json::Value, ApiError> {
+) -> Result<super::session::SessionProjection, ApiError> {
     if request.metadata.is_some() || request.permission.is_some() {
         return Err(invalid_request("session update field is not supported"));
     }
@@ -161,9 +161,13 @@ async fn update(
     }
     // 写入之后重新读取会话：响应里的标题必须是写入后的实际显示值（占位标题按无操作处理）。
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
-    let mut response = super::session::session_json(&session);
+    let mut response = super::session::session_projection(session);
+    // 服务返回实际生效的模式，可能是插件定义的扩展值。
     if let Some(mode) = mode {
-        response["permission_mode"] = serde_json::Value::String(mode);
+        match serde_json::from_value(serde_json::json!(mode)) {
+            Ok(known) => response.session.permission_mode = Some(known),
+            Err(_) => response.custom_mode = Some(mode),
+        }
     }
     Ok(response)
 }

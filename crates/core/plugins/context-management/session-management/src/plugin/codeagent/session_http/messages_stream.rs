@@ -139,6 +139,11 @@ async fn display_messages(
         Ok(messages) if !messages.is_empty() => messages,
         Ok(_) => model_view,
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "session_display_messages_read_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: "codeagent_session",
                 session_id = session_id.as_str(),
@@ -519,13 +524,37 @@ pub(super) fn render_stream(
                 writer.push_byte(b',');
             }
             first_entry = false;
-            write_info(
+            // 早期分块可能只在首块记录模型身份，末块只记录用量和结束原因；合并后从整组解析。
+            let mut identity: Option<(String, String)> = None;
+            for &member_slot in &group.slots {
+                let member = snapshot.load(member_slot).map_err(store_api_error)?;
+                let model = member
+                    .head()
+                    .meta
+                    .get("modelId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                let provider = member
+                    .head()
+                    .meta
+                    .get("providerId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                if model.is_some() || provider.is_some() {
+                    identity = Some((model.unwrap_or_default(), provider.unwrap_or_default()));
+                    break;
+                }
+            }
+            write_info_with_identity(
                 &mut writer,
                 session_id,
                 &id,
                 created,
                 &last_message,
                 parent_id.as_deref(),
+                identity.as_ref().map(|(m, p)| (m.as_str(), p.as_str())),
             )?;
             if let Some(error) = writer.take_error() {
                 return Err(error);
@@ -756,7 +785,18 @@ fn write_merged_entry<W: JsonSink>(
     parent_id: Option<&str>,
 ) -> Result<(), ApiError> {
     let last = *messages.last().expect("merged entry has messages");
-    write_info(out, session_id, id, created, last, parent_id)?;
+    // 早期分块可能只在首块记录模型身份，末块只记录用量和结束原因；合并后从整组解析。
+    let pick = |key: &str| {
+        messages.iter().find_map(|m| {
+            m.head()
+                .meta
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|v| !v.is_empty())
+        })
+    };
+    let identity = pick("modelId").map(|model| (model, pick("providerId").unwrap_or("")));
+    write_info_with_identity(out, session_id, id, created, last, parent_id, identity)?;
     out.push_bytes(b",\"parts\":[");
     let mut first_part = true;
     let mut part_index = 0_u64;
@@ -832,6 +872,19 @@ pub(super) fn write_info<W: JsonSink>(
     message: &Message,
     parent_id: Option<&str>,
 ) -> Result<(), ApiError> {
+    write_info_with_identity(out, session_id, id, created, message, parent_id, None)
+}
+
+/// `identity`：合并多条同标识消息时，模型身份可能只记在首块上；调用方从整组解析后传入。
+fn write_info_with_identity<W: JsonSink>(
+    out: &mut W,
+    session_id: &str,
+    id: &str,
+    created: f64,
+    message: &Message,
+    parent_id: Option<&str>,
+    identity: Option<(&str, &str)>,
+) -> Result<(), ApiError> {
     out.push_bytes(b"{\"info\":{\"id\":");
     write_json_str(out, id);
     out.push_bytes(b",\"sessionID\":");
@@ -844,6 +897,29 @@ pub(super) fn write_info<W: JsonSink>(
             if let Some(parent) = parent_id {
                 out.push_bytes(b",\"parentID\":");
                 write_json_str(out, parent);
+            }
+            // 转录把模型身份放在消息头 meta；快速路径此前没有投影，历史回复会丢失模型信息。
+            let (model_override, provider_override) = match identity {
+                Some((model, provider)) => (Some(model), Some(provider)),
+                None => (None, None),
+            };
+            for (key, field, override_value) in [
+                ("modelId", "modelID", model_override),
+                ("providerId", "providerID", provider_override),
+            ] {
+                if let Some(id) = override_value.or_else(|| {
+                    message
+                        .head()
+                        .meta
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty())
+                }) {
+                    out.push_byte(b',');
+                    write_json_str(out, field);
+                    out.push_byte(b':');
+                    write_json_str(out, id);
+                }
             }
             if let Some(usage) = body.usage {
                 out.push_bytes(b",\"tokens\":{\"input\":");
@@ -929,12 +1005,20 @@ fn text_of(message: &Message) -> String {
 /// 结束原因。API 出错按契约记 `error`，正常结束记 `completed`。
 fn finish_of(body: &ConversationMessage) -> Option<&'static str> {
     if body.is_api_error {
-        Some("error")
-    } else if body.stop_reason.is_some() {
-        Some("completed")
-    } else {
-        None
+        return Some("error");
     }
+    match body.stop_reason.as_deref() {
+        None => None,
+        // 取消/断流/失败/被重试取代也是"有 stopReason"，但不能投影成 completed，
+        // 否则读历史时一次失败会显示成正常完成。与 messages.rs 的规则保持一致。
+        Some(reason) if is_non_success_stop(reason) => Some("error"),
+        Some(_) => Some("completed"),
+    }
+}
+
+/// 与 Runtime 写入侧的四个非成功终态常量保持一致。
+fn is_non_success_stop(reason: &str) -> bool {
+    matches!(reason, "cancelled" | "truncated" | "abandoned") || reason.starts_with("error:")
 }
 
 /// 摘要消息：压缩把整段历史替换成一条带 `isCompactSummary` 标记的用户消息。

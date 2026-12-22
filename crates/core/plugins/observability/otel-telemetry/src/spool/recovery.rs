@@ -130,7 +130,7 @@ fn restore(tx: &Transaction<'_>, slot: i64, cutoff: u64, removed: &mut usize) ->
         }
         count += batch.len();
         if let Some(route) = &logs
-            && let Some(body) = encoder.logs(&batch)
+            && let Some(body) = encoder.logs(&batch, Vec::new())
         {
             enqueue(tx, 0, Signal::Logs, route, latest, &body)?;
         }

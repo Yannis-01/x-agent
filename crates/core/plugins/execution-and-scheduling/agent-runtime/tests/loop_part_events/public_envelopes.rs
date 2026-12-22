@@ -21,6 +21,8 @@ struct SeenEnvelope {
 
 #[derive(Clone, Debug, PartialEq)]
 enum SeenPayload {
+    Started(String),
+    Completed(String),
     Delta(String),
     Block,
     ToolCompleted(String),
@@ -43,6 +45,30 @@ async fn run_public(chunks: fn() -> Vec<Chunk>) -> Vec<SeenEnvelope> {
         .inject("test.public-events", InjectSpec::none(), {
             let seen = seen.clone();
             move |ctx| {
+                let started = seen.clone();
+                ctx.on(Listener::<LlmReplyStartedEvent>::observer_sync(
+                    move |_, event| {
+                        record(
+                            &started,
+                            &event,
+                            SeenPayload::Started(event.properties.message_id.clone()),
+                        );
+                        Ok(())
+                    },
+                ))
+                .unwrap();
+                let completed = seen.clone();
+                ctx.on(Listener::<LlmReplyCompletedEvent>::observer_sync(
+                    move |_, event| {
+                        record(
+                            &completed,
+                            &event,
+                            SeenPayload::Completed(event.properties.message_id.clone()),
+                        );
+                        Ok(())
+                    },
+                ))
+                .unwrap();
                 let chunk_sink = seen.clone();
                 ctx.on(Listener::<LlmChunkReceivedEvent>::observer_sync(
                     move |_, event| {
@@ -104,15 +130,19 @@ async fn run_public(chunks: fn() -> Vec<Chunk>) -> Vec<SeenEnvelope> {
 #[tokio::test]
 async fn published_reply_events_carry_public_visibility_and_the_session() {
     let seen = run_public(text_stream).await;
-    let deltas: Vec<_> = seen
-        .iter()
-        .filter_map(|event| match &event.payload {
-            SeenPayload::Delta(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(deltas, ["hello ", "world"]);
-    assert!(seen.iter().any(|event| event.payload == SeenPayload::Block));
+    assert_eq!(
+        seen.iter()
+            .map(|event| event.payload.clone())
+            .collect::<Vec<_>>(),
+        [
+            SeenPayload::Started(MESSAGE_ID.into()),
+            SeenPayload::Block,
+            SeenPayload::Delta("hello ".into()),
+            SeenPayload::Delta("world".into()),
+            SeenPayload::Block,
+            SeenPayload::Completed(MESSAGE_ID.into()),
+        ]
+    );
     assert!(
         seen.iter()
             .all(|event| event.public && event.session.as_deref() == Some("s")),
@@ -131,12 +161,48 @@ async fn published_reply_events_carry_public_visibility_and_the_session() {
 #[tokio::test]
 async fn tool_completion_is_published_as_a_public_domain_event() {
     let seen = run_public(reasoning_and_tool_stream).await;
+    use SeenPayload::*;
+    let turn = [
+        Started(MESSAGE_ID.into()),
+        Block,
+        Delta("let me ".into()),
+        Delta("think".into()),
+        Block,
+        Delta(r#"{"text":"#.into()),
+        Block,
+        Completed(MESSAGE_ID.into()),
+        ToolCompleted("a".into()),
+    ];
     assert!(
-        seen.iter().any(|event| {
-            matches!(&event.payload, SeenPayload::ToolCompleted(id) if id == "a")
-                && event.public
-                && event.session.as_deref() == Some("s")
-        }),
-        "tool completion must appear among public events: {seen:?}"
+        seen.iter()
+            .all(|event| event.public && event.session.as_deref() == Some("s"))
+    );
+    assert_eq!(
+        seen.into_iter()
+            .map(|event| event.payload)
+            .collect::<Vec<_>>(),
+        [turn.clone(), turn].concat()
+    );
+}
+
+#[tokio::test]
+async fn first_delta_announces_a_headerless_reply_before_publication() {
+    let seen = run_public(stream_without_block_start).await;
+    let SeenPayload::Started(id) = &seen[0].payload else {
+        panic!("the reply must start before its first delta: {seen:?}");
+    };
+    assert!(!id.is_empty());
+    assert_eq!(
+        seen.iter()
+            .map(|event| event.payload.clone())
+            .collect::<Vec<_>>(),
+        [
+            SeenPayload::Started(id.clone()),
+            SeenPayload::Delta("甲".into()),
+            SeenPayload::Delta("乙".into()),
+            SeenPayload::Block,
+            SeenPayload::Block,
+            SeenPayload::Completed(id.clone()),
+        ]
     );
 }

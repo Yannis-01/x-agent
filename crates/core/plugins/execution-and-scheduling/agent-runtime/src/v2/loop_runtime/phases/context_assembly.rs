@@ -137,6 +137,11 @@ impl LoopEngine {
                 .and_then(|model| model.max_tokens),
         };
         let message_count = messages.len();
+        agent_telemetry::event!(
+            Debug,
+            "context_messages_selected",
+            message_count = message_count
+        );
         ctx.turn_mut().llm.request = LlmRequestState::Prepared(LlmRequest {
             request_id: RequestId::new(format!("{}:{turn_index}", ctx.input.run_id)),
             query_source: query_source.to_owned(),

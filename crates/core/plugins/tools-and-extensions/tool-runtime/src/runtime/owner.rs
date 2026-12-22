@@ -84,16 +84,17 @@ struct CurrentOwner {
 tokio::task_local! {
     static CURRENT_OWNER: CurrentOwner;
 }
-/// Physical callback ownership only. This scope supplies no caller identity,
-/// access policy or diagnostic parent, and is never inferred from model data.
-pub(super) async fn in_call_owner<F: std::future::Future>(
+/// The physical owner supplies no caller identity, policy or diagnostic parent.
+/// Capture the independently scoped trace here, before spawning a callback,
+/// rather than on the new task's first poll.
+pub(super) fn in_call_owner<F: Future>(
     host: Weak<HostInner>,
     owner: Arc<()>,
     future: F,
-) -> F::Output {
-    CURRENT_OWNER
-        .scope(CurrentOwner { host, owner }, future)
-        .await
+) -> impl Future<Output = F::Output> {
+    agent_telemetry::Scope::current().during(agent_observation::inherit_context(
+        CURRENT_OWNER.scope(CurrentOwner { host, owner }, future),
+    ))
 }
 pub(super) struct RegistrationAdmission<'a> {
     pub(super) host: &'a HostInner,

@@ -6,7 +6,7 @@
 //! 请求体按 `session.fork` 契约（`core-wire` 的 `SessionForkBody`）有 `messageID` / `customTitle` /
 //! `full` / `disablePersistence` 四个字段；内容形态（clone / 子代理）暂不经 HTTP 暴露，缺省为 clone。
 //! `disablePersistence` 为真时分叉出来的会话只存在于内存、不写转录。响应是分叉出来的会话对象，
-//! 投影规则与会话端点一致：先 `session_json`，再派发 `post/session/get` waterfall，由各领域补齐
+//! 投影规则与会话端点一致：先生成 Session 投影，再派发 `post/session/get` waterfall，由各领域补齐
 //! 自己负责的字段（例如从继承元数据解析出的顶层 `model`）。
 
 use std::io;
@@ -21,7 +21,7 @@ use core_contracts::SessionId;
 use core_wire::requests::session::{SessionForkBody, SessionForkPath};
 
 use super::super::session_view::{
-    check_session_id, dispatch_info_get_waterfall, session_error, session_json,
+    SessionInfoResponse, check_session_id, session_error, session_info,
 };
 
 /// 注册的 API 版本前缀；两个版本的会话端点参数与响应相同。
@@ -57,7 +57,7 @@ async fn fork_session(
     root: Context,
     session_id: String,
     body: SessionForkBody,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<SessionInfoResponse>, ApiError> {
     check_session_id(&session_id)?;
     let options = ForkOptions {
         at_anchor: body
@@ -80,8 +80,7 @@ async fn fork_session(
         .await
         .map_err(session_error)?;
     // 与会话查询端点同一条链路：领域补齐的字段（顶层 `model`、`tokens` 等）在分叉响应里同样可见。
-    let value = dispatch_info_get_waterfall(&root, session_json(&session)).await;
-    Ok(Json(value))
+    Ok(Json(session_info(&root, &session).await))
 }
 
 /// fork 的业务错误按语义映射状态码：源会话不存在 404，锚点/入参问题 400，落盘失败 500。

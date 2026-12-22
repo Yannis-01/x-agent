@@ -20,6 +20,7 @@ pub fn register_goal_context_serializer(attachments: &ContextAttachmentsService)
         Ok(()) => {}
         Err(SessionError::InvalidInput(_)) => {}
         Err(error) => {
+            agent_telemetry::event!(Warn, "goal_context_serializer_registration_failed");
             tracing::warn!(
                 target: "goal",
                 error = ?error,

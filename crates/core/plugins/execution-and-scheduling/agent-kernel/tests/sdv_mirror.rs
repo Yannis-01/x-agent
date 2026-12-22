@@ -31,6 +31,7 @@ async fn prepared<S: RunStore + ExecutionGrantMirrorWriter>(store: &S) -> u64 {
     lease.handle.accepted_revision
 }
 
+// covers: AK-F-009, AK-F-012
 sdv_dual!(mirror_allow_advances_revision_without_commit_seq, store, {
     prepared(&store).await;
     let before = facts(&store, "turn-1").await.len();
@@ -49,6 +50,7 @@ sdv_dual!(mirror_allow_advances_revision_without_commit_seq, store, {
     assert_eq!(revision(&store, "turn-1", "run-1").await, 3);
 });
 
+// covers: AK-F-009, AK-F-012
 sdv_dual!(mirror_replay_same_digest_returns_original_receipt, store, {
     prepared(&store).await;
     let write = mirror_allow_write(
@@ -64,6 +66,7 @@ sdv_dual!(mirror_replay_same_digest_returns_original_receipt, store, {
     assert_eq!(revision(&store, "turn-1", "run-1").await, 3);
 });
 
+// covers: AK-F-009, AK-F-012
 sdv_dual!(mirror_same_operation_different_digest_conflicts, store, {
     prepared(&store).await;
     let write = mirror_allow_write(
@@ -86,6 +89,7 @@ sdv_dual!(mirror_same_operation_different_digest_conflicts, store, {
     assert_eq!(error.code, KernelErrorCode::IdempotencyConflict);
 });
 
+// covers: AK-F-008, AK-F-009
 sdv_dual!(mirror_deny_blocks_the_gate, store, {
     prepared(&store).await;
     let deny = agent_runtime_contracts::agent_kernel::GrantMirrorWrite {
@@ -113,6 +117,7 @@ sdv_dual!(mirror_deny_blocks_the_gate, store, {
     assert_eq!(error.code, KernelErrorCode::CallNotApproved);
 });
 
+// covers: AK-F-008, AK-F-009
 sdv_dual!(mirror_pending_supersedes_an_active_grant, store, {
     prepared(&store).await;
     mirror_allow(&store, "turn-1", "run-1", "call-1", "grant-1", "op-mirror").await;
@@ -146,6 +151,7 @@ sdv_dual!(mirror_pending_supersedes_an_active_grant, store, {
     assert_eq!(error.code, KernelErrorCode::GrantRevoked);
 });
 
+// covers: AK-F-008, AK-F-012
 sdv_dual!(mirror_late_answer_of_an_old_run_is_stale, store, {
     let lease = admit(&store, "turn-1", "run-1", "op-admit").await;
     store
@@ -182,6 +188,7 @@ sdv_dual!(mirror_late_answer_of_an_old_run_is_stale, store, {
     assert_eq!(error.code, KernelErrorCode::StaleRun);
 });
 
+// covers: AK-F-009, AK-F-008
 sdv_dual!(mirror_rejects_argument_drift, store, {
     prepared(&store).await;
     let mut write = mirror_allow_write(

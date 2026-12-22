@@ -44,6 +44,7 @@ pub fn retrieve_telemetry(
 /// Emit the structured `cac_experience_retrieve` telemetry log.
 pub fn emit_retrieve_telemetry(result: &RetrievalResult, duration_ms: u64) {
     let telemetry = retrieve_telemetry(result, duration_ms);
+    agent_telemetry::event!(Info, "cac_experience_retrieve");
     tracing::info!(
         target: "codeagent_memory_experience",
         result_count = telemetry.result_count,
@@ -76,6 +77,7 @@ pub fn prefetch_collected_telemetry(
 /// Emit the structured `cac_experience_prefetch_collected` telemetry log.
 pub fn emit_prefetch_collected_telemetry(session_id: &str, count: usize, duration_ms: u64) {
     let telemetry = prefetch_collected_telemetry(session_id, count, duration_ms);
+    agent_telemetry::event!(Info, "cac_experience_prefetch_collected");
     tracing::info!(
         target: "codeagent_memory_experience",
         session_id_hash = telemetry.session_id_hash,

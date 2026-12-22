@@ -229,6 +229,11 @@ impl SessionArchiveApi for SessionArchive {
                         result.messages = result.messages.saturating_add(1_u32);
                     }
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_archive_cleanup_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),

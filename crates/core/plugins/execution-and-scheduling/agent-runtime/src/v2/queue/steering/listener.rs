@@ -73,6 +73,11 @@ where
         attachment.with_is_mute(input.is_mute)
     }));
     // 插队生效的证据：本轮装配确实取走了排队输入，它们会随附件写成会话里的附件消息。
+    agent_telemetry::event!(
+        Debug,
+        "steer_input_injected",
+        session_id = &payload.session_id
+    );
     tracing::debug!(
         target: crate::LOG_TARGET,
         session_id = %payload.session_id,

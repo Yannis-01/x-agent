@@ -418,6 +418,7 @@ where
                     .await
                     .is_err()
             {
+                agent_telemetry::event!(Warn, "hook.session_settings_preparation_failed");
                 tracing::warn!("hook.session_settings_preparation_failed");
             }
             let mut result = event_result(&engine, request.clone()).await;
@@ -450,6 +451,7 @@ async fn notify(
         .await
         .is_err()
     {
+        agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
         tracing::warn!("hook.notification_delivery_failed");
     }
 }

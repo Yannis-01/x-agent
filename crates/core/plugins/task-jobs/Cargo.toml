@@ -9,6 +9,7 @@ plugin_id = "task_jobs"
 logical_plugins = ["task_jobs"]
 
 [dependencies]
+agent-telemetry.workspace = true
 agent-plugin-http = { path = "../../../common/plugin-http" }
 axum = { version = "0.8" }
 core-runtime-services = { path = "../../contracts/core-runtime-services" }

@@ -722,6 +722,7 @@ impl ReleaseInstall {
         if build.validate().is_ok() && matches!(self.native_executable(build), Ok(Some(_))) {
             let directory = self.version_dir(build);
             if let Err(error) = fs::remove_dir_all(directory) {
+                agent_telemetry::event!(Warn, "failed to remove obsolete release");
                 tracing::warn!(kind = ?error.kind(), "failed to remove obsolete release");
             }
         }

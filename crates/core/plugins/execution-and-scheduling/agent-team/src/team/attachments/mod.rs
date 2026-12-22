@@ -221,16 +221,25 @@ fn register_serializer(
         .register_attachment_serialize_service(subtype, serializer)
     {
         Ok(()) => {}
-        Err(SessionError::InvalidInput(_)) => tracing::debug!(
-            target: crate::LOG_TARGET,
-            attachment_subtype = subtype,
-            "the attachment serializer is already registered; the first registration is kept"
-        ),
-        Err(_) => tracing::warn!(
-            target: crate::LOG_TARGET,
-            attachment_subtype = subtype,
-            "the attachment serializer could not be registered"
-        ),
+        Err(SessionError::InvalidInput(_)) => {
+            agent_telemetry::event!(
+                Debug,
+                "the attachment serializer is already registered; the first registration is kept",
+            );
+            tracing::debug!(
+                target: crate::LOG_TARGET,
+                attachment_subtype = subtype,
+                "the attachment serializer is already registered; the first registration is kept"
+            )
+        }
+        Err(_) => {
+            agent_telemetry::event!(Warn, "the attachment serializer could not be registered");
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                attachment_subtype = subtype,
+                "the attachment serializer could not be registered"
+            )
+        }
     }
 }
 

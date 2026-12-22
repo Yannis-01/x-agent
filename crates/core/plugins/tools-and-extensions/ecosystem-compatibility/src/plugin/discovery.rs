@@ -65,6 +65,7 @@ pub async fn discover_extensions(sources: &DiscoverySources) -> Vec<PathBuf> {
     }
     let current = std::env::current_dir().ok();
     let user_dir = sources.user_dir.clone();
+    agent_telemetry::event!(Debug, "scanning CodeAgent extension directories");
     tracing::debug!(
         target: LOG_TARGET,
         data_dir = %sources.data_dir.display(),
@@ -125,6 +126,7 @@ pub fn configured_extensions(config_paths: Vec<(PathBuf, PathBuf)>) -> Vec<PathB
             .get("extensions")
             .and_then(serde_json::Value::as_array)
         else {
+            agent_telemetry::event!(Warn, "extension config has no extensions array");
             tracing::warn!(
                 target = LOG_TARGET,
                 config = %config_path.display(),
@@ -232,6 +234,10 @@ pub async fn install_npm_extensions(
     let mut installed = Vec::new();
     for entry in entries {
         let Some(subprocess) = subprocess else {
+            agent_telemetry::event!(
+                Warn,
+                "CodeAgent npm extension is skipped because no subprocess service is mounted",
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 spec = %entry.spec,
@@ -254,6 +260,7 @@ pub async fn install_npm_extensions(
             && let Err(error) =
                 install_npm_extension(subprocess, &install_dir, &entry.spec, &entry.options).await
         {
+            agent_telemetry::event!(Warn, "CodeAgent npm extension install failed");
             tracing::warn!(
                 target = LOG_TARGET,
                 error = %error,
@@ -264,6 +271,7 @@ pub async fn install_npm_extensions(
         if let Some(entrypoint) = npm_entrypoint(&package_path) {
             installed.push(entrypoint);
         } else {
+            agent_telemetry::event!(Warn, "CodeAgent npm extension has no entrypoint");
             tracing::warn!(
                 target: LOG_TARGET,
                 "CodeAgent npm extension has no entrypoint"
@@ -543,6 +551,10 @@ pub fn plugin_ids(entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .filter_map(|entry| {
             let base = extension_id(entry);
             if base.starts_with(crate::EXTENSION_PREFIX) {
+                agent_telemetry::event!(
+                    Warn,
+                    "legacy extension is skipped because its id collides with the plugin extension prefix",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     entry = %entry.display(),

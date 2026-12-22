@@ -1,10 +1,11 @@
 //! One writer owns all in-flight state. Concurrent agent runs can interleave.
+mod business;
 mod content;
 mod facts;
 use crate::queue::Output;
 use crate::{
     diagnostics::Diagnostics,
-    wire::{OpenSpan, Span},
+    wire::{BodyField, OpenSpan, Span},
 };
 pub(crate) use facts::*;
 use std::{
@@ -28,7 +29,7 @@ impl Pending {
     fn finish(self, details: Details, outcome: Outcome, at: SystemTime) -> Span {
         let mut span = self.span.details(details);
         if let Some(input) = self.content.input {
-            span.body(true, &input, true);
+            span.body(BodyField::ToolArguments, &input);
         }
         if let Some((_, stats)) = self.phase {
             span = span.phase(&stats);
@@ -322,6 +323,10 @@ impl Traces {
         let Event { fact, at, tick } = event;
         let counts = &self.counts;
         match fact {
+            Fact::Business(entry) => {
+                output.business(self.business_log(*entry, at), counts);
+                true
+            }
             Fact::Content(data) => self.notice(*data, at, tick, output),
             Fact::Created(session) => {
                 if self.created.len() >= MAX_RUNS && !self.created.contains_key(&session) {

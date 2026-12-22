@@ -36,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
-    EntryType, SubSessionSummary, TranscriptError, TranscriptSummary,
+    EntryRecord, EntryType, Revision, SubSessionSummary, TranscriptError, TranscriptSummary,
 };
 use core_contracts::SessionId;
 use tokio::task::spawn_blocking;
@@ -45,6 +45,7 @@ use super::format::{entry_timestamp_millis, parse_record, parse_record_with_mess
 use super::layout::{Layout, SUBAGENTS_DIR, validate_session_id};
 use super::raw_scan::{plain_string, skip_json_value, skip_ws};
 use super::time::parse_iso8601_millis;
+use super::write_init::WriteStamp;
 
 pub(crate) use super::format::entry_message_count as message_count;
 
@@ -56,6 +57,19 @@ const TAIL_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// 子代理转录文件的文件名前缀。
 const AGENT_PREFIX: &str = "agent-";
 
+/// 列表扫描单文件结果：摘要之外携带读路径可复用的头尾事实。
+#[derive(Clone)]
+pub struct ScannedTranscript {
+    pub path: PathBuf,
+    pub summary: TranscriptSummary,
+    /// 文件身份快照；文件大小/mtime 变化后缓存失效。
+    pub stamp: Option<WriteStamp>,
+    /// 首条可解析记录是 system init 时的 init 条目。
+    pub init: Option<EntryRecord>,
+    /// 现代、非 branch 文件最后一条可解析记录的修订号；未知时为 None。
+    pub max_revision: Option<Revision>,
+}
+
 /// 扫描 `layout.projects_root()` 下的 `*/*.jsonl`，返回按 `updated_at` 降序的会话摘要；
 /// `limit` 为返回条数上限。失败语义见模块文档。
 ///
@@ -64,10 +78,10 @@ pub async fn scan_summaries(
     layout: &Layout,
     limit: Option<u32>,
 ) -> Result<Vec<TranscriptSummary>, TranscriptError> {
-    Ok(scan_summaries_with_paths(layout, limit)
+    Ok(scan_summaries_with_details(layout, limit)
         .await?
         .into_iter()
-        .map(|(_, summary)| summary)
+        .map(|scanned| scanned.summary)
         .collect())
 }
 
@@ -77,6 +91,19 @@ pub async fn scan_summaries_with_paths(
     layout: &Layout,
     limit: Option<u32>,
 ) -> Result<Vec<(PathBuf, TranscriptSummary)>, TranscriptError> {
+    Ok(scan_summaries_with_details(layout, limit)
+        .await?
+        .into_iter()
+        .map(|scanned| (scanned.path, scanned.summary))
+        .collect())
+}
+
+/// 与 [`scan_summaries`] 相同，同时返回每个文件的路径、init 条目与最大修订号，
+/// 供读路径复用这次头尾扫描，避免逐会话再次打开文件。
+pub async fn scan_summaries_with_details(
+    layout: &Layout,
+    limit: Option<u32>,
+) -> Result<Vec<ScannedTranscript>, TranscriptError> {
     let projects_root = layout.projects_root().to_path_buf();
     spawn_blocking(move || scan_root(&projects_root, limit))
         .await
@@ -92,7 +119,7 @@ pub async fn scan_summaries_with_paths(
 fn scan_root(
     projects_root: &Path,
     limit: Option<u32>,
-) -> Result<Vec<(PathBuf, TranscriptSummary)>, TranscriptError> {
+) -> Result<Vec<ScannedTranscript>, TranscriptError> {
     // 先 stat 再 read_dir：不依赖各平台对「路径是文件」报什么错误类别。
     match fs::metadata(projects_root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -100,7 +127,7 @@ fn scan_root(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(scan_error(projects_root, &error)),
     }
-    let mut scanned: Vec<(PathBuf, TranscriptSummary)> = Vec::new();
+    let mut scanned: Vec<ScannedTranscript> = Vec::new();
     let entries = fs::read_dir(projects_root).map_err(|error| scan_error(projects_root, &error))?;
     for entry in entries {
         let path = entry
@@ -111,11 +138,13 @@ fn scan_root(
             scan_project_dir(&path, &mut scanned)?;
         }
     }
-    scanned.sort_by(|(a_path, a), (b_path, b)| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-            .then_with(|| a_path.cmp(b_path))
+    scanned.sort_by(|left, right| {
+        right
+            .summary
+            .updated_at
+            .cmp(&left.summary.updated_at)
+            .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+            .then_with(|| left.path.cmp(&right.path))
     });
     if let Some(limit) = limit {
         scanned.truncate(limit as usize);
@@ -127,7 +156,7 @@ fn scan_root(
 /// （结果将不完整）。非会话文件与扫描失败的文件跳过（已记 `debug`）。
 fn scan_project_dir(
     dir: &Path,
-    scanned: &mut Vec<(PathBuf, TranscriptSummary)>,
+    scanned: &mut Vec<ScannedTranscript>,
 ) -> Result<(), TranscriptError> {
     let entries = fs::read_dir(dir).map_err(|error| scan_error(dir, &error))?;
     for entry in entries {
@@ -140,6 +169,10 @@ fn scan_project_dir(
         };
         let session_id = SessionId::from(stem);
         if validate_session_id(&session_id).is_err() {
+            agent_telemetry::event!(
+                Debug,
+                "skipped non-session file: file name is not a session id",
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -147,8 +180,8 @@ fn scan_project_dir(
             );
             continue;
         }
-        if let Some(summary) = scan_file(&path, &session_id) {
-            scanned.push((path, summary));
+        if let Some(scanned_file) = scan_file_details(&path, &session_id) {
+            scanned.push(scanned_file);
         }
     }
     Ok(())
@@ -277,8 +310,14 @@ fn agent_stem(path: &Path) -> Option<&str> {
     session_stem(path)?.strip_prefix(AGENT_PREFIX)
 }
 
-/// 扫描单个会话文件；任何 IO 错误，或非空却无一行可解析（损坏）→ `None`（已记 `debug`）。
+/// 扫描单个文件并只返回摘要（保留给子代理扫描与单测）。
 fn scan_file(path: &Path, session_id: &SessionId) -> Option<TranscriptSummary> {
+    scan_file_details(path, session_id).map(|scanned| scanned.summary)
+}
+
+/// 扫描单个会话文件，连同读路径可复用的头尾事实一起返回；任何 IO 错误，或非空却无一行
+/// 可解析（损坏）→ `None`（已记 `debug`）。
+fn scan_file_details(path: &Path, session_id: &SessionId) -> Option<ScannedTranscript> {
     let mut file = File::open(path)
         .map_err(|error| log_skip(path, &error))
         .ok()?;
@@ -287,9 +326,17 @@ fn scan_file(path: &Path, session_id: &SessionId) -> Option<TranscriptSummary> {
         .map_err(|error| log_skip(path, &error))
         .ok()?;
     let size = metadata.len();
+    let mtime_system = metadata.modified().ok();
     let mtime = mtime_millis(&metadata);
+    let stamp = Some(WriteStamp::new(size, mtime_system));
     if size == 0 {
-        return Some(empty_summary(session_id, mtime));
+        return Some(ScannedTranscript {
+            path: path.to_path_buf(),
+            summary: empty_summary(session_id, mtime),
+            stamp,
+            init: None,
+            max_revision: None,
+        });
     }
     let tail = scan_tail(&mut file, size)
         .map_err(|error| log_skip(path, &error))
@@ -298,33 +345,109 @@ fn scan_file(path: &Path, session_id: &SessionId) -> Option<TranscriptSummary> {
         TailOutcome::Summary {
             message_count,
             updated_at,
+            max_revision,
         } => {
-            let created_at = first_timestamp_forward(&mut file)
+            let head = scan_head(&mut file)
                 .map_err(|error| log_skip(path, &error))
                 .ok()?;
-            Some(TranscriptSummary {
-                session_id: session_id.clone(),
-                file_size: size,
-                message_count,
-                first_prompt: None,
-                created_at: created_at.unwrap_or(mtime),
-                updated_at: updated_at.unwrap_or(mtime),
+            let branch = head
+                .first_record
+                .as_ref()
+                .is_some_and(|record| is_branch_record(&record.entry));
+            let has_first_record = head.first_record.is_some();
+            let init = head
+                .first_record
+                .filter(|record| is_system_init(&record.entry));
+            let created_at = head.created_at.or_else(|| {
+                init.as_ref()
+                    .and_then(|record| entry_timestamp_millis(&record.entry))
+            });
+            let max_revision = if branch || !has_first_record {
+                None
+            } else {
+                max_revision
+            };
+            Some(ScannedTranscript {
+                path: path.to_path_buf(),
+                summary: TranscriptSummary {
+                    session_id: session_id.clone(),
+                    file_size: size,
+                    message_count,
+                    first_prompt: None,
+                    created_at: created_at.unwrap_or(mtime),
+                    updated_at: updated_at.unwrap_or(mtime),
+                },
+                stamp,
+                init,
+                max_revision,
             })
         }
         TailOutcome::Legacy => {
             let summary = scan_file_legacy(&mut file, session_id, size, mtime)
                 .map_err(|error| log_skip(path, &error))
                 .ok()?;
-            if summary.is_none() {
-                log_no_parseable_record(path, size);
+            match summary {
+                Some(summary) => Some(ScannedTranscript {
+                    path: path.to_path_buf(),
+                    summary,
+                    stamp,
+                    init: None,
+                    max_revision: None,
+                }),
+                None => {
+                    log_no_parseable_record(path, size);
+                    None
+                }
             }
-            summary
         }
         TailOutcome::Corrupt => {
             log_no_parseable_record(path, size);
             None
         }
     }
+}
+
+/// 首条可解析记录及其时间戳（保留旧口径：继续找到首个带时间戳的记录）。
+struct HeadScan {
+    first_record: Option<EntryRecord>,
+    created_at: Option<u64>,
+}
+
+fn scan_head(file: &mut File) -> io::Result<HeadScan> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(&mut *file);
+    let mut line = Vec::new();
+    let mut first_record: Option<EntryRecord> = None;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(HeadScan {
+                first_record,
+                created_at: None,
+            });
+        }
+        let Some(record) = parse_record(&line, 0) else {
+            continue;
+        };
+        if first_record.is_none() {
+            first_record = Some(record.clone());
+        }
+        if let Some(timestamp) = entry_timestamp_millis(&record.entry) {
+            return Ok(HeadScan {
+                first_record,
+                created_at: Some(timestamp),
+            });
+        }
+    }
+}
+
+fn is_branch_record(entry: &serde_json::Value) -> bool {
+    entry.get("type").and_then(serde_json::Value::as_str) == Some("branch")
+}
+
+fn is_system_init(entry: &serde_json::Value) -> bool {
+    entry.get("type").and_then(serde_json::Value::as_str) == Some("system")
+        && entry.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
 }
 
 /// 空文件是尚未写入条目的会话：0 条消息，首 / 末时间都取 mtime。
@@ -362,6 +485,7 @@ fn scan_file_legacy(
 }
 
 fn log_no_parseable_record(path: &Path, size: u64) {
+    agent_telemetry::event!(Debug, "skipped transcript file: no parseable record");
     tracing::debug!(
         target: LOG_TARGET,
         path = %path.display(),
@@ -370,31 +494,13 @@ fn log_no_parseable_record(path: &Path, size: u64) {
     );
 }
 
-/// 从文件开头按行正向扫描到首个可解析时间戳。
-fn first_timestamp_forward(file: &mut File) -> io::Result<Option<u64>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(&mut *file);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(None);
-        }
-        let Some(record) = parse_record(&line, 0) else {
-            continue;
-        };
-        if let Some(timestamp) = entry_timestamp_millis(&record.entry) {
-            return Ok(Some(timestamp));
-        }
-    }
-}
-
 /// 尾行回扫的结果。
 enum TailOutcome {
     /// 最近一条可解析记录带内部累积消息数：可直接产出摘要。
     Summary {
         message_count: u64,
         updated_at: Option<u64>,
+        max_revision: Option<Revision>,
     },
     /// 最近一条可解析记录没有内部累积消息数（旧文件）：需全文回退扫描。
     Legacy,
@@ -408,10 +514,12 @@ fn scan_tail(file: &mut File, size: u64) -> io::Result<TailOutcome> {
     let mut saw_record = false;
     let mut message_count: Option<u64> = None;
     let mut updated_at: Option<u64> = None;
+    let mut max_revision: Option<Revision> = None;
     while let Some(line) = lines.next_line()? {
         let Some((record, summary)) = parse_record_with_message_count(&line, 0) else {
             continue;
         };
+        max_revision.get_or_insert(record.revision);
         if !saw_record {
             saw_record = true;
             let Some(count) = summary else {
@@ -430,6 +538,7 @@ fn scan_tail(file: &mut File, size: u64) -> io::Result<TailOutcome> {
         Some(message_count) => TailOutcome::Summary {
             message_count,
             updated_at,
+            max_revision,
         },
         None => TailOutcome::Corrupt,
     })
@@ -649,6 +758,7 @@ fn scan_error(path: &Path, reason: impl fmt::Display) -> TranscriptError {
 
 /// 单文件 IO 错误的诊断：该文件被跳过，不影响其他文件。
 fn log_skip(path: &Path, error: &io::Error) {
+    agent_telemetry::event!(Debug, "skipped transcript file: read failed");
     tracing::debug!(
         target: LOG_TARGET,
         path = %path.display(),

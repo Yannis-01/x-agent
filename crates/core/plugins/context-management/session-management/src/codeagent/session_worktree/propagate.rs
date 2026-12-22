@@ -85,6 +85,10 @@ fn symlink_directories(original_cwd: &Path, worktree_path: &Path, entries: &[Str
         let res = std::os::unix::fs::symlink(&src, &dst);
         if res.is_err() {
             // Fixed-message warning only; never log absolute host paths or OS diagnostics.
+            agent_telemetry::event!(
+                Warn,
+                "worktree symlink directory skipped due to platform error",
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 "worktree symlink directory skipped due to platform error"

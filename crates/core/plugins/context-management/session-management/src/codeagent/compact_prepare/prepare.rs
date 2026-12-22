@@ -154,6 +154,11 @@ impl CompactPrepare {
             return;
         }
         // 触发了一次后台预生成：流程事件，记下触发它的两个数值。
+        agent_telemetry::event!(
+            Info,
+            "compact_prepare_generation_started",
+            session_id = &session_id,
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -265,6 +270,11 @@ impl CompactPrepare {
                 scope.cancellation.cancel();
                 true
             });
+        agent_telemetry::event!(
+            Info,
+            "compact_prepare_scope_discarded",
+            session_id = &session_id
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -324,6 +334,11 @@ impl CompactPrepare {
             };
             match decision {
                 Ok(result) => {
+                    agent_telemetry::event!(
+                        Info,
+                        "compact_prepare_delivered",
+                        session_id = &payload.session_id,
+                    );
                     tracing::info!(
                         target: LOG_TARGET,
                         session_id = %payload.session_id,
@@ -336,6 +351,11 @@ impl CompactPrepare {
                     tokio::time::sleep(WAIT_POLL_INTERVAL).await;
                 }
                 Err(reason) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "compact_prepare_not_delivered",
+                        session_id = &payload.session_id,
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = %payload.session_id,
@@ -689,27 +709,48 @@ impl GenerationTask {
     fn report(&self, outcome: GenerationOutcome, elapsed: Duration) {
         let elapsed_ms = elapsed.as_millis() as u64;
         match outcome {
-            GenerationOutcome::Ready => tracing::info!(
-                target: LOG_TARGET,
-                session_id = %self.session_id,
-                elapsed_ms,
-                "compact_prepare_summary_ready"
-            ),
+            GenerationOutcome::Ready => {
+                agent_telemetry::event!(
+                    Info,
+                    "compact_prepare_summary_ready",
+                    session_id = &self.session_id,
+                );
+                tracing::info!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    elapsed_ms,
+                    "compact_prepare_summary_ready"
+                )
+            }
             // 作用域失效（会话关闭、压缩完成、作用域数超限）会中止在途生成，属于正常流程。
-            GenerationOutcome::Aborted => tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %self.session_id,
-                elapsed_ms,
-                "compact_prepare_generation_aborted"
-            ),
-            GenerationOutcome::Failed(error_kind) => tracing::warn!(
-                target: LOG_TARGET,
-                session_id = %self.session_id,
-                elapsed_ms,
-                error_kind,
-                cooldown_ms = self.config.cooldown.as_millis() as u64,
-                "compact_prepare_generation_failed"
-            ),
+            GenerationOutcome::Aborted => {
+                agent_telemetry::event!(
+                    Debug,
+                    "compact_prepare_generation_aborted",
+                    session_id = &self.session_id,
+                );
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    elapsed_ms,
+                    "compact_prepare_generation_aborted"
+                )
+            }
+            GenerationOutcome::Failed(error_kind) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_prepare_generation_failed",
+                    session_id = &self.session_id,
+                );
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    elapsed_ms,
+                    error_kind,
+                    cooldown_ms = self.config.cooldown.as_millis() as u64,
+                    "compact_prepare_generation_failed"
+                )
+            }
         }
     }
 }

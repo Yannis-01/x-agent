@@ -104,6 +104,11 @@ async fn translate(
             continue;
         }
         let started = Instant::now();
+        agent_telemetry::event!(
+            Info,
+            "transcript_compat_translation_started",
+            session_id = session_id.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -115,6 +120,11 @@ async fn translate(
             .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Err(error) = &result {
+            agent_telemetry::event!(
+                Warn,
+                "transcript_compat_translation_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -125,6 +135,11 @@ async fn translate(
             );
             return Err(error.clone());
         }
+        agent_telemetry::event!(
+            Info,
+            "transcript_compat_translation_finished",
+            session_id = session_id.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -284,6 +299,11 @@ impl Transcript {
         };
         self.remember_selection(session_id, index);
         self.handover(session_id, &backend, &slot).await;
+        agent_telemetry::event!(
+            Info,
+            "transcript_compat_imported",
+            session_id = session_id.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -309,6 +329,7 @@ impl Transcript {
                 Ok(true) => removed = true,
                 Ok(false) => refused = true,
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "transcript_compat_legacy_delete_failed");
                     tracing::warn!(
                         target: LOG_TARGET,
                         backend_kind = %slot.kind(),
@@ -319,6 +340,7 @@ impl Transcript {
             }
         }
         if removed {
+            agent_telemetry::event!(Info, "transcript_compat_legacy_deleted");
             tracing::info!(target: LOG_TARGET, "transcript_compat_legacy_deleted");
         }
         match refused {
@@ -347,6 +369,7 @@ impl Transcript {
                 .map(|project| project.join(session_id.as_str()).join(HANDOVER_DIR)),
             Ok(None) => None,
             Err(_) => {
+                agent_telemetry::event!(Warn, "transcript_compat_handover_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     backend_kind = %slot.kind(),
@@ -359,6 +382,7 @@ impl Transcript {
             return;
         };
         if std::fs::create_dir_all(&directory).is_err() {
+            agent_telemetry::event!(Warn, "transcript_compat_handover_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 backend_kind = %slot.kind(),
@@ -367,17 +391,23 @@ impl Transcript {
             return;
         }
         match slot.handover_transcript(session_id, &directory).await {
-            Ok(true) => tracing::info!(
-                target: LOG_TARGET,
-                backend_kind = %slot.kind(),
-                "transcript_compat_handed_over"
-            ),
+            Ok(true) => {
+                agent_telemetry::event!(Info, "transcript_compat_handed_over");
+                tracing::info!(
+                    target: LOG_TARGET,
+                    backend_kind = %slot.kind(),
+                    "transcript_compat_handed_over"
+                )
+            }
             Ok(false) => {}
-            Err(_) => tracing::warn!(
-                target: LOG_TARGET,
-                backend_kind = %slot.kind(),
-                "transcript_compat_handover_failed"
-            ),
+            Err(_) => {
+                agent_telemetry::event!(Warn, "transcript_compat_handover_failed");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    backend_kind = %slot.kind(),
+                    "transcript_compat_handover_failed"
+                )
+            }
         }
     }
 }

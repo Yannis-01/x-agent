@@ -146,6 +146,10 @@ pub(crate) fn settle_task(
         usage: None,
     };
     if task_runtime.finish(handle, result).is_err() {
+        agent_telemetry::event!(
+            Warn,
+            "the task of a round that never started could not be settled",
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             "the task of a round that never started could not be settled"

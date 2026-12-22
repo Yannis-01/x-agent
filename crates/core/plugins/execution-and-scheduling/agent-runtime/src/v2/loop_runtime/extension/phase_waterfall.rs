@@ -47,6 +47,13 @@ impl LoopEngine {
             payload: ctx.phase_payload(),
         };
         let started = Instant::now();
+        agent_telemetry::event!(
+            Debug,
+            "loop_waterfall_started",
+            run_id = ctx.run_id(),
+            turn_id = &ctx.current_turn().turn_id,
+            session_id = &ctx.input.session_id,
+        );
         tracing::debug!(
             target: LOG_TARGET,
             waterfall = LoopPhaseWaterfall::NAME,
@@ -60,6 +67,13 @@ impl LoopEngine {
             .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
             .await
             .map_err(|error| error.to_string())?;
+        agent_telemetry::event!(
+            Debug,
+            "loop_waterfall_completed",
+            run_id = ctx.run_id(),
+            turn_id = &ctx.current_turn().turn_id,
+            session_id = &ctx.input.session_id,
+        );
         tracing::debug!(
             target: LOG_TARGET,
             waterfall = LoopPhaseWaterfall::NAME,

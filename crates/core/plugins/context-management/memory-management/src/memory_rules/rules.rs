@@ -185,6 +185,7 @@ impl MemoryRules {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
+            agent_telemetry::event!(Warn, "memory_rule_frontmatter_parse_failed");
             warn!(rule = %rule, "memory_rule_frontmatter_parse_failed");
         }
     }

@@ -1,6 +1,6 @@
 # Workflow 合同校验 Implementation Plan
 
-> **状态（2026-12-17）**：合同 15、发现 9、运行状态 10、受理 4、进度/控制/续跑 8、Boa 执行 7、工具 11、运行器 4、视图 6、准入 5、结构化返回 8、阶段事件 4、嵌套执行 5、嵌套文件型 4、服务门面 5、HTTP 9、续跑 6、门控 6、任务登记 6、子代理派发 3、布局 3——二十一个套件共 138 个用例全部通过；同一命令下插件生命周期套件 16 个用例通过。
+> **状态（2026-12-17）**：合同 15、发现 9、运行状态 10、受理 4、进度/控制/续跑 8、Boa 执行 7、工具 12、运行器 4、视图 6、准入 5、结构化返回 8、阶段事件 4、嵌套执行 5、嵌套文件型 4、服务门面 5、HTTP 9、续跑 6、门控 6、任务登记 6、子代理派发 3、布局 3——二十一个套件共 138 个用例全部通过；同一命令下插件生命周期套件 16 个用例通过。
 >
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -414,3 +414,10 @@ Expected: 全绿。
 - **目录按原子能力划分**：`contract/`（合同校验）、`execution/`（Boa 沙箱、配额、Schema、嵌套）、`runs/`（状态/归档/快照/受理/进度/控制/续跑）、`api/`（服务门面、工具、REST、视图）、`adapters/`（任务槽、子代理槽）；`discovery` / `layout` / `gate` / `plugin` 留在根。
 - **测试随源码**：21 个集成测试从 `execution-plans/tests/` 移到 `workflow/tests/`，由 execution-plans 的 `[[test]]` 显式指向（Cargo 要求测试目标属于某个包）。测试布局门禁通过。
 - **自装配（照 goal 的模块形式）**：装配逻辑从 execution-plans 的 `plugin.rs` 移到 `workflow/src/plugin.rs` 的 `mount`/`WorkflowConfig`；execution-plans 只在 apply 里调用一次，失败映射成插件装配错误。`Workflow` 工具与 7 条路由的注册、代次退出撤回都在 workflow 模块内。
+
+## M29 已落地（P0-1：结构化返回 + 子代理可见性）
+
+- `adapters/subagent_dispatch.rs`：请求带 `schema` 时，把子代理交回的 JSON 文本解析成对象；非 JSON、空内容按派发失败返回，失败文案稳定，再由执行器的 schema 校验决定形状。
+- `api/tool.rs`：`workflow_tool_visible` / `without_workflow_tool` / `visibility_listener` / `mount_visibility`；在 `pre/context` 里对 `query_source=subagent` 的会话删掉 `Workflow` 工具。
+- `plugin.rs`：`mount` 登记可见性监听器；登记失败按 `Visibility` 装配错误处理。
+- 测试：子代理派发 3→6（结构化解析、非 JSON、空内容），工具 11→12（子代理会话不可见）。

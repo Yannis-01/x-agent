@@ -412,6 +412,7 @@ impl ContextPersist {
     pub async fn register_capacity_control(&self) -> Result<bool, PersistToolResultError> {
         let Some(media_service) = &self.media else {
             // 媒体服务缺席（可选依赖）时落盘不可用：按设计降级保留原文。
+            agent_telemetry::event!(Warn, "context_persist_media_service_unavailable");
             tracing::warn!(
                 target: LOG_TARGET,
                 "context_persist_media_service_unavailable"
@@ -451,6 +452,11 @@ impl ContextPersist {
                 reason: PersistSkipReason::Exempted,
             },
             Preprocessed::EmptyReplaced { replacement } => {
+                agent_telemetry::event!(
+                    Debug,
+                    "context_persist_empty_result_replaced",
+                    session_id = request.session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = request.session_id.as_str(),
@@ -506,6 +512,11 @@ impl ContextPersist {
         emit_persist_started(&operation, &request, result_chars, threshold);
         let Some(media_service) = &self.media else {
             // 媒体服务缺席（可选依赖）时落盘不可用：按设计降级保留原文。
+            agent_telemetry::event!(
+                Warn,
+                "context_persist_media_service_unavailable",
+                session_id = request.session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = request.session_id.as_str(),
@@ -548,14 +559,21 @@ impl ContextPersist {
                         emit_total_cap_enforced(&request.session_id, request.source, &result)
                     }
                     Ok(None) => {}
-                    Err(error) => tracing::warn!(
-                        target: LOG_TARGET,
-                        session_id = request.session_id.as_str(),
-                        operation_id = operation.as_str(),
-                        failure_stage = error.failure_stage,
-                        errno = error.errno.as_deref().unwrap_or("none"),
-                        "context_persist_total_size_control_failed"
-                    ),
+                    Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "context_persist_total_size_control_failed",
+                            session_id = request.session_id.as_str(),
+                        );
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            session_id = request.session_id.as_str(),
+                            operation_id = operation.as_str(),
+                            failure_stage = error.failure_stage,
+                            errno = error.errno.as_deref().unwrap_or("none"),
+                            "context_persist_total_size_control_failed"
+                        )
+                    }
                 }
                 PersistenceOutcome::Persisted(persisted)
             }
@@ -672,6 +690,11 @@ impl ContextPersist {
         stats.chars_after = chars_after;
         emit_budget_enforced(session_id, operation, &stats);
         if let Err(error) = self.enforce_total_size().await {
+            agent_telemetry::event!(
+                Warn,
+                "context_persist_total_size_control_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id,
@@ -772,6 +795,11 @@ fn emit_persist_started(
     result_chars: usize,
     threshold_chars: usize,
 ) {
+    agent_telemetry::event!(
+        Debug,
+        "tool_result.storage.persist.started",
+        session_id = request.session_id.as_str(),
+    );
     tracing::debug!(
         target: LOG_TARGET,
         session_id = request.session_id.as_str(),
@@ -798,6 +826,11 @@ fn emit_persist_completed(
     persisted: &PersistedToolResult,
     duration_ms: u64,
 ) {
+    agent_telemetry::event!(
+        Info,
+        "tool_result.storage.persist.completed",
+        session_id = request.session_id.as_str(),
+    );
     tracing::info!(
         target: LOG_TARGET,
         session_id = request.session_id.as_str(),
@@ -821,6 +854,11 @@ fn emit_persist_failed(
     result_chars: usize,
     error: &PersistToolResultError,
 ) {
+    agent_telemetry::event!(
+        Warn,
+        "tool_result.storage.persist.failed",
+        session_id = request.session_id.as_str(),
+    );
     tracing::warn!(
         target: LOG_TARGET,
         session_id = request.session_id.as_str(),
@@ -843,6 +881,11 @@ fn emit_budget_skipped(
     reason: PersistSkipReason,
     result_chars: usize,
 ) {
+    agent_telemetry::event!(
+        Debug,
+        "tool_result.budget.skipped",
+        session_id = request.session_id.as_str(),
+    );
     tracing::debug!(
         target: LOG_TARGET,
         session_id = request.session_id.as_str(),
@@ -861,6 +904,11 @@ fn emit_total_cap_enforced(
     source: PersistSource,
     result: &EnforceMaxTotalSizeResult,
 ) {
+    agent_telemetry::event!(
+        Info,
+        "tool_result.storage.total_cap_enforced",
+        session_id = &session_id,
+    );
     tracing::info!(
         target: LOG_TARGET,
         session_id,
@@ -875,6 +923,11 @@ fn emit_total_cap_enforced(
 
 /// `tool_result.budget.enforced`（info）：批量路径的汇总事件。
 fn emit_budget_enforced(session_id: &str, operation: &str, stats: &BudgetEnforcementStats) {
+    agent_telemetry::event!(
+        Info,
+        "tool_result.budget.enforced",
+        session_id = &session_id
+    );
     tracing::info!(
         target: LOG_TARGET,
         session_id,

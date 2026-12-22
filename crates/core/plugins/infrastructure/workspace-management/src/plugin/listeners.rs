@@ -89,6 +89,7 @@ fn record(result: Result<(), crate::workspace::WorkspaceError>, event: &'static 
     if let Err(error) = result
         && error != crate::workspace::WorkspaceError::Unavailable
     {
+        agent_telemetry::event!(Warn, "workspace_session_event_failed");
         tracing::warn!(
             target: LOG_TARGET,
             error_type = crate::error_type(&error),

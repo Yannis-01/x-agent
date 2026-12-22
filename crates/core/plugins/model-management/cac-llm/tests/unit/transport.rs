@@ -92,7 +92,6 @@ fn transport() -> HttpTransport {
             Instant::now() + Duration::from_secs(5),
             "owner".into(),
         ),
-        model: "script-model".into(),
         active: Arc::new(|| true),
         require_current_route: false,
         has_model_content: |_| false,
@@ -232,4 +231,56 @@ async fn without_gate_transport_behavior_unchanged() {
     let signal = CancellationToken::new();
     let result = transport.send(encoded(), &timers, &signal).await;
     assert!(matches!(result, Err(SendFailure::Normalized(_))));
+}
+
+#[tokio::test]
+async fn model_send_omits_propagation_headers_without_changing_the_protocol_request() {
+    use axum::{Router, body::Bytes, routing::post};
+    use futures_util::StreamExt as _;
+    use http::{HeaderMap, header};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut transport = transport();
+    transport.endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    transport.client = crate::transport::http_client();
+    let mut encoded = encoded();
+    let body = encoded.body.clone();
+    let names = [
+        "TraceParent",
+        "TraceState",
+        "Baggage",
+        "X-CodeAgent-Journey-Id",
+        "X-CodeAgent-Trace-Context",
+    ];
+    encoded
+        .headers
+        .extend(names.map(|name| (name.to_owned(), "local-only".to_owned())));
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |headers: HeaderMap, bytes: Bytes| async move {
+            for name in names {
+                assert!(!headers.contains_key(name), "propagated {name}");
+            }
+            assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {CANARY}"));
+            assert_eq!(bytes.as_ref(), body.as_slice());
+            ([(header::CONTENT_TYPE, JSON)], "{}")
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (mut response, attempt) = transport
+        .send_frames(encoded, &timers(), &CancellationToken::new())
+        .await
+        .unwrap_or_else(|_| panic!("loopback response expected"));
+    assert_eq!(response.status_code, Some(200));
+    let frame = response
+        .frames
+        .next()
+        .await
+        .unwrap()
+        .unwrap_or_else(|_| panic!("JSON frame expected"));
+    assert_eq!(frame.data.as_slice(), b"{}");
+    attempt.finish();
+    server.abort();
 }

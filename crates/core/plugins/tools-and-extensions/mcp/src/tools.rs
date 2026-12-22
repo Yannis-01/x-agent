@@ -37,6 +37,7 @@ impl Drop for ToolSet {
     fn drop(&mut self) {
         for registration in &self.registrations {
             if let Err(error) = self.runtime.unregister(registration) {
+                agent_telemetry::event!(Warn, "an MCP tool could not be unregistered");
                 tracing::warn!(error = %error, "an MCP tool could not be unregistered");
             }
         }
@@ -277,6 +278,10 @@ pub(crate) fn register(
                 match discovery.register(scope, definition, options(), deferrable()) {
                     Ok(registration) => registrations.push(registration),
                     Err(ToolRuntimeError::Duplicate { name }) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "an MCP tool is skipped because its name is taken",
+                        );
                         tracing::warn!(%name, "an MCP tool is skipped because its name is taken");
                     }
                     Err(error) => {

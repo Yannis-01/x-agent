@@ -12,7 +12,7 @@ use configuration_and_feature_flags_contracts::{
 use cordis_plugin_sdk::{InjectSpec, PluginRunContext};
 
 pub(super) fn inject(config: &Config) -> InjectSpec {
-    match &config.0 {
+    match &config.source {
         Source::Hosted => InjectSpec::none()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>(),
@@ -22,7 +22,10 @@ pub(super) fn inject(config: &Config) -> InjectSpec {
 
 fn legacy() -> Result<Vec<Target>, ConfigError> {
     match Config::from_env()? {
-        Some(Config(Source::Explicit(target), _)) => Ok(vec![*target]),
+        Some(Config {
+            source: Source::Explicit(target),
+            ..
+        }) => Ok(vec![*target]),
         None => Ok(Vec::new()),
         _ => Err(ConfigError),
     }
@@ -50,7 +53,7 @@ pub(super) async fn load(
     ctx: &PluginRunContext,
     config: &Config,
 ) -> Result<Vec<Target>, ConfigError> {
-    if let Source::Explicit(target) = &config.0 {
+    if let Source::Explicit(target) = &config.source {
         return Ok(vec![(**target).clone()]);
     }
     let registry = ctx.service_snapshot::<ConfigSchemaRegistry>();

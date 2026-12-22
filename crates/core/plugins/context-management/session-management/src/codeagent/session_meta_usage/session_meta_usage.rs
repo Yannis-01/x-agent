@@ -133,6 +133,11 @@ impl SessionMetaUsage {
             Ok(Some(value)) if !value.is_null() => return,
             Ok(_) => {}
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_static_usage_read_failed",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -149,6 +154,11 @@ impl SessionMetaUsage {
             return;
         };
         let Some(meter) = &self.meter else {
+            agent_telemetry::event!(
+                Debug,
+                "session_static_usage_skipped",
+                session_id = &session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -159,6 +169,11 @@ impl SessionMetaUsage {
         };
         let Some(model) = model_service::session_model_or_transcript(&self.root, session_id).await
         else {
+            agent_telemetry::event!(
+                Debug,
+                "session_static_usage_skipped",
+                session_id = &session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -170,6 +185,11 @@ impl SessionMetaUsage {
         let estimated_prompt = match meter.api.estimate_messages(prompt, &model) {
             Ok(tokens) => tokens,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_static_usage_estimate_failed",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -190,6 +210,11 @@ impl SessionMetaUsage {
             expected_metadata_projection_revision: None,
         };
         if let Err(error) = self.meta.api.set_session_meta(params).await {
+            agent_telemetry::event!(
+                Warn,
+                "session_static_usage_write_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

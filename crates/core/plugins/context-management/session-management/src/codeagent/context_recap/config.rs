@@ -195,6 +195,11 @@ async fn workspace_view(
     let cwd = match session.api.get_cwd(session_id) {
         Ok(cwd) => cwd,
         Err(error) => {
+            agent_telemetry::event!(
+                Debug,
+                "recap_config_cwd_unavailable",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -213,6 +218,11 @@ async fn workspace_view(
     let workspace = match provider.bind_workspace(binding).await {
         Ok(workspace) => workspace,
         Err(error) => {
+            agent_telemetry::event!(
+                Debug,
+                "recap_config_workspace_unavailable",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -225,6 +235,11 @@ async fn workspace_view(
     let read = match provider.read_config(&workspace, None).await {
         Ok(read) => read,
         Err(error) => {
+            agent_telemetry::event!(
+                Debug,
+                "recap_config_unavailable",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -237,6 +252,11 @@ async fn workspace_view(
     match read {
         ConfigRead::Workspace(view) => Some(view),
         ConfigRead::Layer(_) => {
+            agent_telemetry::event!(
+                Debug,
+                "recap_config_not_a_workspace_view",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -255,6 +275,7 @@ fn layer_values(view: &WorkspaceConfigView, source: ConfigSource) -> Option<&Doc
         LayerStatus::Missing | LayerStatus::Disabled => None,
         // 该层文件解析失败：整层作废，本层不贡献值。
         LayerStatus::Invalid => {
+            agent_telemetry::event!(Debug, "recap_config_layer_invalid");
             tracing::debug!(target: LOG_TARGET, layer = ?source, "recap_config_layer_invalid");
             None
         }
@@ -274,6 +295,7 @@ pub fn auto_recap_enabled(view: &WorkspaceConfigView) -> bool {
         match value.as_bool() {
             Some(flag) => enabled = flag,
             None => {
+                agent_telemetry::event!(Debug, "recap_config_type_mismatch");
                 tracing::debug!(
                     target: LOG_TARGET,
                     layer = ?source,
@@ -297,6 +319,7 @@ pub fn global_language_from_view(view: &WorkspaceConfigView) -> Option<Language>
             continue;
         };
         let Some(raw) = value.as_str() else {
+            agent_telemetry::event!(Debug, "recap_config_type_mismatch");
             tracing::debug!(
                 target: LOG_TARGET,
                 layer = ?source,

@@ -5,7 +5,7 @@ use crate::hooks::{self, TerminalOutcome, filter_chunk};
 use crate::reasoning_policy::AgentPreference;
 use crate::transport::{HttpTransport, attempt_timers, model_request};
 use agent_model_inference_support::RequestBodyDebug;
-use agent_model_inference_support::observation::Truncation;
+use agent_model_inference_support::observation::{HttpAttemptStage, ModelHttpAttempt, Truncation};
 use cac_llm_contracts::ModelRequestView;
 use cac_llm_contracts::request_log::{AttemptEvent, observe_attempt};
 use core_contracts::{
@@ -18,7 +18,7 @@ use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, BlockHeader, CallFailure, CallMetadata, CallPurpose, Chunk,
     ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest, Endpoint,
     FirstFrameClass, HttpMethod, MessageContent, ModelReply, ProtocolCodec, Role, SendFailure,
-    SystemBlock, ThinkingConfig, Transport, TransportPreference,
+    SystemBlock, ThinkingConfig, TransportPreference,
 };
 use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
@@ -274,7 +274,21 @@ impl HttpsModelProvider {
             call,
             remaining_tokens,
         };
-        hooked_stream(self.clone(), codec, source, context).0
+        let mut provider = self.clone();
+        if provider.history.is_some()
+            && !self.defaults.replay_reasoning.unwrap_or_else(|| {
+                self.extensions
+                    .as_ref()
+                    .is_none_or(|options| options.allow_environment)
+                    && super::reasoning_history::enabled(&self.model, || {
+                        self.hook_bus()
+                            .map_or(serde_json::Value::Null, |bus| bus.reasoning_models())
+                    })
+            })
+        {
+            provider.history = None;
+        }
+        hooked_stream(provider, codec, source, context).0
     }
 
     /// 为本次 HTTP 出站绑定凭据、计时和取消令牌，返回上游帧及解码上下文。
@@ -292,6 +306,7 @@ impl HttpsModelProvider {
             model_access_contracts::inference::FrameStream,
             DecodeContext,
             Option<u16>,
+            ModelHttpAttempt,
         ),
         (ModelFailure, bool),
     > {
@@ -316,7 +331,6 @@ impl HttpsModelProvider {
             bearer: self.bearer.clone(),
             request_options: self.request_options.clone(),
             context: context.clone(),
-            model: self.model.clone(),
             active,
             require_current_route: self.codec.builtin.is_none(),
             has_model_content: self.codec.has_model_content,
@@ -328,8 +342,8 @@ impl HttpsModelProvider {
             crate::env_access::timeouts(encoded.streaming),
         );
         let signal = signal.clone();
-        let mut frames = transport
-            .send(encoded, &timers, &signal)
+        let (mut frames, observation) = transport
+            .send_frames(encoded, &timers, &signal)
             .await
             .map_err(|error| {
                 let rejected = matches!((&error, agent), (SendFailure::Raw(raw), Some(agent))
@@ -341,16 +355,17 @@ impl HttpsModelProvider {
             match first {
                 Ok(frame) => {
                     if let FirstFrameClass::Failure(failure) = codec.classify_first_frame(&frame) {
-                        return Err((preserve_status(failure.terminal, status), false));
+                        let failure = preserve_status(failure.terminal, status);
+                        observation.fail(HttpAttemptStage::Response, failure.category);
+                        return Err((failure, false));
                     }
                     frames.frames =
                         Box::pin(stream::once(async { Ok(frame) }).chain(frames.frames));
                 }
                 Err(raw) => {
-                    return Err((
-                        preserve_status(codec.normalize_error(raw).terminal, status),
-                        false,
-                    ));
+                    let failure = preserve_status(codec.normalize_error(raw).terminal, status);
+                    observation.fail(HttpAttemptStage::Response, failure.category);
+                    return Err((failure, false));
                 }
             }
         }
@@ -379,7 +394,7 @@ impl HttpsModelProvider {
             signal,
             transport,
         };
-        Ok((frames, decode, status))
+        Ok((frames, decode, status, observation))
     }
 }
 
@@ -594,6 +609,7 @@ async fn run_attempt(
         frames,
         decode,
         status,
+        observation,
         view,
         call,
     } = opened;
@@ -633,6 +649,11 @@ async fn run_attempt(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .unwrap_or_else(|| (Err(truncated_call_failure()), None));
+        // Settle the physical attempt before terminal hooks can request a replay.
+        match &result {
+            Ok(_) => observation.finish(),
+            Err(failure) => observation.fail(HttpAttemptStage::Response, failure.category),
+        }
         match settle_attempt(
             bus.as_deref(),
             &model,
@@ -672,6 +693,7 @@ struct OpenedAttempt {
     frames: model_access_contracts::inference::FrameStream,
     decode: DecodeContext,
     status: Option<u16>,
+    observation: ModelHttpAttempt,
     view: ModelRequestView,
     call: Option<AdapterCall>,
 }
@@ -785,10 +807,11 @@ async fn open_attempt(
         )
         .await
     {
-        Ok((frames, decode, status)) => Ok(OpenedAttempt {
+        Ok((frames, decode, status, observation)) => Ok(OpenedAttempt {
             frames,
             decode,
             status,
+            observation,
             view,
             call,
         }),

@@ -219,6 +219,20 @@ impl<'a> CallLog<'a> {
             .diagnostics
             .and_then(|p| p.cause)
             .and_then(|cause| serde_json::to_value(cause).ok());
+        agent_telemetry::event!(
+            Info,
+            "model_api_call",
+            optional_run_id = runtime_run_id(self.context),
+            optional_session_id = self.context.session_id.as_ref().map(|id| id.as_str()),
+            optional_turn_id = self.context.turn_id.as_ref().map(|id| id.as_str()),
+            model = true,
+            duration_ms = millis(self.started.elapsed()),
+            first_token_ms = ttft,
+            input_tokens = usage.map(|u| u.input_tokens),
+            output_tokens = usage.map(|u| u.output_tokens),
+            cache_read = usage.map(|u| u.cached_input_tokens),
+            cache_create = wire.cache_create,
+        );
         tracing::info!(
             target: MODEL_API_CALL_LOG_TARGET,
             request_id = self.request_id.to_string().as_str(),

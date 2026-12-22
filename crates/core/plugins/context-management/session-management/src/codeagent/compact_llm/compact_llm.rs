@@ -222,6 +222,11 @@ impl CompactLlm {
                 phase,
             ) else {
                 // 无可再裁内容：这一阶段既不进 CompactTiming 也不重试，留一条 debug 说明原因。
+                agent_telemetry::event!(
+                    Debug,
+                    "compact_llm_prompt_too_long_recovery_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -281,6 +286,11 @@ impl CompactEngine for CompactLlm {
             {
                 Either::Left(((outcome, elapsed), remaining_trace)) => match outcome {
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Info,
+                            "compact_llm_trace_abandoned",
+                            session_id = &session_id,
+                        );
                         tracing::info!(
                             target: LOG_TARGET,
                             session_id = %session_id,
@@ -382,19 +392,29 @@ fn log_summary(
     outcome: &Result<CompactSummary, CompactError>,
 ) {
     match outcome {
-        Ok(reply) => tracing::info!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            summary_chars = reply.text.chars().count(),
-            output_tokens = reply.output_tokens,
-            "compact_llm_summary_generated"
-        ),
-        Err(error) => tracing::warn!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            error = ?error,
-            "compact_llm_summary_failed"
-        ),
+        Ok(reply) => {
+            agent_telemetry::event!(
+                Info,
+                "compact_llm_summary_generated",
+                session_id = &session_id,
+            );
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                summary_chars = reply.text.chars().count(),
+                output_tokens = reply.output_tokens,
+                "compact_llm_summary_generated"
+            )
+        }
+        Err(error) => {
+            agent_telemetry::event!(Warn, "compact_llm_summary_failed", session_id = &session_id);
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "compact_llm_summary_failed"
+            )
+        }
     }
 }
 
@@ -404,6 +424,7 @@ fn log_trace(
     started: Instant,
     trace: &Option<(String, u64)>,
 ) {
+    agent_telemetry::event!(Info, "compact_llm_trace_finished", session_id = &session_id);
     tracing::info!(
         target: LOG_TARGET,
         session_id = %session_id,
@@ -510,6 +531,11 @@ impl SummaryClient for RuntimeSummaryClient {
                     // 只记长度与耗时，不记提示词、转录与回复正文。
                     let started = Instant::now();
                     let mut usage_output_tokens = 0_u64;
+                    agent_telemetry::event!(
+                        Info,
+                        "compact_llm_model_call_started",
+                        session_id = &session_id,
+                    );
                     tracing::info!(
                         target: LOG_TARGET,
                         session_id = %session_id,
@@ -542,6 +568,11 @@ impl SummaryClient for RuntimeSummaryClient {
                                         _ => {}
                                     }
                                 }
+                                agent_telemetry::event!(
+                                    Info,
+                                    "compact_llm_model_call_finished",
+                                    session_id = &session_id,
+                                );
                                 tracing::info!(
                                     target: LOG_TARGET,
                                     session_id = %session_id,
@@ -554,6 +585,11 @@ impl SummaryClient for RuntimeSummaryClient {
                                 return Ok(CompactSummary { text, output_tokens });
                             }
                             Chunk::Finish(Err(failure)) => {
+                                agent_telemetry::event!(
+                                    Warn,
+                                    "compact_llm_model_call_failed",
+                                    session_id = &session_id,
+                                );
                                 tracing::warn!(
                                     target: LOG_TARGET,
                                     session_id = %session_id,
@@ -573,6 +609,11 @@ impl SummaryClient for RuntimeSummaryClient {
                             _ => {
                                 if first_chunk_ms.is_none() {
                                     first_chunk_ms = Some(elapsed_ms(started));
+                                    agent_telemetry::event!(
+                                        Debug,
+                                        "compact_llm_model_first_chunk",
+                                        session_id = &session_id,
+                                    );
                                     tracing::debug!(
                                         target: LOG_TARGET,
                                         session_id = %session_id,

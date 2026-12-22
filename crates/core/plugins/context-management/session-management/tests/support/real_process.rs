@@ -26,11 +26,12 @@ use codeagent_plugin_session_management::plugin::codeagent::context::{
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::scan_facts_service;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_plugin_sdk::{Context, FiberHandle, FiberState, Plugin, Runtime};
+use cordis_plugin_sdk::{Context, FiberHandle, FiberState, Plugin, ResourceError, Runtime};
 use core_contracts::SessionId;
 use model_access_contracts::inference::{AdapterMessage, ContentBlock, MessageContent, Role};
 
@@ -107,6 +108,11 @@ pub async fn boot_with_settings(
         Duration::ZERO,
         WRITE_LIMIT,
     ));
+    fibers.push(
+        root.plugin(ScanFactsPlugin(Arc::clone(&store)), ())
+            .await
+            .unwrap(),
+    );
     root.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
@@ -160,6 +166,33 @@ pub async fn boot_with_settings(
     }
 }
 
+/// 测试装配：把 JsonlStore 的列表扫描事实以 Cordis 服务发布，覆盖生产 `transcript-jsonl` 的接线。
+struct ScanFactsPlugin(Arc<JsonlStore>);
+
+impl Plugin for ScanFactsPlugin {
+    type Config = ();
+    type Input = Arc<JsonlStore>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        "test-transcript-list-facts"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::clone(&self.0))
+    }
+
+    async fn apply(
+        &self,
+        context: cordis_plugin_sdk::PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context.provide(Arc::new(scan_facts_service(Arc::clone(input))))?;
+        Ok(())
+    }
+}
+
 /// 在进程上再挂一个插件，随进程一起卸载。
 pub async fn mount<P: Plugin>(process: &mut Process, plugin: P, config: P::Config) {
     let fiber = process
@@ -201,16 +234,29 @@ pub async fn append(process: &Process, session_id: &SessionId, message: Message)
 
 /// 跑一轮对话并等到结束。
 pub async fn run_turn(process: &Process, session_id: &SessionId, prompt: &str) {
+    run_turn_with_model(process, session_id, prompt, None).await;
+}
+
+/// 跑一轮并等到结束。model 显式声明模型身份时，Runtime 会把它写进回复消息的
+/// modelId / providerId；未声明时与生产一致，由模型服务按会话解析。
+pub async fn run_turn_with_model(
+    process: &Process,
+    session_id: &SessionId,
+    prompt: &str,
+    model: Option<agent_runtime_contracts::execution_and_scheduling::ModelRef>,
+) {
     let runtime_service = process
         .root
         .service_snapshot::<AgentRuntimeService>()
         .expect("the agent runtime publishes its service");
+    let mut options = AgentOptions::new("a".into(), "assistant");
+    options.presenter.model = model;
     let receipt = runtime_service
         .api
         .run_agent(RunAgentRequest::new(
             session_id.clone(),
             Prompt::text(prompt),
-            AgentOptions::new("a".into(), "assistant"),
+            options,
         ))
         .await
         .expect("the run is accepted");

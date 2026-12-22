@@ -757,6 +757,10 @@ impl LifecycleInner {
                 task_id.as_ref(),
                 CancelOrigin::Shutdown,
             );
+            agent_telemetry::event!(
+                Warn,
+                "an accepted member round could not be registered in the ledger",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %team_name,
@@ -823,6 +827,10 @@ impl LifecycleInner {
         let task_id = match self.task_runtime.register(registration, None) {
             Ok(receipt) => receipt.handle.task_id,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "a member round could not be registered in the task registry",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     team_name,
@@ -836,6 +844,10 @@ impl LifecycleInner {
         if let Err(error) =
             write_member_task(&*self.archive, team_name, &member.name, &task_id).await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the task id of a member round could not be written back to the roster",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -854,6 +866,10 @@ impl LifecycleInner {
     /// 收场属于成员终止与代次退出路径。
     async fn discard_pointer(&self, team_name: &str, member: &Member, session_id: &SessionId) {
         if let Err(error) = self.identity.unbind(session_id).await {
+            agent_telemetry::event!(
+                Warn,
+                "the membership pointer of a member that never started could not be removed",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -987,6 +1003,7 @@ impl LifecycleInner {
             outcome,
         };
         if self.history.record(&record).await.is_err() {
+            agent_telemetry::event!(Warn, "the task history entry could not be appended");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %round.team_name,
@@ -1022,6 +1039,10 @@ impl LifecycleInner {
             },
             result,
         ) {
+            agent_telemetry::event!(
+                Warn,
+                "the task of a settled member round could not be finished in the task registry",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %round.team_name,
@@ -1119,6 +1140,10 @@ impl LifecycleInner {
     /// 会话由 `wake_leader` 从档案读（裁决 96），这里不再先看一遍名册里的 `leader_session`。
     async fn wake_settled_leader(&self, manifest: &TeamManifest, member_name: &str, prompt: &str) {
         let Some(options) = lock(&self.leader_options).get(&manifest.name).cloned() else {
+            agent_telemetry::event!(
+                Warn,
+                "the coordinator has not supplied the leader options of this team; the idle report waits for the leader's next turn",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %manifest.name,
@@ -1129,6 +1154,10 @@ impl LifecycleInner {
         };
         // 结算路径没有异步接收方：唤醒失败只记日志（直接调 `wake_leader` 的调用方仍拿到错误）。
         if let Err(error) = self.wake_leader(&manifest.name, options, prompt).await {
+            agent_telemetry::event!(
+                Warn,
+                "the leader could not be woken after a member round settled",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name = %manifest.name,
@@ -1155,6 +1184,10 @@ impl LifecycleInner {
     ) -> Result<bool, AgentTeamError> {
         let manifest = self.archive.load(team_name).await?;
         let Some(leader_session) = manifest.leader_session else {
+            agent_telemetry::event!(
+                Warn,
+                "the team archive does not record the leader session; the idle report waits for the leader's next turn",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -1191,6 +1224,11 @@ impl LifecycleInner {
             Ok(_) => Ok(true),
             // 排队输入已满：本轮不唤醒，汇报仍在邮箱里等 leader 下次空闲（设计约定的降级）。
             Err(AgentError::QueueFull) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the leader input queue is full; the wake-up is skipped and the report stays in the mailbox",
+                    session_id = &leader_session,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %leader_session,
@@ -1202,6 +1240,11 @@ impl LifecycleInner {
             // 别的形状。这是一次装配口径不一致，不是本轮结算的失败——汇报仍在邮箱里，记一条固定
             // WARN 后按"本轮不唤醒"处理（装配契约见设计 §14.1）。
             Err(AgentError::AgentOptionsConflict) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the leader instance was assembled with different agent options; the wake-up is skipped and the report stays in the mailbox",
+                    session_id = &leader_session,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %leader_session,
@@ -1259,6 +1302,10 @@ impl LifecycleInner {
             return Ok(false);
         }
         let Some(leader_session) = manifest.leader_session.clone() else {
+            agent_telemetry::event!(
+                Warn,
+                "the team archive does not record the leader session; the member wake-up is skipped",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 team_name,
@@ -1279,6 +1326,10 @@ impl LifecycleInner {
         {
             Ok(receipt) => receipt,
             Err(AgentError::QueueFull) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the member input queue is full; the message stays in the mailbox",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     team_name,
@@ -1293,6 +1344,10 @@ impl LifecycleInner {
             .set_status(team_name, &member.name, MemberStatus::Running)
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "the member status could not be set to running after a wake-up",
+            );
             tracing::warn!(
                 target = crate::LOG_TARGET,
                 team_name,
@@ -1784,6 +1839,10 @@ fn outcome_reason(outcome: LoopOutcome) -> &'static str {
 
 /// 记一条结算失败：结算没有接收方，日志是唯一出口；属性只放稳定错误码与两个名字。
 fn log_settle_failure(round: &MemberRound, error: &AgentTeamError) {
+    agent_telemetry::event!(
+        Warn,
+        "a settled member round could not be written back to the team"
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         team_name = %round.team_name,

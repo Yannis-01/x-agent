@@ -316,6 +316,11 @@ impl ContextPromptSuggestion {
             match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Main) {
                 Ok(model) => return model,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "suggestion_session_model_unavailable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -352,6 +357,11 @@ impl ContextPromptSuggestion {
         let messages = match retry_once(|| self.session_messages_once(session_id)) {
             Ok(messages) => messages,
             Err((first, second)) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "suggestion_session_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -426,6 +436,11 @@ impl ContextPromptSuggestion {
             Ok(Err(failure)) => {
                 // 预期内的运维失败（超时、限流、不可用、过载）记 warn，其余记 error。
                 if expected_operational_failure(failure.category) {
+                    agent_telemetry::event!(
+                        Warn,
+                        "suggestion_model_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::event!(
                         target: LOG_TARGET,
                         Level::WARN,
@@ -435,6 +450,11 @@ impl ContextPromptSuggestion {
                         "suggestion_model_failed"
                     );
                 } else {
+                    agent_telemetry::event!(
+                        Error,
+                        "suggestion_model_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::event!(
                         target: LOG_TARGET,
                         Level::ERROR,
@@ -447,6 +467,11 @@ impl ContextPromptSuggestion {
                 return Err(SuggestionError(REASON_MODEL_FAILED.to_owned()));
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "suggestion_model_timed_out",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -465,6 +490,11 @@ impl ContextPromptSuggestion {
             return Err(Self::suppressed(reason.as_str()));
         }
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        agent_telemetry::event!(
+            Info,
+            "suggestion_generated",
+            session_id = session_id.as_str()
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -499,6 +529,11 @@ impl ContextPromptSuggestion {
         let cwd = match self.session.api.get_cwd(session_id) {
             Ok(cwd) => cwd,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "suggestion_settings_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -525,6 +560,11 @@ impl ContextPromptSuggestion {
         {
             Ok(mode) => mode == PLAN_MODE_ID,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "suggestion_permission_mode_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),

@@ -654,6 +654,7 @@ impl ReleaseQueryRuntime {
         let Some(installer) = legacy_installer_fallback(packages, &self.config, preferred) else {
             return result;
         };
+        agent_telemetry::event!(Info, "preparing legacy installer fallback");
         tracing::info!(target: "codeagent_updates", version = %installer.version, package_type = %installer.package_type, "preparing legacy installer fallback");
         self.prepare_selected(
             online, operation, preferred, &installer, profile, progress, forced,

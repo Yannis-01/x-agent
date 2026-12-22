@@ -38,6 +38,7 @@ pub(crate) fn publish<E: McpEvent>(
         properties,
     );
     if let Err(error) = context.emit::<E>(envelope) {
+        agent_telemetry::event!(Debug, "an MCP notification event cannot be dispatched");
         tracing::debug!(
             %error,
             event = E::NAME,

@@ -136,6 +136,7 @@ pub fn rollback_consolidation_lock(memory_dir: &str, prior_mtime_ms: i64) {
         if let Err(error) = fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
+            agent_telemetry::event!(Warn, "memory_dream_lock_rollback_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = ?error.kind(),
@@ -155,6 +156,7 @@ pub fn rollback_consolidation_lock(memory_dir: &str, prior_mtime_ms: i64) {
             file.set_modified(target)
         });
     if let Err(error) = result {
+        agent_telemetry::event!(Warn, "memory_dream_lock_rollback_failed");
         warn!(
             target: "codeagent_memory_dream",
             error_kind = ?error.kind(),

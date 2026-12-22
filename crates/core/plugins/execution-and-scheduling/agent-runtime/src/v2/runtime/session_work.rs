@@ -194,6 +194,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
 
     /// 隔离不能确定执行状态的会话，保留未确认令牌。
     pub(super) fn fault(&self, error: AgentError) {
+        agent_telemetry::event!(
+            Error,
+            "runtime_session_requires_review",
+            session_id = &self.session_id,
+        );
         tracing::error!(session_id=%self.session_id,instance_generation=self.generation,?error,"runtime_session_requires_review");
         let mut state = self.state.lock().unwrap();
         state.fault = Some(error);
@@ -374,6 +379,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ) {
         self.permission_wait_epoch.fetch_add(1, Ordering::SeqCst);
         state.active_run = Some(ActiveRun {
+            pending_observation: crate::v2::observation::Observation::run(
+                self.session_id.as_str(),
+                run_id.as_str(),
+                input.incoming.clone(),
+            ),
             run_id,
             cancellation_token,
             compatibility,

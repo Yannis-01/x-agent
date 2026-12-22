@@ -372,6 +372,10 @@ impl PluginAgentProvider {
                     definition.name = parts.join(":");
                     // 同一个插件里有多份文件声明了同一个名称时，先扫描到的生效。
                     if agents.iter().any(|known| known.name == definition.name) {
+                        agent_telemetry::event!(
+                            Warn,
+                            "subagent definition in a plugin skipped because an earlier file declares the same name",
+                        );
                         tracing::warn!(
                             agent = %definition.name,
                             "subagent definition in a plugin skipped because an earlier file declares the same name"
@@ -382,10 +386,13 @@ impl PluginAgentProvider {
                 }
                 // 没有声明名称的 Markdown 不是子代理定义。
                 Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    reason = %error,
-                    "subagent definition in a plugin skipped"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(Warn, "subagent definition in a plugin skipped");
+                    tracing::warn!(
+                        reason = %error,
+                        "subagent definition in a plugin skipped"
+                    )
+                }
             }
         }
         agents
