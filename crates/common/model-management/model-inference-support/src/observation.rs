@@ -1,5 +1,8 @@
 //! 请求作用域内的协议观测数据。只携带日志需要的标识、计数和时间。
 
+mod http_attempt;
+pub use http_attempt::{HttpAttemptStage, ModelHttpAttempt, strip_model_trace_headers};
+
 use core_contracts::{ModelFailure, ModelFailureDetail};
 use std::{
     future::Future,
