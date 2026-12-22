@@ -31,12 +31,12 @@ impl Inner {
             .await
         {
             Ok(decision) => Some(decision),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Warn, "context_hook_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = E::NAME,
-                    error = ?error,
+                    "error.type" = "hook",
                     "context_hook_failed"
                 );
                 None
@@ -104,12 +104,12 @@ impl Inner {
                 // 明细回填之后分类才有值：memory / skills 取对应明细的 tokens 之和。
                 Self::apply_detail_categories(data);
             }
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Warn, "context_hook_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = ContextAnalyzeEvent::NAME,
-                    error = ?error,
+                    "error.type" = "hook",
                     "context_hook_failed"
                 )
             }

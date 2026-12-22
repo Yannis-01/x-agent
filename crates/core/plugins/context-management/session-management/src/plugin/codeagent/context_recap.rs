@@ -162,12 +162,12 @@ impl Plugin for ContextRecapPlugin {
                         sessions,
                     )));
             }
-            Err(error) => {
+            Err(_) => {
                 // 配置服务缺席：开关按默认（启用）判定，语言回退中文。
                 agent_telemetry::event!(Debug, "recap_settings_unavailable");
                 tracing::debug!(
                     target: LOG_TARGET,
-                    error = %error,
+                    { "error.type" = "settings_read" },
                     "recap_settings_unavailable"
                 );
                 recap = recap
@@ -201,13 +201,13 @@ fn register_config_fields(registry: Option<&ConfigSchemaRegistry>) {
         );
         return;
     };
-    if let Err(error) = config::register_fields(registry) {
+    if config::register_fields(registry).is_err() {
         agent_telemetry::event!(Warn, "recap_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
             owner = PLUGIN_NAME,
             key = config::AUTO_RECAP_ENABLED_KEY,
-            error = ?error,
+            "error.type" = "settings_registration",
             "recap_settings_registration_failed"
         );
     }
@@ -251,7 +251,7 @@ fn start_auto_recap(owner: &PluginRunContext, recap: ContextRecap, session_id: S
     );
     let session = match owner.service_snapshot::<SessionService>() {
         Ok(session) => session,
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(
                 Debug,
                 "recap_generation_not_started",
@@ -260,7 +260,7 @@ fn start_auto_recap(owner: &PluginRunContext, recap: ContextRecap, session_id: S
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %error,
+                "error.type" = "service_unavailable",
                 "recap_generation_not_started"
             );
             return;

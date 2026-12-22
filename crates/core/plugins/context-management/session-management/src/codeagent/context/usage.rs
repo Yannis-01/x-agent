@@ -35,7 +35,7 @@ impl Context {
         };
         let view = match inner.messages(session_id, None) {
             Ok(view) => view,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "context_usage_messages_unavailable",
@@ -44,7 +44,7 @@ impl Context {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "session_read",
                     "context_usage_messages_unavailable"
                 );
                 return;
@@ -56,8 +56,8 @@ impl Context {
         let usage = match meter.api.get_last_api_usage(session_id, &view.messages) {
             Ok(Some(usage)) => usage,
             Ok(None) => return,
-            Err(error) => {
-                log_meter_error("context_usage_unavailable", session_id, error);
+            Err(_) => {
+                log_meter_error("context_usage_unavailable", session_id);
                 return;
             }
         };
@@ -120,7 +120,7 @@ impl Context {
                 )
             })
             .unwrap_or_default();
-        if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(
+        if let Err(_publish) = inner.run.context().emit::<ContextUsageEvent>(
             public_envelope_for::<ContextUsageEvent, _>(session_id, payload).with_tags(tags),
         ) {
             agent_telemetry::event!(
@@ -131,7 +131,7 @@ impl Context {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "publish",
                 "context_usage_publish_failed"
             );
         }

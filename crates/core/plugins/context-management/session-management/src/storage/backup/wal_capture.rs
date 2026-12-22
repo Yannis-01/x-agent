@@ -346,7 +346,7 @@ impl WalGeneration {
             tracing::debug!(
                 target: LOG_TARGET,
                 wal_segment = name.as_deref().unwrap_or("unavailable"),
-                error.type = io_error_kind(kind),
+                "error.type" = io_error_kind(kind),
                 "superseded_wal_segment_not_removed"
             );
         }

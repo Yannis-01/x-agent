@@ -137,13 +137,13 @@ fn register_config_fields(context: &PluginRunContext) {
         );
         return;
     };
-    if let Err(error) = cleanup::register_fields(&registry) {
+    if cleanup::register_fields(&registry).is_err() {
         agent_telemetry::event!(Warn, "session_archive_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
             owner = cleanup::SETTINGS_OWNER,
             key = CLEANUP_PERIOD_KEY,
-            error = ?error,
+            "error.type" = "settings_registration",
             "session_archive_settings_registration_failed"
         );
     }
@@ -153,11 +153,11 @@ fn register_config_fields(context: &PluginRunContext) {
 fn cleanup_period_source(context: &PluginRunContext) -> Option<Arc<dyn CleanupPeriodSource>> {
     match context.service_snapshot::<SettingsProvider>() {
         Ok(provider) => Some(Arc::new(GlobalCleanupPeriod::new((*provider).clone()))),
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Debug, "session_archive_settings_unavailable");
             tracing::debug!(
                 target: LOG_TARGET,
-                error = %error,
+                { "error.type" = "settings_read" },
                 "session_archive_settings_unavailable"
             );
             None

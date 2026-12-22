@@ -371,13 +371,13 @@ impl Inner {
     fn meter(&self) -> Option<Arc<ContextTokenMeterService>> {
         match service_snapshot::<ContextTokenMeterService>(&self.run) {
             Ok(meter) => Some(meter),
-            Err(error) => {
+            Err(_) => {
                 // 计量服务缺席（未挂本 crate 的 context_token_meter 适配器）：分类按 0 记录并留痕。
                 if !METER_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
                     agent_telemetry::event!(Debug, "context_token_meter_absent");
                     tracing::debug!(
                         target: LOG_TARGET,
-                        error = ?error,
+                        { "error.type" = "service_unavailable" },
                         "context_token_meter_absent"
                     );
                 }
@@ -414,14 +414,14 @@ impl Inner {
     ) -> Vec<ToolSchema> {
         let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
-            Err(error) => {
+            Err(_) => {
                 // 工具目录缺席（未挂 tool-runtime）：按空清单组装并记一次 debug。
                 if !TOOL_CATALOG_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
                     agent_telemetry::event!(Debug, "tool_catalog_absent", session_id = &session_id);
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = %session_id,
-                        error = ?error,
+                        "error.type" = "service_unavailable",
                         "tool_catalog_absent"
                     );
                 }
@@ -430,12 +430,12 @@ impl Inner {
         };
         match catalog.api.list_tools(session_id, agent, model).await {
             Ok(tools) => tools,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Warn, "tool_catalog_unavailable", session_id = &session_id);
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "tool_catalog",
                     "tool_catalog_unavailable"
                 );
                 Vec::new()
@@ -452,7 +452,7 @@ impl Inner {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "session_cwd_unavailable"
                 );
                 None
@@ -543,7 +543,13 @@ impl ContextApi for Context {
             self.inner.clear_system_prompt_override(session_id);
             self.inner.tool_phase.end(session_id);
             // 上下文已释放：提示词分段缓存同样失效，失败只记日志、不回滚删除。
-            if let Err(error) = self.inner.prompt.api.invalidate_sections(session_id) {
+            if self
+                .inner
+                .prompt
+                .api
+                .invalidate_sections(session_id)
+                .is_err()
+            {
                 agent_telemetry::event!(
                     Warn,
                     "prompt_sections_invalidate_failed",
@@ -552,7 +558,7 @@ impl ContextApi for Context {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "prompt_invalidation",
                     "prompt_sections_invalidate_failed"
                 );
             }
@@ -587,8 +593,8 @@ impl ContextContextApi for Context {
             let usage = match self.inner.meter() {
                 Some(meter) => match meter.api.get_last_api_usage(session_id, &view.messages) {
                     Ok(usage) => usage,
-                    Err(error) => {
-                        log_meter_error("context_usage_unavailable", session_id, error);
+                    Err(_) => {
+                        log_meter_error("context_usage_unavailable", session_id);
                         None
                     }
                 },
@@ -748,7 +754,7 @@ fn block_bucket(block: &MessageBlock, is_assistant: bool) -> usize {
 }
 
 /// 计量服务在场但计量失败：记一次 debug，调用方按 0 记录。
-fn log_meter_error(event: &'static str, session_id: &SessionId, error: impl std::fmt::Debug) {
+fn log_meter_error(event: &'static str, session_id: &SessionId) {
     if METER_ERROR_LOGGED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -757,7 +763,7 @@ fn log_meter_error(event: &'static str, session_id: &SessionId, error: impl std:
         target: LOG_TARGET,
         session_id = %session_id,
         event,
-        error = ?error,
+        "error.type" = "meter",
         "context_meter_failed"
     );
 }

@@ -340,12 +340,12 @@ impl Compact {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error_code,
+                    error_code = if error_code == ABORTED_CODE { ABORTED_CODE } else { "takeover_failed" },
                     "compact_manual_takeover_failed"
                 );
                 ManualTakeover::Failed(takeover_error_from_decision(&error_code, &reason))
             }
-            Err(hook_error) => {
+            Err(_) => {
                 // 事件链本身失败（其它订阅方返回错误）：这次手动压缩按失败结束，错误正文不带入。
                 agent_telemetry::event!(
                     Warn,
@@ -366,7 +366,7 @@ impl Compact {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?hook_error,
+                    "error.type" = "hook",
                     "compact_manual_requested_hook_failed"
                 );
                 ManualTakeover::Failed(CompactError::Engine(TAKEOVER_UNSUCCESSFUL.to_owned()))
@@ -379,7 +379,7 @@ impl Compact {
     /// 操作标识取接管结果的标识，与响应式插件在生成摘要前发布的 `started` 相同。
     fn publish_taken_over_success(&self, session_id: &SessionId, committed: &CompactionCommitted) {
         let summary_text = committed.summary_text.clone();
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
@@ -391,9 +391,9 @@ impl Compact {
                 ))
         {
             agent_telemetry::event!(Warn, "compaction_delta_publish_failed");
-            tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_delta_publish_failed");
         }
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -415,7 +415,7 @@ impl Compact {
             tracing::warn!(
                 target: LOG_TARGET,
                 operation_id = %committed.operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compaction_ended_publish_failed"
             );
         }
@@ -439,7 +439,7 @@ impl Compact {
                 Some(compact_error_kind(failure).to_owned()),
             ),
         };
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -461,7 +461,7 @@ impl Compact {
             tracing::warn!(
                 target: LOG_TARGET,
                 operation_id = %takeover_operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compaction_ended_publish_failed"
             );
         }
@@ -486,7 +486,7 @@ impl Compact {
                 },
             ),
         };
-        if let Err(publish) = self
+        if let Err(_publish) = self
             .run
             .context()
             .emit::<CompactCompletedEvent>(envelope_for::<CompactCompletedEvent, _>(
@@ -509,7 +509,7 @@ impl Compact {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?publish,
+                "error.type" = "publish",
                 "compact_completed_publish_failed"
             );
         }
@@ -517,7 +517,7 @@ impl Compact {
 
     /// 手动压缩开始时发布 `compaction/started`（auto 路径由 compact-auto 自己发布）。
     fn publish_started(&self, session_id: &SessionId, operation_id: &str, trigger: CompactTrigger) {
-        if let Err(error) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
@@ -529,7 +529,7 @@ impl Compact {
                 ))
         {
             agent_telemetry::event!(Warn, "compaction_started_publish_failed");
-            tracing::warn!(target: LOG_TARGET, error = ?error, "compaction_started_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_started_publish_failed");
         }
     }
 
@@ -558,7 +558,7 @@ impl Compact {
         // 成功时先发一条全文 delta（与 compact-auto 一致：不做真实增量，
         // 提交完成后把整段摘要作为单条 delta 推送），再发 ended。
         if let Some(text) = &summary_text
-            && let Err(publish) =
+            && let Err(_publish) =
                 self.run
                     .context()
                     .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
@@ -570,10 +570,10 @@ impl Compact {
                     ))
         {
             agent_telemetry::event!(Warn, "compaction_delta_publish_failed");
-            tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_delta_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_delta_publish_failed");
         }
         let recent = summary_text.as_deref().and_then(recent_interaction_trace);
-        if let Err(publish) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
@@ -592,7 +592,7 @@ impl Compact {
                 ))
         {
             agent_telemetry::event!(Warn, "compaction_ended_publish_failed");
-            tracing::warn!(target: LOG_TARGET, error = ?publish, "compaction_ended_publish_failed");
+            tracing::warn!(target: LOG_TARGET, { "error.type" = "publish" }, "compaction_ended_publish_failed");
         }
     }
 }

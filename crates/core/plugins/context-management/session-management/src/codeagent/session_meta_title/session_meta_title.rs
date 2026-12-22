@@ -550,7 +550,7 @@ impl SessionMetaTitle {
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::meta_error_type(&error),
                 "session_meta_title_first_prompt_failed"
             );
         }
@@ -653,7 +653,7 @@ impl SessionMetaTitle {
         tracing::warn!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
-            error = ?error,
+            "error.type" = crate::diagnostics::meta_error_type(error),
             "session_meta_title_generation_failed"
         );
     }
@@ -709,7 +709,7 @@ impl SessionMetaTitle {
             other => Err(other),
         }) {
             Ok(model) => model,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "session_meta_title_model_unavailable",
@@ -718,7 +718,7 @@ impl SessionMetaTitle {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = "model_selection",
                     "session_meta_title_model_unavailable"
                 );
                 return ModelAttempt::unavailable();
@@ -764,7 +764,7 @@ impl SessionMetaTitle {
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
-            language = language.as_ref().map(|language| language.0.as_str()),
+            has_language = language.is_some(),
             "session_meta_title_language"
         );
         // 候选不合格时补一次带更硬约束的请求：模型偶尔会把用户消息抄成标题或写成一段解答，
@@ -981,7 +981,7 @@ impl SessionMetaTitle {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = payload.session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::meta_error_type(&error),
                     "session_meta_title_gate_projection_unavailable"
                 );
                 rejection(format!("title projection unavailable: {error:?}"))
@@ -1043,7 +1043,7 @@ impl SessionMetaTitle {
             .await?
         {
             Some(MetaValue::String(text)) => Ok(Some(text)),
-            Some(other) => {
+            Some(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "session_meta_title_field_not_text",
@@ -1053,7 +1053,7 @@ impl SessionMetaTitle {
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
                     field = name,
-                    value = %other,
+                    "error.type" = "type_mismatch",
                     "session_meta_title_field_not_text"
                 );
                 Ok(None)

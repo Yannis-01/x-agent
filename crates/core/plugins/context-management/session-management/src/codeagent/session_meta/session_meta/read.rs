@@ -146,7 +146,7 @@ impl SessionMeta {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error.type = "read_failed",
+                    "error.type" = "read_failed",
                     "session_meta_projection_baseline_read_failed"
                 );
                 (MetaSnapshot::new(), MetaCheckpoint::default(), 1, true)
@@ -368,7 +368,7 @@ impl SessionMeta {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error.type = "checkpoint_unavailable",
+                    "error.type" = "checkpoint_unavailable",
                     "session_meta_projection_baseline_read_failed"
                 );
                 None

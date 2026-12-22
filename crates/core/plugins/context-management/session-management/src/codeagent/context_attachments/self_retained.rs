@@ -58,7 +58,7 @@ impl ContextAttachments {
     fn meter(&self, session_id: &SessionId) -> Option<Arc<ContextTokenMeterService>> {
         match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => Some(meter),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "attachment_self_retained_meter_absent",
@@ -67,7 +67,7 @@ impl ContextAttachments {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "service_unavailable",
                     "attachment_self_retained_meter_absent"
                 );
                 None
@@ -136,7 +136,7 @@ impl ContextAttachments {
                 attachment_subtype::TOKEN_USAGE,
                 format!("Current context usage: {tokens} tokens."),
             )),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "attachment_token_usage_unavailable",
@@ -145,7 +145,7 @@ impl ContextAttachments {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "token_estimate",
                     "attachment_token_usage_unavailable"
                 );
                 None
@@ -164,7 +164,7 @@ impl ContextAttachments {
     ) -> Option<Vec<ToolSchema>> {
         let catalog = match self.run.service_snapshot::<ToolCatalogService>() {
             Ok(catalog) => catalog,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "attachment_self_retained_tool_catalog_absent",
@@ -173,7 +173,7 @@ impl ContextAttachments {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "service_unavailable",
                     "attachment_self_retained_tool_catalog_absent"
                 );
                 return None;
@@ -182,7 +182,7 @@ impl ContextAttachments {
         // 自留项按会话解析工具清单，不带代理身份：用量口径与会话级一致即可。
         match catalog.api.list_tools(session_id, None, model).await {
             Ok(tools) => Some(tools),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "attachment_self_retained_tool_catalog_unavailable",
@@ -191,7 +191,7 @@ impl ContextAttachments {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "tool_catalog",
                     "attachment_self_retained_tool_catalog_unavailable"
                 );
                 None

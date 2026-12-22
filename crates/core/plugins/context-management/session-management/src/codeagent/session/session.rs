@@ -202,7 +202,7 @@ impl Session {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = %error,
+                    "error.type" = crate::diagnostics::io_error_type(&error),
                     "session_swap_dir_cleanup_failed"
                 );
             }
@@ -219,7 +219,7 @@ impl Session {
                 agent_telemetry::event!(Warn, "session_swap_root_cleanup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = %error,
+                    { "error.type" = crate::diagnostics::io_error_type(&error) },
                     "session_swap_root_cleanup_failed"
                 );
             }
@@ -361,7 +361,7 @@ impl Session {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::transcript_error_type(&error),
                 "session_transcript_flush_failed"
             );
         }

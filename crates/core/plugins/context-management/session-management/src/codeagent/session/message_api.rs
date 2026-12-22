@@ -293,7 +293,7 @@ impl Session {
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
                         landed = failure.landed,
-                        error = ?failure.error,
+                        "error.type" = crate::diagnostics::message_write_error_type(&failure.error),
                         "session_edit_truncated_after_persist_failure"
                     );
                 }

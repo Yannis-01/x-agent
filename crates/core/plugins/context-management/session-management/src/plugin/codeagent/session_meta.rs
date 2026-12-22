@@ -330,12 +330,12 @@ fn now_ms() -> u64 {
 
 impl CordisMetaEvents {
     fn emit<E: Event>(&self, payload: E::Args) {
-        if let Err(error) = self.ctx.emit::<E>(payload) {
+        if let Err(_publish) = self.ctx.emit::<E>(payload) {
             agent_telemetry::event!(Warn, "session_meta_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = E::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_meta_event_emit_failed"
             );
         }
@@ -372,7 +372,7 @@ impl MetaEventPort for CordisMetaEvents {
                                     tracing::warn!(
                                         target: LOG_TARGET,
                                         session_id = %session_id,
-                                        error.type = "poisoned",
+                                        "error.type" = "poisoned",
                                         "session_meta_change_override_lost"
                                     );
                                 }
@@ -396,7 +396,7 @@ impl MetaEventPort for CordisMetaEvents {
                             tracing::warn!(
                                 target: LOG_TARGET,
                                 session_id = %session_id,
-                                error.type = "poisoned",
+                                "error.type" = "poisoned",
                                 "session_meta_change_override_lost"
                             );
                             None
@@ -438,12 +438,12 @@ impl MetaEventPort for CordisMetaEvents {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let envelope = envelope_for::<SessionMetaCreateEvent, _>(session_id, payload);
-            if let Err(error) = self.ctx.parallel::<SessionMetaCreateEvent>(envelope).await {
+            if let Err(_publish) = self.ctx.parallel::<SessionMetaCreateEvent>(envelope).await {
                 agent_telemetry::event!(Warn, "session_meta_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionMetaCreateEvent::NAME,
-                    error = %error,
+                    "error.type" = "publish",
                     "session_meta_event_emit_failed"
                 );
             }

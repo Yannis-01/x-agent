@@ -239,7 +239,7 @@ impl ContextPromptOptimize {
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error = ?error,
+                        "error.type" = crate::diagnostics::session_error_type(&error),
                         "prompt_optimize_session_cwd_unavailable"
                     );
                 }
@@ -278,7 +278,7 @@ impl ContextPromptOptimize {
         if let (Some(selector), Some(session_id)) = (self.selector.as_ref(), session_id) {
             match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Small) {
                 Ok(model) => return Some(model),
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(
                         Debug,
                         "prompt_optimize_session_model_unavailable",
@@ -287,7 +287,7 @@ impl ContextPromptOptimize {
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error = ?error,
+                        "error.type" = "model_selection",
                         "prompt_optimize_session_model_unavailable"
                     );
                 }

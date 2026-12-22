@@ -101,7 +101,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
     }
 
     fn emit_cwd_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload) {
-        if let Err(error) = self
+        if let Err(_publish) = self
             .ctx
             .emit::<SessionCwdChangeEvent>(envelope_for::<SessionCwdChangeEvent, _>(
                 session_id, payload,
@@ -111,7 +111,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_worktree_cwd_event_emit_failed"
             );
         }
@@ -124,7 +124,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
     ) -> BoxFuture<'a, ()> {
         let envelope = envelope_for::<SessionCwdChangeSyncEvent, _>(session_id, payload);
         Box::pin(async move {
-            if let Err(error) = self
+            if let Err(_publish) = self
                 .ctx
                 .parallel::<SessionCwdChangeSyncEvent>(envelope)
                 .await
@@ -133,7 +133,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCwdChangeSyncEvent::NAME,
-                    error = %error,
+                    "error.type" = "publish",
                     "session_worktree_cwd_sync_event_emit_failed"
                 );
             }
@@ -141,7 +141,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
     }
 
     fn emit_worktree_entered(&self, session_id: &SessionId, payload: SessionWorktreeEnterPayload) {
-        if let Err(error) =
+        if let Err(_publish) =
             self.ctx.emit::<SessionWorktreeEnterEvent>(
                 envelope_for::<SessionWorktreeEnterEvent, _>(session_id, payload),
             )
@@ -150,24 +150,24 @@ impl SessionWorktreeHost for CordisWorktreeHost {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeEnterEvent::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_worktree_enter_event_emit_failed"
             );
         }
     }
 
     fn emit_worktree_exited(&self, session_id: &SessionId, payload: SessionWorktreeExitPayload) {
-        if let Err(error) = self
-            .ctx
-            .emit::<SessionWorktreeExitEvent>(envelope_for::<SessionWorktreeExitEvent, _>(
-                session_id, payload,
-            ))
+        if let Err(_publish) =
+            self.ctx
+                .emit::<SessionWorktreeExitEvent>(envelope_for::<SessionWorktreeExitEvent, _>(
+                    session_id, payload,
+                ))
         {
             agent_telemetry::event!(Warn, "session_worktree_exit_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeExitEvent::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_worktree_exit_event_emit_failed"
             );
         }

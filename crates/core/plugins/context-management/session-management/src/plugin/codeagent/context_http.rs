@@ -244,11 +244,11 @@ async fn dispatch_query_waterfall(
         .await
     {
         Ok(body) => body,
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Warn, "context_query_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_context",
-                error = ?error,
+                { "error.type" = "waterfall" },
                 "context_query_waterfall_failed"
             );
             terminal_body

@@ -426,7 +426,7 @@ impl SessionMeta {
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
-                            error = ?error,
+                            "error.type" = crate::diagnostics::meta_error_type(&error),
                             "session_meta_detached_projection_failed"
                         );
                         self.read_only_write(session_id)
@@ -472,7 +472,7 @@ impl SessionMeta {
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
                 generation = permit.generation(),
-                error.type = "generation_mismatch",
+                "error.type" = "generation_mismatch",
                 "session_meta_notification_skipped_after_generation_change"
             );
             return self.read_only_write(session_id);
@@ -538,7 +538,7 @@ impl SessionMeta {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::meta_error_type(&error),
                     "session_meta_projection_bootstrap_failed"
                 );
                 None
@@ -642,7 +642,7 @@ impl SessionMeta {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::meta_error_type(&error),
                     "session_meta_projection_gap_replay_failed"
                 );
                 // 补放失败后旧快照不再可信；清掉 ready，下一次读取必须重新补放。

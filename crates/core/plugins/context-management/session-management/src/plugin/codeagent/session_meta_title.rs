@@ -119,11 +119,11 @@ impl Plugin for SessionMetaTitlePlugin {
             Ok(provider) => title.with_global_language_gate(Arc::new(
                 WorkspaceGlobalLanguage::new((*provider).clone(), Arc::clone(&session)),
             )),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Debug, "session_meta_title_settings_unavailable");
                 tracing::debug!(
                     target: LOG_TARGET,
-                    error = %error,
+                    { "error.type" = "settings_read" },
                     "session_meta_title_settings_unavailable"
                 );
                 title
@@ -199,7 +199,11 @@ fn mount_create_title(
             let (session_id, payload) = unpack(envelope);
             let title = title.clone();
             async move {
-                if let Err(error) = title.on_session_created(&session_id, &payload.params).await {
+                if title
+                    .on_session_created(&session_id, &payload.params)
+                    .await
+                    .is_err()
+                {
                     agent_telemetry::event!(
                         Warn,
                         "session_meta_title_create_failed",
@@ -208,7 +212,7 @@ fn mount_create_title(
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error = ?error,
+                        "error.type" = "metadata_write",
                         "session_meta_title_create_failed"
                     );
                 }
@@ -271,7 +275,7 @@ fn start_generation(
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::session_error_type(&error),
                 "session_meta_title_messages_unavailable"
             );
             return;

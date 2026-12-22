@@ -175,7 +175,6 @@ fn scan_project_dir(
             );
             tracing::debug!(
                 target: LOG_TARGET,
-                path = %path.display(),
                 "skipped non-session file: file name is not a session id"
             );
             continue;
@@ -319,11 +318,11 @@ fn scan_file(path: &Path, session_id: &SessionId) -> Option<TranscriptSummary> {
 /// 可解析（损坏）→ `None`（已记 `debug`）。
 fn scan_file_details(path: &Path, session_id: &SessionId) -> Option<ScannedTranscript> {
     let mut file = File::open(path)
-        .map_err(|error| log_skip(path, &error))
+        .map_err(|error| log_skip(session_id, &error))
         .ok()?;
     let metadata = file
         .metadata()
-        .map_err(|error| log_skip(path, &error))
+        .map_err(|error| log_skip(session_id, &error))
         .ok()?;
     let size = metadata.len();
     let mtime_system = metadata.modified().ok();
@@ -339,7 +338,7 @@ fn scan_file_details(path: &Path, session_id: &SessionId) -> Option<ScannedTrans
         });
     }
     let tail = scan_tail(&mut file, size)
-        .map_err(|error| log_skip(path, &error))
+        .map_err(|error| log_skip(session_id, &error))
         .ok()?;
     match tail {
         TailOutcome::Summary {
@@ -348,7 +347,7 @@ fn scan_file_details(path: &Path, session_id: &SessionId) -> Option<ScannedTrans
             max_revision,
         } => {
             let head = scan_head(&mut file)
-                .map_err(|error| log_skip(path, &error))
+                .map_err(|error| log_skip(session_id, &error))
                 .ok()?;
             let branch = head
                 .first_record
@@ -384,7 +383,7 @@ fn scan_file_details(path: &Path, session_id: &SessionId) -> Option<ScannedTrans
         }
         TailOutcome::Legacy => {
             let summary = scan_file_legacy(&mut file, session_id, size, mtime)
-                .map_err(|error| log_skip(path, &error))
+                .map_err(|error| log_skip(session_id, &error))
                 .ok()?;
             match summary {
                 Some(summary) => Some(ScannedTranscript {
@@ -395,13 +394,13 @@ fn scan_file_details(path: &Path, session_id: &SessionId) -> Option<ScannedTrans
                     max_revision: None,
                 }),
                 None => {
-                    log_no_parseable_record(path, size);
+                    log_no_parseable_record(session_id, size);
                     None
                 }
             }
         }
         TailOutcome::Corrupt => {
-            log_no_parseable_record(path, size);
+            log_no_parseable_record(session_id, size);
             None
         }
     }
@@ -484,11 +483,11 @@ fn scan_file_legacy(
     }))
 }
 
-fn log_no_parseable_record(path: &Path, size: u64) {
+fn log_no_parseable_record(session_id: &SessionId, size: u64) {
     agent_telemetry::event!(Debug, "skipped transcript file: no parseable record");
     tracing::debug!(
         target: LOG_TARGET,
-        path = %path.display(),
+        session_id = session_id.as_str(),
         size,
         "skipped transcript file: no parseable record"
     );
@@ -757,12 +756,12 @@ fn scan_error(path: &Path, reason: impl fmt::Display) -> TranscriptError {
 }
 
 /// 单文件 IO 错误的诊断：该文件被跳过，不影响其他文件。
-fn log_skip(path: &Path, error: &io::Error) {
+fn log_skip(session_id: &SessionId, error: &io::Error) {
     agent_telemetry::event!(Debug, "skipped transcript file: read failed");
     tracing::debug!(
         target: LOG_TARGET,
-        path = %path.display(),
-        error = %error,
+        session_id = session_id.as_str(),
+        "error.type" = crate::diagnostics::io_error_type(error),
         "skipped transcript file: read failed"
     );
 }
