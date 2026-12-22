@@ -31,4 +31,4 @@ mod timeline;
 mod sampler;
 
 mod plugin;
-pub use plugin::{ActivationError, PerfMonitorPlugin};
+pub use plugin::{Activation, ActivationError, Factory, PerfMonitorPlugin};

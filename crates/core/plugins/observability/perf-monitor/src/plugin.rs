@@ -2,6 +2,9 @@
 //! HTTP 服务可选：未挂载时插件仍发布记录服务（埋点照记），只是没有路由。
 //! 代次退役时停采样器（对齐旧 `unref`：不阻止进程退出，也不遗留任务）。
 
+pub mod factory;
+pub use factory::{Activation, Factory};
+
 use crate::config::PerfConfig;
 use crate::state::PerfState;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
