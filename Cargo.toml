@@ -116,6 +116,7 @@ members = [
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/observability/lightweight-memory-monitor",
     "crates/core/plugins/observability/otel-telemetry",
+    "crates/core/plugins/observability/perf-monitor",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
     "crates/core/plugins/tools-and-extensions/hook-management",
@@ -261,3 +262,18 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

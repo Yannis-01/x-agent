@@ -240,6 +240,37 @@ pub(super) async fn mount(
     package_trust: Option<TrustedKeyRing>,
 ) -> io::Result<()> {
     super::builtin_runtime::mount_environment_and_observers(runtime).await?;
+    // perf 监控先于工具装配：PerfRecorderService 供工具/模型/存储桥接解析；
+    // HTTP 路由在插件 apply 里登记（HttpServerService 已先行挂载）。
+    // perf 是可选诊断能力：配置读取失败回退默认值，挂载失败不阻断宿主。
+    let perf_config = codeagent_plugin_perf_monitor::PerfConfig::from_environment(data_dir)
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                target: crate::observability::LOCAL_PLUGIN_TARGET,
+                "perf monitor falls back to the default configuration: {error}"
+            );
+            codeagent_plugin_perf_monitor::PerfConfig::default()
+        });
+    let perf_id = core_contracts::PluginId::from("perf_monitor");
+    match runtime
+        .mount(
+            perf_id.clone(),
+            codeagent_plugin_perf_monitor::PerfMonitorPlugin,
+            perf_config,
+        )
+        .await
+    {
+        Ok(cordis_rs::FiberState::Active) => {}
+        outcome => {
+            // perf 是可选诊断：挂载失败或未激活只降级（无五条 perf 路由），不阻断宿主。
+            let _ = runtime.unmount(&perf_id).await;
+            tracing::warn!(
+                target: crate::observability::LOCAL_PLUGIN_TARGET,
+                "perf monitor plugin is unavailable; perf endpoints are not registered"
+            );
+            let _ = outcome;
+        }
+    }
     let tool_cwd = profile
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())

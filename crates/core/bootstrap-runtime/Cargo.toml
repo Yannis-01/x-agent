@@ -567,3 +567,6 @@ version = "0.22"
 
 [ "dependencies"."lightweight-memory-monitor-contracts" ]
 "workspace" = true
+
+[ "dependencies"."codeagent-plugin-perf-monitor" ]
+"path" = "../plugins/observability/perf-monitor"
