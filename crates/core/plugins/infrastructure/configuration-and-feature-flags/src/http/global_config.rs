@@ -66,13 +66,12 @@ pub(crate) fn register(
                   body: Body| {
                 let state = Arc::clone(&state);
                 async move {
+                    let principal = authorize(
+                        principal.map(|Extension(principal)| principal),
+                        resident.is_some(),
+                    )?;
                     state
-                        .respond(
-                            principal.map(|Extension(principal)| principal),
-                            resident.is_some(),
-                            headers,
-                            writing.then_some(body),
-                        )
+                        .respond(principal, headers, writing.then_some(body))
                         .await
                 }
             },
@@ -84,12 +83,10 @@ pub(crate) fn register(
 impl GlobalConfig {
     async fn respond(
         &self,
-        principal: Option<RequestPrincipal>,
-        resident: bool,
+        principal: RequestPrincipal,
         headers: HeaderMap,
         body: Option<Body>,
     ) -> Result<Response, Response> {
-        let principal = authorize(principal, resident)?;
         let mut preference = Preference::Read;
         let mut settings_patch = None;
         if let Some(body) = body {
@@ -101,9 +98,6 @@ impl GlobalConfig {
                 preference =
                     Preference::Set(parse_model(model.as_str().ok_or_else(invalid_request)?)?);
             } else {
-                if !matches!(principal, RequestPrincipal::Launcher) {
-                    return Err(scope_insufficient());
-                }
                 if patch.contains_key("provider") {
                     return Err(invalid_request());
                 }

@@ -450,20 +450,24 @@ async fn global_config_round_trips_the_model_preference_through_the_route() {
 }
 
 #[tokio::test]
-async fn global_config_rejects_non_resident_devices_for_writes() {
+async fn global_config_writes_require_a_launcher_or_native_resident() {
     let (_runtime, router, _directory, _preference) = start().await;
 
-    let (status, body) = patch(
-        &router,
-        Some(RequestPrincipal::Device {
-            owner_id: "local-user".to_owned(),
-        }),
-        false,
-        json!({"model": ""}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"]["error_code"], "auth.scope_insufficient");
+    for path in [V1_PATH, PATH] {
+        for body in [json!({"model": ""}), json!({"verbose": true})] {
+            let anonymous = request(&router, path, None, false, Some(body.clone())).await;
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+            let device = RequestPrincipal::Device {
+                owner_id: "local-user".into(),
+            };
+            let denied = request(&router, path, Some(device), false, Some(body)).await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                body_json(denied).await["error"]["error_code"],
+                "auth.scope_insufficient"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -533,20 +537,14 @@ async fn both_versions_write_registered_settings_and_preserve_model_preference()
 }
 
 #[tokio::test]
-async fn resident_device_can_only_change_its_own_model_preference() {
+async fn resident_settings_writes_preserve_owner_scoped_model_preferences() {
     let (_runtime, router, _directory, preference) = start().await;
     let device = || {
         Some(RequestPrincipal::Device {
             owner_id: "alice".into(),
         })
     };
-    for path in [V1_PATH, PATH] {
-        let denied = request(&router, path, device(), true, Some(json!({"theme":"dark"}))).await;
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            body_json(denied).await["error"]["error_code"],
-            "auth.scope_insufficient"
-        );
+    for (path, theme) in [(V1_PATH, "dark"), (PATH, "light")] {
         let model = request(
             &router,
             path,
@@ -557,11 +555,14 @@ async fn resident_device_can_only_change_its_own_model_preference() {
         .await;
         assert_eq!(model.status(), StatusCode::OK);
         assert_eq!(body_json(model).await["model"], "bare-id");
+        let saved = request(&router, path, device(), true, Some(json!({"theme": theme}))).await;
+        assert_eq!(saved.status(), StatusCode::OK);
         let read = request(&router, path, device(), true, None).await;
         let current = body_json(read).await;
+        assert_eq!(body_json(saved).await, current);
         assert_eq!(current["provider"], "resolved-provider");
         assert_eq!(current["model"], "bare-id");
-        assert!(current.get("theme").is_none());
+        assert_eq!(current["theme"], theme);
     }
     assert_eq!(
         *preference.writers.lock().unwrap(),
@@ -722,7 +723,7 @@ struct EventFixture {
     router: Router,
     notifications: global_config_events::Notifications,
     runtime: Runtime,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl EventFixture {
@@ -755,7 +756,10 @@ impl EventFixture {
             .call(|registry, _| {
                 registry.register_fields(Registration::new(
                     "test.prompt",
-                    [FieldSpec::boolean("promptSuggestionEnabled")],
+                    [
+                        FieldSpec::boolean("promptSuggestionEnabled"),
+                        FieldSpec::string("privateSetting").private(),
+                    ],
                 ))
             })
             .unwrap()
@@ -764,7 +768,7 @@ impl EventFixture {
             router,
             notifications,
             runtime,
-            _home: home,
+            home,
         }
     }
 
@@ -865,7 +869,7 @@ async fn mcp_extension_edits_round_trip_across_versions_storage_and_events() {
     )
     .await;
     assert_eq!(body_json(read).await, receipt);
-    let bytes = std::fs::read(fixture._home.path().join(".cac.json")).unwrap();
+    let bytes = std::fs::read(fixture.home.path().join(".cac.json")).unwrap();
     let saved: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(saved["mcpServers"], servers);
 }
@@ -900,6 +904,49 @@ async fn remote_settings_do_not_override_or_broadcast_global_config() {
         .unwrap()
         .unwrap();
     assert_eq!(value, Some(false));
+}
+
+#[tokio::test]
+async fn resident_writes_validate_the_whole_patch_before_saving_or_publishing() {
+    let mut fixture = EventFixture::start().await;
+    let device = || {
+        Some(RequestPrincipal::Device {
+            owner_id: "local-user".into(),
+        })
+    };
+    let stored = || {
+        [".cac.json", "config/settings.json"]
+            .map(|file| std::fs::read(fixture.home.path().join(file)).unwrap())
+    };
+    for (path, enabled) in [(V1_PATH, true), (PATH, false)] {
+        let patch = json!({"verbose": enabled, "promptSuggestionEnabled": enabled});
+        let response = request(&fixture.router, path, device(), true, Some(patch.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt = body_json(response).await;
+        let event = fixture.notifications.next().await;
+        assert_eq!(event["patch"], patch);
+        assert_eq!(event["info"], receipt);
+        assert_eq!(receipt["promptSuggestionEnabled"], enabled);
+        assert_eq!(receipt["verbose"], enabled);
+        assert!(receipt.get("privateSetting").is_none());
+
+        let before = stored();
+        for invalid in [
+            json!({"verbose": !enabled, "privateSetting": "denied"}),
+            json!({"verbose": !enabled, "unknownSetting": true}),
+            json!({"verbose": !enabled, "obs": {"port": 0}}),
+            json!({"verbose": !enabled, "model": "provider/model"}),
+            json!({"verbose": !enabled, "sessionID": "session"}),
+        ] {
+            let response = request(&fixture.router, path, device(), true, Some(invalid)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body_json(response).await["error"]["error_code"],
+                "config.invalid_request"
+            );
+            assert_eq!(stored(), before);
+        }
+    }
 }
 
 #[tokio::test]
