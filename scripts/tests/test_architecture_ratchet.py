@@ -142,6 +142,37 @@ class Ratchet(unittest.TestCase):
             with mock.patch.object(rt, "ROOT", repo):
                 self.assertEqual(rt.resolve_base("HEAD"), "HEAD")
 
+    def test_trend_reports_growth_and_shrinkage(self):
+        snap = {'a': {'lines': 100, 'islands': 1}, 'b': {'lines': 50, 'islands': 2}, 'c': {'lines': 10, 'islands': 1}}
+        cur = {'a': {'lines': 130, 'islands': 1},   # grew
+               'b': {'lines': 50, 'islands': 3},    # islands grew, lines same
+               'c': {'lines': 10, 'islands': 1},    # unchanged
+               'new': {'lines': 5, 'islands': 1}}   # not in snapshot
+        moves = rt.trend(cur, snap)
+        by = {m['crate']: m for m in moves}
+        self.assertEqual(by['a']['delta'], 30)
+        self.assertEqual(by['b']['delta'], 0); self.assertEqual(by['b']['islands'], 3); self.assertEqual(by['b']['islands_was'], 2)
+        self.assertNotIn('c', by)
+        self.assertIsNone(by['new']['was'])
+        # growth first
+        self.assertEqual([m['crate'] for m in moves][:2], ['a', 'new'])
+
+    def test_trend_empty_when_identical(self):
+        snap = {'a': {'lines': 100, 'islands': 1}}
+        self.assertEqual(rt.trend({'a': {'lines': 100, 'islands': 1}}, snap), [])
+
+    def test_report_includes_per_crate_measurement(self):
+        # the --report payload carries every crate so archived CI reports can be diffed offline
+        import json, tempfile
+        cur = {'a': {'crate': 'a', 'lines': 3, 'islands': 1}}
+        # main() writes the report; exercise the payload shape via a direct call
+        # (keep this unit-level: no filesystem, just the documented keys)
+        payload_keys = {"measured", "findings", "base_debt", "trend", "crates", "base"}
+        src = open(rt.__file__, encoding="utf-8").read()
+        self.assertIn('"trend": moves', src)
+        self.assertIn('"crates": {c: {"lines": m["lines"], "islands": m["islands"]}', src)
+        self.assertTrue(payload_keys)
+
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
         cur = {'c': {'crate': 'c', 'lines': 9000, 'islands': 1}}

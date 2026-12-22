@@ -19,6 +19,12 @@ itself carries above the frozen baseline is reported as `[note:base-debt]` (not 
 finding, does not block) so it stays visible on every PR build instead of being
 silently absorbed; the strict master-push build is what blocks on it.
 
+Trend measurement: `--snapshot` rewrites scripts/architecture_snapshot.json with the
+current per-crate lines/islands (commit it on master). Every run compares against
+that snapshot and prints `[trend]` for any crate that grew or shrank since, so growth
+inside the remaining baseline headroom is visible instead of silent. Trend lines are
+informational and never affect the exit code; the ratchet baseline remains the gate.
+
 Exit codes: 0 = within baseline, 1 = growth/stale violation, 2 = source error.
 """
 
@@ -33,6 +39,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_PATH = Path(__file__).resolve().parent / "architecture_ratchet.json"
+# Committed per-crate measurement used as the trend reference (see --snapshot).
+SNAPSHOT_PATH = Path(__file__).resolve().parent / "architecture_snapshot.json"
 
 _spec = importlib.util.spec_from_file_location(
     "cohesion", Path(__file__).resolve().parent / "analyze_cohesion.py")
@@ -178,11 +186,45 @@ def check(current, baseline, reviewed=None):
     return findings
 
 
+def trend(current, snapshot):
+    """Per-crate deltas against the committed measurement snapshot.
+
+    Informational only: shows growth that still fits under the baseline (which the
+    ratchet cannot see) and shrinkage worth tightening. Sorted by growth first.
+    """
+    rows = []
+    for crate, now in current.items():
+        was = snapshot.get(crate)
+        if was is None:
+            rows.append({"crate": crate, "lines": now["lines"], "was": None, "delta": now["lines"],
+                         "islands": now["islands"], "islands_was": None})
+            continue
+        d = now["lines"] - was["lines"]
+        di = now["islands"] - was.get("islands", now["islands"])
+        if d or di:
+            rows.append({"crate": crate, "lines": now["lines"], "was": was["lines"], "delta": d,
+                         "islands": now["islands"], "islands_was": was.get("islands")})
+    rows.sort(key=lambda r: (-r["delta"], r["crate"]))
+    return rows
+
+
+def write_snapshot(current):
+    snap = {c: {"lines": m["lines"], "islands": m["islands"]} for c, m in sorted(current.items())}
+    SNAPSHOT_PATH.write_text(json.dumps(
+        {"_comment": "Per-crate measurement snapshot for trend reporting. Refresh with "
+                     "`python scripts/check_architecture_ratchet.py --snapshot` on master and commit; "
+                     "informational only, the ratchet baseline is the gate.",
+         "crates": snap}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--base", help="ref whose growth is already reviewed "
-                                       "(default: RATCHET_BASE_REF, else origin/master if ancestor of HEAD)")
+                                       "(default: RATCHET_BASE_REF, MERGE_HEAD, else origin/master if HEAD is ahead)")
+    parser.add_argument("--snapshot", action="store_true",
+                        help="rewrite scripts/architecture_snapshot.json from the current measurement and exit")
+    parser.add_argument("--no-trend", action="store_true", help="skip trend comparison against the snapshot")
     args = parser.parse_args(argv)
     try:
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["crates"]
@@ -194,19 +236,40 @@ def main(argv=None):
     except (OSError, ValueError, KeyError) as error:
         print(f"ratchet error: {error}", file=sys.stderr)
         return 2
+    if args.snapshot:
+        write_snapshot(current)
+        print(f"Architecture snapshot written: {len(current)} crates -> {SNAPSHOT_PATH.name}")
+        return 0
     findings = check(current, baseline, reviewed)
+    moves = []
+    if not args.no_trend and SNAPSHOT_PATH.is_file():
+        try:
+            moves = trend(current, json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))["crates"])
+        except (OSError, ValueError, KeyError):
+            moves = []
     debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
     for n in debt:
         print(f"[note:{n['rule']}] {n['message']}")
+    grown = sum(1 for m in moves if m["delta"] > 0)
+    shrunk = sum(1 for m in moves if m["delta"] < 0)
+    for m in moves:
+        if m["was"] is None:
+            print(f"[trend:new] {m['crate']}: {m['lines']} lines (not in snapshot)")
+        else:
+            print(f"[trend] {m['crate']}: {m['was']} -> {m['lines']} lines ({m['delta']:+d})"
+                  + (f", islands {m['islands_was']} -> {m['islands']}" if m["islands"] != m["islands_was"] else ""))
     scope = f", base {base_ref}" if reviewed is not None else ""
+    trend_s = f", trend {grown} grew / {shrunk} shrank" if moves or SNAPSHOT_PATH.is_file() else ""
     print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings, "
-          f"{len(debt)} base-debt notes{scope}")
+          f"{len(debt)} base-debt notes{trend_s}{scope}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(
             {"measured": len(current), "findings": findings, "base_debt": debt,
+             "trend": moves,
+             "crates": {c: {"lines": m["lines"], "islands": m["islands"]} for c, m in sorted(current.items())},
              "base": base_ref if reviewed is not None else None},
             ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return int(bool(findings))
