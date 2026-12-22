@@ -15,8 +15,8 @@ use context_management_contracts::transcript::transcript::{EntryRecord, EntryTyp
 use serde_json::Value;
 
 use super::format::{
-    BranchHead, RecordKind, UUID, branch_head, entry_message_count, format_version, parse_record,
-    record_kind,
+    BranchHead, INTERNAL_REVISION, LEGACY_INTERNAL_REVISION, RecordKind, UUID, branch_head,
+    entry_message_count, format_version, parse_record, record_kind,
 };
 use super::identity::IdentityState;
 use super::load::{READ_CHUNK_BYTES, STREAMING_THRESHOLD_BYTES};
@@ -28,6 +28,9 @@ const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 /// 写侧初始化需要从盘上重建的状态。
 pub(super) struct WriteInit {
     pub(super) format: Option<u64>,
+    /// Whether the existing file uses Runtime v2's `_codeagentRevision` key.
+    /// Appending must preserve that key rather than introducing `revision`.
+    pub(super) legacy_revision_key: bool,
     pub(super) branch: Option<BranchHead>,
     pub(super) read_failed: bool,
     pub(super) has_records: bool,
@@ -71,6 +74,7 @@ impl WriteInit {
     fn empty(read_failed: bool) -> Self {
         Self {
             format: None,
+            legacy_revision_key: false,
             branch: None,
             read_failed,
             has_records: false,
@@ -91,6 +95,10 @@ pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> Writ
     let mut max_revision: Option<Revision> = None;
     let mut message_count = 0_u64;
     let mut bloom = UuidBloom::for_records(records.len());
+    let legacy_revision_key = records.iter().any(|record| {
+        record.entry.get(LEGACY_INTERNAL_REVISION).is_some()
+            && record.entry.get(INTERNAL_REVISION).is_none()
+    });
     for record in records {
         max_revision = Some(max_revision.map_or(record.revision, |max| max.max(record.revision)));
         message_count = message_count.saturating_add(entry_message_count(&record.entry));
@@ -98,6 +106,7 @@ pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> Writ
     }
     WriteInit {
         format,
+        legacy_revision_key,
         branch: None,
         read_failed: false,
         has_records: !records.is_empty(),
@@ -201,6 +210,7 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
     };
     WriteInit {
         format: state.format,
+        legacy_revision_key: state.legacy_revision_key,
         branch: state.branch,
         read_failed,
         has_records: state.records > 0,
@@ -304,6 +314,7 @@ struct ScanState {
     message_count: u64,
     first_is_branch: bool,
     format: Option<u64>,
+    legacy_revision_key: bool,
     branch: Option<BranchHead>,
     max_revision: Option<Revision>,
     identity: IdentityState,
@@ -339,6 +350,11 @@ fn process_line(line: &[u8], state: &mut ScanState) {
     let Some(record) = parse_record(line, fallback) else {
         return;
     };
+    if record.entry.get(LEGACY_INTERNAL_REVISION).is_some()
+        && record.entry.get(INTERNAL_REVISION).is_none()
+    {
+        state.legacy_revision_key = true;
+    }
     let kind = record_kind(&record.entry);
     let is_branch = kind == Some(RecordKind::Branch);
     let mut revision = record.revision;
@@ -435,7 +451,7 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
                 uuid_seen = true;
                 at = skip_ws(line, next);
             }
-            b"revision" => {
+            b"revision" | b"_codeagentRevision" => {
                 let (value, next) = parse_u64(line, at)?;
                 revision = Some(value);
                 at = skip_ws(line, next);

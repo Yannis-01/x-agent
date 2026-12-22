@@ -387,7 +387,12 @@ fn normalize_branch_pointer(records: &mut [EntryRecord]) {
     }
     records[0].revision = 0;
     for record in records.iter_mut().skip(1) {
-        if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
+        if record.entry.get(super::format::INTERNAL_REVISION).is_none()
+            && record
+                .entry
+                .get(super::format::LEGACY_INTERNAL_REVISION)
+                .is_none()
+        {
             record.revision = record.revision.saturating_sub(1);
         }
     }

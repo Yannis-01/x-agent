@@ -75,7 +75,10 @@ use context_management_contracts::transcript::{empty_entry_stream, error_entry_s
 use core_contracts::SessionId;
 use futures_util::StreamExt;
 
-use super::format::{FORMAT_VERSION, RecordKind, entry_message_count, entry_type, record_kind};
+use super::format::{
+    FORMAT_VERSION, INTERNAL_REVISION, LEGACY_INTERNAL_REVISION, RecordKind, entry_message_count,
+    entry_type, record_kind,
+};
 use super::identity::IdentityState;
 use super::layout::{
     Layout, SUBAGENTS_DIR, TRANSCRIPT_SUFFIX, validate_agent_id, validate_session_id,
@@ -116,6 +119,8 @@ struct ChainRuntime {
     /// 历史 uuid Bloom 预筛；`bloom_loaded` 为真时可排除不存在的 uuid。
     bloom: UuidBloom,
     bloom_loaded: bool,
+    /// 追加时是否必须保留 Runtime v2 的 `_codeagentRevision` 键。
+    legacy_revision_key: bool,
     /// 是否已从盘上重建过。
     initialized: bool,
     /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
@@ -134,6 +139,7 @@ impl ChainRuntime {
         }
         // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
         self.format_pending = !init.has_records;
+        self.legacy_revision_key = init.legacy_revision_key;
         self.revision = init.revision;
         self.message_count = init.message_count;
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
@@ -305,6 +311,7 @@ fn wrap_write_init_summary(
         path: PathBuf,
         stamp: WriteStamp,
         format: Option<u64>,
+        legacy_revision_key: bool,
         max_revision: Option<Revision>,
         message_count: u64,
         has_records: bool,
@@ -332,6 +339,10 @@ fn wrap_write_init_summary(
                                 .fold(max, Revision::max),
                         );
                         for record in &batch {
+                            this.legacy_revision_key |= record
+                                .entry
+                                .get(LEGACY_INTERNAL_REVISION)
+                                .is_some_and(|_| record.entry.get(INTERNAL_REVISION).is_none());
                             this.bloom.add_entry(&record.entry);
                         }
                     }
@@ -347,6 +358,7 @@ fn wrap_write_init_summary(
                         if !this.failed {
                             let init = WriteInit {
                                 format: this.format,
+                                legacy_revision_key: this.legacy_revision_key,
                                 branch: None,
                                 read_failed: false,
                                 has_records: this.has_records,
@@ -376,6 +388,7 @@ fn wrap_write_init_summary(
         path,
         stamp,
         format,
+        legacy_revision_key: false,
         max_revision: None,
         message_count: 0,
         has_records: false,

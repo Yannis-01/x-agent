@@ -40,6 +40,10 @@ pub const PARENT_UUID: &str = "parentUuid";
 pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
 /// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
 pub const INTERNAL_REVISION: &str = "revision";
+/// Legacy v2 revision key emitted by the existing Runtime.  It must remain the
+/// write key when appending to an existing legacy transcript so recovery/continuation
+/// does not silently change the session JSONL contract.
+pub const LEGACY_INTERNAL_REVISION: &str = "_codeagentRevision";
 /// 内部消息计数（`msg_count`）：写入端为每条记录写入截至本条（含）的累积消息数，列表摘要从
 /// 尾行直接读取；读取时剥离，不暴露给调用方。
 pub const INTERNAL_MESSAGE_COUNT: &str = "msg_count";
@@ -65,7 +69,14 @@ pub const SESSION_ID: &str = "sessionId";
 pub const MESSAGE: &str = "message";
 
 /// 落盘行顶层最先写出的键，按此顺序；条目里没有的键跳过。
-const LEADING_KEYS: [&str; 5] = [TYPE, SUBTYPE, UUID, TIMESTAMP, INTERNAL_REVISION];
+const LEADING_KEYS: [&str; 6] = [
+    TYPE,
+    SUBTYPE,
+    UUID,
+    TIMESTAMP,
+    INTERNAL_REVISION,
+    LEGACY_INTERNAL_REVISION,
+];
 
 /// 按 `type` / `subtype` 判定条目类别。
 ///
@@ -183,7 +194,8 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 
 /// 解析一行 JSON 为记录；空行、JSON 解析失败、非对象或类别未知的行返回 `None`。
 ///
-/// `revision` 原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
+/// 行内修订号原样透传；优先读取当前 `revision`，兼容读取 Runtime v2 的
+/// `_codeagentRevision`；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
 /// `operation_id` 恒为 `None`。
 pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
     parse_record_with_message_count(line, revision).map(|(record, _)| record)
@@ -206,6 +218,7 @@ pub(crate) fn parse_record_with_message_count(
         let revision = fields
             .remove(INTERNAL_REVISION)
             .and_then(|revision| revision.as_u64())
+            .or_else(|| fields.get(LEGACY_INTERNAL_REVISION).and_then(Value::as_u64))
             .unwrap_or(revision);
         let message_count = fields
             .remove(INTERNAL_MESSAGE_COUNT)
@@ -238,7 +251,7 @@ pub(crate) fn entry_message_count(entry: &EntryValue) -> u64 {
 
 /// 编码为一行：紧凑 JSON + 末尾 `\n`。
 ///
-/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp`、`revision`，便于按行
+/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp` 以及当前/兼容修订键，便于按行
 /// 浏览与检索；
 /// 其余键（含嵌套对象里的键）按键名排序排在其后。读取方按键取值，不依赖键序。
 pub fn encode_line(value: &EntryValue) -> Vec<u8> {
@@ -369,7 +382,7 @@ pub fn scan_line_tags(line: &[u8]) -> Option<LineTags> {
                 subtype = Some(value);
                 at = next;
             }
-            b"revision" => {
+            b"revision" | b"_codeagentRevision" => {
                 if inline_revision.is_some() {
                     return None;
                 }

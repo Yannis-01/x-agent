@@ -18,7 +18,7 @@ use super::{
 };
 use crate::codeagent::transcript_jsonl::format::{
     AGENT_ID, FORMAT, FORMAT_VERSION, INTERNAL_MESSAGE_COUNT, INTERNAL_REVISION, IS_SIDECHAIN,
-    UUID, encode_line, entry_message_count, normalize_entry,
+    LEGACY_INTERNAL_REVISION, SESSION_ID, UUID, encode_line, entry_message_count, normalize_entry,
 };
 use crate::codeagent::transcript_jsonl::identity::{IdentityOutcome, assign_identity};
 use crate::codeagent::transcript_jsonl::time;
@@ -332,12 +332,23 @@ impl JsonlStore {
             rt.identity.insert(uuid, revision);
         }
         let mut value = normalize_entry(value);
+        // 产品 Runtime 的公开 JSONL 契约使用 `_codeagentRevision`。
+        // 低层 transcript tests 仍可使用内部 `revision` 格式；一旦看到 Runtime
+        // 写入的 session envelope，就固定该链使用兼容键，避免续写改变磁盘格式。
+        if !rt.legacy_revision_key && value.get(SESSION_ID).is_some() {
+            rt.legacy_revision_key = true;
+        }
         let message_count_delta = entry_message_count(&value);
         let message_count = rt.message_count.saturating_add(message_count_delta);
         // 文件的第一条条目声明格式版本：空文件由这次写入补上，之后不再写。
         let declared_format = rt.format_pending;
         if let Value::Object(fields) = &mut value {
-            fields.insert(INTERNAL_REVISION.to_owned(), Value::from(revision));
+            let revision_key = if rt.legacy_revision_key {
+                LEGACY_INTERNAL_REVISION
+            } else {
+                INTERNAL_REVISION
+            };
+            fields.insert(revision_key.to_owned(), Value::from(revision));
             fields.insert(
                 INTERNAL_MESSAGE_COUNT.to_owned(),
                 Value::from(message_count),
