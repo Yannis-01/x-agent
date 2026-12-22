@@ -126,7 +126,7 @@ impl axum::serve::Listener for Listener {
                 Err(error) => {
                     if !clone_failed {
                         agent_telemetry::event!(Warn, "HTTP socket duplication failed");
-                        tracing::warn!(target: crate::LOG_TARGET, {error.type = ?error.kind()},
+                        tracing::warn!(target: crate::LOG_TARGET, {"error.type" = ?error.kind()},
                             "HTTP socket duplication failed");
                         clone_failed = true;
                     }
@@ -218,7 +218,7 @@ impl WriteDeadline {
         });
         if timer.as_mut().poll(cx).is_ready() {
             agent_telemetry::event!(Warn, "HTTP socket write stalled");
-            tracing::warn!(target: crate::LOG_TARGET, {error.type = "write_timeout"},
+            tracing::warn!(target: crate::LOG_TARGET, {"error.type" = "write_timeout"},
                 "HTTP socket write stalled");
             Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,

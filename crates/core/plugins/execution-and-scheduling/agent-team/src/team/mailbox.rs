@@ -200,7 +200,7 @@ impl MailboxLayer {
     /// 返回 `None` 表示**整份分片**读不出来（读写失败、或某一行不是合法 JSON）：调用方据此降级。
     /// 形状不合 [`MailboxEntry`] 的记录只跳过那一条并记一次 WARN——与 [`MailboxLayer::next_seq`]
     /// 同一口径（裁决 57），两处不会对同一条坏记录给出不同结论。
-    async fn read_shard(&self, sender: &str, target: &FsTarget) -> Option<Vec<MailboxEntry>> {
+    async fn read_shard(&self, target: &FsTarget) -> Option<Vec<MailboxEntry>> {
         let path = self.fs.process_path(target);
         let records = self.storage.read_jsonl(path, 0, SHARD_RECORDS).await.ok()?;
         let mut entries = Vec::with_capacity(records.len());
@@ -218,7 +218,6 @@ impl MailboxLayer {
             );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                sender,
                 malformed,
                 "a mailbox shard holds records that are not mailbox entries"
             );
@@ -234,7 +233,7 @@ impl MailboxLayer {
     /// 形状不合 [`MailboxEntry`] 的记录跳过并记一次 WARN：它们不贡献序号（`seq` 本来就该等于
     /// 记录位置，见模块文档的已知边界），这里也不因此拒绝写入——拒绝会让一支已经出问题的邮箱
     /// 永远收不到新消息。
-    async fn next_seq(&self, sender: &str, path: &Path) -> Result<u64, AgentTeamError> {
+    async fn next_seq(&self, path: &Path) -> Result<u64, AgentTeamError> {
         let records = match self
             .storage
             .read_jsonl(path.to_path_buf(), 0, SHARD_RECORDS)
@@ -263,7 +262,6 @@ impl MailboxLayer {
             );
             tracing::warn!(
                 target: crate::LOG_TARGET,
-                sender,
                 malformed,
                 "a mailbox shard holds records that are not mailbox entries; the sequence skips them"
             );
@@ -329,7 +327,7 @@ impl Mailbox for MailboxLayer {
                     detail: "the mailbox directory could not be created".to_owned(),
                 })?;
             let path = self.paths.shard_path(team_name, recipient, sender);
-            let seq = self.next_seq(sender, &path).await?;
+            let seq = self.next_seq(&path).await?;
             let message = MailboxEntry {
                 seq,
                 message_id: next_message_id(seq),
@@ -398,14 +396,12 @@ impl Mailbox for MailboxLayer {
                     );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        team_name,
-                        recipient,
                         "a mailbox shard whose sender name is not one path segment was skipped"
                     );
                     continue;
                 }
                 shards += 1;
-                match self.read_shard(sender, &shard.target).await {
+                match self.read_shard(&shard.target).await {
                     Some(records) => {
                         fresh.extend(records.into_iter().filter(|entry| unread(&cursor, entry)));
                     }
@@ -417,9 +413,6 @@ impl Mailbox for MailboxLayer {
                         );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
-                            team_name,
-                            recipient,
-                            sender,
                             "a mailbox shard could not be read and was skipped"
                         );
                     }

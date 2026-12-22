@@ -134,6 +134,7 @@ impl Traces {
                         matches!(
                             a.key.as_str(),
                             "session.id"
+                                | "gen_ai.conversation.id"
                                 | "codeagent.session.id"
                                 | "codeagent.run.id"
                                 | "codeagent.turn.id"

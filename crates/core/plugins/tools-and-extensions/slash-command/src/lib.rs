@@ -9,6 +9,13 @@
 //! [`StatuslineCommand`]（`/statusline`）把用户的请求提交给模型，由
 //! `statusline-setup` 子代理协助配置状态栏。
 
+macro_rules! warn_command {
+    ($kind:literal, $message:literal $(,)?) => {{
+        agent_telemetry::event!(Warn, $message);
+        tracing::warn!({ "error.type" = $kind }, $message);
+    }};
+}
+
 mod http;
 mod plugin;
 mod registry;

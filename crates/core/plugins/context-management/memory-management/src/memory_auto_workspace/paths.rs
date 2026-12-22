@@ -2,15 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-fn canonical_git_root(directory: &str) -> PathBuf {
-    let start = PathBuf::from(directory);
-    for ancestor in start.ancestors() {
-        if ancestor.join(".git").exists() {
-            return ancestor.to_path_buf();
-        }
-    }
-    start
-}
+use crate::memory_workspace::canonical_git_root;
 
 fn sanitize_project(path: &Path) -> String {
     let mut sanitized: String = path
@@ -64,7 +56,7 @@ pub fn resolve_memory_dir(directory: &str, settings_override: Option<&str>) -> S
     {
         return expand_tilde(override_dir);
     }
-    let root = canonical_git_root(directory);
+    let root = canonical_git_root(Path::new(directory));
     memory_base()
         .join("projects")
         .join(sanitize_project(&root))

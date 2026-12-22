@@ -68,7 +68,6 @@ pub(super) fn eligible(path: &Path, params: &ReadStreamParams, chunk: ReadChunk)
 /// 任务型并行正向流：文件读取在消费线程按块推进，工作线程并行解析，消费端按序号重排。
 pub(super) struct ParallelForward {
     reader: BufReader<File>,
-    path: PathBuf,
     session_id: SessionId,
     batch_size: usize,
     work_sender: Option<SyncSender<WorkBlock>>,
@@ -131,7 +130,6 @@ impl ParallelForward {
         }
         Ok(Self {
             reader: BufReader::with_capacity(READ_BUFFER_BYTES, file),
-            path,
             session_id,
             batch_size,
             work_sender: Some(work_sender),
@@ -181,7 +179,7 @@ impl ParallelForward {
                 break;
             }
             if !line.ends_with(b"\n") {
-                log_partial_tail(&self.path);
+                log_partial_tail(&self.session_id);
                 self.dispatched_end = true;
                 break;
             }

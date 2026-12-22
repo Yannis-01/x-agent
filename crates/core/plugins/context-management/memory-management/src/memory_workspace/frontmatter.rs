@@ -1,12 +1,14 @@
 //! Frontmatter parsing and content processing for memory Markdown files.
 
-use context_management_contracts::memory::MemoryFrontmatterType;
+use context_management_contracts::memory::{MemoryFrontmatterType, MemoryLayer};
 
 /// Parsed memory frontmatter.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFrontmatter {
     /// Memory kind.
     pub kind: Option<MemoryFrontmatterType>,
+    /// Explicit memory layer.
+    pub layer: Option<MemoryLayer>,
     /// One-line description.
     pub description: String,
     /// Conditional path globs.
@@ -44,6 +46,9 @@ pub fn parse_frontmatter(text: &str) -> Result<ParsedFrontmatter, String> {
     let kind = get("type")
         .and_then(serde_yaml::Value::as_str)
         .and_then(MemoryFrontmatterType::parse);
+    let layer = get("layer")
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(MemoryLayer::parse);
     let description = get("description")
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or_default()
@@ -67,6 +72,7 @@ pub fn parse_frontmatter(text: &str) -> Result<ParsedFrontmatter, String> {
         });
     Ok(ParsedFrontmatter {
         kind,
+        layer,
         description,
         globs,
     })

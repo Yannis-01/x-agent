@@ -158,6 +158,15 @@ pub(crate) enum MessageStoreError {
     SwapIo(String),
 }
 
+impl MessageStoreError {
+    pub(super) fn error_type(&self) -> &'static str {
+        match self {
+            Self::Codec(_) => "codec",
+            Self::SwapIo(_) => "swap_io",
+        }
+    }
+}
+
 impl fmt::Display for MessageStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

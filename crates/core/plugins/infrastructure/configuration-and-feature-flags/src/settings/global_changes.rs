@@ -1,7 +1,7 @@
 //! Capture accepted user records at commit boundaries, never a request body or file path.
 //! Both versions use the same catalog so registering a plugin is not itself a change.
-use super::{Disk, FieldCatalog, Record, SettingsEngine, State, snapshot};
-use configuration_and_feature_flags_contracts::settings::{ConfigSource, Document, SettingsError};
+use super::{Disk, FieldCatalog, GlobalView, Record, SettingsEngine, State};
+use configuration_and_feature_flags_contracts::settings::SettingsError;
 use core_contracts::ModelRef;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -35,11 +35,11 @@ enum Cause {
 
 pub(crate) enum Projection {
     Settings {
-        before: Document,
-        after: Document,
+        before: GlobalView,
+        after: GlobalView,
     },
     Model {
-        settings: Document,
+        settings: GlobalView,
         preference: Option<ModelRef>,
     },
 }
@@ -107,26 +107,7 @@ impl SettingsEngine {
 
     pub(crate) fn project_change(&self, change: GlobalChange) -> Result<Projection, SettingsError> {
         let catalog = &change.catalog;
-        let startup = &self.inner.startup;
-        let project = |pair: &Pair| -> Result<Document, SettingsError> {
-            let layer = if startup.allows(ConfigSource::User) {
-                // No write hash is needed for a read-only desktop projection.
-                snapshot::build_user_layer(
-                    catalog,
-                    false,
-                    &pair.user,
-                    false,
-                    &pair.preferences,
-                    None,
-                )?
-                .0
-                .values
-                .unwrap_or_default()
-            } else {
-                Document::new()
-            };
-            Ok(startup.desktop_view(catalog, layer))
-        };
+        let project = |pair: &Pair| self.desktop_settings(catalog, &pair.user, &pair.preferences);
         let after = project(&change.current)?;
         match change.cause {
             Cause::Settings(previous) => Ok(Projection::Settings {

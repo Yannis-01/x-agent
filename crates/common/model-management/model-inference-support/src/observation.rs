@@ -50,24 +50,17 @@ pub enum Truncation {
 
 impl Truncation {
     pub fn failure(self) -> ModelFailure {
-        let stage = match self {
-            Self::MissingTerminal => "missing_sse_terminal",
-            Self::MissingFinishReason => "missing_finish_reason",
-            Self::MissingUsage => "missing_usage",
-            Self::MissingBody => "missing_body",
-            Self::InternalStream => "internal_stream",
+        use core_contracts::{ModelFailureCause as Cause, ModelFailureStage as Stage};
+        let (label, cause) = match self {
+            Self::MissingTerminal => ("missing_sse_terminal", Cause::MissingSseTerminal),
+            Self::MissingFinishReason => ("missing_finish_reason", Cause::MissingFinishReason),
+            Self::MissingUsage => ("missing_usage", Cause::MissingUsage),
+            Self::MissingBody => ("missing_body", Cause::MissingBody),
+            Self::InternalStream => ("internal_stream", Cause::InternalStreamEnded),
         };
         record(|wire| {
-            wire.diagnostics.failure_stage.get_or_insert(stage);
+            wire.diagnostics.failure_stage.get_or_insert(label);
         });
-        use core_contracts::{ModelFailureCause as Cause, ModelFailureStage as Stage};
-        let cause = match self {
-            Self::MissingTerminal => Cause::MissingSseTerminal,
-            Self::MissingFinishReason => Cause::MissingFinishReason,
-            Self::MissingUsage => Cause::MissingUsage,
-            Self::MissingBody => Cause::MissingBody,
-            Self::InternalStream => Cause::InternalStreamEnded,
-        };
         let stage = if matches!(self, Self::InternalStream) {
             Stage::InternalStream
         } else {
@@ -208,6 +201,24 @@ fn record(update: impl FnOnce(&mut WireObservation)) {
     let _ = MODEL_WIRE.try_with(|wire| {
         update(&mut wire.0.lock().unwrap_or_else(|error| error.into_inner()));
     });
+}
+
+/// Diagnostic labels only: short model slugs, optionally namespaced (org/model).
+pub fn diagnostic_id(id: &str) -> &str {
+    use {regex::Regex, std::sync::LazyLock};
+    static SLUG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.[0-9])*$").expect("valid model slug")
+    });
+    let valid = |s: &str| {
+        SLUG.is_match(s)
+            && s.parse::<std::net::Ipv4Addr>().is_err()
+            && !s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("sk-"))
+    };
+    if id.len() <= 96 && id.splitn(2, '/').all(valid) {
+        id
+    } else {
+        "[redacted]"
+    }
 }
 
 /// 记录新一次请求尝试的模型 ID、流式模式和思考开关，并重置上一尝试的观测数据。

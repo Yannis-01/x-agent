@@ -184,9 +184,12 @@ pub fn sweep_orphans(cache_dir: &Path, in_use: impl Fn(&Path) -> bool) -> Vec<Pa
                     if remove_tree(&path).is_ok() {
                         removed.push(path);
                     }
-                } else if let Err(error) = mark_orphan(&path) {
+                } else if mark_orphan(&path).is_err() {
                     agent_telemetry::event!(Warn, "a cached plugin version could not be marked");
-                    tracing::warn!(reason = %error, "a cached plugin version could not be marked");
+                    tracing::warn!(
+                        { "error.type" = "orphan_marker" },
+                        "a cached plugin version could not be marked"
+                    );
                 }
             }
         }

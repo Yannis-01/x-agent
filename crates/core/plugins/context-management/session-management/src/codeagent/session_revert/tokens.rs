@@ -14,7 +14,7 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::session::Message;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    EntryBase, EntryInput, SessionTokensAccumulatedEntry, TranscriptError,
+    EntryBase, EntryInput, SessionTokensAccumulatedEntry,
 };
 
 use super::session_revert::LOG_TARGET;
@@ -64,19 +64,8 @@ pub(crate) async fn append_accumulated_tokens(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
             accumulated_tokens,
-            error_kind = transcript_error_kind(&error),
+            error_kind = crate::diagnostics::transcript_error_type(&error),
             "session_revert_token_compensation_failed"
         );
-    }
-}
-
-/// 日志用的转录错误类别：只记类别，不记后端内部消息。
-fn transcript_error_kind(error: &TranscriptError) -> &'static str {
-    match error {
-        TranscriptError::StaleRevision { .. } => "stale_revision",
-        TranscriptError::DeleteFenced { .. } => "delete_fenced",
-        TranscriptError::BackendUnavailable { .. } => "backend_unavailable",
-        TranscriptError::IoError { .. } => "io",
-        TranscriptError::BackendError { .. } => "backend",
     }
 }

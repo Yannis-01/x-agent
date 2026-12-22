@@ -1,10 +1,6 @@
 //! Compile-time product identity shared by the service and command entry points.
 
-/// Product version reported by the running service and command hosts.
-pub const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+pub use core_runtime_services::PRODUCT_VERSION;
 
 /// Version of the installed distribution.
 pub fn installed_version() -> &'static str {

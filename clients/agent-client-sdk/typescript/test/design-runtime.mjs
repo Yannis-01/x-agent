@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import * as v1 from "@codeagent3/sdk/v1";
 import * as sdk from "@codeagent3/sdk/v2";
 import { cryptoUtil, CryptoError } from "@codeagent3/sdk/v2";
 
@@ -106,6 +107,15 @@ test("directory is evaluated per request and ordinary requests carry SDK headers
   ]);
   assert.deepEqual((await api.get({ url: "/feedback" })).data, [null, "close"]);
 });
+test("the ready timeout environment variable takes precedence over timeoutMs", async () => {
+  const options = {
+    ...fixture(process.cwd(), `setTimeout(() => { ${ready} }, 100);`),
+    env: { CODEAGENT3_SERVER_READY_TIMEOUT_MS: "1" },
+    timeoutMs: 120000,
+  };
+  await assert.rejects(sdk.createCodeAgentServer(options), sdk.TimeoutError);
+});
+
 test("readiness rejects empty addresses, respects the environment deadline and retains stderr", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sdk-ready-"));
   try {
@@ -310,7 +320,7 @@ test("closing an instance before ready reaps its child", async () => {
         },
       },
     });
-    const rejected = assert.rejects(starting, /before readiness|closed/i);
+    const rejected = assert.rejects(starting, /before ready|closed/i);
     const pid = await spawned.promise;
     await launcher.close();
     await rejected;
@@ -571,6 +581,8 @@ test("saved restart events keep clients and lifecycle controls in their own gene
       (await (await second.dataClient()).global.health()).version,
       String(second.pid),
     );
+    await server.close();
+    await assert.rejects(second.client(), /CodeAgent server is closed/);
   } finally {
     sdk.unregisterEventCb(sdk.ServerEvent.RESTART, listener);
     await server?.close();
@@ -626,6 +638,64 @@ test("default stderr forwarding filters startup lines, flushes the tail and forw
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stderr, "first\r\ntailruntime stderr\n");
 });
+
+for (const [version, api] of [["v1", v1], ["v2", sdk]]) {
+  test(version + " rejects invalid configDir before spawning Core", async (t) => {
+    const spawn = t.mock.fn(() => {
+      throw new Error("unexpected spawn");
+    });
+    const invalid = { name: "TypeError", code: "ERR_INVALID_ARG_TYPE", message: /configDir/ };
+    for (const input of [{}, { configDir: 123 }, { configDir: null }]) {
+      const options = { cwd: process.cwd(), binaryPath: process.execPath, runtime: { spawn }, ...input };
+      await assert.rejects(api.createCodeAgentServer(options), invalid);
+      assert.throws(() => api.startEarlySpawn(options), invalid);
+    }
+    assert.equal(spawn.mock.callCount(), 0);
+  });
+
+  test(version + " accepts a numeric string as a relative configDir", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sdk-config-"));
+    let server;
+    try {
+      const options = {
+        ...fixture(dir, ready + "setInterval(()=>{},1000)"),
+        configDir: "123",
+        runtime: { fetch: async () => new Response(null, { status: 404 }) },
+      };
+      server = await api.createCodeAgentServer(options);
+      assert.equal(server.configDir, "123");
+      options.configDir = 123;
+      await assert.rejects(server.restart(), { name: "TypeError", code: "ERR_INVALID_ARG_TYPE" });
+      process.kill(server.pid, 0);
+    } finally {
+      await server?.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test(version + " rejects client creation once close starts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sdk-closed-"));
+    let server;
+    try {
+      server = await api.createCodeAgentServer({
+        ...fixture(dir, ready + "setInterval(()=>{},1000)"),
+        ...credentials,
+        runtime: { fetch: async () => new Response(null, { status: 404 }) },
+      });
+      const closing = server.close();
+      await assert.rejects(server.client(), /CodeAgent server is closed/);
+      await closing;
+      await server.close();
+      await server.close();
+      for (const method of ["client", "dataClient", "fetchClient"]) {
+        await assert.rejects(server[method](credentials), /CodeAgent server is closed/);
+      }
+    } finally {
+      await server?.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("close lets a Core that accepted shutdown finish draining", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sdk-drain-"));
@@ -854,4 +924,49 @@ test("timed-out adoption waits for exit even when termination delivers a queued 
   } finally {
     sdk.killEarlySpawn();
   }
+});
+
+test("createCodeAgent preserves the missing Core spawn error", async () => {
+  const binaryPath = join(process.cwd(), "missing-launcher-004-core");
+  await assert.rejects(sdk.createCodeAgent({
+    ...fixture(process.cwd(), ""), ...credentials, binaryPath,
+  }), { code: "ENOENT", message: /spawn.*ENOENT/i });
+});
+
+test("restart reports the Core exit status and argument diagnostic", async () => {
+  const options = {
+    ...fixture(process.cwd(), ready + "setInterval(()=>{},1000)"),
+    runtime: { fetch: async () => new Response(null, { status: 404 }) },
+  };
+  const server = await sdk.createCodeAgentServer(options);
+  try {
+    options.binaryArgs = ["-e", "console.error('unexpected argument --bad');process.exitCode=2", "--"];
+    await assert.rejects(server.restart(), {
+      exitCode: 2, message: /before ready \(exit code 2\)\nunexpected argument --bad/,
+    });
+  } finally {
+    await server.close();
+  }
+});
+
+test("early exit drains late stderr without waiting indefinitely for inherited pipes", {
+  skip: process.platform === "win32", timeout: 3000,
+}, async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(), pid: 123,
+    kill() { return false; },
+  });
+  await assert.rejects(sdk.createCodeAgentServer({
+    ...fixture(process.cwd(), ""),
+    runtime: { spawn() {
+      setImmediate(() => {
+        child.emit("exit", 2, null);
+        setImmediate(() => child.stderr.write("late diagnostic"));
+      });
+      return child;
+    } },
+  }), /exit code 2\)\nlate diagnostic/);
+  assert.ok(child.stderr.destroyed && child.stdout.destroyed);
 });

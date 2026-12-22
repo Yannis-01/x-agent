@@ -57,7 +57,10 @@ fn abort_requeues_unwritten_steer_before_next_run() -> std::io::Result<()> {
         let view = host.request("GET", "queue", json!(null), 200).await;
         assert_eq!(view["items"][0]["status"], "running");
         assert_eq!(view["items"][1]["status"], "pending");
-        assert_eq!(host.request("POST", "abort", json!({}), 200).await, true);
+        assert_eq!(
+            host.request("POST", "abort", json!({}), 200).await["aborted"],
+            true
+        );
         host.aborted().await;
         drop(held);
         host.consumed(&steer, "restore-steer").await;
@@ -162,7 +165,10 @@ fn abort_preserves_queued_prompt_and_rejects_stale_run() -> std::io::Result<()> 
         reply.send(None).unwrap();
         host.states(&["busy", "idle", "busy", "idle"]).await;
         host.status("idle").await;
-        assert_eq!(host.request("POST", "abort", json!({}), 200).await, false);
+        assert_eq!(
+            host.request("POST", "abort", json!({}), 200).await["aborted"],
+            false
+        );
         host.finish(2).await;
     })
 }

@@ -121,10 +121,11 @@ impl ContextLoopdetect {
         }]);
         body.head = MessageHead::new();
         body.subtype = Some(FEEDBACK_SUBTYPE.to_owned());
-        if let Err(error) = session
+        if session
             .api
             .append_message(session_id, Message::User(body), None)
             .await
+            .is_err()
         {
             agent_telemetry::event!(
                 Warn,
@@ -134,7 +135,7 @@ impl ContextLoopdetect {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "message_write",
                 "loop_feedback_injection_failed"
             );
         }

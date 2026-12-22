@@ -218,7 +218,7 @@ impl SessionMeta {
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
                         field = name.as_str(),
-                        error = ?error,
+                        "error.type" = crate::diagnostics::meta_error_type(&error),
                         "session_meta_create_metadata_failed"
                     );
                 }
@@ -271,7 +271,7 @@ impl SessionMeta {
         tracing::warn!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
-            error = ?error,
+            "error.type" = crate::diagnostics::meta_error_type(&error),
             "session_meta_restore_failed"
         );
         let checkpoint = self.checkpoint(session_id).unwrap_or(MetaCheckpoint {
@@ -637,6 +637,13 @@ impl SessionMetaApi for SessionMeta {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<MetaSnapshot, MetaError>> {
         Box::pin(self.snapshot(session_id))
+    }
+
+    fn get_session_metas_cached_batch<'a>(
+        &'a self,
+        sessions: &'a [(SessionId, Revision)],
+    ) -> BoxFuture<'a, Result<HashMap<SessionId, MetaSnapshot>, MetaError>> {
+        Box::pin(self.cached_batch(sessions))
     }
 
     fn delete_session_meta_key<'a>(

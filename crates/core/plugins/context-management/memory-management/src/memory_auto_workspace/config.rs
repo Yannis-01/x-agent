@@ -4,9 +4,7 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsNumber, SettingsValue,
 };
-use context_management_contracts::memory::{
-    DEFAULT_AUTO_COMPACT_THRESHOLD, DEFAULT_FORK_IDLE_TIMEOUT_MS, GateConfigParams,
-};
+use context_management_contracts::memory::{DEFAULT_FORK_IDLE_TIMEOUT_MS, GateConfigParams};
 
 /// Runtime configuration snapshot for memory-auto-workspace.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,13 +27,11 @@ pub struct AutoWorkspaceConfig {
 
 impl Default for AutoWorkspaceConfig {
     fn default() -> Self {
-        let mut gate = GateConfigParams::default();
-        gate.compute_thresholds(DEFAULT_AUTO_COMPACT_THRESHOLD);
         Self {
             auto_memory_enabled: true,
             memory_extract_enabled: true,
             auto_memory_directory: None,
-            gate,
+            gate: GateConfigParams::default(),
             idle_timeout_ms: DEFAULT_FORK_IDLE_TIMEOUT_MS,
             headless: false,
             scan_timeout_ms: context_management_contracts::memory::MEMORY_SCAN_TIMEOUT_MS,
@@ -123,9 +119,16 @@ pub fn apply_settings_document(document: &Document, config: &mut AutoWorkspaceCo
     if let Some(value) = value_i64(document, "memoryExtractInterval") {
         config.gate.memory_extract_interval = value as i32;
     }
-    let auto_compact_threshold =
-        value_i64(document, "autoCompactThreshold").unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD);
-    config.gate.compute_thresholds(auto_compact_threshold);
+    if let Some(auto_compact_threshold) = value_i64(document, "autoCompactThreshold")
+        && auto_compact_threshold > 0_i64
+    {
+        config.gate.compute_thresholds(auto_compact_threshold);
+    } else {
+        // Design fallback: when autoCompactThreshold is unavailable, use the
+        // absolute caps (20K/40K by default) instead of deriving from 150K.
+        config.gate.normal_delta_tokens = config.gate.normal_delta_tokens_cap;
+        config.gate.high_delta_tokens = config.gate.high_delta_tokens_cap;
+    }
 }
 
 /// Apply environment-only auto-memory disable overrides to a config snapshot.

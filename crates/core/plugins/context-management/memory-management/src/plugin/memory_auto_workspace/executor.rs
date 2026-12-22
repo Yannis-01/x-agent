@@ -1,11 +1,8 @@
 //! Production fork executor backed by `SubagentService`.
 //!
-//! TODO(memory-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
-//! 工具 schema defer_loading 字段与 refreshTools 回调、运行时 canUseTool 权限回调)：
-//! AR-WS-T01..T04 / AR-EXP-T02 / AR-DREAM-D02。当前优先 SilentFork（max_turns=5、ToolPolicy 白名单、
-//! cwd、system_prompt），父会话非交互或 fork 不可用时降级 Sync；工具 schema 投影由
-//! `project_tool_schemas`/`ToolProjector` 纯函数提供，输出路径经 `sanitize_written_paths` 过滤，
-//! 提示词约束只写 memory_dir。解除需 subagent/agent-runtime 契约扩展并暴露回调。
+//! 优先 SilentFork（max_turns=5、ToolPolicy 白名单、cwd、system_prompt），父会话非交互或 fork
+//! 不可用时降级 Sync；提示词携带内部标记，由 memory 插件在子会话事件中清理继承历史并执行
+//! `can_use_tool` 运行时门控，输出路径经 `sanitize_written_paths` 过滤。
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -21,6 +18,7 @@ use crate::memory_auto_workspace::{
     ExtractionOutcome, ExtractionRequest, ForkExecutor, diff_written_files,
     extractor_system_prompt, sanitize_written_paths, snapshot_memory_files,
 };
+use crate::memory_extraction::{ExtractionKind, append_extraction_marker, extraction_marker};
 
 /// Production fork executor backed by `SubagentService`.
 pub struct SubagentForkExecutor {
@@ -37,9 +35,14 @@ impl SubagentForkExecutor {
     }
 
     fn dispatch_input(&self, request: &ExtractionRequest, run_mode: RunMode) -> DispatchInput {
+        let marker = extraction_marker(
+            ExtractionKind::Workspace,
+            &request.memory_dir,
+            &request.directory,
+        );
         DispatchInput {
             description: "Extract workspace memories".into(),
-            task_prompt: request.prompt.clone(),
+            task_prompt: append_extraction_marker(&request.prompt, &marker),
             agent_type: None,
             run_mode: Some(run_mode),
             register_name: None,
@@ -48,7 +51,10 @@ impl SubagentForkExecutor {
             permission_mode: None,
             cwd: Some(PathBuf::from(&request.directory)),
             max_turns: Some(request.max_turns),
-            system_prompt: Some(extractor_system_prompt(&request.memory_dir)),
+            system_prompt: Some(append_extraction_marker(
+                &extractor_system_prompt(&request.memory_dir),
+                &marker,
+            )),
             tool_policy: Some(self.tool_policy(&request.allowed_tools)),
             tool_call: None,
         }

@@ -83,7 +83,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 Some(&input.run_id),
                 RecoveryPhase::Running,
             ) {
-                // 结算成“会话不可用”之前留下恢复端口的上游失败：运行报告只带稳定错误码。
+                // 结算成“会话不可用”之前留下检查点失败的提交标识：运行报告只带稳定错误码。
                 agent_telemetry::event!(
                     Warn,
                     "session_unavailable",
@@ -94,7 +94,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     session_id = input.session_id.as_str(),
                     submission_id = input.submission_id.as_str(),
                     reason = "run_checkpoint_failed",
-                    error = ?error,
+                    "error.type" = error.code(),
                     "session_unavailable"
                 );
                 settle_run(

@@ -135,7 +135,7 @@ impl JsonlStore {
                         target: super::LOG_TARGET,
                         session_id = root_session.as_str(),
                         parent_session_id = parent.as_str(),
-                        error = ?error,
+                        "error.type" = crate::diagnostics::transcript_error_type(&error),
                         "branch stream parent probe failed; using baseline loader"
                     );
                     let loaded = self.cache.load(&parent_path).await;

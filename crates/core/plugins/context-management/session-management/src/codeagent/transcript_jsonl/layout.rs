@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
 /// 转录文件后缀：文件名带上落盘格式版本，`{session_id}.v2.jsonl`。
-/// 转录文件后缀：文件名带上落盘格式版本，`{session_id}.v2.jsonl`。
 pub const TRANSCRIPT_SUFFIX: &str = ".v2.jsonl";
 /// 子代理转录目录名：`{session_dir}/subagents/`。
 pub(crate) const SUBAGENTS_DIR: &str = "subagents";
@@ -27,8 +26,8 @@ pub(crate) const SUBAGENTS_DIR: &str = "subagents";
 pub fn validate_session_id(session_id: &SessionId) -> Result<(), TranscriptError> {
     let result = context_management_contracts::validate_session_id(session_id);
     if result.is_err() {
-        agent_telemetry::event!(Debug, "invalid session id", session_id = &session_id);
-        tracing::debug!(target: LOG_TARGET, %session_id, "invalid session id");
+        agent_telemetry::event!(Debug, "invalid session id");
+        tracing::debug!(target: LOG_TARGET, { "error.type" = "invalid_session_id" }, "invalid session id");
     }
     result
 }
@@ -45,7 +44,7 @@ pub fn validate_agent_id(agent_id: &str) -> Result<(), TranscriptError> {
         Ok(())
     } else {
         agent_telemetry::event!(Debug, "invalid agent id");
-        tracing::debug!(target: LOG_TARGET, %agent_id, "invalid agent id");
+        tracing::debug!(target: LOG_TARGET, { "error.type" = "invalid_agent_id" }, "invalid agent id");
         Err(TranscriptError::BackendError {
             session_id: String::new(),
             reason: format!("invalid agent id: {agent_id}"),
@@ -136,7 +135,7 @@ impl Layout {
             .join(format!("agent-{session_id}{TRANSCRIPT_SUFFIX}"))
     }
 
-    /// 在所有项目目录中查找会话转录 `projects/*/{session_id}.jsonl`，
+    /// 在所有项目目录中查找会话转录 `projects/*/{session_id}.v2.jsonl`，
     /// 供未在本进程创建的会话定位既有文件。
     ///
     /// 调用方须先通过 [`validate_session_id`]：本方法只做扫描，没有错误通道。
@@ -149,13 +148,13 @@ impl Layout {
     /// 在各项目目录下查找。
     ///
     /// 只认名字精确等于 `session_id` 的一级子目录，因此同项目目录下别的会话目录、同名的
-    /// `{session_id}.jsonl` 都不会命中。多个命中的取舍规则同 [`Self::find_session_file`]。
+    /// `{session_id}.v2.jsonl` 都不会命中。多个命中的取舍规则同 [`Self::find_session_file`]。
     /// 调用方须先通过 [`validate_session_id`]。
     pub fn find_session_dir(&self, session_id: &str) -> Option<PathBuf> {
         self.find_newest_entry(Path::new(session_id), true)
     }
 
-    /// 在所有项目目录中查找子代理转录 `projects/*/{session_id}/subagents/agent-{agent_id}.jsonl`。
+    /// 在所有项目目录中查找子代理转录 `projects/*/{session_id}/subagents/agent-{agent_id}.v2.jsonl`。
     ///
     /// 调用方须先通过 [`validate_session_id`] 与 [`validate_agent_id`]；
     /// 多个命中时的取舍规则同 [`Self::find_session_file`]。
@@ -169,10 +168,10 @@ impl Layout {
 
     /// 在所有项目目录中查找「以子代理形态存放的会话主转录」。
     ///
-    /// 新形态是 `projects/*/{parent_session_id}/subagents/agent-{session_id}.jsonl`：文件挂在
+    /// 新形态是 `projects/*/{parent_session_id}/subagents/agent-{session_id}.v2.jsonl`：文件挂在
     /// **父会话目录**下，文件名是子会话自己的 ID。旧形态（fork 的子代理形态）把文件放在
-    /// `{session_id}/subagents/agent-*.jsonl`，名字里的标识不一定是会话 ID，因此两级精确匹配
-    /// 之后保留一次旧形态兜底。
+    /// `{session_id}/subagents/agent-*.v2.jsonl`，名字里的标识不一定是会话 ID，因此两级精确匹配
+    /// 之后保留一次旧形态兜底；非 v2 后缀的旧格式文件不认领，交给兼容插槽。
     ///
     /// 精确匹配是必须的：同一个 `subagents/` 目录里同时有「该会话自己的转录」和「它派生的子代理
     /// 转录」，按 mtime 取最新会把兄弟文件当成该会话的转录。
@@ -198,7 +197,7 @@ impl Layout {
                     let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
                         continue;
                     };
-                    if !name.starts_with("agent-") || !name.ends_with(".jsonl") {
+                    if !name.starts_with("agent-") || !name.ends_with(TRANSCRIPT_SUFFIX) {
                         continue;
                     }
                     let Ok(metadata) = fs::metadata(&candidate) else {
@@ -210,7 +209,7 @@ impl Layout {
                     if name == file_name {
                         exact.push((metadata.modified().ok(), candidate));
                     } else if own_dir {
-                        // 旧形态：`{session_id}/subagents/agent-{agent_id}.jsonl`。
+                        // 旧形态：`{session_id}/subagents/agent-{agent_id}.v2.jsonl`。
                         legacy.push((metadata.modified().ok(), candidate));
                     }
                 }
@@ -236,8 +235,8 @@ impl Layout {
 
     /// 全部带转录的会话 ID（含子代理形态存放的会话），去重后按字母序。
     ///
-    /// 会话 ID 有两个落点：主转录 `projects/*/{session_id}.jsonl` 的文件名，以及会话目录
-    /// `projects/*/{session_id}/` 的目录名（子代理形态的会话只有目录，`.jsonl` 在 `subagents/` 里）。
+    /// 会话 ID 有两个落点：主转录 `projects/*/{session_id}.v2.jsonl` 的文件名，以及会话目录
+    /// `projects/*/{session_id}/` 的目录名（子代理形态的会话只有目录，`.v2.jsonl` 在 `subagents/` 里）。
     /// 目录不可读时跳过，不报错；不校验形状，调用方按需自行过滤。
     pub fn list_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();

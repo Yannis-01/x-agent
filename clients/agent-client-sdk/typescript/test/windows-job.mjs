@@ -126,3 +126,21 @@ test("Electron helper failure reaps the utility process before returning", async
       ? ["bind", "kill", "release", "exit"] : ["kill", "exit"]);
   }
 });
+
+test("job host reports missing Core before PID without echoing launch credentials", {
+  timeout: 5000,
+}, async () => {
+  const { fileURLToPath } = await import("node:url");
+  const host = spawn(process.execPath, [fileURLToPath(new URL("../dist/windows-job-host.js", import.meta.url))]);
+  const closed = once(host, "close");
+  let stdout = "", stderr = "";
+  host.stdout.on("data", chunk => stdout += chunk);
+  host.stderr.on("data", chunk => stderr += chunk);
+  host.stdin.end(JSON.stringify({
+    binary: "missing-launcher-004-core", args: ["private-argument"],
+    env: { ...process.env, SDK_API_KEY: "private-key" },
+  }));
+  assert.equal((await closed)[0], 1);
+  assert.deepEqual(JSON.parse(stdout), { jobSpawnError: "ENOENT" });
+  assert.equal(stderr, "");
+});

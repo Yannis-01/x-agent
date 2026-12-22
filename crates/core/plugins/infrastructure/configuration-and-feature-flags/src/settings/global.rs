@@ -1,9 +1,27 @@
-use super::{Disk, FileLayer, Record, SettingsEngine, blocking, storage::FileTarget};
+use super::{
+    Disk, FieldCatalog, FileLayer, Record, SettingsEngine, blocking, io::WriteScope,
+    storage::FileTarget,
+};
 use configuration_and_feature_flags_contracts::services::settings_events::{
     ChangeOrigin, ChangeTarget, SettingsChange,
 };
 use configuration_and_feature_flags_contracts::settings::*;
 use std::sync::Arc;
+
+/// Only registered values undergo contract-specific normalization. Keep opaque
+/// user JSON separate until the HTTP response or event has been projected.
+#[derive(Default)]
+pub(crate) struct GlobalView {
+    pub registered: Document,
+    pub extensions: Document,
+}
+
+impl GlobalView {
+    pub(crate) fn into_document(mut self) -> Document {
+        self.registered.extend(self.extensions);
+        self.registered
+    }
+}
 
 impl SettingsEngine {
     pub(super) fn global_target(&self) -> Result<FileTarget, SettingsError> {
@@ -146,14 +164,17 @@ impl SettingsEngine {
         workspace: &WorkspaceHandle,
     ) -> Result<Document, SettingsError> {
         self.workspace(workspace)?;
-        self.read_user_global().await
+        self.read_user_global().await.map(GlobalView::into_document)
     }
 
-    pub(crate) async fn read_user_global(&self) -> Result<Document, SettingsError> {
+    pub(crate) async fn read_user_global(&self) -> Result<GlobalView, SettingsError> {
         let startup = &self.inner.startup;
         if !startup.allows(ConfigSource::User) {
             let catalog = self.state().catalog.clone();
-            return Ok(startup.desktop_view(&catalog, Document::new()));
+            return Ok(GlobalView {
+                registered: startup.desktop_view(&catalog, Document::new()),
+                ..Default::default()
+            });
         }
         let global = self.global_cac_layer()?;
         let user = self.global_user()?;
@@ -172,17 +193,36 @@ impl SettingsEngine {
                 s.catalog.clone(),
             )
         };
-        let _ = raw_document(&user_doc)?;
-        let _ = raw_document(&global_doc)?;
-        let (layer, _) = super::snapshot::build_user_layer(
-            &catalog,
-            user.can_write(),
-            &user_doc,
-            global.can_write(),
-            &global_doc,
-            None,
-        )?;
-        Ok(startup.desktop_view(&catalog, layer.values.unwrap_or_default()))
+        self.desktop_settings(&catalog, &user_doc, &global_doc)
+    }
+
+    /// GET, PATCH receipts and global notifications use the same public view.
+    pub(super) fn desktop_settings(
+        &self,
+        catalog: &FieldCatalog,
+        user: &Record,
+        preferences: &Record,
+    ) -> Result<GlobalView, SettingsError> {
+        let startup = &self.inner.startup;
+        if !startup.allows(ConfigSource::User) {
+            return Ok(GlobalView {
+                registered: startup.desktop_view(catalog, Document::new()),
+                ..Default::default()
+            });
+        }
+        let raw = raw_document(user)?;
+        raw_document(preferences)?;
+        let (layer, _) =
+            super::snapshot::build_user_layer(catalog, false, user, false, preferences, None)?;
+        let extensions = raw
+            .iter()
+            .filter(|(key, _)| catalog.global_extension(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok(GlobalView {
+            registered: startup.desktop_view(catalog, layer.values.unwrap_or_default()),
+            extensions,
+        })
     }
 
     pub async fn read_user(
@@ -236,7 +276,7 @@ impl SettingsEngine {
             WritableSource::User,
             user,
             Some(global),
-            owner,
+            WriteScope::Registered(owner),
             mutation,
             expected_hash,
         )
@@ -255,9 +295,10 @@ impl SettingsEngine {
         tokio::spawn(async move { engine.commit_global(patch).await })
             .await
             .map_err(|e| SettingsError::Unavailable(e.to_string()))?
+            .map(GlobalView::into_document)
     }
 
-    pub(crate) async fn commit_global(&self, patch: Document) -> Result<Document, SettingsError> {
+    pub(crate) async fn commit_global(&self, patch: Document) -> Result<GlobalView, SettingsError> {
         if !self.inner.startup.allows(ConfigSource::User) {
             return Err(SettingsError::SourceDisabled {
                 source: ConfigSource::User,
@@ -287,7 +328,10 @@ impl SettingsEngine {
         let expected_hash = super::canonical::combined_layer_hash(user_hash, cac_present_hash);
 
         let catalog = self.state().catalog.clone();
-        let mutation = SettingsMutation::Patch(patch);
+        let (extensions, registered) = patch
+            .into_iter()
+            .partition(|(key, _)| catalog.global_extension(key));
+        let mutation = SettingsMutation::Patch(registered);
         let (settings_mut, cac_mut) = catalog.partition_mutation(&mutation)?;
         if let Some(m) = &settings_mut {
             catalog.validate_change(WritableSource::User, &user_raw, m)?;
@@ -301,7 +345,10 @@ impl SettingsEngine {
                 WritableSource::User,
                 user,
                 Some(global),
-                None,
+                WriteScope::Global {
+                    catalog,
+                    extensions,
+                },
                 mutation,
                 Some(expected_hash),
             )

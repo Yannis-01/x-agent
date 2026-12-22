@@ -142,12 +142,12 @@ pub use startup::FeatureFlagStartupFactory;
 pub use startup::mount_sse_event_bus;
 pub(crate) mod host_activity;
 pub(crate) mod live_progress;
+mod loopback;
 mod media_content;
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
 pub(crate) mod worker_health;
-mod loopback;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
 pub(crate) mod wasi_online;
@@ -519,6 +519,36 @@ impl LocalService {
     }
 }
 
+/// Only classify the I/O kind: the wrapped error can contain paths or credentials.
+pub(crate) fn io_error_type(error: &io::Error) -> &'static str {
+    use io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound => "not_found",
+        ErrorKind::PermissionDenied => "permission_denied",
+        ErrorKind::AlreadyExists => "already_exists",
+        ErrorKind::NotADirectory => "not_a_directory",
+        ErrorKind::IsADirectory => "is_a_directory",
+        ErrorKind::ReadOnlyFilesystem => "read_only_filesystem",
+        ErrorKind::StorageFull => "storage_full",
+        ErrorKind::InvalidInput => "invalid_input",
+        ErrorKind::InvalidData => "invalid_data",
+        ErrorKind::TimedOut => "timed_out",
+        ErrorKind::Interrupted => "interrupted",
+        ErrorKind::WouldBlock => "would_block",
+        ErrorKind::UnexpectedEof => "unexpected_eof",
+        ErrorKind::WriteZero => "write_zero",
+        _ => "io",
+    }
+}
+
+fn task_error_type(error: &tokio::task::JoinError) -> &'static str {
+    if error.is_panic() {
+        "panic"
+    } else {
+        "cancelled"
+    }
+}
+
 fn recover_attachment_gc(store: &SqliteStore) {
     // 主库恢复通过后，在实例锁内将上次中断的附件回收交还队列。
     match store.recover_attachment_gc_claims() {
@@ -526,14 +556,23 @@ fn recover_attachment_gc(store: &SqliteStore) {
             count = report.inconsistent,
             "attachment GC claims require maintenance"
         ),
-        Err(error) => tracing::warn!(%error, "could not recover attachment GC queue"),
+        Err(error) => {
+            tracing::warn!(
+                { "error.type" = crate::persistence::storage_error_type(&error) },
+                "could not recover attachment GC queue"
+            )
+        }
         _ => {}
     }
 }
 
 fn report_status(status: &StatusFile, reason: ReasonCode) {
     if let Err(error) = status.publish(reason) {
-        tracing::warn!(%error, "could not publish service status");
+        tracing::warn!(
+            ?reason,
+            "error.type" = io_error_type(&error),
+            "could not publish service status"
+        );
     }
 }
 

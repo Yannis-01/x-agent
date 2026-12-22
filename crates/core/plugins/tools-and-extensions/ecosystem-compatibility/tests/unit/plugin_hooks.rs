@@ -2005,3 +2005,48 @@ async fn ut_sidecar_apply_registers_the_extension_service() {
     );
     fiber.dispose().await.unwrap();
 }
+
+#[test]
+fn ut_invalid_tool_patch_logs_only_the_failure_class_and_preserves_output() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let outcomes: Vec<PluginOutcome> = serde_json::from_value(serde_json::json!([{
+        "pluginId": "private-plugin",
+        "outcome": "ok",
+        "patch": [{"op": "replace", "path": "/private/argument", "value": "cat /private/input"}]
+    }]))
+    .unwrap();
+    let mut view = serde_json::json!({"output": "https://private.example/?token=secret"});
+    let original = view.clone();
+    tracing::subscriber::with_default(subscriber, || {
+        apply_plugin_patches(&mut view, "tools/call", HookPhase::After, &outcomes).unwrap();
+    });
+    assert_eq!(view, original);
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logs.contains("extension patch was skipped"));
+    assert!(logs.contains("invalid_patch"));
+    assert!(!logs.contains("private"));
+    assert!(!logs.contains("secret"));
+}
+
+#[test]
+fn ut_tool_hook_diagnostics_reject_free_form_call_ids() {
+    assert_eq!(diagnostic_id("call.1_A-b"), Some("call.1_A-b"));
+    let limit = "a".repeat(128);
+    assert_eq!(diagnostic_id(&limit), Some(limit.as_str()));
+    assert_eq!(diagnostic_id(&limit.repeat(2)), None);
+    for id in [
+        "",
+        "cat /private/input",
+        r"C:\private\tool",
+        "https://example.test/?token=x",
+        "call\nforged",
+    ] {
+        assert_eq!(diagnostic_id(id), None);
+    }
+}

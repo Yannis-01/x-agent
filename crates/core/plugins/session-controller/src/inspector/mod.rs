@@ -47,7 +47,7 @@ pub(crate) async fn mount(ctx: &PluginRunContext) -> io::Result<()> {
     .map_err(io::Error::other)?;
     static ANNOUNCED: OnceLock<()> = OnceLock::new();
     if ANNOUNCED.set(()).is_ok() {
-        eprintln!("CodeAgent inspector listening on {}", host.base_url());
+        tracing::info!(port = host.port, "CodeAgent inspector listening");
     }
     Ok(())
 }

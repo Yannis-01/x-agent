@@ -93,7 +93,7 @@ async fn count_pending_asks(ctx: &Context, session_id: &str) -> Option<usize> {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 session_id,
-                error = %error,
+                "error.type" = error.code(),
                 "pending permission asks service unavailable"
             );
             return None;
@@ -107,7 +107,7 @@ async fn count_pending_asks(ctx: &Context, session_id: &str) -> Option<usize> {
         .await;
     match result {
         Ok(Ok(count)) => Some(count),
-        Ok(Err(error)) => {
+        Ok(Err(_)) => {
             agent_telemetry::event!(
                 Warn,
                 "pending permission asks count failed",
@@ -116,12 +116,12 @@ async fn count_pending_asks(ctx: &Context, session_id: &str) -> Option<usize> {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 session_id,
-                error = ?error,
+                "error.type" = "unavailable",
                 "pending permission asks count failed"
             );
             None
         }
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(
                 Warn,
                 "pending permission asks service call failed",
@@ -130,7 +130,7 @@ async fn count_pending_asks(ctx: &Context, session_id: &str) -> Option<usize> {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 session_id,
-                error = %error,
+                "error.type" = "service_call_failed",
                 "pending permission asks service call failed"
             );
             None

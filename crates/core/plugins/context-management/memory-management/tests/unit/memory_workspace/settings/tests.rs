@@ -14,7 +14,7 @@ use configuration_and_feature_flags_contracts::settings::{
     WriteFields, WriteResult,
 };
 
-use super::{from_workspace, read_workspace};
+use super::{from_workspace, read_include_external, read_workspace};
 
 struct FakeBackend {
     view: WorkspaceConfigView,
@@ -166,4 +166,52 @@ async fn read_workspace_uses_provider_bind_and_merged_read_config() {
     assert_eq!(binding.root, root);
     assert_eq!(binding.directory, directory);
     assert!(binding.enabled_sources.is_none());
+}
+
+struct FailingBackend;
+
+impl SettingsBackend for FailingBackend {
+    fn register_fields(&self, _: Registration) -> Result<(), SettingsError> {
+        Ok(())
+    }
+
+    fn bind_workspace(&self, _: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
+        Box::pin(async { Err(SettingsError::Unavailable("read failed".into())) })
+    }
+
+    fn read_config<'a>(
+        &'a self,
+        _: &'a WorkspaceHandle,
+        _: Option<ConfigSource>,
+    ) -> SettingsFuture<'a, ConfigRead> {
+        Box::pin(async { Err(SettingsError::Unavailable("read failed".into())) })
+    }
+
+    fn write_fields<'a>(
+        &'a self,
+        _: &'a WorkspaceHandle,
+        _: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        Box::pin(async { Err(SettingsError::Unavailable("read-only test backend".into())) })
+    }
+
+    fn write_fields_as<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a WorkspaceHandle,
+        _: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        Box::pin(async { Err(SettingsError::Unavailable("read-only test backend".into())) })
+    }
+}
+
+#[tokio::test]
+async fn include_external_approval_read_failure_is_fail_closed() {
+    let backend = Arc::new(FailingBackend);
+    let provider = SettingsProvider::new(backend);
+    let directory = tempfile::tempdir().unwrap();
+    assert_eq!(
+        read_include_external(&provider, directory.path()).await,
+        None
+    );
 }

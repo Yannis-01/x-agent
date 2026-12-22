@@ -329,11 +329,11 @@ fn commit_batch(
                 .unwrap_or(true)
         });
         if !keep {
-            // 只记事件类型，不记载荷（日志红线）。
+            // 事件名可由发布方提供，和载荷一样不应原样写入日志。
             agent_telemetry::event!(Warn, "publication_filtered_by_write_filter");
             tracing::warn!(
                 target: "codeagent_sse_event_bus",
-                event_type = %entry.request.input.event_type,
+                event_type_len = entry.request.input.event_type.len(),
                 "publication_filtered_by_write_filter"
             );
             reply(entry.reply, Err(EventAppendError::Filtered));

@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
 use context_management_contracts::session::service::{SessionViewLog, SessionViewSlot};
-use context_management_contracts::session::session_meta::MetaValue;
+use context_management_contracts::session::session_meta::{MetaError, MetaSnapshot, MetaValue};
 use context_management_contracts::session::{
     CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, ParentType,
     SessionError, SessionInfo, SessionResponse, SessionTime,
@@ -24,6 +24,7 @@ use context_management_contracts::transcript::{
 };
 use core_contracts::SessionId;
 use futures_executor::block_on;
+use futures_util::StreamExt;
 use serde_json::Value;
 
 use super::codec::{CWD_META_FIELD, InitInfo, Projected, is_placeholder_title, project};
@@ -262,6 +263,88 @@ impl Session {
         }
     }
 
+    /// 列表批量 metadata 读取：只有扫描证明缓存已覆盖转录尾部的会话才走批量快照，
+    /// 其余由单条富化回退完整 reconcile。
+    async fn cached_list_metas(
+        &self,
+        summaries: &[TranscriptSummary],
+    ) -> HashMap<SessionId, MetaSnapshot> {
+        let session_ids: Vec<SessionId> = summaries
+            .iter()
+            .map(|summary| summary.session_id.clone())
+            .collect();
+        let max_revisions: HashMap<SessionId, u64> = match self.inner.list_facts.get() {
+            Some(service) => service
+                .api
+                .max_revisions(&session_ids)
+                .await
+                .into_iter()
+                .collect(),
+            None => HashMap::new(),
+        };
+        let expected: Vec<(SessionId, u64)> = session_ids
+            .iter()
+            .filter_map(|session_id| {
+                max_revisions
+                    .get(session_id)
+                    .map(|revision| (session_id.clone(), *revision))
+            })
+            .collect();
+        if expected.is_empty() {
+            return HashMap::new();
+        }
+        self.inner
+            .meta
+            .api
+            .get_session_metas_cached_batch(&expected)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    { "error.type" = crate::diagnostics::meta_error_type(&error) },
+                    "session_meta_batch_read_failed"
+                );
+                HashMap::new()
+            })
+    }
+
+    /// 读取单条列表项的 init 与元数据；并发上限由调用方控制，顺序在收集后恢复。
+    async fn enrich_listed(
+        &self,
+        summary: TranscriptSummary,
+        sub_session_parent: Option<SessionId>,
+        cached_meta: Option<MetaSnapshot>,
+    ) -> Listed {
+        let init = self
+            .load_init(&summary.session_id)
+            .await
+            .unwrap_or_else(|error| {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_init_unavailable",
+                    session_id = summary.session_id.as_str(),
+                );
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = summary.session_id.as_str(),
+                    "error.type" = crate::diagnostics::session_error_type(&error),
+                    "session_init_unavailable"
+                );
+                None
+            });
+        let metas = match cached_meta {
+            Some(snapshot) => session_metas_from_snapshot(snapshot),
+            None => self.session_metas(&summary.session_id).await,
+        };
+        Listed {
+            summary,
+            init,
+            metas: metas.by_name,
+            team: metas.team,
+            sub_session_parent,
+        }
+    }
+
     /// 列出会话（AR-SE-36~38）：
     ///
     /// 1. 取全部转录摘要；扫描失败 → `Transcript`。
@@ -308,35 +391,30 @@ impl Session {
             }
         }
         let filter = ListFilter::resolve(&params)?;
-        let mut sessions = Vec::with_capacity(summaries.len());
-        for summary in summaries {
-            let init = self
-                .load_init(&summary.session_id)
-                .await
-                .unwrap_or_else(|error| {
-                    agent_telemetry::event!(
-                        Warn,
-                        "session_init_unavailable",
-                        session_id = summary.session_id.as_str(),
-                    );
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        session_id = summary.session_id.as_str(),
-                        error = ?error,
-                        "session_init_unavailable"
-                    );
-                    None
-                });
-            let metas = self.session_metas(&summary.session_id).await;
-            let sub_session_parent = sub_session_parents.get(&summary.session_id).cloned();
-            sessions.push(Listed {
-                summary,
-                init,
-                metas: metas.by_name,
-                team: metas.team,
-                sub_session_parent,
-            });
-        }
+        let mut cached_metas = self.cached_list_metas(&summaries).await;
+        let work: Vec<(usize, TranscriptSummary, Option<MetaSnapshot>)> = summaries
+            .into_iter()
+            .enumerate()
+            .map(|(index, summary)| {
+                let cached = cached_metas.remove(&summary.session_id);
+                (index, summary, cached)
+            })
+            .collect();
+        let mut enriched: Vec<(usize, Listed)> =
+            futures_util::stream::iter(work.into_iter().map(|(index, summary, cached)| {
+                let sub_session_parent = sub_session_parents.get(&summary.session_id).cloned();
+                async move {
+                    let listed = self
+                        .enrich_listed(summary, sub_session_parent, cached)
+                        .await;
+                    (index, listed)
+                }
+            }))
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        enriched.sort_by_key(|(index, _)| *index);
+        let mut sessions: Vec<Listed> = enriched.into_iter().map(|(_, listed)| listed).collect();
         sessions.retain(|session| filter.matches(session));
         sessions.sort_by(|a, b| {
             b.summary
@@ -701,30 +779,36 @@ impl Session {
     /// 不为列表多读一次元数据。
     async fn session_metas(&self, session_id: &SessionId) -> SessionMetas {
         match self.inner.meta.api.get_session_metas(session_id).await {
-            Ok(snapshot) => {
-                let team = snapshot
-                    .keys()
-                    .any(|(plugin, _)| is_team_meta_plugin(plugin));
-                SessionMetas {
-                    by_name: crate::codeagent::session_meta::flatten_by_name(snapshot),
-                    team,
-                }
-            }
+            Ok(snapshot) => session_metas_from_snapshot(snapshot),
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "session_meta_read_failed",
-                    session_id = session_id.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error = ?error,
-                    "session_meta_read_failed"
-                );
+                Self::log_meta_read_failure(session_id, &error);
                 SessionMetas::default()
             }
         }
+    }
+
+    pub(super) fn log_meta_read_failure(session_id: &SessionId, error: &MetaError) {
+        agent_telemetry::event!(
+            Warn,
+            "session_meta_read_failed",
+            session_id = session_id.as_str(),
+        );
+        tracing::warn!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "error.type" = crate::diagnostics::meta_error_type(error),
+            "session_meta_read_failed"
+        );
+    }
+}
+
+fn session_metas_from_snapshot(snapshot: MetaSnapshot) -> SessionMetas {
+    let team = snapshot
+        .keys()
+        .any(|(plugin, _)| is_team_meta_plugin(plugin));
+    SessionMetas {
+        by_name: crate::codeagent::session_meta::flatten_by_name(snapshot),
+        team,
     }
 }
 

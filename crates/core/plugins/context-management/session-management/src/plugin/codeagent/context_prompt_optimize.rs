@@ -133,13 +133,11 @@ fn register_settings_schema(context: &PluginRunContext) {
         );
         return;
     };
-    if let Err(error) =
-        crate::codeagent::context_prompt_optimize::config::register_fields(&registry)
-    {
+    if crate::codeagent::context_prompt_optimize::config::register_fields(&registry).is_err() {
         agent_telemetry::event!(Warn, "prompt_optimize_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
-            error = %error,
+            { "error.type" = "settings_registration" },
             "prompt_optimize_settings_registration_failed"
         );
     }
@@ -168,12 +166,12 @@ async fn settings_reader(context: &PluginRunContext) -> Option<Arc<dyn OptimizeS
     };
     match WorkspaceSettings::bind(provider, directory).await {
         Ok(settings) => Some(Arc::new(settings) as Arc<dyn OptimizeSettings>),
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Debug, "prompt_optimize_settings_unavailable");
             tracing::debug!(
                 target: LOG_TARGET,
                 reason = "bind_failed",
-                error = %error,
+                "error.type" = "settings_bind",
                 "prompt_optimize_settings_unavailable"
             );
             None

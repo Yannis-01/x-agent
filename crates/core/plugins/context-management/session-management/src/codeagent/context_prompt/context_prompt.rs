@@ -353,11 +353,11 @@ impl ContextPrompt {
             Ok(SystemPromptTransformDecision { system_prompt }) => {
                 (system_prompt != original).then_some(system_prompt)
             }
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Warn, "system_prompt_transform_hook_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = "hook" },
                     "system_prompt_transform_hook_failed"
                 );
                 None

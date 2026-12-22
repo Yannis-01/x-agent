@@ -225,7 +225,7 @@ impl ViewLog {
             agent_telemetry::event!(Warn, "message_view_restore_mark_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
-                error = %error,
+                { "error.type" = error.error_type() },
                 "message_view_restore_mark_live_failed"
             );
         }
@@ -259,7 +259,7 @@ impl ViewLog {
             agent_telemetry::event!(Warn, "message_view_restore_prefix_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
-                error = %error,
+                { "error.type" = error.error_type() },
                 "message_view_restore_prefix_live_failed"
             );
         }
@@ -267,7 +267,7 @@ impl ViewLog {
             agent_telemetry::event!(Warn, "message_view_restore_trailing_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
-                error = %error,
+                { "error.type" = error.error_type() },
                 "message_view_restore_trailing_live_failed"
             );
         }

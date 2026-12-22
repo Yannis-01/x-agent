@@ -38,17 +38,18 @@ impl GuidanceInjector {
         let message = Message::Attachment(
             AttachmentMessage::text(DTB_GUIDANCE_SUBTYPE, guidance).with_is_mute(true),
         );
-        if let Err(error) = self
+        if self
             .session
             .api
             .append_message(session_id, message, None)
             .await
+            .is_err()
         {
             agent_telemetry::event!(Warn, "dtb_guidance_write_failed", session_id = &session_id);
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "message_write",
                 "dtb_guidance_write_failed"
             );
         }

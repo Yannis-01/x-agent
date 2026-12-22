@@ -90,11 +90,11 @@ impl Plugin for ContextDtbPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let injector = Arc::new(GuidanceInjector::new(session));
         if let Ok(attachments) = context.service_snapshot::<ContextAttachmentsService>() {
-            if let Err(error) = register_guidance_serializer(&attachments) {
+            if register_guidance_serializer(&attachments).is_err() {
                 agent_telemetry::event!(Warn, "dtb_guidance_serializer_registration_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = "serializer_registration" },
                     "dtb_guidance_serializer_registration_failed"
                 );
             }
@@ -294,9 +294,9 @@ fn register_config_fields(registry: &ConfigSchemaRegistry) {
             FieldSpec::integer("additionalBudget"),
         ])],
     );
-    if let Err(error) = registry.register_fields(registration) {
+    if registry.register_fields(registration).is_err() {
         agent_telemetry::event!(Warn, "dtb_config_registration_failed");
-        tracing::warn!(target: LOG_TARGET, error = %error, "dtb_config_registration_failed");
+        tracing::warn!(target: LOG_TARGET, { "error.type" = "settings_registration" }, "dtb_config_registration_failed");
     }
 }
 

@@ -163,24 +163,14 @@ impl MemoryAgents {
         Ok(())
     }
 
-    /// Inject Write/Edit/Read into a declared tool list.
+    /// Retained for contract compatibility; tool availability is defined by
+    /// the agent definition and is never modified by agent memory.
     pub fn inject_memory_tools(
         &self,
         tools: Option<Vec<String>>,
-        memory: Option<AgentMemoryScope>,
+        _memory: Option<AgentMemoryScope>,
     ) -> Result<Option<Vec<String>>, MemoryError> {
-        if !self.config.auto_memory_enabled() || memory.is_none() {
-            return Ok(tools);
-        }
-        let Some(mut tools) = tools else {
-            return Ok(None);
-        };
-        for required in ["Write", "Edit", "Read"] {
-            if !tools.iter().any(|tool| tool == required) {
-                tools.push(required.to_owned());
-            }
-        }
-        Ok(Some(tools))
+        Ok(tools)
     }
 
     /// Build system prompt with memory appended when enabled.
@@ -417,17 +407,4 @@ impl snapshot::AgentMemorySnapshotPort for MemoryAgents {
     ) -> Result<Vec<CustomAgentDefinition>, MemoryError> {
         self.initialize_agent_memory_snapshots(agents, directory)
     }
-}
-
-/// Render the generic agent memory prompt section.
-pub(crate) fn agent_memory_section_text(agents: &MemoryAgents) -> String {
-    if !agents.is_auto_memory_enabled() {
-        return String::new();
-    }
-    "# Agent memory\n\n\
-     Agents with a declared memory scope use a persistent memory directory with a MEMORY.md index.\n\
-     - user scope: keep learnings general since they apply across all projects\n\
-     - project scope: tailor your memories to this project\n\
-     - local scope: tailor your memories to this project and machine\n"
-        .to_owned()
 }

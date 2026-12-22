@@ -330,7 +330,7 @@ fn default_export_excludes_internal_contracts_and_preserves_explicit_additions()
         .contracts()
         .filter(|c| c.visibility == "internal")
         .collect();
-    assert_eq!(catalog.len(), 98);
+    assert_eq!(catalog.len(), 100);
     let mut ids = HashSet::new();
     let mut routes = HashSet::new();
     for contract in &catalog {
@@ -345,7 +345,7 @@ fn default_export_excludes_internal_contracts_and_preserves_explicit_additions()
                 .contracts()
                 .filter(|c| c.visibility == "internal")
                 .count(),
-            if version == Version::V2 { 98 } else { 0 }
+            if version == Version::V2 { 100 } else { 0 }
         );
         assert!(
             public["paths"]
@@ -376,7 +376,7 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
     let document = core_openapi::export_internal_openapi("fixture-build").unwrap();
     assert_eq!(document["info"]["version"], "fixture-build");
     let paths = document["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 92);
+    assert_eq!(paths.len(), 94);
     assert!(
         paths
             .values()
@@ -384,7 +384,7 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
             .all(|op| op["x-codeagent-visibility"] == "internal")
     );
     let schemas = &document["components"]["schemas"];
-    assert_eq!(schemas.as_object().unwrap().len(), 355);
+    assert_eq!(schemas.as_object().unwrap().len(), 358);
     assert_eq!(
         schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"].as_u64(),
         Some(1)
@@ -453,4 +453,20 @@ fn v2_session_model_selection_preserves_shared_query_contracts() {
             v1["paths"][path][method]["parameters"]
         );
     }
+}
+
+#[test]
+fn session_abort_response_schema_is_not_self_referential() {
+    let document = export_openapi(Version::V2).unwrap();
+    let schema = &document["components"]["schemas"]["SessionAbortResponse"];
+    assert_eq!(schema["type"], "object");
+    assert!(schema.get("$ref").is_none());
+
+    let response_schema = &document["paths"]["/session/{sessionID}/abort"]["post"]["responses"][
+        "200"
+    ]["content"]["application/json"]["schema"];
+    assert_eq!(
+        response_schema["$ref"],
+        "#/components/schemas/SessionAbortResponse"
+    );
 }

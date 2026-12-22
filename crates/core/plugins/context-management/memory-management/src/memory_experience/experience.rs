@@ -290,28 +290,35 @@ impl MemoryExperience {
         if hit_paths.is_empty() {
             return Ok(result);
         }
-        if result.feedback_type == FeedbackType::Negative
-            && let Some(stats) = self.stats.as_ref()
-        {
-            for hit in &hit_paths {
-                let filename = Path::new(hit)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(hit);
-                if let Err(error) =
-                    stats.degrade_memory_stat(memory_dir, filename, DegradeReason::NegativeFeedback)
-                {
-                    agent_telemetry::event!(Warn, "memory_experience_degrade_failed");
-                    warn!(error = %error.kind(), "memory_experience_degrade_failed");
-                }
-            }
-        }
+
         let dir = Path::new(memory_dir);
         let mut affected = Vec::new();
         index::mutate_index(dir, |index| {
             affected = feedback::apply_to_index(index, &hit_paths, &result);
         })?;
         result.target_files = affected;
+        match result.feedback_type {
+            FeedbackType::Negative => {
+                if let Some(stats) = self.stats.as_ref() {
+                    for filename in feedback::hit_filenames(&hit_paths) {
+                        if let Err(error) = stats.degrade_memory_stat(
+                            memory_dir,
+                            &filename,
+                            DegradeReason::NegativeFeedback,
+                        ) {
+                            agent_telemetry::event!(Warn, "memory_experience_degrade_failed");
+                            warn!(error = %error.kind(), "memory_experience_degrade_failed");
+                        }
+                    }
+                }
+            }
+            FeedbackType::Positive => {
+                if let Err(error) = feedback::record_positive_feedback_stats(memory_dir, &hit_paths)
+                {
+                    warn!(error = %error.kind(), "memory_experience_positive_stats_failed");
+                }
+            }
+        }
         self.events
             .emit_feedback_applied(MemoryExperienceFeedbackAppliedPayload {
                 feedback_type: result.feedback_type.as_str().to_owned(),

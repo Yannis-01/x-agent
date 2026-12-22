@@ -21,7 +21,7 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangeDecision, MetaChangePayload,
     MetaChangeSource, MetaCreatePayload, MetaError, MetaReceipt, MetaResumePayload, MetaValue,
-    SessionMetaLifecycle, SessionMetaUpdatedPayload, SetSessionMetaParams,
+    SessionMetaApi, SessionMetaLifecycle, SessionMetaUpdatedPayload, SetSessionMetaParams,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
@@ -507,6 +507,40 @@ async fn stale_cache_replays_only_tail_events() {
         h.meta.get(&h.sid(), "p", "k2").await.unwrap(),
         Some(json!(2))
     );
+}
+
+#[tokio::test]
+async fn cached_batch_requires_projection_cover_scanned_tail() {
+    let h = harness();
+    h.seed_session();
+    h.set("k", json!(1)).await;
+    let sid = h.sid();
+    let covered = h
+        .meta
+        .get_session_metas_cached_batch(&[(sid.clone(), 1_u64)])
+        .await
+        .unwrap();
+    assert_eq!(covered.get(&sid).map(|snapshot| snapshot.len()), Some(1));
+    let ahead = h
+        .meta
+        .get_session_metas_cached_batch(&[(sid.clone(), 2_u64)])
+        .await
+        .unwrap();
+    assert!(
+        ahead.is_empty(),
+        "水位落后的会话必须回退完整 reconcile，不能批量返回旧快照"
+    );
+    // 直接追加（模拟崩溃前/其他写入方）：缓存水位仍停在 1，列表批量读取必须回退。
+    h.append_metadata("p", "k2", Some(json!(2)), 2).await;
+    h.meta.on_state_restored(&sid).await;
+    let repaired = h.meta.get_session_metas(&sid).await.unwrap();
+    assert_eq!(repaired.len(), 2_usize);
+    let covered = h
+        .meta
+        .get_session_metas_cached_batch(&[(sid.clone(), 2_u64)])
+        .await
+        .unwrap();
+    assert_eq!(covered.get(&sid).map(|snapshot| snapshot.len()), Some(2));
 }
 
 #[tokio::test]

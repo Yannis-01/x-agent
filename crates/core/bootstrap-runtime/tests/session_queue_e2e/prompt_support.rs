@@ -130,7 +130,7 @@ impl Host {
         )
         .await;
         if code == 200 {
-            assert_eq!(body, true);
+            assert_eq!(body["aborted"], true);
         } else {
             assert_eq!(body["code"], "conflict");
         }

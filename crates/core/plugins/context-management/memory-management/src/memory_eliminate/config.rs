@@ -81,15 +81,7 @@ pub fn is_remote_without_memory_base() -> bool {
         && crate::memory_eliminate::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR").is_none()
 }
 
-fn canonical_git_root(directory: &str) -> PathBuf {
-    let start = PathBuf::from(directory);
-    for ancestor in start.ancestors() {
-        if ancestor.join(".git").exists() {
-            return ancestor.to_path_buf();
-        }
-    }
-    start
-}
+use crate::memory_workspace::canonical_git_root;
 
 fn sanitize_project(path: &Path) -> String {
     let mut sanitized: String = path
@@ -120,7 +112,7 @@ pub fn default_memory_dir(directory: &str) -> String {
     let base = crate::memory_eliminate::env_access::var("CODEAGENT3_REMOTE_MEMORY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cac"));
-    let root = canonical_git_root(directory);
+    let root = canonical_git_root(Path::new(directory));
     base.join("projects")
         .join(sanitize_project(&root))
         .join("memory")

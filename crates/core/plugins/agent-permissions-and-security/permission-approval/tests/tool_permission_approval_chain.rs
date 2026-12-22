@@ -10,6 +10,7 @@ use codeagent_plugin_permission::contracts::permission::{
 use codeagent_plugin_permission::contracts::permission_rules::PermissionRuleSource;
 use codeagent_plugin_permission::permission_modes::{AutoClassifier, AutoClassify};
 use codeagent_plugin_permission::{EXIT_PLAN_MODE, PermissionConfig};
+use codeagent_plugin_permission_approval::contracts::ManagePermissionApproval as _;
 use codeagent_plugin_permission_approval::contracts::permission_approval::ReplyChoice;
 use serde_json::json;
 use std::sync::Arc;
@@ -271,6 +272,137 @@ async fn bash_asks_once_and_runs_without_asking_after_a_command_rule() {
     );
     assert!(result.content.contains("chain-rule"), "{}", result.content);
     assert_no_pending(&chain).await;
+}
+
+/// SDV for the danger mark on pending approvals.
+/// # Brief
+/// A Bash ask whose command runs a code interpreter is marked dangerous; an ordinary command is
+/// explicitly marked not dangerous; a Read ask leaves the mark unset.
+#[tokio::test]
+async fn pending_approvals_carry_the_danger_mark() {
+    let chain = Chain::mount_tool("bash").await;
+
+    chain.start(chain.call(
+        "Bash",
+        "call-python",
+        json!({"command": "python -c 'print(1)'"}),
+    ));
+    let dangerous = chain.wait_pending().await;
+    assert_eq!(dangerous.is_danger, Some(true));
+    chain.reply(&dangerous.id, ReplyChoice::Reject).await;
+
+    chain.start(chain.call("Bash", "call-echo", json!({"command": "echo plain"})));
+    let ordinary = chain.wait_pending().await;
+    assert_eq!(ordinary.call_id.as_deref(), Some("call-echo"));
+    assert_eq!(ordinary.is_danger, Some(false));
+    chain.reply(&ordinary.id, ReplyChoice::Reject).await;
+}
+
+/// SDV for the full rule text in the approval message.
+/// # Brief
+/// When a user ask rule triggers the request, the approval message shows the rule content the user
+/// configured, not only the rule ID.
+#[tokio::test]
+async fn approval_message_shows_the_full_rule() {
+    use codeagent_plugin_permission::contracts::permission_rules::RuleSpec;
+    use codeagent_plugin_permission_approval::contracts::permission_approval::ReplyChoice;
+
+    let chain = Chain::mount_tool("bash").await;
+    chain
+        .add_rule(RuleSpec {
+            id: "Session/Bash-python".into(),
+            matcher_id: "command_content".into(),
+            behavior: DecisionVote::Ask,
+            parameters: json!({"tool": "Bash", "pattern": "python *"}),
+            source: PermissionRuleSource::Session,
+        })
+        .await;
+    chain.start(chain.call(
+        "Bash",
+        "call-rule",
+        json!({"command": "python -c 'print(1)'"}),
+    ));
+    let pending = chain.wait_pending().await;
+    assert_eq!(pending.is_danger, Some(true));
+    let detail = chain
+        .root
+        .get::<codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService>()
+        .unwrap()
+        .call_async(|service, _| {
+            let id = pending.id.clone();
+            async move { service.get_permission_ask(id).await }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        detail
+            .presentation
+            .message
+            .contains("Session/Bash-python | rule: python *"),
+        "{}",
+        detail.presentation.message
+    );
+    chain.reply(&pending.id, ReplyChoice::Reject).await;
+}
+
+/// SDV for the danger mark carried by the asked event.
+/// # Brief
+/// The in-process `permission-approval/request.asked` event carries the same danger mark as the
+/// pending list.
+#[tokio::test]
+async fn asked_event_carries_the_danger_mark() {
+    use codeagent_plugin_permission_approval::contracts::permission_approval::ReplyChoice;
+    use cordis_plugin_sdk::{
+        Listener, ListenerOptions, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
+    };
+    use permission_contracts::events::{
+        EventEnvelope, PermissionRequestAsked, PermissionRequestAskedProperties,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let chain = Chain::mount_tool("bash").await;
+    let log: Arc<Mutex<Vec<EventEnvelope<PermissionRequestAskedProperties>>>> = Arc::default();
+    let sink = log.clone();
+    chain
+        .root
+        .spawn(
+            PreparedPlugin::prepare(
+                FunctionPlugin::new("log-asked", move |ctx: PluginRunContext, _: Arc<()>| {
+                    let sink = sink.clone();
+                    async move {
+                        ctx.on::<PermissionRequestAsked>(
+                            Listener::observer_sync(move |_, payload| {
+                                sink.lock().unwrap().push(payload);
+                                Ok(())
+                            })
+                            .options(ListenerOptions::global()),
+                        )
+                        .unwrap();
+                        Ok::<_, std::io::Error>(())
+                    }
+                }),
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    chain.start(chain.call(
+        "Bash",
+        "call-git-reset",
+        json!({"command": "git reset --hard HEAD~1"}),
+    ));
+    let pending = chain.wait_pending().await;
+    assert_eq!(pending.is_danger, Some(true));
+    let events = log.lock().unwrap();
+    let asked = events
+        .iter()
+        .find(|event| event.properties.request_id == pending.id)
+        .expect("the ask must publish an asked event");
+    assert_eq!(asked.properties.is_danger, Some(true));
+    chain.reply(&pending.id, ReplyChoice::Reject).await;
 }
 
 /// SDV for the built-in deny rules.

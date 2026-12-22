@@ -173,7 +173,7 @@ impl FileSystemAgentProvider {
                         );
                         tracing::warn!(
                             source = %self.source,
-                            entry = ?entry,
+                            "error.type" = "duplicate_name",
                             "subagent definition skipped because an earlier file declares the same name"
                         );
                     } else {
@@ -187,12 +187,7 @@ impl FileSystemAgentProvider {
                 Ok(None) => {}
                 Err(error) => {
                     agent_telemetry::event!(Warn, "subagent definition skipped");
-                    tracing::warn!(
-                        source = %self.source,
-                        entry = ?entry,
-                        reason = %error,
-                        "subagent definition skipped"
-                    );
+                    tracing::warn!(source = %self.source, "error.type" = "definition_load", "subagent definition skipped");
                     // 报告给调用方时用去掉扩展名的文件名定位，不带它所在的路径。
                     let label = entry
                         .as_deref()
@@ -1076,13 +1071,9 @@ impl SubagentCatalogBackend for AgentCatalog {
                         merged.entry(agent.name.clone()).or_insert(agent);
                     }
                 }
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(Warn, "subagent provider skipped");
-                    tracing::warn!(
-                        source = %provider.source(),
-                        error = %error,
-                        "subagent provider skipped"
-                    )
+                    tracing::warn!(source = %provider.source(), "error.type" = "provider_failed", "subagent provider skipped")
                 }
             }
         }
@@ -1196,11 +1187,7 @@ impl SubagentCatalogBackend for AgentCatalog {
                 }
                 Err(error) => {
                     agent_telemetry::event!(Warn, "subagent provider skipped");
-                    tracing::warn!(
-                        source = %provider.source(),
-                        error = %error,
-                        "subagent provider skipped"
-                    );
+                    tracing::warn!(source = %provider.source(), "error.type" = "provider_failed", "subagent provider skipped");
                     skipped.push((format!("{} source", provider.source()), error.to_string()));
                 }
             }

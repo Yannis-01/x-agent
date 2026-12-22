@@ -1,7 +1,7 @@
 use crate::WorkspaceConfigResolver;
 use crate::settings::{
-    ChangeFuture, ChangeHook, ModelProviderWrite, SettingsEngine, SettingsPaths, StartupSettings,
-    storage::SchemaExport,
+    ChangeFuture, ChangeHook, GlobalView, ModelProviderWrite, SettingsEngine, SettingsPaths,
+    StartupSettings, storage::SchemaExport,
 };
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use agent_runtime_contracts::TurnAdmissionScope;
@@ -150,7 +150,7 @@ impl UserGlobalSettings {
         self.0.model_lookup.as_ref()?()
     }
 
-    pub(crate) async fn patch_global(&self, patch: Document) -> Result<Document, SettingsError> {
+    pub(crate) async fn patch_global(&self, patch: Document) -> Result<GlobalView, SettingsError> {
         self.0
             .run(move |engine| async move { engine.commit_global(patch).await })
             .await
@@ -210,6 +210,10 @@ impl UserGlobalSettings {
 
     /// Returns the public view of user and deployment settings without a workspace binding.
     pub fn read(&self) -> SettingsFuture<'_, Document> {
+        Box::pin(async move { self.read_desktop().await.map(GlobalView::into_document) })
+    }
+
+    pub(crate) fn read_desktop(&self) -> SettingsFuture<'_, GlobalView> {
         self.0
             .run(|engine| async move { engine.read_user_global().await })
     }

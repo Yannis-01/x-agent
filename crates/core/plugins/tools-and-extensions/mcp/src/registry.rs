@@ -495,8 +495,7 @@ impl Actor {
         let loaded = match self.store.load().await {
             Ok(loaded) => loaded,
             Err(error) => {
-                agent_telemetry::event!(Warn, "MCP configuration cannot be read at startup");
-                tracing::warn!(error = %error, "MCP configuration cannot be read at startup");
+                mcp_log!(Warn, "MCP configuration cannot be read at startup", "error.type" = ?error.kind());
                 return;
             }
         };
@@ -591,8 +590,7 @@ impl Actor {
                         })
                         .is_err()
                     {
-                        agent_telemetry::event!(Debug, "the MCP registry is no longer listening");
-                        tracing::debug!("the MCP registry is no longer listening");
+                        mcp_log!(Debug, "the MCP registry is no longer listening");
                     }
                     deliver(
                         reply,
@@ -682,8 +680,12 @@ impl Actor {
                     }
                     Err(failure) => {
                         // 原因里可能带有服务器标准错误的片段，只保存在状态里，不写进日志。
-                        agent_telemetry::event!(Warn, "an MCP server could not be connected");
-                        tracing::warn!(server = %server, "an MCP server could not be connected");
+                        mcp_log!(
+                            Warn,
+                            "an MCP server could not be connected",
+                            generation,
+                            "error.type" = "connection_failed"
+                        );
                         self.slots
                             .insert(server.clone(), Slot::Failed(failure.to_string()));
                     }
@@ -725,8 +727,7 @@ impl Actor {
                         })
                         .is_err()
                     {
-                        agent_telemetry::event!(Debug, "the MCP registry is no longer listening");
-                        tracing::debug!("the MCP registry is no longer listening");
+                        mcp_log!(Debug, "the MCP registry is no longer listening");
                     }
                 });
             }
@@ -743,9 +744,13 @@ impl Actor {
                 }
                 let tools = match tools {
                     Ok(tools) => tools,
-                    Err(error) => {
-                        agent_telemetry::event!(Warn, "the MCP tool list cannot be refreshed");
-                        tracing::warn!(server = %server, error = %error, "the MCP tool list cannot be refreshed");
+                    Err(_) => {
+                        mcp_log!(
+                            Warn,
+                            "the MCP tool list cannot be refreshed",
+                            generation,
+                            "error.type" = "tool_list"
+                        );
                         return;
                     }
                 };
@@ -782,12 +787,13 @@ impl Actor {
                             self.tools_changed(&server, tool_count);
                         }
                     }
-                    Err(error) => {
-                        agent_telemetry::event!(
+                    Err(_) => {
+                        mcp_log!(
                             Warn,
                             "the refreshed MCP tools cannot be registered",
+                            generation,
+                            "error.type" = "tool_registration"
                         );
-                        tracing::warn!(server = %server, error = %error, "the refreshed MCP tools cannot be registered");
                     }
                 }
             }
@@ -1048,8 +1054,7 @@ impl Actor {
                 })
                 .is_err()
             {
-                agent_telemetry::event!(Debug, "the MCP registry is no longer listening");
-                tracing::debug!("the MCP registry is no longer listening");
+                mcp_log!(Debug, "the MCP registry is no longer listening");
             }
         });
     }
@@ -1407,8 +1412,7 @@ impl Actor {
                 .set_list(WritableScope::Local, key, &values)
                 .await
             {
-                agent_telemetry::event!(Warn, "the disabled list cannot be updated");
-                tracing::warn!(error = %error, "the disabled list cannot be updated");
+                mcp_log!(Warn, "the disabled list cannot be updated", "error.type" = ?error.kind());
             }
         }
         self.status_of(name).await
@@ -1467,8 +1471,7 @@ fn check_name(name: &str, persisted: bool) -> Result<(), McpError> {
 
 fn deliver<T>(reply: Reply<T>, value: Result<T, McpError>) {
     if reply.send(value).is_err() {
-        agent_telemetry::event!(Debug, "the caller of an MCP operation is no longer waiting");
-        tracing::debug!("the caller of an MCP operation is no longer waiting");
+        mcp_log!(Debug, "the caller of an MCP operation is no longer waiting");
     }
 }
 

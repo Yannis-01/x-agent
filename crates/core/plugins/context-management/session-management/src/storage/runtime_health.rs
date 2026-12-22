@@ -100,7 +100,7 @@ impl SqliteStore {
                 tracing::debug!(
                     target: LOG_TARGET,
                     latched_fault = fault_category(*latched),
-                    error.type = fault_category(fault),
+                    "error.type" = fault_category(fault),
                     "additional_runtime_storage_fault_not_latched"
                 );
             }

@@ -1,23 +1,17 @@
-//! 编码前取工具声明，发送时导出实际请求正文。调试数据只写本机独立文件。
+//! 仅导出请求结构摘要。即使显式开启调试，也不落盘正文或任意扩展字段。
 
+use crate::observation::diagnostic_id;
 use bytes::Bytes;
 use chrono::{DateTime, Local, SecondsFormat};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, BufWriter, Write},
+    io::{self, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-
-#[derive(Serialize)]
-struct Tool {
-    name: String,
-    defer_loading: bool,
-}
 
 /// 一次模型请求的调试快照。默认关闭，健康检查和预校验不采集。
 #[derive(Default)]
@@ -38,22 +32,17 @@ impl RequestBodyDebug {
         if !enabled || !is_conversation(path) {
             return Self::default();
         }
-        let Ok(dir) = debug_dir() else {
+        let Some(dir) = debug_dir() else {
             return Self::default();
         };
         let dump = Arc::new(Dump::new(dir, Local::now()));
         let tools: Vec<_> = tools
             .into_iter()
-            .map(|(name, defer_loading)| Tool {
-                name: name.to_owned(),
-                defer_loading,
-            })
+            .map(|(name, deferred)| json!({"name": diagnostic_id(name), "defer_loading": deferred}))
             .collect();
         if !tools.is_empty() {
             let raw = dump.clone();
-            tokio::task::spawn_blocking(move || {
-                let _ = raw.write_tools(&tools);
-            });
+            tokio::task::spawn_blocking(move || raw.write_tools(&tools));
         }
         Self(Some(dump))
     }
@@ -67,9 +56,7 @@ impl RequestBodyDebug {
         let Ok(collected) = request.body().clone().collect().await;
         let bytes = collected.to_bytes();
         let dump = dump.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = dump.write_request(&bytes);
-        });
+        tokio::task::spawn_blocking(move || dump.write_request(&bytes));
     }
 }
 
@@ -80,15 +67,12 @@ fn is_conversation(path: &str) -> bool {
         || path.ends_with("/v1/messages")
 }
 
-fn debug_dir() -> io::Result<PathBuf> {
+fn debug_dir() -> Option<PathBuf> {
     let home = match env::var_os("CODEAGENT3_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir),
-        None => env::home_dir().ok_or(io::ErrorKind::NotFound)?.join(".cac"),
+        None => env::home_dir()?.join(".cac"),
     };
-    if !home.is_absolute() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(home.join("debug"))
+    home.is_absolute().then(|| home.join("debug"))
 }
 
 impl Dump {
@@ -112,7 +96,7 @@ impl Dump {
         }
     }
 
-    fn write_tools(&self, tools: &[Tool]) -> io::Result<()> {
+    fn write_tools(&self, tools: &[Value]) -> io::Result<()> {
         self.write(
             "raw-codeagent",
             &json!({"tools_count": tools.len(), "tools": tools}),
@@ -129,15 +113,23 @@ impl Dump {
             Some(Value::String(_)) => 1,
             _ => 0,
         };
-        let mut request = json!({
+        // The body is post-hook JSON. Never pass through even apparently scalar fields.
+        let choice = &body["tool_choice"];
+        let tool_choice = match choice.as_str() {
+            Some(mode @ ("auto" | "none" | "required")) => json!(mode),
+            _ if choice.is_null() => Value::Null,
+            _ if choice.is_object() => json!({"type": "specified"}),
+            _ => json!("other"),
+        };
+        let request = json!({
             "timestamp": self.timestamp,
-            "model": body["model"],
+            "model": body["model"].as_str().map(diagnostic_id),
+            "full_body": null,
             "streaming": body["stream"].as_bool().unwrap_or(false),
-            "tool_choice": body["tool_choice"],
+            "tool_choice": tool_choice,
             "tools_count": body["tools"].as_array().map_or(0, Vec::len),
             "messages_count": messages_count,
         });
-        request["full_body"] = body;
         self.write("request", &request)
     }
 
@@ -153,10 +145,7 @@ impl Dump {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        let mut writer = BufWriter::new(file.as_file_mut());
-        serde_json::to_writer_pretty(&mut writer, value)?;
-        writer.flush()?;
-        drop(writer);
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
         let path = self.dir.join(format!("{prefix}-{}.json", self.suffix));
         file.persist_noclobber(path).map_err(|e| e.error)?;
         Ok(())

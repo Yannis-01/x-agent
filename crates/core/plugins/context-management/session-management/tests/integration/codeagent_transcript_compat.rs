@@ -923,6 +923,54 @@ fn has_file_named(root: &Path, fragment: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 真实 JSONL 主后端遇到旧格式文件（`xxx.jsonl` 与旧 `xxx/subagents/agent-*.jsonl`）时不认领，
+/// 访问 `xxx` 由兼容插槽翻译导入并生成主后端的 v2 主转录。
+#[tokio::test]
+async fn legacy_jsonl_files_are_imported_from_the_compat_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("projects").join("-project");
+    let session_dir = project.join("legacy");
+    fs::create_dir_all(session_dir.join("subagents")).unwrap();
+    fs::write(project.join("legacy.jsonl"), b"{\"type\":\"user\"}\n").unwrap();
+    fs::write(
+        session_dir.join("subagents").join("agent-a1b2-.jsonl"),
+        b"{\"type\":\"user\"}\n",
+    )
+    .unwrap();
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds(
+        "legacy",
+        5,
+        vec![legacy_init("legacy"), legacy_user("hello")],
+    );
+    let store = Arc::new(JsonlStore::with_test_write_settings(
+        JsonlStoreConfig::new(root),
+        Duration::ZERO,
+        100 * 1024 * 1024,
+    ));
+    slot.attach_backend(SharedJsonlStore::new(Arc::clone(&store)));
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(SharedJsonlStore::new(store)))
+        .unwrap();
+    transcript
+        .register_compat_store(Box::new(slot.clone()))
+        .unwrap();
+
+    let records = transcript
+        .read_events(
+            &TranscriptTarget::Session(session("legacy")),
+            &ReadParams::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(records.len(), 2);
+    assert_eq!(slot.translate_calls(), vec![session("legacy")]);
+    assert!(project.join("legacy.v2.jsonl").is_file());
+}
+
 /// JSONL 后端上的真实落盘：重启后（新的 `Session` 实例、同一配置根目录）写过转录的会话仍存在，
 /// 只创建过、从未写盘的会话不存在，存在性检查也不会为它建文件。
 #[tokio::test]

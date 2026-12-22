@@ -98,7 +98,7 @@ impl SessionMeta {
                         session_id = target.as_str(),
                         source_session_id,
                         inherited,
-                        error.type = error_kind(&error),
+                        "error.type" = crate::diagnostics::meta_error_type(&error),
                         "session_meta_fork_inherit_stopped"
                     );
                     return;
@@ -142,15 +142,5 @@ fn inherit_params(target: &SessionId, key: MetaKey, value: MetaValue) -> SetSess
         operation_id: None,
         expected_revision: None,
         expected_metadata_projection_revision: None,
-    }
-}
-
-/// 日志用的错误分类；正文不带入原因字符串。
-fn error_kind(error: &MetaError) -> &'static str {
-    match error {
-        MetaError::Rejected { .. } => "rejected",
-        MetaError::Persist { .. } => "persist",
-        MetaError::Stale { .. } => "stale",
-        MetaError::NotActive { .. } => "not_active",
     }
 }

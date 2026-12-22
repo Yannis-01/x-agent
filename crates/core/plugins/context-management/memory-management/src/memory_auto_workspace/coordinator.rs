@@ -1,11 +1,12 @@
 //! Extraction coordinator, session state, turn-end flow and event/message ports.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    fs,
     hash::{Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use context_management_contracts::{
@@ -141,6 +142,122 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Default)]
+struct MemoryDirectoryBackup {
+    files: HashMap<PathBuf, Vec<u8>>,
+    dirs: HashSet<PathBuf>,
+}
+
+fn relative_path(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
+fn collect_backup_files(root: &Path, dir: &Path, backup: &mut MemoryDirectoryBackup) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            backup.dirs.insert(relative_path(root, &path));
+            collect_backup_files(root, &path, backup);
+        } else if file_type.is_file()
+            && let Ok(content) = fs::read(&path)
+        {
+            backup.files.insert(relative_path(root, &path), content);
+        }
+    }
+}
+
+fn capture_memory_backup(memory_dir: &str) -> MemoryDirectoryBackup {
+    let root = Path::new(memory_dir);
+    let mut backup = MemoryDirectoryBackup::default();
+    if root.is_dir() {
+        collect_backup_files(root, root, &mut backup);
+    }
+    backup
+}
+
+fn collect_current_paths(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let relative = relative_path(root, &path);
+        if file_type.is_dir() {
+            dirs.push(relative);
+            collect_current_paths(root, &path, files, dirs);
+        } else if file_type.is_file() {
+            files.push(relative);
+        }
+    }
+}
+
+fn rollback_memory_backup(memory_dir: &str, backup: &MemoryDirectoryBackup) -> bool {
+    let root = Path::new(memory_dir);
+    let mut ok = true;
+    let mut current_files = Vec::new();
+    let mut current_dirs = Vec::new();
+    collect_current_paths(root, root, &mut current_files, &mut current_dirs);
+    for relative in &current_files {
+        if backup.files.contains_key(relative) {
+            continue;
+        }
+        let path = root.join(relative);
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            ok = false;
+        }
+    }
+    for (relative, content) in &backup.files {
+        let path = root.join(relative);
+        let needs_restore = match fs::read(&path) {
+            Ok(current) => current != *content,
+            Err(_) => true,
+        };
+        if !needs_restore {
+            continue;
+        }
+        if let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            ok = false;
+            continue;
+        }
+        if fs::write(&path, content).is_err() {
+            ok = false;
+        }
+    }
+    for relative in &backup.dirs {
+        let path = root.join(relative);
+        if !path.is_dir() && fs::create_dir_all(&path).is_err() {
+            ok = false;
+        }
+    }
+    current_dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for relative in current_dirs {
+        if backup.dirs.contains(&relative) {
+            continue;
+        }
+        let path = root.join(&relative);
+        let _ = fs::remove_dir(&path);
+    }
+    ok
 }
 
 fn session_hash(session_id: &str) -> u64 {
@@ -458,15 +575,27 @@ impl MemoryAutoWorkspace {
             });
         };
         let before = snapshot_memory_files(&request.memory_dir);
+        let backup = capture_memory_backup(&request.memory_dir);
+        let started = Instant::now();
         let result = self
             .invoke_executor(request, config, eligible, &headers, executor)
             .await;
+        let completed_now_ms = request
+            .now_ms
+            .saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
         match result {
             Err(error) => {
                 let aborted = request.signal.is_cancelled() || is_abort_error(&error);
+                if !rollback_memory_backup(&request.memory_dir, &backup) {
+                    warn!(
+                        target: "codeagent_memory_auto_workspace",
+                        session_id_hash = session_hash(&request.session_id),
+                        "memory_auto_workspace_rollback_failed"
+                    );
+                }
                 self.finish_failure(
                     &request.session_id,
-                    request.now_ms,
+                    completed_now_ms,
                     config.gate.cooldown_ms,
                     aborted,
                 );

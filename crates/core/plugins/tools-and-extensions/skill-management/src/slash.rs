@@ -258,9 +258,8 @@ impl SkillSlashSync {
                 }),
             ) {
                 Ok(registration) => registered.push(registration),
-                Err(error) => {
-                    agent_telemetry::event!(Warn, "skill slash registration skipped");
-                    tracing::warn!(command = %name, error = %error, "skill slash registration skipped")
+                Err(_) => {
+                    warn_skill!("command_registration", "skill slash registration skipped")
                 }
             }
         }
@@ -276,14 +275,12 @@ impl SkillSlashSync {
         // 还没有激活的条件技能不是斜杠命令。
         match tokio::task::spawn_blocking(move || catalog.list_available()).await {
             Ok(Ok(skills)) => Some(skills),
-            Ok(Err(error)) => {
-                agent_telemetry::event!(Warn, "skill slash sync skipped");
-                tracing::warn!(error = %error, "skill slash sync skipped");
+            Ok(Err(_)) => {
+                warn_skill!("catalog_read", "skill slash sync skipped");
                 None
             }
             Err(error) => {
-                agent_telemetry::event!(Warn, "skill slash sync task failed");
-                tracing::warn!(error = %error, "skill slash sync task failed");
+                warn_skill_task!(error, "skill slash sync task failed");
                 None
             }
         }

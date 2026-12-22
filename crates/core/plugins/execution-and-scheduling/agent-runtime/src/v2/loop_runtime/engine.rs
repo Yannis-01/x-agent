@@ -78,7 +78,7 @@ impl LoopEngine {
             tracing::debug!(
                 target: super::LOG_TARGET,
                 event,
-                error = ?error,
+                "error.type" = crate::v2::runtime::dispatch_error_type(&error),
                 "runtime_event_emit_failed"
             );
         }

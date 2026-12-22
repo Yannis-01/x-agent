@@ -79,7 +79,7 @@ async fn serves_page_documents_and_dispatches_page_apis() {
     )
     .await
     .unwrap();
-    let base = host.base_url();
+    let base = format!("http://127.0.0.1:{}", host.port);
 
     let (status, body) = get(&base, "/api/pages").await;
     assert_eq!(status, 200);

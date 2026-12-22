@@ -72,6 +72,92 @@ pub fn read_last_consolidated_at(memory_dir: &str) -> i64 {
     file_mtime_ms(&lock_path(memory_dir)).unwrap_or(0_i64)
 }
 
+fn parse_lock_pid(content: &str) -> Option<u32> {
+    let text = content.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<u32>().ok().filter(|pid| *pid != 0_u32)
+}
+
+/// Snapshot of the consolidation lock holder and age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsolidationLockInspection {
+    /// Whether the lock file exists.
+    pub exists: bool,
+    /// Lock mtime in Unix milliseconds.
+    pub mtime_ms: i64,
+    /// Parsed holder PID, when the body is a valid non-zero PID.
+    pub pid: Option<u32>,
+    /// Whether the parsed holder PID is currently alive.
+    pub holder_alive: bool,
+    /// Whether the lock is older than the stale threshold.
+    pub stale: bool,
+}
+
+impl ConsolidationLockInspection {
+    /// A lock is reclaimable when its holder is dead/invalid or it is stale.
+    pub fn is_reclaimable(&self) -> bool {
+        self.exists && (!self.holder_alive || self.stale)
+    }
+}
+
+/// Inspect the lock without modifying it.
+pub fn inspect_consolidation_lock(
+    memory_dir: &str,
+    now_ms: i64,
+    stale_ms: i64,
+    probe: &dyn ProcessProbe,
+) -> ConsolidationLockInspection {
+    let path = lock_path(memory_dir);
+    let Some(mtime_ms) = file_mtime_ms(&path) else {
+        return ConsolidationLockInspection {
+            exists: false,
+            mtime_ms: 0_i64,
+            pid: None,
+            holder_alive: false,
+            stale: false,
+        };
+    };
+    let pid = fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| parse_lock_pid(&content));
+    let holder_alive = pid.is_some_and(|holder| probe.is_alive(holder));
+    let stale = age_ms(now_ms, mtime_ms) >= stale_ms;
+    ConsolidationLockInspection {
+        exists: true,
+        mtime_ms,
+        pid,
+        holder_alive,
+        stale,
+    }
+}
+
+fn age_ms(now_ms: i64, timestamp_ms: i64) -> i64 {
+    if timestamp_ms <= 0_i64 {
+        return i64::MAX;
+    }
+    now_ms.saturating_sub(timestamp_ms).max(0_i64)
+}
+
+/// Last-consolidated timestamp used by the schedule gate.
+///
+/// A reclaimable lock (dead/invalid PID or stale) must not hold the 24h time
+/// gate; only a live, fresh lock contributes its mtime as the last run time.
+pub fn schedule_last_consolidated_at(
+    memory_dir: &str,
+    now_ms: i64,
+    stale_ms: i64,
+    probe: &dyn ProcessProbe,
+) -> i64 {
+    let lock = inspect_consolidation_lock(memory_dir, now_ms, stale_ms, probe);
+    if lock.is_reclaimable() {
+        0_i64
+    } else {
+        lock.mtime_ms
+    }
+}
+
 /// Try to acquire the lock using a specific PID (tests / production).
 pub fn try_acquire_consolidation_lock_as(
     memory_dir: &str,
@@ -87,10 +173,10 @@ pub fn try_acquire_consolidation_lock_as(
         return None;
     }
     let prior_mtime = file_mtime_ms(&path).unwrap_or(0_i64);
-    if prior_mtime > 0_i64 && now_ms.saturating_sub(prior_mtime) < stale_ms {
+    if prior_mtime > 0_i64 && age_ms(now_ms, prior_mtime) < stale_ms {
         let holder_alive = fs::read_to_string(&path)
             .ok()
-            .and_then(|content| content.trim().parse::<u32>().ok())
+            .and_then(|content| parse_lock_pid(&content))
             .is_some_and(|holder| probe.is_alive(holder));
         if holder_alive {
             return None;

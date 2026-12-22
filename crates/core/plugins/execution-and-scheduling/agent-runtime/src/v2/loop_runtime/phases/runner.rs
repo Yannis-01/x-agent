@@ -2,9 +2,58 @@
 
 use crate::v2::loop_runtime::{LOG_TARGET, LoopContext, LoopEngine, LoopStage};
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopErrorReason, Phase, PhaseRecord, PhaseResult, SkipReason,
+    LoopErrorReason, Phase, PhaseRecord, PhaseResult, SkipReason, StopReason,
 };
 use futures_util::future::BoxFuture;
+
+fn log_phase_started(ctx: &LoopContext, phase: Phase) {
+    let turn_id = &ctx.current_turn().turn_id;
+    agent_telemetry::event!(Debug, "phase_started", turn_id = turn_id);
+    tracing::debug!(target: LOG_TARGET, ?phase, %turn_id, "phase_started");
+}
+
+fn log_phase_finished(
+    ctx: &LoopContext,
+    phase: Phase,
+    result: PhaseResult,
+    skipped: Option<&SkipReason>,
+) {
+    let turn_id = &ctx.current_turn().turn_id;
+    agent_telemetry::event!(Debug, "phase_finished", turn_id = turn_id);
+    tracing::debug!(
+        target: LOG_TARGET,
+        ?phase,
+        %turn_id,
+        result = ?Some(result),
+        skipped = skipped.map(skip_label),
+        "phase_finished"
+    );
+}
+
+/// 只投影阶段跳过的类别。Requested 的说明由扩展提供，原文只留在阶段报告中。
+fn skip_label(reason: &SkipReason) -> String {
+    match reason {
+        SkipReason::Cancelled => "Cancelled".into(),
+        SkipReason::PriorError(reason) => format!("PriorError({reason:?})"),
+        SkipReason::Stopped(reason) => match reason {
+            StopReason::Requested(_) => "Stopped(Requested)",
+            StopReason::MaxTurns => "Stopped(MaxTurns)",
+            StopReason::MaxTokens => "Stopped(MaxTokens)",
+            StopReason::MaxToolCalls => "Stopped(MaxToolCalls)",
+            StopReason::MaxContinuations => "Stopped(MaxContinuations)",
+            StopReason::UnknownUsage => "Stopped(UnknownUsage)",
+            StopReason::ContextLimitReached => "Stopped(ContextLimitReached)",
+            StopReason::RecoveryExhausted => "Stopped(RecoveryExhausted)",
+            StopReason::StopHookBlocked => "Stopped(StopHookBlocked)",
+            _ => "Stopped(Other)",
+        }
+        .into(),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/v2/loop_runtime/phases/runner.rs"]
+mod tests;
 
 /// 一个阶段的业务调用结果：成功，或携带错误原因和说明的失败。
 type HandlerResult = Result<(), (LoopErrorReason, String)>;
@@ -55,29 +104,12 @@ impl LoopEngine {
     /// 模型未返回工具调用时，只记录阶段结果；前后仍然留下阶段日志。
     pub(in crate::v2::loop_runtime) fn skip_tool_execution(&self, ctx: &mut LoopContext) {
         let skipped = self.skip_reason(ctx);
-        agent_telemetry::event!(
-            Debug,
-            "phase_started",
-            turn_id = &ctx.current_turn().turn_id
-        );
-        tracing::debug!(
-            target: LOG_TARGET,
-            phase = ?Phase::ToolExecution,
-            turn_id = %ctx.turn().summary.turn_id,
-            "phase_started"
-        );
-        agent_telemetry::event!(
-            Debug,
-            "phase_finished",
-            turn_id = &ctx.current_turn().turn_id
-        );
-        tracing::debug!(
-            target: LOG_TARGET,
-            phase = ?Phase::ToolExecution,
-            turn_id = %ctx.turn().summary.turn_id,
-            result = ?Some(PhaseResult::NotExecuted),
-            skipped = ?skipped.as_ref(),
-            "phase_finished"
+        log_phase_started(ctx, Phase::ToolExecution);
+        log_phase_finished(
+            ctx,
+            Phase::ToolExecution,
+            PhaseResult::NotExecuted,
+            skipped.as_ref(),
         );
         self.record_phase(ctx, Phase::ToolExecution, PhaseResult::NotExecuted, skipped);
         self.emit_phase_result(ctx);
@@ -89,31 +121,9 @@ impl LoopEngine {
     /// 否则依次执行：前置扩展、前置 waterfall、阶段开始事件、业务调用、
     /// 后置扩展、后置 waterfall、阶段结果事件。
     async fn run_phase(&self, ctx: &mut LoopContext, phase: Phase, handler: PhaseHandlerFactory) {
-        agent_telemetry::event!(
-            Debug,
-            "phase_started",
-            turn_id = &ctx.current_turn().turn_id
-        );
-        tracing::debug!(
-            target: LOG_TARGET,
-            phase = ?phase,
-            turn_id = %ctx.turn().summary.turn_id,
-            "phase_started"
-        );
+        log_phase_started(ctx, phase);
         if let Some(skipped) = self.skip_reason(ctx) {
-            agent_telemetry::event!(
-                Debug,
-                "phase_finished",
-                turn_id = &ctx.current_turn().turn_id
-            );
-            tracing::debug!(
-                target: LOG_TARGET,
-                phase = ?phase,
-                turn_id = %ctx.turn().summary.turn_id,
-                result = ?Some(PhaseResult::NotExecuted),
-                skipped = ?Some(&skipped),
-                "phase_finished"
-            );
+            log_phase_finished(ctx, phase, PhaseResult::NotExecuted, Some(&skipped));
             self.record_phase(ctx, phase, PhaseResult::NotExecuted, Some(skipped));
             self.emit_phase_result(ctx);
             return;
@@ -145,19 +155,7 @@ impl LoopEngine {
                 (result, None)
             }
         };
-        agent_telemetry::event!(
-            Debug,
-            "phase_finished",
-            turn_id = &ctx.current_turn().turn_id
-        );
-        tracing::debug!(
-            target: LOG_TARGET,
-            phase = ?phase,
-            turn_id = %ctx.turn().summary.turn_id,
-            result = ?Some(result),
-            skipped = ?skipped.as_ref(),
-            "phase_finished"
-        );
+        log_phase_finished(ctx, phase, result, skipped.as_ref());
         self.record_phase(ctx, phase, result, skipped);
         if phase == Phase::ModelRequest {
             // 请求提交后只留下摘要：记录这次逻辑请求的标识，便于关联模型服务的调用记录。

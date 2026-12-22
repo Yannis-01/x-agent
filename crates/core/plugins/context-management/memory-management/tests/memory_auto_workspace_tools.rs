@@ -1,5 +1,5 @@
 use codeagent_plugin_memory_management::memory_auto_workspace::{
-    ToolProjector, can_use_tool, project_tool_schemas,
+    ToolProjector, can_use_tool, project_tool_schemas, resolve_write_path,
 };
 use context_management_contracts::memory::{EXTRACTOR_ALLOWED_TOOL_NAMES, MemoryToolDecision};
 use serde_json::json;
@@ -16,7 +16,7 @@ fn schemas() -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn allowlist_projection_keeps_allowed_and_marks_toolsearch_deferred() {
+fn allowlist_projection_keeps_allowed_tools() {
     assert_eq!(
         EXTRACTOR_ALLOWED_TOOL_NAMES,
         &[
@@ -35,11 +35,6 @@ fn allowlist_projection_keeps_allowed_and_marks_toolsearch_deferred() {
         .filter_map(|value| value.get("name").and_then(|v| v.as_str()))
         .collect();
     assert_eq!(names, vec!["Read", "Write", "Bash", "ToolSearch"]);
-    let search = projected
-        .iter()
-        .find(|value| value["name"] == "ToolSearch")
-        .unwrap();
-    assert_eq!(search["defer_loading"], true);
 }
 
 #[test]
@@ -100,4 +95,32 @@ fn can_use_tool_enforces_allowlist_readonly_and_memory_dir() {
         can_use_tool("Bash", &json!({"command": "rm -rf x"}), dir),
         MemoryToolDecision::Deny { .. }
     ));
+}
+
+#[test]
+fn relative_write_paths_resolve_against_the_session_workspace_before_gating() {
+    let memory_dir = if cfg!(windows) {
+        r"D:\work\project\memory"
+    } else {
+        "/work/project/memory"
+    };
+    let directory = if cfg!(windows) {
+        r"D:\work\project"
+    } else {
+        "/work/project"
+    };
+    let effective = resolve_write_path("Write", &json!({"file_path": "topic.md"}), directory);
+    assert!(matches!(
+        can_use_tool("Write", &effective, memory_dir),
+        MemoryToolDecision::Deny { .. }
+    ));
+    let inside = if cfg!(windows) {
+        r"D:\work\project\memory\topic.md"
+    } else {
+        "/work/project/memory/topic.md"
+    };
+    assert_eq!(
+        can_use_tool("Write", &json!({"file_path": inside}), memory_dir),
+        MemoryToolDecision::Allow
+    );
 }
