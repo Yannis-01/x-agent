@@ -13,6 +13,10 @@ use tool_execution_contracts::{
     ToolRuntimeError,
 };
 
+use context_management_contracts::context::service::context::events::ContextPreContextEvent;
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError};
+use model_access_contracts::inference::ToolSchema;
+
 use crate::workflow::api::service::{ServiceError, WorkflowService};
 use crate::workflow::execution::sandbox::CallerIdentity;
 
@@ -200,6 +204,42 @@ fn caller_of(execution: &ToolExecution) -> Result<CallerIdentity, ToolRuntimeErr
         return Err(invalid_input("the trusted caller identity has no session"));
     }
     Ok(CallerIdentity::new(session.as_str(), agent.as_str()))
+}
+
+/// 子代理会话的 `query_source` 取值。
+const SUBAGENT_QUERY_SOURCE: &str = "subagent";
+
+/// 在给定 `query_source` 的会话里，`Workflow` 工具是否对模型可见。
+///
+/// 子代理会话里不可见：工作流不能在子代理内再次发起（设计 8.2/10.4 节）。
+pub fn workflow_tool_visible(query_source: &str) -> bool {
+    query_source != SUBAGENT_QUERY_SOURCE
+}
+
+/// 返回去掉 `Workflow` 工具之后的新名单；其余工具保持原顺序。
+pub fn without_workflow_tool(tools: &[ToolSchema]) -> Vec<ToolSchema> {
+    tools
+        .iter()
+        .filter(|tool| tool.name.as_str() != WORKFLOW_TOOL)
+        .cloned()
+        .collect()
+}
+
+/// 挂在 `pre/context` 上的监听器：子代理会话里隐藏 `Workflow` 工具。
+pub fn visibility_listener() -> Listener<ContextPreContextEvent> {
+    Listener::<ContextPreContextEvent>::mapper(|_, mut payload| async move {
+        if !workflow_tool_visible(&payload.query_source.0) {
+            payload.tools = without_workflow_tool(&payload.tools);
+        }
+        Ok(payload)
+    })
+}
+
+/// 把可见性监听器登记到插件代次上；代次退出时自动撤销。
+pub fn mount_visibility(context: &PluginRunContext) -> Result<(), ResourceError> {
+    context
+        .on(visibility_listener().options(ListenerOptions::global()))
+        .map(|_| ())
 }
 
 /// 入参形状错误：只引用字段名。

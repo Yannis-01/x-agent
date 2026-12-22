@@ -204,6 +204,13 @@ fn tool_propagates_the_caller_to_subagent_dispatch() {
 }
 
 #[test]
+fn subagent_sessions_hide_the_workflow_tool() {
+    use codeagent_plugin_execution_plans::workflow::api::tool::workflow_tool_visible;
+    assert!(workflow_tool_visible("main"));
+    assert!(!workflow_tool_visible("subagent"));
+}
+
+#[test]
 fn unknown_fields_are_rejected() {
     let dir = TempDir::new();
     let service = service(dir.path());

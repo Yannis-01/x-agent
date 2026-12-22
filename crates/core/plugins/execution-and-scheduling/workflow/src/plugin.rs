@@ -22,6 +22,8 @@ pub enum WorkflowMountError {
     RouteRegistration,
     /// 代次任务登记失败。
     Resource,
+    /// 工具可见性监听器登记失败。
+    Visibility,
 }
 
 impl std::fmt::Display for WorkflowMountError {
@@ -35,6 +37,9 @@ impl std::fmt::Display for WorkflowMountError {
             }
             Self::Resource => {
                 formatter.write_str("the workflow cleanup task could not be registered")
+            }
+            Self::Visibility => {
+                formatter.write_str("the workflow tool visibility could not be mounted")
             }
         }
     }
@@ -75,6 +80,8 @@ pub async fn mount(
         tracing::warn!("the subagent service is absent; the workflow tool and routes are skipped");
         return Ok(());
     };
+    crate::workflow::api::tool::mount_visibility(context)
+        .map_err(|_| WorkflowMountError::Visibility)?;
     let layout = WorkspaceLayout::new(&config.config_home, &config.project_root);
     let registrar = Arc::new(TaskJobsRegistrar::new(Arc::clone(jobs.registry())));
     let dispatcher = Arc::new(SubagentDispatcher::new(
