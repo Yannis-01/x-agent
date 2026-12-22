@@ -170,7 +170,7 @@ impl Plugin for ContextPlugin {
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = ContextService::NAME,
-                error.type = "service_unavailable",
+                "error.type" = "service_unavailable",
                 "session_http_endpoints_not_registered"
             );
         }
@@ -445,7 +445,7 @@ async fn fill_session_usage(
                 return;
             }
             Ok(None) => return,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "session_usage_view_log_unavailable",
@@ -454,7 +454,7 @@ async fn fill_session_usage(
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "view_log",
                     "session_usage_view_log_unavailable"
                 );
             }
@@ -468,12 +468,12 @@ async fn fill_session_usage(
                 body["tokens"] = tokens;
             }
         }
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Debug, "session_usage_unavailable", session_id = &session_id);
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "session_read",
                 "session_usage_unavailable"
             );
         }

@@ -27,7 +27,7 @@ struct DatabaseState {
     schema_conflict: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct CatalogRow {
     pub payload: String,
     pub fetched_at: Option<String>,

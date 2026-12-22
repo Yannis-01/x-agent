@@ -70,7 +70,7 @@ where
             tracing::error!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
-                error.type = "dispatch_rejected",
+                "error.type" = "dispatch_rejected",
                 "permission_event_publish_failed"
             );
             return;
@@ -81,7 +81,7 @@ where
         tracing::error!(
             target: crate::LOG_TARGET,
             event = E::NAME,
-            error.type = "listener_failed",
+            "error.type" = "listener_failed",
             "permission_event_publish_failed"
         );
     }
@@ -253,7 +253,7 @@ impl Plugin for PermissionEvaluatePlugin {
                 tracing::info!(
                     target: crate::LOG_TARGET,
                     session_id = %snapshot.session_id,
-                    mode_id = %snapshot.binding.mode_id,
+                    mode_id = crate::diagnostic_id(&snapshot.binding.mode_id),
                     revision = snapshot.revision,
                     "permission_mode_changed"
                 );
@@ -658,14 +658,16 @@ impl Plugin for PermissionEvaluatePlugin {
             permission_contracts::PermissionExemptToolsService::new(exempt_tools.clone()),
         ))
         .map_err(std::io::Error::other)?;
-        let engine = Arc::new(EvaluatePermission::new(
-            Arc::new(CordisGetPermissionMode(ctx.context().clone())),
-            Arc::new(CordisGetPermissionCheckRules(ctx.context().clone())),
-            // 权限判断、可用模式查询和对外服务使用同一个会话权限状态对象。
-            shared_sessions.clone(),
-            config.clone(),
-        )
-        .with_exempt_tools(exempt_tools));
+        let engine = Arc::new(
+            EvaluatePermission::new(
+                Arc::new(CordisGetPermissionMode(ctx.context().clone())),
+                Arc::new(CordisGetPermissionCheckRules(ctx.context().clone())),
+                // 权限判断、可用模式查询和对外服务使用同一个会话权限状态对象。
+                shared_sessions.clone(),
+                config.clone(),
+            )
+            .with_exempt_tools(exempt_tools),
+        );
         // 额外工作目录由本领域注册系统提示词段注入内容：组装器不再接收目录清单。
         // 段落与权限判断共用同一个编排器，模型看到的目录就是判断时放行的目录。
         crate::prompt_section::register(&ctx, Arc::clone(&engine))?;

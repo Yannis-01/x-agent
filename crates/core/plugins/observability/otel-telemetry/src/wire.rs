@@ -1,5 +1,8 @@
 //! OTLP encoding and GenAI attributes live here, outside the event adapters.
 mod attributes;
+mod content;
+
+pub(crate) use content::{BodyField, is_body, omit_bodies};
 
 pub(crate) use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_proto::tonic::{
@@ -69,6 +72,7 @@ impl OpenSpan {
         let root_session = parent.map_or(&run.session, |p| &p.root_session).clone();
         let mut attributes = vec![
             text("session.id", &root_session),
+            text("gen_ai.conversation.id", &root_session),
             text("codeagent.run.id", &run.id),
         ];
         if root_session != run.session {
@@ -134,28 +138,6 @@ impl OpenSpan {
         span.attributes
             .push(text("codeagent.recovery", "unclean_exit"));
         span
-    }
-
-    pub(crate) fn body(&mut self, input: bool, body: &crate::content::Body, json: bool) {
-        let (key, trunc) = if input {
-            ("langfuse.observation.input", "codeagent.input.truncated")
-        } else {
-            ("langfuse.observation.output", "codeagent.output.truncated")
-        };
-        let value = body
-            .render(json)
-            .filter(|s| s.len() <= crate::content::LIMIT);
-        let omitted = value.is_none();
-        if let Some(value) = value {
-            self.span
-                .attributes
-                .push(attr(key, Value::StringValue(value)));
-        }
-        if omitted || body.truncated {
-            self.span
-                .attributes
-                .push(attr(trunc, Value::BoolValue(true)));
-        }
     }
 
     pub(crate) fn source(&mut self, key: &str, source: &str) {

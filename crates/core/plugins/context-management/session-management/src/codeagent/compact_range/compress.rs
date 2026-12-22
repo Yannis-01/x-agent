@@ -489,7 +489,7 @@ impl CompactRange {
                     });
                     match outcome {
                         Ok(()) => return,
-                        Err(error) => {
+                        Err(_) => {
                             agent_telemetry::event!(
                                 Warn,
                                 "compact_range_view_log_slot_failed",
@@ -498,13 +498,13 @@ impl CompactRange {
                             tracing::warn!(
                                 target: LOG_TARGET,
                                 session_id = %session_id,
-                                error = ?error,
+                                "error.type" = "view_slot",
                                 "compact_range_view_log_slot_failed"
                             );
                         }
                     }
                 }
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(
                         Warn,
                         "compact_range_view_log_rebuild_failed",
@@ -513,7 +513,7 @@ impl CompactRange {
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = %session_id,
-                        error = ?error,
+                        "error.type" = "view_rebuild",
                         "compact_range_view_log_rebuild_failed"
                     );
                 }
@@ -521,7 +521,7 @@ impl CompactRange {
         }
         match self.session_messages(session_id).await {
             Ok(view) => self.state.rebuild(session_id, &view.messages),
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "compact_range_refs_rebuild_failed",
@@ -530,7 +530,7 @@ impl CompactRange {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "session_read",
                     "compact_range_refs_rebuild_failed"
                 )
             }

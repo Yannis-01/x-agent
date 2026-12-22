@@ -877,7 +877,8 @@ impl LocalService {
                                             {
                                                 tracing::warn!(
                                                     target: crate::service::process_events::LOG_TARGET,
-                                                    error = ?error,
+                                                    event_type,
+                                                    "error.type" = crate::service::process_events::error_type(error),
                                                     "server lifecycle event publication failed"
                                                 );
                                             }
@@ -1246,7 +1247,10 @@ impl LocalService {
             && let Some(settlement) = service.startup_settlement()
             && let Err(error) = settlement.run().await
         {
-            tracing::warn!(%error, "startup effect reconciliation deferred");
+            tracing::warn!(
+                { "error.type" = crate::service::io_error_type(&error) },
+                "startup effect reconciliation deferred"
+            );
         }
         service.pre_ready_status = service.status_file.read().ok().flatten();
         let reason = if service.builtin_reattachment.is_some() {

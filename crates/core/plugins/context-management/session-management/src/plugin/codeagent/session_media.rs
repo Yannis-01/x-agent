@@ -132,7 +132,7 @@ impl Plugin for SessionMediaPlugin {
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
-                            error_kind = ?error,
+                            "error.type" = crate::diagnostics::media_error_type(&error),
                             "session_media_purge_failed"
                         );
                     }

@@ -1,3 +1,4 @@
+import { finished } from "node:stream/promises";
 import {
   type LaunchProcess,
   systemRuntime,
@@ -118,7 +119,7 @@ function readyTimeout(options: CodeAgentServerOptions) {
     options.env?.CODEAGENT3_SERVER_READY_TIMEOUT_MS ??
     process.env.CODEAGENT3_SERVER_READY_TIMEOUT_MS;
   return (
-    [options.timeoutMs, Number(env)].find(
+    [Number(env), options.timeoutMs].find(
       (n): n is number =>
         typeof n === "number" &&
         Number.isSafeInteger(n) &&
@@ -127,6 +128,14 @@ function readyTimeout(options: CodeAgentServerOptions) {
     ) ?? 120000
   );
 }
+function validateConfigDir(configDir: unknown) {
+  if (typeof configDir !== "string") {
+    throw Object.assign(new TypeError("configDir must be a string"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
 async function launch(options: CodeAgentServerOptions, signal?: AbortSignal) {
   const args = [
     ...(options.binaryArgs ?? []),
@@ -187,10 +196,23 @@ async function launch(options: CodeAgentServerOptions, signal?: AbortSignal) {
     options.onKernelNotification,
     options.forwardStderr,
   );
+  let receivedReady = false;
+  let ended = false;
   const exited = new Promise<void>((resolve) => {
     const finish = async () => {
+      if (ended) return;
+      ended = true;
       process.off("exit", abort);
       signal?.removeEventListener("abort", abort);
+      if (!receivedReady && child.pid) {
+        // Exit can precede the last diagnostic or host frame. Descendants may keep pipes open.
+        const drain = new AbortController();
+        const timer = setTimeout(() => drain.abort(), 200);
+        await Promise.allSettled([child.stdout, child.stderr].map((stream) =>
+          finished(stream, { writable: false, cleanup: true, signal: drain.signal }),
+        ));
+        clearTimeout(timer);
+      }
       child.stdout.destroy();
       child.stderr.destroy();
       await managed?.release();
@@ -224,14 +246,17 @@ async function launch(options: CodeAgentServerOptions, signal?: AbortSignal) {
         finish();
         reject(e);
       });
-      child.once("exit", () => {
+      child.once("exit", (code, signal) => {
         finish();
-        reject(
-          new Error(
-            "Core exited before readiness" +
-              (stderr.tail() ? "\n" + stderr.tail() : ""),
-          ),
-        );
+        if (receivedReady) return;
+        void exited.then(() => {
+          const status = signal ? `signal ${signal}` : `exit code ${code}`;
+          const tail = stderr.tail();
+          reject(Object.assign(
+            new Error(`Core exited before ready (${status})` + (tail ? "\n" + tail : "")),
+            { exitCode: code, signal },
+          ));
+        });
       });
       lines.on("line", (line) => {
         let msg;
@@ -241,16 +266,23 @@ async function launch(options: CodeAgentServerOptions, signal?: AbortSignal) {
           return;
         }
         if (managed && corePid === undefined) {
+          if (typeof msg?.jobSpawnError === "string") {
+            finish();
+            const code = msg.jobSpawnError;
+            reject(Object.assign(new Error(`spawn ${binary} ${code}`), { code, path: binary }));
+            return;
+          }
           if (Number.isSafeInteger(msg?.jobCorePid) && msg.jobCorePid > 0) corePid = msg.jobCorePid;
           return;
         }
         if (
-          msg?.type === "codeagent.server.ready" &&
+          !ended && msg?.type === "codeagent.server.ready" &&
           typeof msg.base_url === "string" &&
           msg.base_url.trim().length > 0 &&
           typeof msg.auth?.token === "string" &&
           msg.auth.token.length > 0
         ) {
+          receivedReady = true;
           finish();
           resolve({
             url: msg.base_url,
@@ -340,6 +372,7 @@ export function killEarlySpawn() {
   old?.abort.abort();
 }
 export function startEarlySpawn(options: CodeAgentServerOptions) {
+  validateConfigDir(options.configDir);
   if (early) return;
   const abort = new AbortController();
   const snapshot = { ...options };
@@ -530,6 +563,7 @@ export abstract class RuntimeLauncher<C, D> {
   async start(options: CodeAgentServerOptions): Promise<this> {
     if (this.closed || this.launchOptions)
       throw new Error("Launcher already started or closed");
+    validateConfigDir(options.configDir);
     this.launchOptions = options;
     const abort = new AbortController();
     const run = prepare(options, abort.signal);
@@ -641,6 +675,7 @@ export abstract class RuntimeLauncher<C, D> {
     overrides: Overrides = {},
     connection: Pick<Running, "url" | "token"> = this.running,
   ): ClientFactoryOptions {
+    if (this.closed) throw new Error("CodeAgent server is closed");
     const appId = overrides.appId ?? this.options.appId,
       apiKey = overrides.apiKey ?? this.options.apiKey;
     if (!appId || !apiKey)
@@ -740,6 +775,7 @@ export abstract class RuntimeLauncher<C, D> {
   }
   async restart(): Promise<this | null> {
     if (this.closed || !this.active) return null;
+    validateConfigDir(this.options.configDir);
     if (this.running.runtime.now() - this.lastRestart < 60000) {
       diagnostic(
         this.options.onLog ?? log,

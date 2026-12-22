@@ -199,7 +199,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             "runtime_session_requires_review",
             session_id = &self.session_id,
         );
-        tracing::error!(session_id=%self.session_id,instance_generation=self.generation,?error,"runtime_session_requires_review");
+        tracing::error!(
+            session_id = %self.session_id,
+            instance_generation = self.generation,
+            "error.type" = error.code(),
+            "runtime_session_requires_review"
+        );
         let mut state = self.state.lock().unwrap();
         state.fault = Some(error);
         if let Some(run) = &mut state.active_run {

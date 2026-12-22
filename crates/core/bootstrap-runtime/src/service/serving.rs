@@ -106,7 +106,7 @@ fn catalog_publisher(state: &ServerState, event: &'static str) -> RefreshPublish
             {
                 tracing::warn!(
                     target: super::process_events::LOG_TARGET,
-                    event, error = ?error,
+                    event, "error.type" = super::process_events::error_type(error),
                     "model catalog notification failed"
                 );
             }
@@ -1572,7 +1572,11 @@ async fn drain_serving_tasks(
     if let Some(task) = desktop_task
         && let Err(error) = task.await
     {
-        tracing::warn!(target: "codeagent_observability", %error, "desktop notification task failed");
+        tracing::warn!(
+            target: "codeagent_observability",
+            {"error.type" = super::task_error_type(&error)},
+            "desktop notification task failed"
+        );
     }
 }
 
@@ -1679,9 +1683,9 @@ fn sdk_host_routes(
                 &codeagent_plugin_updates_and_operations::shared_host::routes::web_start()?,
                 agent_plugin_http::HostMethod::post(core_bootstrap_transport::web_client::start)
                     .layer(axum::extract::DefaultBodyLimit::max(1024))
-                    .layer(Extension(
-                        core_bootstrap_transport::web_client::WebOrigin(origin.to_owned()),
-                    )),
+                    .layer(Extension(core_bootstrap_transport::web_client::WebOrigin(
+                        origin.to_owned(),
+                    ))),
             )
             .route(
                 core_bootstrap_transport::web_client::PAGE,
@@ -2114,12 +2118,8 @@ struct ListenerStartup {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
-    sdk_ready_token: Option<
-        io::Result<(
-            super::sdk_ready::ReadyOutput,
-            zeroize::Zeroizing<String>,
-        )>,
-    >,
+    sdk_ready_token:
+        Option<io::Result<(super::sdk_ready::ReadyOutput, zeroize::Zeroizing<String>)>>,
     assembly_ready: Option<tokio::sync::oneshot::Sender<()>>,
     route_inventory: Option<super::RouteInventorySender>,
     reattachment: io::Result<bool>,

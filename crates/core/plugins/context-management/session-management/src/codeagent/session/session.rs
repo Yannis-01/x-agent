@@ -28,6 +28,7 @@ use context_management_contracts::session::{
     MessageWriteError, ParentType, ReplaceMessageError, ResetMessagesError, RewindMessageError,
     SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
+use context_management_contracts::transcript::list_facts::TranscriptListFactsService;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
 use core_contracts::{CancellationToken, SessionId, WorkspaceId};
@@ -74,6 +75,8 @@ pub(crate) struct SessionInner {
     pub(crate) registry: RwLock<Registry>,
     /// 代理式检索的排序器，经 [`Session::with_ranker`] 注入；全部克隆共享，未注入时为空。
     pub(crate) ranker: Arc<OnceLock<Arc<dyn SearchRanker>>>,
+    /// 列表扫描事实服务：用于判断 metadata 缓存是否覆盖当前转录；未注入时列表逐会话回退。
+    pub(crate) list_facts: Arc<OnceLock<Arc<TranscriptListFactsService>>>,
 }
 
 /// `session` 插件的核心：进程级会话注册表与 `SessionApi` 的实现；克隆共享同一份状态。
@@ -118,6 +121,7 @@ impl Session {
                 archive_gate: Default::default(),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
+                list_facts: Arc::new(OnceLock::new()),
             }),
         }
     }
@@ -135,6 +139,14 @@ impl Session {
         Arc::get_mut(&mut self.inner)
             .expect("session seams are set before the session is shared")
             .random = random;
+        self
+    }
+
+    /// 注入列表扫描事实服务（装配期测试接缝）；未提供时列表逐会话回退。
+    pub fn with_list_facts(self, list_facts: Option<Arc<TranscriptListFactsService>>) -> Self {
+        if let Some(list_facts) = list_facts {
+            let _ = self.inner.list_facts.set(list_facts);
+        }
         self
     }
 
@@ -190,7 +202,7 @@ impl Session {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = %error,
+                    "error.type" = crate::diagnostics::io_error_type(&error),
                     "session_swap_dir_cleanup_failed"
                 );
             }
@@ -207,7 +219,7 @@ impl Session {
                 agent_telemetry::event!(Warn, "session_swap_root_cleanup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = %error,
+                    { "error.type" = crate::diagnostics::io_error_type(&error) },
                     "session_swap_root_cleanup_failed"
                 );
             }
@@ -349,7 +361,7 @@ impl Session {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::transcript_error_type(&error),
                 "session_transcript_flush_failed"
             );
         }

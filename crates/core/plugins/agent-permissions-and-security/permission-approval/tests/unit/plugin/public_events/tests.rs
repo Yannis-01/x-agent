@@ -103,6 +103,7 @@ async fn asked_envelope_reaches_the_publisher_without_shaping() {
         call_id: Some("call-1".into()),
         message_id: Some("msg-1".into()),
         identity: None,
+        is_danger: None,
     };
     root.parallel::<PermissionRequestAsked>(PermissionRequestAsked::envelope(
         "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21".into(),

@@ -474,7 +474,7 @@ async fn wait_report(
         .expect("wait")
 }
 
-/// 显式 message_id 优先；abort/status 的公开字节（裸布尔与状态映射）不变。
+/// 显式 message_id 优先；abort/status 的公开响应保持字段语义一致。
 #[tokio::test]
 async fn sdv_consumer_abort_status_and_message_id_bytes() {
     let assembly = KernelAssembly::gated_text(text_round("echo: hello")).await;
@@ -508,7 +508,7 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
         body_bytes(status).await,
         br#"{"session-bytes":{"type":"busy"}}"#.to_vec()
     );
-    // abort：裸布尔 true。
+    // abort：返回对象，并保留 accepted 语义。
     let abort = host
         .send(
             axum::http::Method::POST,
@@ -517,7 +517,9 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
         )
         .await;
     assert_eq!(abort.status(), StatusCode::OK);
-    assert_eq!(body_bytes(abort).await, b"true".to_vec());
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(abort).await).unwrap();
+    assert_eq!(body["id"], "session-bytes");
+    assert_eq!(body["aborted"], true);
     let report = wait_report(&facade, &session).await;
     assert!(report.abort_requested);
     wait_visibility(&facade, &session, VisibilityStatus::Idle).await;
@@ -528,7 +530,7 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
         body_bytes(status).await,
         br#"{"session-bytes":{"type":"idle"}}"#.to_vec()
     );
-    // 终态后再 abort：裸布尔 false。
+    // 终态后再 abort：返回同一会话的未命中结果。
     let abort = host
         .send(
             axum::http::Method::POST,
@@ -536,7 +538,10 @@ async fn sdv_consumer_abort_status_and_message_id_bytes() {
             "",
         )
         .await;
-    assert_eq!(body_bytes(abort).await, b"false".to_vec());
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(abort).await).unwrap();
+    assert_eq!(body["id"], "session-bytes");
+    assert_eq!(body["status"], "idle");
+    assert_eq!(body["aborted"], false);
     if let Some(gate) = &assembly.gate {
         gate.notify_waiters();
     }

@@ -54,7 +54,7 @@ impl LoopEngine {
                 agent_telemetry::event!(Warn, "llm_runtime_service_lookup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = ?error,
+                    { "error.type" = error.code() },
                     "llm_runtime_service_lookup_failed"
                 );
                 return match error {

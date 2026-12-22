@@ -124,7 +124,7 @@ pub(in super::super) fn stage_segment(
         tracing::debug!(
             target: LOG_TARGET,
             wal_frame = frame_number,
-            error.type = "wal_frame_invalid",
+            "error.type" = "wal_frame_invalid",
             "live_wal_frame_verification_ended_capture_early"
         );
     }

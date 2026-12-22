@@ -47,7 +47,7 @@ pub async fn sdk_health<S: TransportState>(
         status,
         Json(serde_json::json!({
             "healthy": healthy,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": core_runtime_services::PRODUCT_VERSION,
         })),
     )
 }

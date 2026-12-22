@@ -80,7 +80,12 @@ fn deliver<H: LoopHandle + 'static>(
             target: crate::LOG_TARGET,
             session_id = %session_id,
             task_id = %properties.task_id,
-            status = %properties.status,
+            status = match properties.status.as_str() {
+                "completed" => "completed",
+                "failed" => "failed",
+                "stopped" => "stopped",
+                _ => "unknown",
+            },
             "task_notification_without_instance"
         );
         return Ok(());

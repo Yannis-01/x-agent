@@ -115,7 +115,7 @@ async fn shared_client(
                 agent_telemetry::event!(Warn, "Could not initialize the model gateway TLS client");
                 tracing::warn!(
                     target: HTTPS_MODEL_REQUEST_TARGET,
-                    kind = ?error.kind(),
+                    { "error.type" = ?error.kind() },
                     "Could not initialize the model gateway TLS client"
                 );
                 ModelFailure::from_detail(ModelFailureDetail::Network)
@@ -169,6 +169,7 @@ pub(crate) fn connection_failure(error: &(dyn std::error::Error + 'static)) -> M
             agent_telemetry::event!(Warn, "Model gateway TLS certificate verification failed");
             tracing::warn!(
                 target: HTTPS_MODEL_REQUEST_TARGET,
+                { "error.type" = "invalid_certificate" },
                 "Model gateway TLS certificate verification failed"
             );
             break;

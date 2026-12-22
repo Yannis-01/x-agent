@@ -43,14 +43,12 @@ pub(crate) async fn collect(source: &HookSource) {
     let catalog = Arc::clone(&source.catalog);
     let current = match tokio::task::spawn_blocking(move || catalog.current_commands()).await {
         Ok(Ok(commands)) => commands,
-        Ok(Err(error)) => {
-            agent_telemetry::event!(Warn, "command_hook_input_unavailable");
-            tracing::warn!(error = %error, "command_hook_input_unavailable");
+        Ok(Err(_)) => {
+            warn_skill!("catalog_read", "command_hook_input_unavailable");
             return;
         }
         Err(error) => {
-            agent_telemetry::event!(Warn, "command_hook_input_task_failed");
-            tracing::warn!(error = %error, "command_hook_input_task_failed");
+            warn_skill_task!(error, "command_hook_input_task_failed");
             return;
         }
     };
@@ -70,13 +68,12 @@ pub(crate) async fn collect(source: &HookSource) {
         .await
     {
         Ok(returned) => returned,
-        Err(error) => {
+        Err(_) => {
             // 钩子失败时保留上一次的修改，与重构前的实现一致。
-            agent_telemetry::event!(Warn, "command_definitions_hook_failed");
-            tracing::warn!(
-                event = CommandDefinitionsHook::NAME,
-                error = ?error,
-                "command_definitions_hook_failed"
+            warn_skill!(
+                "hook_dispatch",
+                "command_definitions_hook_failed",
+                event = CommandDefinitionsHook::NAME
             );
             return;
         }
@@ -86,13 +83,11 @@ pub(crate) async fn collect(source: &HookSource) {
         tokio::task::spawn_blocking(move || catalog.apply_hook_definitions(&returned)).await;
     match applied {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            agent_telemetry::event!(Warn, "command_hook_edits_not_applied");
-            tracing::warn!(error = %error, "command_hook_edits_not_applied");
+        Ok(Err(_)) => {
+            warn_skill!("catalog_update", "command_hook_edits_not_applied");
         }
         Err(error) => {
-            agent_telemetry::event!(Warn, "command_hook_edits_task_failed");
-            tracing::warn!(error = %error, "command_hook_edits_task_failed");
+            warn_skill_task!(error, "command_hook_edits_task_failed");
         }
     }
 }

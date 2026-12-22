@@ -334,7 +334,7 @@ impl FileBackup {
                 tracing::warn!(
                     target: LOG_TARGET,
                     tool = edit.tool_name,
-                    error = %io_message("read edited file", &error),
+                    "error.type" = crate::diagnostics::io_error_type(&error),
                     "file_backup_post_tool_use_read_failed"
                 );
                 return Ok(());
@@ -408,7 +408,7 @@ impl FileBackup {
     ) {
         let payload = match serde_json::to_value(payload) {
             Ok(payload) => payload,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "file_backup_effect_payload_failed",
@@ -417,7 +417,7 @@ impl FileBackup {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = %error,
+                    "error.type" = "serialization",
                     "file_backup_effect_payload_failed"
                 );
                 return;
@@ -444,7 +444,7 @@ impl FileBackup {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = ?error,
+                "error.type" = crate::diagnostics::history_error_type(&error),
                 "file_backup_record_effect_failed"
             );
         }
@@ -500,7 +500,7 @@ impl FileBackup {
                                 );
                                 tracing::warn!(
                                     target: LOG_TARGET,
-                                    error = %io_message("read previous backup", &error),
+                                    { "error.type" = crate::diagnostics::io_error_type(&error) },
                                     "file_backup_write_previous_backup_unreadable"
                                 );
                                 current.to_string()
@@ -1061,7 +1061,7 @@ impl BackupService for FileBackup {
                 .map_err(|error| HistoryError::Io(io_message("write original file", &error)))?;
         }
         if let Some(record_id) = payload.record_id
-            && let Err(error) = self.store.mark_reverted(record_id)
+            && self.store.mark_reverted(record_id).is_err()
         {
             agent_telemetry::event!(
                 Warn,
@@ -1071,7 +1071,7 @@ impl BackupService for FileBackup {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %error,
+                "error.type" = "storage_write",
                 "file_backup_mark_reverted_failed"
             );
         }
@@ -1096,13 +1096,14 @@ impl BackupService for FileBackup {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %io_message("remove backup file", &error),
+                "error.type" = crate::diagnostics::io_error_type(&error),
                 "file_backup_remove_backup_failed"
             );
         }
-        if let Err(error) =
-            self.store
-                .touch_read(session_id.as_str(), &payload.file_path, now_epoch_ms())
+        if self
+            .store
+            .touch_read(session_id.as_str(), &payload.file_path, now_epoch_ms())
+            .is_err()
         {
             agent_telemetry::event!(
                 Warn,
@@ -1112,7 +1113,7 @@ impl BackupService for FileBackup {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                error = %error,
+                "error.type" = "storage_write",
                 "file_backup_touch_read_failed"
             );
         }

@@ -2,7 +2,7 @@
 
 use crate::service::runtime_plugins::extension_sidecar_sdk::CoreSidecarServiceRouter;
 use codeagent_compatibility_plugin_host_manager::{
-    DEFAULT_IDLE_EXIT_SECS, IDLE_EXIT_RANGE_SECS, SidecarBridge, SidecarPolicy,
+    DEFAULT_IDLE_EXIT_SECS, IDLE_EXIT_RANGE_SECS, SidecarBridge, SidecarErrorKind, SidecarPolicy,
     UnitProcessTransport,
 };
 use codeagent_plugin_ecosystem_compatibility::{
@@ -22,6 +22,21 @@ use std::{
 
 /// 单元空闲退出的秒数，取值 10～600，缺省 60。
 const IDLE_EXIT_ENV: &str = "CODEAGENT_EXTENSION_UNIT_IDLE_EXIT_S";
+
+fn sidecar_error_type(kind: SidecarErrorKind) -> &'static str {
+    match kind {
+        SidecarErrorKind::NodeUnavailable => "node_unavailable",
+        SidecarErrorKind::TransportUnavailable => "transport_unavailable",
+        SidecarErrorKind::HandshakeTimeout => "handshake_timeout",
+        SidecarErrorKind::RequestTimeout => "request_timeout",
+        SidecarErrorKind::ProtocolMismatch => "protocol_mismatch",
+        SidecarErrorKind::MethodMissing => "method_missing",
+        SidecarErrorKind::AdapterUnsupported => "adapter_unsupported",
+        SidecarErrorKind::InvalidRequest => "invalid_request",
+        SidecarErrorKind::WorkerGone => "worker_gone",
+        SidecarErrorKind::Internal => "internal",
+    }
+}
 
 pub(crate) async fn mount_extension_sidecar(
     runtime: &mut crate::service::builtin_runtime::BuiltinRuntime,
@@ -78,7 +93,6 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
     ) {
         tracing::info!(
             target: LOG_TARGET,
-            data_dir = %data_dir.display(),
             "no CodeAgent extension scripts and no plugin extension runtime; sidecar disabled"
         );
         return Ok(None);
@@ -98,7 +112,7 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
     let same = states.iter().filter(|state| **state == "same").count();
     if !states.is_empty() {
         tracing::info!(
-            target = LOG_TARGET,
+            target: LOG_TARGET,
             first,
             updated,
             same,
@@ -151,6 +165,8 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
         bridge.record_session_cwd(active.session_id.as_str(), &active.cwd);
     }
     let mut registered = std::collections::HashSet::new();
+    let mut registration_failures = 0usize;
+    let mut first_error = None;
     for (plugin_id, entry) in entries_by_id {
         let mut request = discovery::load_request(&entry, &workspace, plugin_id.clone());
         if let Some(scopes) = &scopes {
@@ -165,15 +181,19 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
             }
         }
         if let Err(error) = bridge.register_plugin(request).await {
-            tracing::warn!(
-                target: LOG_TARGET,
-                entry = %entry.display(),
-                error = ?error,
-                "CodeAgent extension registration failed"
-            );
+            registration_failures += 1;
+            first_error.get_or_insert(error.kind);
         } else {
             registered.insert(plugin_id);
         }
+    }
+    if let Some(kind) = first_error {
+        tracing::warn!(
+            target: LOG_TARGET,
+            registration_failures,
+            "error.type" = sidecar_error_type(kind),
+            "CodeAgent extension registration failed"
+        );
     }
     if let Err(error) = bridge
         .set_active(active.map(|active| {
@@ -184,7 +204,11 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
         }))
         .await
     {
-        tracing::warn!(target: LOG_TARGET, error = ?error, "active session initial sync failed");
+        tracing::warn!(
+            target: LOG_TARGET,
+            {"error.type" = sidecar_error_type(error.kind)},
+            "active session initial sync failed"
+        );
     }
     if let Err(error) = bridge
         .set_extension_active(current.map(|active| {
@@ -195,7 +219,11 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
         }))
         .await
     {
-        tracing::warn!(target: LOG_TARGET, error = ?error, "plugin extension active session sync failed");
+        tracing::warn!(
+            target: LOG_TARGET,
+            {"error.type" = sidecar_error_type(error.kind)},
+            "plugin extension active session sync failed"
+        );
     }
     tracing::info!(target: LOG_TARGET, extensions = registered.len(), "CodeAgent extensions registered for on-demand loading");
     let Some(scope) = state
@@ -205,14 +233,22 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
     else {
         if missing_tool_runtime_is_fatal() {
             if let Err(error) = bridge.shutdown().await {
-                tracing::warn!(target: LOG_TARGET, error = ?error, "sidecar shutdown failed");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    {"error.type" = sidecar_error_type(error.kind)},
+                    "sidecar shutdown failed"
+                );
             }
             return Err(io::Error::other(
                 "extension sidecar requires the tool runtime to publish plugin extensions",
             ));
         }
         if let Err(error) = bridge.shutdown().await {
-            tracing::warn!(target: LOG_TARGET, error = ?error, "sidecar shutdown failed");
+            tracing::warn!(
+                target: LOG_TARGET,
+                {"error.type" = sidecar_error_type(error.kind)},
+                "sidecar shutdown failed"
+            );
         }
         return Ok(None);
     };
@@ -236,7 +272,11 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
         Ok(state) => return Err(io::Error::other(format!("{COMPONENT_ID} state: {state:?}"))),
         Err(error) => {
             if let Err(shutdown) = bridge.shutdown().await {
-                tracing::warn!(target: LOG_TARGET, error = ?shutdown, "sidecar stop after mount failure failed");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    {"error.type" = sidecar_error_type(shutdown.kind)},
+                    "sidecar stop after mount failure failed"
+                );
             }
             return Err(io::Error::other(format!("mount {COMPONENT_ID}: {error}")));
         }
@@ -251,7 +291,11 @@ pub(crate) async fn mount_extension_sidecar_with_bridge(
                     registered.retain(|id| loaded.contains(id));
                 }
                 Err(error) => {
-                    tracing::warn!(target: LOG_TARGET, error = ?error, "required extensions unavailable");
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        {"error.type" = sidecar_error_type(error.kind)},
+                        "required extensions unavailable"
+                    );
                     registered.clear();
                 }
             }
@@ -300,7 +344,11 @@ fn sidecar_runtime() -> io::Result<(String, String)> {
 }
 
 fn idle_exit() -> Duration {
-    if let Some(value) = std::env::var_os(IDLE_EXIT_ENV) {
+    idle_exit_from(std::env::var_os(IDLE_EXIT_ENV).as_deref())
+}
+
+fn idle_exit_from(value: Option<&std::ffi::OsStr>) -> Duration {
+    if let Some(value) = value {
         if let Some(seconds) = value
             .to_str()
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -310,8 +358,8 @@ fn idle_exit() -> Duration {
         }
         tracing::warn!(
             target: LOG_TARGET,
-            value = ?value,
             default_secs = DEFAULT_IDLE_EXIT_SECS,
+            "error.type" = "invalid_idle_exit",
             "invalid idle exit configuration; using the default"
         );
     }
@@ -434,7 +482,11 @@ fn touch_extension_meta(
         .and_then(|_| serde_json::to_string_pretty(&store).map_err(io::Error::other))
         .and_then(|content| std::fs::write(&path, content))
     {
-        tracing::warn!(target = LOG_TARGET, error = %error, "extension metadata write failed");
+        tracing::warn!(
+            target: LOG_TARGET,
+            {"error.type" = crate::service::io_error_type(&error)},
+            "extension metadata write failed"
+        );
     }
     states
 }

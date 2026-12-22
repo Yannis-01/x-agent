@@ -5,7 +5,7 @@ mod facts;
 use crate::queue::Output;
 use crate::{
     diagnostics::Diagnostics,
-    wire::{OpenSpan, Span},
+    wire::{BodyField, OpenSpan, Span},
 };
 pub(crate) use facts::*;
 use std::{
@@ -29,7 +29,7 @@ impl Pending {
     fn finish(self, details: Details, outcome: Outcome, at: SystemTime) -> Span {
         let mut span = self.span.details(details);
         if let Some(input) = self.content.input {
-            span.body(true, &input, true);
+            span.body(BodyField::ToolArguments, &input);
         }
         if let Some((_, stats)) = self.phase {
             span = span.phase(&stats);

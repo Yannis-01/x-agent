@@ -83,11 +83,11 @@ impl BtwUseCount {
         let writer = writer.for_owner(REGISTRANT);
         // 预处理是同步接口（3.1.6.6），持久化不能在调用线程上等配置通道。
         tokio::spawn(async move {
-            if let Err(error) = persist(provider.as_ref(), &writer).await {
+            if persist(provider.as_ref(), &writer).await.is_err() {
                 agent_telemetry::event!(Warn, "btw_use_count_not_persisted");
                 tracing::warn!(
                     target: super::LOG_TARGET,
-                    %error,
+                    { "error.type" = "settings_write" },
                     "btw_use_count_not_persisted"
                 );
             }

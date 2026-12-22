@@ -101,7 +101,7 @@ impl Session {
                     tracing::debug!(
                         target: super::session::LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error.type = "session_lookup_failed",
+                        "error.type" = "session_lookup_failed",
                         "session_restore_created_at_unavailable"
                     );
                     None

@@ -95,6 +95,7 @@ fn diagnostic(span: &Span, observed: u64) -> Option<LogRecord> {
             matches!(
                 a.key.as_str(),
                 "session.id"
+                    | "gen_ai.conversation.id"
                     | "codeagent.session.id"
                     | "codeagent.run.id"
                     | "codeagent.turn.id"

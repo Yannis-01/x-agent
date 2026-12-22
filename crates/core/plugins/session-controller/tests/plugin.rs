@@ -1886,7 +1886,10 @@ async fn prompt_creates_session_but_abort_only_checks_active_work() {
         .send(axum::http::Method::POST, OTHER_SESSION_ABORT_PATH, "")
         .await;
     assert_eq!(abort.status(), StatusCode::OK);
-    assert_eq!(body_json(abort).await, false);
+    assert_eq!(
+        body_json(abort).await,
+        serde_json::json!({"id": "session-2", "status": "idle", "aborted": false})
+    );
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
@@ -2173,7 +2176,7 @@ async fn abort_reports_command_cancellation_without_a_run_receipt() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(
         body_json(host.send(Method::POST, &abort, "").await).await,
-        false
+        serde_json::json!({"id": KNOWN, "status": "idle", "aborted": false})
     );
     let command = state
         .api
@@ -2191,13 +2194,16 @@ async fn abort_reports_command_cancellation_without_a_run_receipt() {
         .unwrap();
     let response = host.send(Method::POST, &abort, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await, true);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"id": KNOWN, "status": "idle", "aborted": true})
+    );
     assert!(command.cancellation_token.is_cancelled());
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
     state.api.release(command.work_token).unwrap();
     assert_eq!(
         body_json(host.send(Method::POST, &abort, "").await).await,
-        false
+        serde_json::json!({"id": KNOWN, "status": "idle", "aborted": false})
     );
 }
 
@@ -2207,7 +2213,10 @@ async fn abort_reports_an_inactive_session_as_not_accepted() {
     host.mount().await;
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await, serde_json::Value::Bool(false));
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"id": SESSION, "status": "idle", "aborted": false})
+    );
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
 }
 
@@ -2283,7 +2292,10 @@ async fn abort_reports_an_accepted_interruption() {
         .unwrap();
     let response = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await, serde_json::Value::Bool(true));
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"id": SESSION, "status": "busy", "aborted": true})
+    );
     assert!(cancel.is_cancelled());
     assert!(host.runtime.aborts.lock().unwrap().is_empty());
     state.release(item.work_token).unwrap();

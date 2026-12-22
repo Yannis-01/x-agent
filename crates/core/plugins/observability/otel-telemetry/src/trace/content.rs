@@ -49,9 +49,11 @@ impl Capture {
         let Operation::Model { turn, .. } = op else {
             return;
         };
-        let body = std::mem::take(&mut child.content.blocks).finish();
-        if let Some(text) = &body {
-            child.span.body(false, text, false);
+        let mut body = std::mem::take(&mut child.content.blocks).finish();
+        if let Some(text) = &body
+            && !child.span.body(BodyField::AssistantMessage, text)
+        {
+            body = None;
         }
         if outcome == Outcome::Completed && self.turn.as_ref() == Some(turn) {
             self.successes += 1;
@@ -63,15 +65,14 @@ impl Capture {
 
     pub(super) fn write(self, root: &mut OpenSpan, complete: bool) {
         if let Some((text, source)) = self.input {
-            root.body(true, &text, false);
+            root.body(BodyField::UserMessage, &text);
             root.source("codeagent.input.source", source);
         }
         if complete
             && self.successes == 1
             && let Some(text) = self.answer
-            && !text.truncated
         {
-            root.body(false, &text, false);
+            root.body(BodyField::AssistantMessage, &text);
             root.source("codeagent.output.source", "last_turn_reconstructed");
         }
     }
@@ -267,7 +268,7 @@ impl Traces {
         {
             child.content.input = Some(input);
             if let Some(body) = body {
-                child.span.body(false, &body, false);
+                child.span.body(BodyField::ToolResult, &body);
             }
         }
         self.apply(

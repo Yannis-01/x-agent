@@ -2,8 +2,22 @@ use super::*;
 use crate::content::{Body, Notice};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 
-const INPUT: &str = "langfuse.observation.input";
-const OUTPUT: &str = "langfuse.observation.output";
+const INPUT: &str = "gen_ai.input.messages";
+const OUTPUT: &str = "gen_ai.output.messages";
+const ARGUMENTS: &str = "gen_ai.tool.call.arguments";
+const RESULT: &str = "gen_ai.tool.call.result";
+
+fn message(span: &Span, key: &str) -> String {
+    let json: serde_json::Value = serde_json::from_str(attr(span, key).unwrap()).unwrap();
+    let item = &json[0];
+    assert_eq!(json.as_array().unwrap().len(), 1);
+    assert_eq!(
+        item["role"],
+        if key == INPUT { "user" } else { "assistant" }
+    );
+    assert_eq!(item["parts"][0]["type"], "text");
+    item["parts"][0]["content"].as_str().unwrap().to_owned()
+}
 
 fn attr<'a>(span: &'a Span, key: &str) -> Option<&'a str> {
     let v = span
@@ -78,24 +92,24 @@ fn only_matching_prompt_and_successful_last_turn_reach_the_root() {
     }
     send(finish("s", "r"));
     let root = out.roots.try_recv().unwrap();
-    assert_eq!(attr(&root, INPUT), Some("question"));
-    assert_eq!(attr(&root, OUTPUT), Some("answer"));
+    assert_eq!(message(&root, INPUT), "question");
+    assert_eq!(message(&root, OUTPUT), "answer");
     assert_eq!(attr(&root, "codeagent.input.source"), Some("submission_id"));
     for body in ["intermediate", "discarded", "answer"] {
         let child = out.children.try_recv().unwrap();
-        assert_eq!(attr(&child, OUTPUT), Some(body));
+        assert_eq!(message(&child, OUTPUT), body);
+        assert!(attr(&child, INPUT).is_none());
         assert_eq!(child.parent_span_id, root.span_id);
     }
     for _ in 0..4 {
         let crate::signals::Observation::Span(summary) = summaries.try_recv().unwrap() else {
             panic!("expected span projection")
         };
-        assert!(
-            !summary
-                .attributes
-                .iter()
-                .any(|a| a.key.starts_with("langfuse."))
-        );
+        assert_eq!(attr(&summary, "gen_ai.conversation.id"), Some("s"));
+        assert!(!summary.attributes.iter().any(|a| {
+            a.key.starts_with("langfuse.")
+                || matches!(a.key.as_str(), INPUT | OUTPUT | ARGUMENTS | RESULT)
+        }));
     }
 }
 
@@ -173,13 +187,14 @@ fn execution_fallback_needs_a_unique_run_and_exact_invocation() {
     out.roots.try_recv().unwrap();
     let root = out.roots.try_recv().unwrap();
     let tool = out.children.try_recv().unwrap();
-    assert_eq!(attr(&root, INPUT), Some("confirmed"));
+    assert_eq!(message(&root, INPUT), "confirmed");
     assert_eq!(
         attr(&root, "codeagent.input.source"),
         Some("confirmed_prompt_inferred")
     );
-    assert_eq!(attr(&tool, INPUT), Some(r#"{"path":"test.txt"}"#));
-    assert_eq!(attr(&tool, OUTPUT), Some("test body"));
+    assert_eq!(attr(&tool, ARGUMENTS), Some(r#"{"path":"test.txt"}"#));
+    assert_eq!(attr(&tool, RESULT), Some("test body"));
+    assert!(attr(&tool, INPUT).is_none() && attr(&tool, OUTPUT).is_none());
     assert_eq!(tool.parent_span_id, root.span_id);
     assert!(out.children.try_recv().is_err());
 }
@@ -193,6 +208,10 @@ fn backlog_limits_memory_without_discarding_the_trace() {
     let span = Span {
         attributes: vec![
             crate::wire::text(INPUT, "payload"),
+            crate::wire::text(OUTPUT, "response"),
+            crate::wire::text(ARGUMENTS, "arguments"),
+            crate::wire::text(RESULT, "result"),
+            crate::wire::text("gen_ai.tool.name", "read"),
             crate::wire::text("session.id", "s"),
         ],
         ..Default::default()
@@ -203,5 +222,40 @@ fn backlog_limits_memory_without_discarding_the_trace() {
         attr(&trimmed, "codeagent.body.omitted"),
         Some("backpressure")
     );
-    assert!(attr(&trimmed, INPUT).is_none());
+    for key in [INPUT, OUTPUT, ARGUMENTS, RESULT] {
+        assert!(attr(&trimmed, key).is_none());
+    }
+    assert_eq!(attr(&trimmed, "gen_ai.tool.name"), Some("read"));
+}
+
+#[test]
+fn escaped_text_keeps_valid_json_and_partial_replies_stay_off_the_root() {
+    use crate::content::LIMIT;
+    let text = "问🦀\n\r\t\"\\\u{00}\u{08}\u{0c}".repeat(7000);
+    assert!(text.len() < LIMIT);
+    let (tx, mut out) = crate::queue::channels(2, 2);
+    let mut traces = Traces::default();
+    for fact in [prompt("1", &text), start("s", "r", "a", None)]
+        .into_iter()
+        .chain(reply("t", "1", &text, Outcome::Completed))
+        .chain([finish("s", "r")])
+    {
+        assert!(traces.apply(event(fact), &tx));
+    }
+    let root = out.roots.try_recv().unwrap();
+    let child = out.children.try_recv().unwrap();
+    for (span, field, flag) in [
+        (&root, INPUT, "codeagent.input.truncated"),
+        (&child, OUTPUT, "codeagent.output.truncated"),
+    ] {
+        let prefix = message(span, field);
+        assert!(!prefix.is_empty() && prefix.len() < text.len() && text.starts_with(&prefix));
+        assert!((LIMIT - 5..=LIMIT).contains(&attr(span, field).unwrap().len()));
+        assert!(
+            span.attributes.iter().any(|a| a.key == flag
+                && a.value.as_ref().unwrap().value == Some(Value::BoolValue(true)))
+        );
+    }
+    assert!(attr(&root, OUTPUT).is_none());
+    assert!(attr(&root, "codeagent.output.source").is_none());
 }

@@ -877,7 +877,7 @@ async fn authorize_bearer(
     if needs_providers_read
         && authenticated_scope != scope
         && !(native_request
-            && config_providers
+            && (config_providers || model_management_path == crate::model_http::DEFAULT_MODEL_PATH)
             && access
                 .state
                 .is_native_resident_client(&identity, &parts.headers))

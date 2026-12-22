@@ -18,9 +18,9 @@ use serde_json::Value;
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::message_store::{MessageStoreError, SlotId};
+use crate::codeagent::session::pre_compact;
 use crate::codeagent::session::queries::MessageStreamSnapshot;
 use crate::codeagent::session::view;
-use crate::codeagent::session::{display, pre_compact};
 use crate::plugin::codeagent::session_view::{check_session_id, session_error};
 
 /// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：
@@ -64,7 +64,7 @@ pub(super) async fn messages(
                 .api
                 .get_session_messages(&session_id, None)
                 .map_err(session_error)?;
-            let messages = display_messages(
+            let messages = super::display_messages(
                 sessions,
                 transcripts,
                 settings,
@@ -110,49 +110,6 @@ pub(super) struct PageQuery {
     pub role_user: bool,
     pub limit: Option<usize>,
     pub cursor: Option<super::Cursor>,
-}
-
-/// `/message` 要展示的消息列表。
-///
-/// 会话没压缩过时展示与模型视图完全一致，省掉一次转录读；压缩过且 `showPreCompactMessages`
-/// 打开时按展示视角重读转录（压缩不执行消息替换），压缩前的消息因此也在。读失败按模型视图
-/// 降级——展示少一段，但不会凭空多出模型上下文里没有的消息。
-async fn display_messages(
-    sessions: &SessionService,
-    transcripts: &TranscriptService,
-    settings: Option<&SettingsProvider>,
-    session_id: &SessionId,
-    parent_session_id: Option<&SessionId>,
-    model_view: Vec<Message>,
-) -> Vec<Message> {
-    let has_boundary = model_view
-        .iter()
-        .any(|message| matches!(message, Message::CompactBoundary(_)));
-    if !has_boundary {
-        return model_view;
-    }
-    let directory = sessions.api.get_cwd(session_id).ok();
-    if !pre_compact::show_pre_compact_messages(settings, directory.as_deref()).await {
-        return model_view;
-    }
-    match display::pre_compact_messages(transcripts, session_id, parent_session_id).await {
-        Ok(messages) if !messages.is_empty() => messages,
-        Ok(_) => model_view,
-        Err(error) => {
-            agent_telemetry::event!(
-                Warn,
-                "session_display_messages_read_failed",
-                session_id = session_id.as_str(),
-            );
-            tracing::warn!(
-                target: "codeagent_session",
-                session_id = session_id.as_str(),
-                error = ?error,
-                "session_display_messages_read_failed"
-            );
-            model_view
-        }
-    }
 }
 
 /// 写 JSON 字节的目标：完整响应缓冲或固定 chunk 的流式 Writer。

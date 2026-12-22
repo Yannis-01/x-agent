@@ -16,7 +16,10 @@ fn ready_compact_blocks_prompts_until_removed() -> std::io::Result<()> {
             assert_eq!(view["readyCommand"], compact);
         }
         host.consumed(&compact, "/compact").await;
-        assert_eq!(host.request("POST", "abort", json!({}), 200).await, false);
+        assert_eq!(
+            host.request("POST", "abort", json!({}), 200).await["aborted"],
+            false
+        );
         let one = host.prompt("first").await;
         host.snapshot(&[&one]).await;
         let two = host.prompt("second").await;
@@ -84,7 +87,10 @@ fn abort_running_v1_compact_releases_prompt_after_ended() -> std::io::Result<()>
         host.request("POST", "summarize", model(), 409).await;
         let pending = host.prompt("after-cancel").await;
         host.snapshot(&[&pending]).await;
-        assert_eq!(host.request("POST", "abort", json!({}), 200).await, true);
+        assert_eq!(
+            host.request("POST", "abort", json!({}), 200).await["aborted"],
+            true
+        );
         let ended = host.compaction_ended(&started).await;
         assert!(ended["summaryText"].is_null());
         assert_eq!(ended["text"], "");

@@ -14,9 +14,28 @@ const port = (process as NodeJS.Process & {
   };
 }).parentPort;
 
-function startCore({ binary, args, env }: LaunchRequest) {
-  const core = spawn(binary, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
-  core.once("error", () => { if (port) process.exit(1); process.exitCode = 1; });
+// Only report the system code. The launch request can contain credentials.
+function reportSpawnError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  const jobSpawnError = typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+    ? code : "UNKNOWN";
+  process.stdout.write(JSON.stringify({ jobSpawnError }) + "\n", () => {
+    if (port) process.exit(1);
+    process.exitCode = 1;
+  });
+}
+
+function startCore(request: LaunchRequest) {
+  let core;
+  try {
+    core = spawn(request.binary, request.args, {
+      env: request.env, windowsHide: true, stdio: ["ignore", "pipe", "inherit"],
+    });
+  } catch (error) {
+    reportSpawnError(error);
+    return;
+  }
+  core.once("error", reportSpawnError);
   core.once("spawn", () => {
     process.stdout.write(JSON.stringify({ jobCorePid: core.pid }) + "\n");
     core.stdout.pipe(process.stdout, { end: false });

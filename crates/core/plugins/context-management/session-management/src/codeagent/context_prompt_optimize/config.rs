@@ -269,13 +269,13 @@ impl OptimizeSettings for WorkspaceSettings {
                     );
                     PromptOptimizerConfig::default()
                 }
-                Err(error) => {
+                Err(_) => {
                     // 配置服务不可用不阻断优化：回退默认值，原因只记错误本身（不含路径与配置值）。
                     agent_telemetry::event!(Debug, "prompt_optimize_settings_fallback");
                     tracing::debug!(
                         target: LOG_TARGET,
                         reason = "read_failed",
-                        error = %error,
+                        "error.type" = "settings_read",
                         "prompt_optimize_settings_fallback"
                     );
                     PromptOptimizerConfig::default()
