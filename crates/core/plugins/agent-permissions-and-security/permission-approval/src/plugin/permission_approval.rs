@@ -73,7 +73,7 @@ fn log_approval_fact(event: &ApprovalEvent) {
         event = name,
         request_id = %view.id,
         session_id = view.scope.session.as_deref(),
-        call_id = view.correlation.operation_id.as_str(),
+        call_id = crate::diagnostic_id(view.correlation.operation_id.as_str()),
         state = ask_state_name(view.state),
         reply = reply_name(view.effective_reply),
         downgraded = view.was_downgraded,
@@ -95,7 +95,7 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
             tracing::error!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
-                error.type = "dispatch_rejected",
+                "error.type" = "dispatch_rejected",
                 "approval_event_publish_failed"
             );
             return;
@@ -106,7 +106,7 @@ fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
         tracing::error!(
             target: crate::LOG_TARGET,
             event = E::NAME,
-            error.type = "listener_failed",
+            "error.type" = "listener_failed",
             "approval_event_publish_failed"
         );
     }
@@ -149,7 +149,7 @@ fn extend_ask(context: Context) -> ExtendAsk {
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         event = PermissionRequestWillAsk::NAME,
-                        error.type = "listener_failed",
+                        "error.type" = "listener_failed",
                         "approval_ask_extras_unavailable"
                     );
                     Default::default()
@@ -170,10 +170,9 @@ impl ApprovalEventSink for CordisSink {
         };
         // 消息归属查询按发布可见性做一次性查找；会话服务缺席时保持缺失。
         let context = &self.0;
-        let message_for_call =
-            |session_id: &str, call_id: &str| {
-                super::message_attribution::message_for_tool_call(context, session_id, call_id)
-            };
+        let message_for_call = |session_id: &str, call_id: &str| {
+            super::message_attribution::message_for_tool_call(context, session_id, call_id)
+        };
         for permission_event in
             crate::permission_approval::publish_permission_events::permission_events_for(
                 &event,

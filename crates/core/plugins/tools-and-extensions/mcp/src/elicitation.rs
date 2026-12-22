@@ -360,8 +360,7 @@ impl ElicitationRegistry {
         if let Some(sender) = item.reply.take()
             && sender.send(answer).is_err()
         {
-            agent_telemetry::event!(Debug, "the MCP elicitation waiter is no longer running");
-            tracing::debug!("the MCP elicitation waiter is no longer running");
+            mcp_log!(Debug, "the MCP elicitation waiter is no longer running");
         }
         Ok(())
     }
@@ -437,9 +436,12 @@ async fn decide(hooks: &Context, request: ElicitationArgs) -> Option<Elicitation
         .await;
     match outcome {
         Ok(decision) => decision,
-        Err(error) => {
-            agent_telemetry::event!(Warn, "the mcp.elicitation hook point cannot be run");
-            tracing::warn!(%error, "the mcp.elicitation hook point cannot be run");
+        Err(_) => {
+            mcp_log!(
+                Warn,
+                "the mcp.elicitation hook point cannot be run",
+                "error.type" = "hook_dispatch"
+            );
             None
         }
     }
@@ -460,9 +462,12 @@ async fn override_result(hooks: &Context, result: ElicitationResultArgs) -> Elic
             })
         })
         .await;
-    outcome.unwrap_or_else(|error| {
-        agent_telemetry::event!(Warn, "the mcp.elicitation_result hook point cannot be run");
-        tracing::warn!(%error, "the mcp.elicitation_result hook point cannot be run");
+    outcome.unwrap_or_else(|_| {
+        mcp_log!(
+            Warn,
+            "the mcp.elicitation_result hook point cannot be run",
+            "error.type" = "hook_dispatch"
+        );
         fallback
     })
 }

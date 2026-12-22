@@ -98,7 +98,7 @@ impl ConfigUsageStore {
             };
             if let Err(error) = result {
                 agent_telemetry::event!(Warn, "skill usage could not be recorded");
-                tracing::warn!(%error, "skill usage could not be recorded");
+                tracing::warn!({ "error.type" = ?error.kind() }, "skill usage could not be recorded");
             }
         }
     }
@@ -108,11 +108,11 @@ impl ConfigUsageStore {
     pub(crate) async fn initialize(&self) {
         if let Err(error) = self.reload().await {
             agent_telemetry::event!(Warn, "skill usage could not be read");
-            tracing::warn!(%error, "skill usage could not be read");
+            tracing::warn!({ "error.type" = ?error.kind() }, "skill usage could not be read");
         }
         if let Err(error) = self.move_earlier_records().await {
             agent_telemetry::event!(Warn, "earlier skill usage records could not be moved");
-            tracing::warn!(%error, "earlier skill usage records could not be moved");
+            tracing::warn!({ "error.type" = ?error.kind() }, "earlier skill usage records could not be moved");
         }
     }
 
