@@ -337,17 +337,11 @@ impl JsonlStore {
         // 文件的第一条条目声明格式版本：空文件由这次写入补上，之后不再写。
         let declared_format = rt.format_pending;
         if let Value::Object(fields) = &mut value {
-            let revision_key = if rt.legacy_revision_key {
-                // Never leave the modern key in a legacy line: otherwise a
-                // re-read would prefer the caller-supplied value over the
-                // allocated revision and the receipt would disagree with disk.
-                fields.remove(INTERNAL_REVISION);
-                LEGACY_INTERNAL_REVISION
-            } else {
-                fields.remove(LEGACY_INTERNAL_REVISION);
-                INTERNAL_REVISION
-            };
-            fields.insert(revision_key.to_owned(), Value::from(revision));
+            // 写入键固定为 `revision`（!828 起不再写 `_codeagentRevision`）；旧键只在读取侧兼容。
+            // 调用方自带的两个内部键都先剥离：读回值与回执必须使用同一个分配值。
+            fields.remove(INTERNAL_REVISION);
+            fields.remove(LEGACY_INTERNAL_REVISION);
+            fields.insert(INTERNAL_REVISION.to_owned(), Value::from(revision));
             fields.insert(
                 INTERNAL_MESSAGE_COUNT.to_owned(),
                 Value::from(message_count),

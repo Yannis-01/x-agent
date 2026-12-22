@@ -360,7 +360,8 @@ pub(super) fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
         read_whole_checked(path)
     };
     let mut records = records;
-    normalize_branch_pointer(&mut records, &revision_sources);
+    normalize_branch_pointer(&mut records);
+    ensure_fallback_revisions_exceed_prior_max(&mut records, &revision_sources);
     // 格式版本写在文件第一条条目上（普通会话是 init 条目，分支会话是基线指针）。
     let format = records
         .first()
@@ -374,18 +375,37 @@ pub(super) fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     })
 }
 
-/// 分支基线指针不占修订号：按物理位置编号时把首条内容条目整体前移一位，与无指针的文件一致。
+/// 分支基线指针不占修订号：首条内容条目整体前移一位，与无指针的文件一致。
 ///
-/// 本后端写出的条目带行内修订号，不受影响；只有手写夹具等没有行内修订号的文件需要这一步。
-fn normalize_branch_pointer(records: &mut [EntryRecord], revision_sources: &[RevisionSource]) {
+/// 分支文件只含指针行，其后的条目都是本后端按指针之后的位置续写的，所以无论修订号来自
+/// 行内显式键（`revision` / 旧键 `_codeagentRevision`）还是按位置推算，都统一扣除指针占的
+/// 一位；这样读取结果、`write_init` 的续号起点与分支基线边界三者保持同一口径。
+fn normalize_branch_pointer(records: &mut [EntryRecord]) {
     if records.first().map(|record| record_kind(&record.entry)) != Some(Some(RecordKind::Branch)) {
         return;
     }
     records[0].revision = 0;
-    for (index, record) in records.iter_mut().enumerate().skip(1) {
-        if revision_sources.get(index).copied() == Some(RevisionSource::Fallback) {
-            record.revision = record.revision.saturating_sub(1);
+    for record in records.iter_mut().skip(1) {
+        record.revision = record.revision.saturating_sub(1);
+    }
+}
+
+/// 混合格式历史里，缺少行内修订号的记录按位置编号时不能与此前已读到的显式修订号重号：
+/// 否则按修订号截取历史（`cut`）会多带一条。按位置推算的修订号至少取“已读最大修订号 + 1”。
+fn ensure_fallback_revisions_exceed_prior_max(records: &mut [EntryRecord], revision_sources: &[RevisionSource]) {
+    let mut max_seen: Option<Revision> = None;
+    for (record, source) in records.iter_mut().zip(revision_sources.iter()) {
+        // 分支指针不占修订号，不参与“已读最大修订号”。
+        if record_kind(&record.entry) == Some(RecordKind::Branch) {
+            continue;
         }
+        if *source == RevisionSource::Fallback
+            && let Some(next) = max_seen.map(|max| max.saturating_add(1))
+            && record.revision < next
+        {
+            record.revision = next;
+        }
+        max_seen = Some(max_seen.map_or(record.revision, |max| max.max(record.revision)));
     }
 }
 

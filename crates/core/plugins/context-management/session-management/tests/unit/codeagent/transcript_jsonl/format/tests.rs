@@ -610,3 +610,19 @@ fn scan_line_tags_accepts_mixed_revision_keys() {
         .expect("mixed revision line");
     assert!(tags.has_inline_revision);
 }
+
+#[test]
+fn scan_line_tags_rejects_out_of_range_inline_revision() {
+    // 超出 u64 的数字串与完整解析的 `as_u64()` 同口径：不算有效行内修订号。
+    let tags = scan_line_tags(br#"{"type":"user","revision":18446744073709551616}"#).expect("line");
+    assert!(!tags.has_inline_revision);
+    let tags = scan_line_tags(br#"{"type":"user","_codeagentRevision":18446744073709551616}"#)
+        .expect("legacy line");
+    assert!(!tags.has_inline_revision);
+    // u64 上限本身有效。
+    let tags = scan_line_tags(br#"{"type":"user","revision":18446744073709551615}"#).expect("line");
+    assert!(tags.has_inline_revision);
+    // 与完整解析结果一致。
+    let record = parse_record(br#"{"type":"user","revision":18446744073709551616}"#, 3).unwrap();
+    assert_eq!(record.revision, 3);
+}

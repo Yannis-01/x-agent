@@ -15,8 +15,8 @@ use context_management_contracts::transcript::transcript::{EntryRecord, EntryTyp
 use serde_json::Value;
 
 use super::format::{
-    BranchHead, RecordKind, RevisionSource, UUID, branch_head, entry_message_count, format_version,
-    parse_record_with_revision_source, record_kind, revision_source_for_line,
+    BranchHead, RecordKind, UUID, branch_head, entry_message_count, format_version,
+    parse_record_with_revision_source, record_kind,
 };
 use super::identity::IdentityState;
 use super::load::{READ_CHUNK_BYTES, STREAMING_THRESHOLD_BYTES};
@@ -28,9 +28,6 @@ const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 /// 写侧初始化需要从盘上重建的状态。
 pub(super) struct WriteInit {
     pub(super) format: Option<u64>,
-    /// Whether the existing file uses Runtime v2's `_codeagentRevision` key.
-    /// Appending must preserve that key rather than introducing `revision`.
-    pub(super) legacy_revision_key: bool,
     pub(super) branch: Option<BranchHead>,
     pub(super) read_failed: bool,
     pub(super) has_records: bool,
@@ -74,7 +71,6 @@ impl WriteInit {
     fn empty(read_failed: bool) -> Self {
         Self {
             format: None,
-            legacy_revision_key: false,
             branch: None,
             read_failed,
             has_records: false,
@@ -91,11 +87,7 @@ impl WriteInit {
 /// 从一次完整的正向读得到的记录重建写侧初始化状态：无需再读一遍文件。
 ///
 /// 只适用于现代、非分支转录（行内修订号与文件顺序的修订号一致，且不含分支指针）。
-pub(super) fn from_records(
-    records: &[EntryRecord],
-    format: Option<u64>,
-    legacy_revision_key: bool,
-) -> WriteInit {
+pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> WriteInit {
     let mut max_revision: Option<Revision> = None;
     let mut message_count = 0_u64;
     let mut bloom = UuidBloom::for_records(records.len());
@@ -106,7 +98,6 @@ pub(super) fn from_records(
     }
     WriteInit {
         format,
-        legacy_revision_key,
         branch: None,
         read_failed: false,
         has_records: !records.is_empty(),
@@ -119,17 +110,6 @@ pub(super) fn from_records(
     }
 }
 
-/// Detect the append key from the raw file rather than from exposed records.
-/// Mixed histories keep the legacy key if any record actually uses it; records
-/// carrying both keys prefer the current `revision` key.
-pub(super) fn detect_legacy_revision_key(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    bytes.split(|byte| *byte == b'\n').any(|line| {
-        revision_source_for_line(line).is_some_and(|source| source == RevisionSource::Legacy)
-    })
-}
 
 /// 在阻塞线程池外调用：读取并扫描整份转录，返回写侧初始化状态。结果不缓存，也不保留记录。
 pub(super) async fn scan(path: std::path::PathBuf) -> WriteInit {
@@ -220,7 +200,6 @@ fn scan_blocking_impl(path: &Path, collect_identity: bool) -> WriteInit {
     };
     WriteInit {
         format: state.format,
-        legacy_revision_key: state.legacy_revision_key,
         branch: state.branch,
         read_failed,
         has_records: state.records > 0,
@@ -320,7 +299,6 @@ struct ScanState {
     message_count: u64,
     first_is_branch: bool,
     format: Option<u64>,
-    legacy_revision_key: bool,
     branch: Option<BranchHead>,
     max_revision: Option<Revision>,
     identity: IdentityState,
@@ -330,7 +308,8 @@ fn process_line(line: &[u8], state: &mut ScanState) {
     // 首条可解析记录必须完整解析（格式版本与分支指针只在第一条上），之后的现代行走行首快扫。
     if state.records > 0 {
         if let Some(scanned) = scan_modern_line(line) {
-            state.legacy_revision_key |= scanned.revision_source == RevisionSource::Legacy;
+            // 分支指针不占修订号：与读取路径（`load::normalize_branch_pointer`）同口径，
+            // 显式修订号和按位置推算的修订号都整体前移一位，读到的修订号与续号起点一致。
             let revision = if state.first_is_branch {
                 scanned.revision.saturating_sub(1)
             } else {
@@ -353,11 +332,11 @@ fn process_line(line: &[u8], state: &mut ScanState) {
             return;
         }
     }
-    let fallback = state.records as Revision;
-    let Some((record, revision_source)) = parse_record_with_revision_source(line, fallback) else {
+    // 与读取路径同口径：按位置推算的修订号不能与此前已读的显式修订号重号。
+    let fallback = state.records.max(state.max_revision.map_or(0, |max| max.saturating_add(1)));
+    let Some((record, _revision_source)) = parse_record_with_revision_source(line, fallback) else {
         return;
     };
-    state.legacy_revision_key |= revision_source == RevisionSource::Legacy;
     let kind = record_kind(&record.entry);
     let is_branch = kind == Some(RecordKind::Branch);
     let mut revision = record.revision;
@@ -401,7 +380,6 @@ fn process_line(line: &[u8], state: &mut ScanState) {
 
 struct ScannedLine {
     revision: Revision,
-    revision_source: RevisionSource,
     uuid: Option<String>,
     message_count: u64,
 }
@@ -434,8 +412,9 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
     let mut uuid: Option<String> = None;
     let mut uuid_seen = false;
     let mut modern_revision: Option<Revision> = None;
-    let mut legacy_revision: Option<Revision> = None;
     loop {
+        // 快扫不能凭旧键下结论：同一行里旧键可能排在现代键之前，遇到旧键即回退完整解析，
+        // 由它统一执行“现代键优先”的规则；只有读到现代键且 uuid 已知时才能提前返回。
         if line.get(at) != Some(&b',') {
             return None;
         }
@@ -457,30 +436,24 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
                 at = skip_ws(line, next);
             }
             b"revision" => {
+                if modern_revision.is_some() {
+                    return None;
+                }
                 let (value, next) = parse_u64(line, at)?;
                 modern_revision = Some(value);
                 at = skip_ws(line, next);
             }
-            b"_codeagentRevision" => {
-                let (value, next) = parse_u64(line, at)?;
-                legacy_revision = Some(value);
-                at = skip_ws(line, next);
-            }
+            // 旧键行交给完整解析：它可能同时带现代键，优先级必须由完整解析统一裁决。
+            b"_codeagentRevision" => return None,
             b"message" | b"content" => return None,
             _ => {
                 at = skip_json_value(line, at)?;
                 at = skip_ws(line, at);
             }
         }
-        if uuid_seen && (modern_revision.is_some() || legacy_revision.is_some()) {
-            let (revision, revision_source) = match (modern_revision, legacy_revision) {
-                (Some(value), _) => (value, RevisionSource::Modern),
-                (None, Some(value)) => (value, RevisionSource::Legacy),
-                (None, None) => unreachable!("guarded by revision presence"),
-            };
+        if uuid_seen && modern_revision.is_some() {
             return Some(ScannedLine {
-                revision,
-                revision_source,
+                revision: modern_revision.unwrap_or_default(),
                 uuid,
                 message_count,
             });

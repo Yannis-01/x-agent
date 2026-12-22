@@ -116,8 +116,6 @@ struct ChainRuntime {
     /// 历史 uuid Bloom 预筛；`bloom_loaded` 为真时可排除不存在的 uuid。
     bloom: UuidBloom,
     bloom_loaded: bool,
-    /// 追加时是否必须保留 Runtime v2 的 `_codeagentRevision` 键。
-    legacy_revision_key: bool,
     /// 是否已从盘上重建过。
     initialized: bool,
     /// 文件还没有任何条目：下一条写出的条目要带上格式版本。
@@ -136,7 +134,6 @@ impl ChainRuntime {
         }
         // 空文件（含刚创建、尚无条目的文件）由本次写入补格式版本。
         self.format_pending = !init.has_records;
-        self.legacy_revision_key = init.legacy_revision_key;
         self.revision = init.revision;
         self.message_count = init.message_count;
         // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
@@ -308,7 +305,6 @@ fn wrap_write_init_summary(
         path: PathBuf,
         stamp: WriteStamp,
         format: Option<u64>,
-        legacy_revision_key: bool,
         max_revision: Option<Revision>,
         message_count: u64,
         has_records: bool,
@@ -351,7 +347,6 @@ fn wrap_write_init_summary(
                         if !this.failed {
                             let init = WriteInit {
                                 format: this.format,
-                                legacy_revision_key: this.legacy_revision_key,
                                 branch: None,
                                 read_failed: false,
                                 has_records: this.has_records,
@@ -381,7 +376,6 @@ fn wrap_write_init_summary(
         path: path.clone(),
         stamp,
         format,
-        legacy_revision_key: super::write_init::detect_legacy_revision_key(&path),
         max_revision: None,
         message_count: 0,
         has_records: false,
@@ -1291,11 +1285,7 @@ impl JsonlStore {
                 self.remember_write_init(
                     path.clone(),
                     stamp,
-                    super::write_init::from_records(
-                        &records,
-                        head.format,
-                        super::write_init::detect_legacy_revision_key(&path),
-                    ),
+                    super::write_init::from_records(&records, head.format),
                 );
             }
             Ok(records)

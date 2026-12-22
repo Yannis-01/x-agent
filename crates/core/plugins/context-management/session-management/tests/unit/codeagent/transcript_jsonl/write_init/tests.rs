@@ -262,3 +262,66 @@ fn streaming_scan_matches_full_load_for_large_file() {
     assert_eq!(scan_blocking_impl(&path, true).identity.len(), 6001);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn mixed_revision_keys_prefer_modern_key_regardless_of_order() {
+    // 旧键排在前、现代键排在后的双键记录：续号与 uuid 精确查找都要按现代键取值。
+    let lines = vec![
+        encode(json!({"type": "system", "subtype": "init", "uuid": "init", "format": 2})),
+        b"{\"type\":\"user\",\"uuid\":\"u-1\",\"_codeagentRevision\":42,\"revision\":2,\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-2\",\"revision\":3,\"_codeagentRevision\":9,\"message\":{\"role\":\"user\",\"content\":\"b\"}}\n".to_vec(),
+    ];
+    let path = write("mixed-keys.jsonl", &lines);
+    assert_matches_loaded(&path);
+    let loaded = load_from_disk(&path);
+    assert_eq!(loaded.records[1].revision, 2);
+    assert_eq!(loaded.records[2].revision, 3);
+    let init = scan_blocking(&path);
+    assert_eq!(init.revision, 4, "续号不能按旧键 42 推进");
+    let identity = scan_blocking_impl(&path, true).identity;
+    assert_eq!(identity.get("u-1"), Some(2));
+    assert_eq!(identity.get("u-2"), Some(3));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn branch_pointer_offsets_explicit_and_positional_revisions_alike() {
+    // 分支文件：指针之后只有旧键的记录按显式值读取，再统一扣除指针占的一位；
+    // 写侧续号起点必须与读取结果一致（都是 1），不能一个减一一个不减。
+    let lines = vec![
+        encode(json!({"type": "branch", "parentSessionId": "p", "parentRevision": 1, "format": 2})),
+        b"{\"type\":\"user\",\"uuid\":\"u-1\",\"_codeagentRevision\":1,\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-2\",\"revision\":2,\"message\":{\"role\":\"user\",\"content\":\"b\"}}\n".to_vec(),
+        b"{\"type\":\"user\",\"uuid\":\"u-3\",\"message\":{\"role\":\"user\",\"content\":\"no inline revision\"}}\n".to_vec(),
+    ];
+    let path = write("branch-mixed.jsonl", &lines);
+    assert_matches_loaded(&path);
+    let loaded = load_from_disk(&path);
+    let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
+    assert_eq!(revisions, vec![0, 0, 1, 2]);
+    let init = scan_blocking(&path);
+    assert_eq!(init.revision, 3);
+    assert_eq!(init.branch.as_ref().map(|branch| branch.parent_revision), Some(1));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn positional_records_never_collide_with_prior_explicit_revisions() {
+    // 显式修订号有空洞时，后面缺少行内修订号的记录按位置编号会与前一条重号；
+    // 读取时至少取“已读最大修订号 + 1”，按修订号截取历史才不会多带一条。
+    let lines = vec![
+        encode(json!({"type": "system", "subtype": "init", "uuid": "init", "format": 2})),
+        encode(json!({"type": "user", "uuid": "u-1", "revision": 0, "message": {"content": "a"}})),
+        encode(json!({"type": "user", "uuid": "u-2", "revision": 5, "message": {"content": "b"}})),
+        encode(json!({"type": "user", "uuid": "u-3", "message": {"content": "positional"}})),
+        encode(json!({"type": "user", "uuid": "u-4", "message": {"content": "positional 2"}})),
+    ];
+    let path = write("holes.jsonl", &lines);
+    assert_matches_loaded(&path);
+    let loaded = load_from_disk(&path);
+    let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
+    assert_eq!(revisions, vec![0, 0, 5, 6, 7]);
+    let init = scan_blocking(&path);
+    assert_eq!(init.revision, 8);
+    let _ = std::fs::remove_file(path);
+}

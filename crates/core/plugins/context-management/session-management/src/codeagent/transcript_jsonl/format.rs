@@ -482,10 +482,6 @@ fn scan_line_tags_with_revision_source(line: &[u8]) -> Option<(LineTags, Revisio
     ))
 }
 
-/// Determine the usable on-disk revision key without exposing internal fields.
-pub(crate) fn revision_source_for_line(line: &[u8]) -> Option<RevisionSource> {
-    scan_line_tags_with_revision_source(line).map(|(_, source)| source)
-}
 
 /// 只看行首的 `type`（`type=system` / `type=attachment` 时继续找紧随其后的顶层 `subtype`）
 /// 预判条目类别。
@@ -590,17 +586,24 @@ fn scan_string_or_skip(line: &[u8], at: usize) -> Option<(Option<&[u8]>, usize)>
 }
 
 /// 顶层 `revision` 是否为可用的无符号整数；不是时照常跳过该值并返回 `false`。
+///
+/// 与完整解析的 `as_u64()` 同口径：超出 `u64` 范围的数字串视为无效（返回 `false`），
+/// 由调用方回退到完整解析 / 按位置编号，不能被快扫误判为有效行内修订号。
 fn scan_inline_revision(line: &[u8], at: usize) -> Option<(bool, usize)> {
     let mut index = at;
     while line.get(index).is_some_and(u8::is_ascii_digit) {
         index += 1;
     }
-    if index > at
+    let valid = index > at
         && matches!(
             line.get(index),
             None | Some(b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
         )
-    {
+        && std::str::from_utf8(&line[at..index])
+            .ok()
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .is_some();
+    if valid {
         return Some((true, index));
     }
     Some((false, skip_json_value(line, at)?))
