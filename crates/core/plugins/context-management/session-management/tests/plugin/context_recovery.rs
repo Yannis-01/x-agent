@@ -4,7 +4,9 @@
 use super::{codeagent_session::mount_all_with_http, support};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context::{
+    ContextPlugin, ContextPluginConfig,
+};
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use context_management_contracts::QuerySource;
 use context_management_contracts::context::RequestContext;
@@ -36,7 +38,7 @@ async fn mount_with_context(dir: &Path) -> (Runtime, Vec<FiberHandle>) {
             .unwrap(),
     );
     fibers.push(
-        ctx.spawn(PreparedPlugin::prepare(ContextPlugin, ()).unwrap())
+        ctx.spawn(PreparedPlugin::prepare(ContextPlugin, ContextPluginConfig::default()).unwrap())
             .await
             .unwrap(),
     );

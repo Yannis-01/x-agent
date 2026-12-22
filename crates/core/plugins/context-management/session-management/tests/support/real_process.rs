@@ -20,7 +20,9 @@ use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig, SharedJsonlStore,
 };
-use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context::{
+    ContextPlugin, ContextPluginConfig,
+};
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
@@ -146,7 +148,11 @@ pub async fn boot_with_settings(
         .unwrap(),
     );
     fibers.push(root.plugin(ContextAttachmentsPlugin, ()).await.unwrap());
-    fibers.push(root.plugin(ContextPlugin, ()).await.unwrap());
+    fibers.push(
+        root.plugin(ContextPlugin, ContextPluginConfig::default())
+            .await
+            .unwrap(),
+    );
     Process {
         fibers,
         root,
