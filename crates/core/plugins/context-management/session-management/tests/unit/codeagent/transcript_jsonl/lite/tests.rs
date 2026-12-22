@@ -587,7 +587,7 @@ async fn scan_sub_summaries_lists_every_transcript_under_a_subagents_directory()
         b"{}",
     );
 
-    let listed = scan_sub_summaries(&layout, None).await.unwrap();
+    let listed = scan_sub_summaries(&layout, None, None).await.unwrap();
     assert_eq!(
         sub_session_ids(&listed),
         [(SESSION_C, SESSION_D), (SESSION_A, SESSION_B)]
@@ -610,7 +610,12 @@ async fn scan_sub_summaries_skips_names_that_are_not_usable_session_ids() {
         ),
         [user_line(1, "not a session", Some(&iso(10)))].concat(),
     );
-    assert!(scan_sub_summaries(&layout, None).await.unwrap().is_empty());
+    assert!(
+        scan_sub_summaries(&layout, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -626,12 +631,42 @@ async fn scan_sub_summaries_sorts_newest_first_and_applies_the_limit() {
         [user_line(1, "d", Some(&iso(50)))].concat(),
     );
     assert_eq!(
-        sub_session_ids(&scan_sub_summaries(&layout, None).await.unwrap()),
+        sub_session_ids(&scan_sub_summaries(&layout, None, None).await.unwrap()),
         [(SESSION_C, SESSION_D), (SESSION_A, SESSION_B)]
     );
     assert_eq!(
-        sub_session_ids(&scan_sub_summaries(&layout, Some(1)).await.unwrap()),
+        sub_session_ids(&scan_sub_summaries(&layout, Some(1), None).await.unwrap()),
         [(SESSION_C, SESSION_D)]
+    );
+}
+
+#[tokio::test]
+async fn scan_sub_summaries_filters_by_parent_session() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    write_file(
+        &sub_session_file(config_home.path(), "D--work", SESSION_A, SESSION_B),
+        [user_line(1, "b", Some(&iso(20)))].concat(),
+    );
+    write_file(
+        &sub_session_file(config_home.path(), "C--other", SESSION_C, SESSION_D),
+        [user_line(1, "d", Some(&iso(50)))].concat(),
+    );
+    let parent = SessionId::from(SESSION_A);
+    assert_eq!(
+        sub_session_ids(
+            &scan_sub_summaries(&layout, None, Some(&parent))
+                .await
+                .unwrap()
+        ),
+        [(SESSION_A, SESSION_B)]
+    );
+    let missing = SessionId::from("missing-parent");
+    assert!(
+        scan_sub_summaries(&layout, None, Some(&missing))
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -653,12 +688,17 @@ async fn scan_sub_summaries_is_empty_without_subagents_directories() {
         &format!("{SESSION_B}/subagents"),
     ))
     .unwrap();
-    assert!(scan_sub_summaries(&layout, None).await.unwrap().is_empty());
+    assert!(
+        scan_sub_summaries(&layout, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let missing = tempfile::tempdir().unwrap();
     let missing_layout = Layout::new(missing.path().join("nowhere"));
     assert!(
-        scan_sub_summaries(&missing_layout, None)
+        scan_sub_summaries(&missing_layout, None, None)
             .await
             .unwrap()
             .is_empty()

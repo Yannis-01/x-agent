@@ -134,11 +134,16 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         <JsonlStore as TranscriptStoreBackend>::list_transcripts(&self.store, limit)
     }
 
-    fn list_sub_transcripts(
-        &self,
+    fn list_sub_transcripts<'a>(
+        &'a self,
         limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
-        <JsonlStore as TranscriptStoreBackend>::list_sub_transcripts(&self.store, limit)
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        <JsonlStore as TranscriptStoreBackend>::list_sub_transcripts(
+            &self.store,
+            limit,
+            parent_session_id,
+        )
     }
 
     fn fork_transcript(

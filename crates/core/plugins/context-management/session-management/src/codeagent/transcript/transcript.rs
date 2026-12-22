@@ -1,6 +1,7 @@
 mod compat;
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::ListSessionsParams;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue,
     MetadataChangedEntry, OperationId, ReadChunk, ReadDirection, ReadOptions, ReadParams,
@@ -60,6 +61,70 @@ pub struct Transcript {
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 列出主后端与兼容插槽的转录摘要；`session.list` 的筛选条件透传给兼容插槽以缩小扫描范围，
+    /// 主后端仍按 `limit` 截取。
+    async fn list_transcripts_inner(
+        &self,
+        params: &ListSessionsParams,
+    ) -> Result<Vec<TranscriptSummary>, TranscriptError> {
+        let candidates = self.candidates()?;
+        let limit = params
+            .limit
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+        // 每个会话只落在一个后端，列表取全部候选后端的并集，再补上兼容插槽里主后端没有的会话。
+        let mut summaries = Vec::new();
+        for backend in candidates {
+            // 任一后端扫描失败即报告失败，不以部分结果冒充完整列表。
+            summaries.extend(backend.list_transcripts(limit).await?);
+        }
+        self.merge_compat_listings(&mut summaries, params).await?;
+        // 跨后端按全局更新时间倒序合并；各后端已按 limit 截取，不会漏掉全局前 limit 条。
+        summaries.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        if let Some(limit) = params.limit {
+            summaries.truncate(limit);
+        }
+        Ok(summaries)
+    }
+
+    /// 列出主后端与兼容插槽的子代理会话摘要；语义同 [`Self::list_transcripts_inner`]。
+    async fn list_sub_transcripts_inner(
+        &self,
+        params: &ListSessionsParams,
+        parent_session_id: Option<&SessionId>,
+    ) -> Result<Vec<SubSessionSummary>, TranscriptError> {
+        let candidates = self.candidates()?;
+        let limit = params
+            .limit
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+        // 与主转录扫描同一套口径：任一后端失败即整体失败，跨后端按更新时间倒序合并。
+        let mut listed = Vec::new();
+        for backend in candidates {
+            listed.extend(
+                backend
+                    .list_sub_transcripts(limit, parent_session_id)
+                    .await?,
+            );
+        }
+        self.merge_compat_sub_listings(&mut listed, params, parent_session_id)
+            .await?;
+        listed.sort_by(|left, right| {
+            right
+                .summary
+                .updated_at
+                .cmp(&left.summary.updated_at)
+                .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
+        });
+        if let Some(limit) = params.limit {
+            listed.truncate(limit);
+        }
+        Ok(listed)
     }
 
     /// 待落盘初始化登记表：装配层把它发布成 Cordis 服务，测试用它构造共享同一份状态的会话服务。
@@ -638,56 +703,21 @@ impl TranscriptApi for Transcript {
         })
     }
 
-    fn list_transcripts(
-        &self,
-        limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
-        Box::pin(async move {
-            let candidates = self.candidates()?;
-            // 每个会话只落在一个后端，列表取全部候选后端的并集，再补上兼容插槽里主后端没有的会话。
-            let mut summaries = Vec::new();
-            for backend in candidates {
-                // 任一后端扫描失败即报告失败，不以部分结果冒充完整列表。
-                summaries.extend(backend.list_transcripts(limit).await?);
-            }
-            self.merge_compat_listings(&mut summaries, limit).await?;
-            // 跨后端按全局更新时间倒序合并；各后端已按 limit 截取，不会漏掉全局前 limit 条。
-            summaries.sort_by(|left, right| {
-                right
-                    .updated_at
-                    .cmp(&left.updated_at)
-                    .then_with(|| left.session_id.cmp(&right.session_id))
-            });
-            if let Some(limit) = limit {
-                summaries.truncate(limit as usize);
-            }
-            Ok(summaries)
-        })
+    fn list_transcripts<'a>(
+        &'a self,
+        params: &'a ListSessionsParams,
+    ) -> BoxFuture<'a, Result<Vec<TranscriptSummary>, TranscriptError>> {
+        Box::pin(async move { self.list_transcripts_inner(params).await })
     }
 
-    fn list_sub_transcripts(
-        &self,
-        limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+    fn list_sub_transcripts<'a>(
+        &'a self,
+        params: &'a ListSessionsParams,
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Vec<SubSessionSummary>, TranscriptError>> {
         Box::pin(async move {
-            let candidates = self.candidates()?;
-            // 与主转录扫描同一套口径：任一后端失败即整体失败，跨后端按更新时间倒序合并。
-            let mut listed = Vec::new();
-            for backend in candidates {
-                listed.extend(backend.list_sub_transcripts(limit).await?);
-            }
-            self.merge_compat_sub_listings(&mut listed, limit).await?;
-            listed.sort_by(|left, right| {
-                right
-                    .summary
-                    .updated_at
-                    .cmp(&left.summary.updated_at)
-                    .then_with(|| left.summary.session_id.cmp(&right.summary.session_id))
-            });
-            if let Some(limit) = limit {
-                listed.truncate(limit as usize);
-            }
-            Ok(listed)
+            self.list_sub_transcripts_inner(params, parent_session_id)
+                .await
         })
     }
 

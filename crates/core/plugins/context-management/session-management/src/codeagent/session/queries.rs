@@ -366,11 +366,19 @@ impl Session {
         &self,
         params: ListSessionsParams,
     ) -> Result<Vec<SessionResponse>, SessionError> {
+        // 转录层只做扫描裁剪：分页由会话层在过滤、排序后统一执行，`exclude_current_session`
+        // 由传输层处理；其余筛选条件原样透传给兼容插槽，避免它每次遍历全部历史会话。
+        let scan_params = ListSessionsParams {
+            limit: None,
+            offset: None,
+            exclude_current_session: None,
+            ..params.clone()
+        };
         let mut summaries = self
             .inner
             .transcript
             .api
-            .list_transcripts(None)
+            .list_transcripts(&scan_params)
             .await
             .map_err(map_session_error)?;
         // 子代理会话的转录不在主扫描里（它们落在父会话目录的 `subagents/` 下）；开关打开时并进来，
@@ -381,7 +389,7 @@ impl Session {
                 .inner
                 .transcript
                 .api
-                .list_sub_transcripts(None)
+                .list_sub_transcripts(&scan_params, None)
                 .await
                 .map_err(map_session_error)?
             {
@@ -744,11 +752,12 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<TranscriptSummary>, SessionError> {
+        let params = ListSessionsParams::default();
         Ok(self
             .inner
             .transcript
             .api
-            .list_transcripts(None)
+            .list_transcripts(&params)
             .await
             .map_err(map_session_error)?
             .into_iter()
@@ -760,11 +769,12 @@ impl Session {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<(SessionId, TranscriptSummary)>, SessionError> {
+        let params = ListSessionsParams::default();
         Ok(self
             .inner
             .transcript
             .api
-            .list_sub_transcripts(None)
+            .list_sub_transcripts(&params, None)
             .await
             .map_err(map_session_error)?
             .into_iter()

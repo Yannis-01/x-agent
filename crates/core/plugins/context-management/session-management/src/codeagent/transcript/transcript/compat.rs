@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use context_management_contracts::session::ListSessionsParams;
 use context_management_contracts::transcript::transcript::{
     StoreError, SubSessionSummary, TranscriptCompatibleBackend, TranscriptError,
     TranscriptStoreBackend, TranscriptSummary, TranscriptTranslateEnvironment,
@@ -190,7 +191,7 @@ impl Transcript {
     pub(super) async fn merge_compat_listings(
         &self,
         summaries: &mut Vec<TranscriptSummary>,
-        limit: Option<u32>,
+        params: &ListSessionsParams,
     ) -> Result<(), TranscriptError> {
         let mut seen: HashSet<SessionId> = summaries
             .iter()
@@ -198,7 +199,7 @@ impl Transcript {
             .collect();
         for slot in self.compat_slots()? {
             // 与主后端同一套口径：任一插槽扫描失败即整体失败，不以部分结果冒充完整列表。
-            for summary in slot.list_transcript(limit).await? {
+            for summary in slot.list_transcript(params).await? {
                 if seen.insert(summary.session_id.clone()) {
                     summaries.push(summary);
                 }
@@ -212,14 +213,15 @@ impl Transcript {
     pub(super) async fn merge_compat_sub_listings(
         &self,
         listed: &mut Vec<SubSessionSummary>,
-        limit: Option<u32>,
+        params: &ListSessionsParams,
+        parent_session_id: Option<&SessionId>,
     ) -> Result<(), TranscriptError> {
         let mut seen: HashSet<SessionId> = listed
             .iter()
             .map(|item| item.summary.session_id.clone())
             .collect();
         for slot in self.compat_slots()? {
-            for item in slot.list_sub_transcripts(limit).await? {
+            for item in slot.list_sub_transcripts(params, parent_session_id).await? {
                 if seen.insert(item.summary.session_id.clone()) {
                     listed.push(item);
                 }
@@ -246,11 +248,12 @@ impl Transcript {
         &self,
         ids: &mut Vec<SessionId>,
     ) -> Result<(), TranscriptError> {
+        let params = ListSessionsParams::default();
         for slot in self.compat_slots()? {
-            for summary in slot.list_transcript(None).await? {
+            for summary in slot.list_transcript(&params).await? {
                 ids.push(summary.session_id);
             }
-            for listed in slot.list_sub_transcripts(None).await? {
+            for listed in slot.list_sub_transcripts(&params, None).await? {
                 ids.push(listed.summary.session_id);
             }
         }
