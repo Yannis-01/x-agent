@@ -694,8 +694,9 @@
     },
     {
       "crate": "crates/core/plugins/observability/otel-telemetry",
-      "lines": 5318,
+      "lines": 5391,
       "islands": 1,
+      "baseline_review": "!876 将业务日志关联到现有 Span，主分支增加 325 行。!842 在 wire 层统一 GenAI 正文编码、按 UTF-8 边界截断和正文过滤，净增 73 行，继续复用现有队列和导出链路。",
       "pub_fanout": 3
     },
     {

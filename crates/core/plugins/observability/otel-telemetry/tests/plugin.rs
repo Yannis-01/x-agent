@@ -327,6 +327,57 @@ async fn model_phase_contains_its_reply_and_records_failure_before_a_reply() {
 }
 
 #[tokio::test]
+async fn exports_genai_content_on_the_corresponding_otlp_spans() {
+    let (host, activation, listener) = mount().await;
+    let ctx = host.context();
+    let run = Run::prompted(&ctx, "chat", "first", "问题 \"A\"\n第二行");
+    run.start_reply(1);
+    run.reply_text(1, &format!("答复 🦀 password={PRIVATE}"));
+    run.finish_reply(1, LlmReplyOutcome::Completed);
+    run.rejected_tool("call|7");
+    run.end(LoopOutcome::Completed);
+
+    let spans = drain(activation, listener).await;
+    for span in &spans {
+        assert_eq!(text(span, "gen_ai.conversation.id"), "chat");
+        assert!(
+            !span
+                .attributes
+                .iter()
+                .any(|a| a.key.starts_with("langfuse."))
+        );
+    }
+    let root = by_run(&spans, "first", "agent.run");
+    let reply = by_run(&spans, "first", "model.reply");
+    let tool = by_run(&spans, "first", "tool.call");
+    let json =
+        |span: &Span, key| serde_json::from_str::<serde_json::Value>(text(span, key)).unwrap();
+    assert_eq!(
+        json(root, "gen_ai.input.messages"),
+        serde_json::json!([{
+            "role": "user", "parts": [{"type": "text", "content": "问题 \"A\"\n第二行"}]
+        }])
+    );
+    for span in [root, reply] {
+        assert_eq!(
+            json(span, "gen_ai.output.messages"),
+            serde_json::json!([{
+                "role": "assistant", "finish_reason": "unknown",
+                "parts": [{"type": "text", "content": "答复 🦀 [REDACTED]"}]
+            }])
+        );
+    }
+    count(root, "gen_ai.usage.input_tokens", 13);
+    count(root, "gen_ai.usage.output_tokens", 7);
+    assert!(attribute(reply, "gen_ai.usage.input_tokens").is_none());
+    assert_eq!(
+        json(tool, "gen_ai.tool.call.arguments"),
+        serde_json::json!({"password": "[REDACTED]"})
+    );
+    assert!(attribute(tool, "gen_ai.tool.call.result").is_none());
+}
+
+#[tokio::test]
 async fn unloading_exports_two_runs_and_preserves_parallel_child_traces() {
     let (host, activation, listener) = mount().await;
     let ctx = host.context();

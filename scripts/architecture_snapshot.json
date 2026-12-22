@@ -567,7 +567,7 @@
       "pub_fanout": 3
     },
     "crates/core/plugins/observability/otel-telemetry": {
-      "lines": 5318,
+      "lines": 5391,
       "islands": 1,
       "pub_fanout": 3
     },

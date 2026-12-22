@@ -42,6 +42,8 @@ fn usage(attributes: &mut Vec<KeyValue>, summary: &Summary, outcome: Outcome) {
     attributes.push(text("codeagent.run.usage_status", status));
     if status == "reported" {
         attributes.extend([
+            count("gen_ai.usage.input_tokens", usage.prompt),
+            count("gen_ai.usage.output_tokens", usage.completion),
             count("codeagent.run.prompt_tokens", usage.prompt),
             count("codeagent.run.completion_tokens", usage.completion),
         ]);
