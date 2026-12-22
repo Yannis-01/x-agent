@@ -23,7 +23,7 @@ Core 按 `CODEAGENT3_SETTINGS_DIR`、`CODEAGENT3_CONFIG_DIR`、`~/.cac` 的顺�
 
 `lab` 是接入 ID，`org/model` 是上游模型 ID。将地址和模型 ID 替换为真实值，在 Core 进程的环境中设置 `MODEL_GATEWAY_API_KEY`。内置协议包括 `openai-chat` 和 `openai-responses`，按网关实现选择。完整验证步骤见[社区模型手工验证指南](community-model-manual-verification.md)。
 
-## 导出模型 HTTP 请求体
+## 导出模型 HTTP 请求结构摘要
 
 在启动 Core 的终端中设置 `CODEAGENT3_BODY_DEBUG`。未设置或为空时关闭，**任何非空值都会开启，包括 `false` 和 `0`**。也兼容小写变量名 `codeagent3_body_debug`。已运行的 Core 需要重启才能继承新环境。
 
@@ -35,12 +35,12 @@ Core 为发往 `/chat/completions`、`/responses` 或 `/v1/messages` 的模型�
 
 | 文件 | 内容 |
 | --- | --- |
-| `raw-codeagent-<时间戳>.json` | 编码前的 `tools_count` 和 `tools`，每项只包含 `name` 与 `defer_loading`。没有工具时省略此文件。 |
-| `request-<时间戳>.json` | `timestamp`、`model`、`streaming`、`tool_choice`、`tools_count`、`messages_count` 和编码后的完整 `full_body`。Responses 按 `input` 计数。 |
+| `raw-codeagent-<时间戳>.json` | 编码前的 `tools_count` 和 `tools`，每项只包含经过标识过滤的 `name` 与 `defer_loading`。没有工具时省略此文件。 |
+| `request-<时间戳>.json` | `timestamp`、经过标识过滤的 `model`、`streaming`、`tool_choice` 类别、`tools_count` 和 `messages_count`。Responses 按 `input` 计数。为兼容原有读取脚本，`full_body` 字段保留，值固定为 `null`。 |
 
-例如 `request-2026-12-13T12-52-35-123+08-00.json`。同一请求的两个文件共享本地时间戳，同毫秒冲突时追加相同序号。工具清单在编码前提交后台写入，请求正文在发送前提交。编码失败时可能只有工具清单。流式、非流式请求和每次重试分别导出，后台写入失败不影响模型调用。
+例如 `request-2026-12-13T12-52-35-123+08-00.json`。同一请求的两个文件共享本地时间戳，同毫秒冲突时追加相同序号。工具清单在编码前提交后台写入，请求摘要在发送前提交。编码失败时可能只有工具清单。流式、非流式请求和每次重试分别导出，后台写入失败不影响模型调用。
 
-文件不含 HTTP 请求头和响应，但**正文可能包含完整提示词、代码、工具参数、工具结果和图片**。不自动轮转或清理。调试结束后在 PowerShell 运行 `Remove-Item Env:CODEAGENT3_BODY_DEBUG` 并重启 Core，按需清理已导出的文件。
+调试快照不再写入请求正文、HTTP 请求头或响应。模型和工具标识不符合格式时显示为 `[redacted]`。旧快照可能包含完整提示词、代码、工具参数、工具结果和图片；升级不会自动清理这些文件。此开关不控制下文的会话请求记录。调试结束后在 PowerShell 运行 `Remove-Item Env:CODEAGENT3_BODY_DEBUG` 并重启 Core，按需清理已导出的文件。
 
 ## 模型调用方式
 
