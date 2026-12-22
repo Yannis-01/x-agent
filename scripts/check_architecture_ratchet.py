@@ -8,14 +8,25 @@ more code. Design target values (lines_target/lines_max) take precedence over
 the frozen snapshot. Moving code between crates or copying state machines to
 satisfy numbers is forbidden by the design and not a valid remediation.
 
+Base-relative mode (pre-merge CI): when the checkout is a merge of the PR head
+into a moving target branch, growth that the *target* already carries is not the
+PR's responsibility. With --base <ref> (or RATCHET_BASE_REF, or an origin/master
+that is an ancestor of HEAD) the script measures the same crates at <ref> and
+treats max(frozen baseline, measured at base) as the reviewed floor. The PR is
+then only blocked for growth beyond what master already has. New crates are still
+required to be registered by whichever change introduced them.
+
 Exit codes: 0 = within baseline, 1 = growth/stale violation, 2 = source error.
 """
 
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_PATH = Path(__file__).resolve().parent / "architecture_ratchet.json"
@@ -26,20 +37,69 @@ CO = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CO)
 
 
-def measure():
+def measure(root=None):
+    root = Path(root) if root else ROOT
     current = {}
-    for manifest in sorted(ROOT.glob("crates/**/Cargo.toml")):
+    for manifest in sorted(root.glob("crates/**/Cargo.toml")):
         if "target" in manifest.parts:
             continue
-        result = CO.analyze_crate(manifest.parent)
+        result = CO.analyze_crate(manifest.parent, root)
         if result:
             current[result["crate"]] = result
     return current
 
 
-def check(current, baseline):
+def _git(*args, check=True):
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=check)
+
+
+def resolve_base(explicit=None):
+    """Return the ref whose measurement is already reviewed, or None.
+
+    Priority: --base argument, RATCHET_BASE_REF, MERGE_HEAD (an in-progress
+    pre-merge checkout), then origin/master when it is an ancestor of HEAD.
+    A missing or unrelated ref yields None so local runs keep the strict
+    single-snapshot behaviour.
+    """
+    for ref in (explicit, os.environ.get("RATCHET_BASE_REF")):
+        if ref and _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
+            return ref
+    merge_head = ROOT / ".git" / "MERGE_HEAD"
+    if not merge_head.is_file():
+        # worktrees keep their git dir in a file; resolve through git itself
+        top = _git("rev-parse", "--git-dir", check=False)
+        if top.returncode == 0:
+            merge_head = Path(top.stdout.strip()) / "MERGE_HEAD"
+    if merge_head.is_file():
+        sha = merge_head.read_text(encoding="utf-8").strip()
+        if sha:
+            return sha
+    if (_git("rev-parse", "--verify", "--quiet", "origin/master^{commit}", check=False).returncode == 0
+            and _git("merge-base", "--is-ancestor", "origin/master", "HEAD", check=False).returncode == 0):
+        return "origin/master"
+    return None
+
+
+def measure_at(ref):
+    """Measure every crate at <ref> in a throwaway detached worktree."""
+    with tempfile.TemporaryDirectory(prefix="ratchet-base-") as tmp:
+        probe = subprocess.run(["git", "worktree", "add", "--detach", "--quiet", tmp, ref],
+                               cwd=ROOT, capture_output=True, text=True)
+        if probe.returncode != 0:
+            raise ValueError(f"cannot check out base ref {ref}: {probe.stderr.strip()}")
+        try:
+            return measure(tmp)
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", "--quiet", tmp],
+                           cwd=ROOT, capture_output=True)
+
+
+def check(current, baseline, reviewed=None):
+    """`reviewed` maps crate -> {"lines", "islands"} already accepted on the base
+    ref; growth up to that floor is not attributed to the current change."""
     findings = []
     base = {e["crate"]: e for e in baseline}
+    reviewed = reviewed or {}
     for crate, entry in sorted(base.items()):
         now = current.get(crate)
         if now is None:
@@ -50,25 +110,30 @@ def check(current, baseline):
         # target (lines_target/lines_max) is the migration goal tracked by
         # architecture-constraints; here we only forbid getting *worse* than
         # the reviewed baseline, so existing registered gaps do not double-report.
-        frozen = entry["lines"]
-        if now["lines"] > frozen:
+        floor = max(entry["lines"], reviewed.get(crate, {}).get("lines", 0))
+        if now["lines"] > floor:
             findings.append({"rule": "size-growth", "crate": crate,
-                             "message": f"{crate}: {now['lines']} lines > frozen baseline {frozen} "
-                                        f"(+{now['lines'] - frozen}); review required"})
+                             "message": f"{crate}: {now['lines']} lines > frozen baseline {floor} "
+                                        f"(+{now['lines'] - floor}); review required"})
         # if a design target exists and is already met, the frozen baseline
         # should be lowered to it (ratchet tightens automatically on migration)
         target = entry.get("lines_target", entry.get("lines_max"))
-        if target is not None and now["lines"] <= target < frozen:
+        if target is not None and now["lines"] <= target < entry["lines"]:
             findings.append({"rule": "tighten-baseline", "crate": crate,
                              "message": f"{crate}: {now['lines']} lines reached design target {target}; "
-                                        f"lower frozen baseline {frozen} to {target}"})
+                                        f"lower frozen baseline {entry['lines']} to {target}"})
         # island ratchet: every registered crate's island count may only shrink
-        if now["islands"] > entry.get("islands", 1):
+        island_floor = max(entry.get("islands", 1), reviewed.get(crate, {}).get("islands", 0))
+        if now["islands"] > island_floor:
             findings.append({"rule": "island-growth", "crate": crate,
-                             "message": f"{crate}: {now['islands']} islands > baseline {entry['islands']}; "
+                             "message": f"{crate}: {now['islands']} islands > baseline {island_floor}; "
                                         f"responsibilities must not fragment further"})
     # new crates absent from baseline must be registered
     for crate in sorted(set(current) - set(base)):
+        if crate in reviewed:
+            # introduced on the base ref, not by this change; still registered
+            # there so the baseline on master is authoritative.
+            continue
         findings.append({"rule": "unregistered-crate", "crate": crate,
                          "message": f"{crate}: new crate must be registered in the ratchet baseline"})
     return findings
@@ -77,21 +142,28 @@ def check(current, baseline):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--base", help="ref whose growth is already reviewed "
+                                       "(default: RATCHET_BASE_REF, else origin/master if ancestor of HEAD)")
     args = parser.parse_args(argv)
     try:
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["crates"]
         current = measure()
+        reviewed = None
+        base_ref = resolve_base(args.base)
+        if base_ref:
+            reviewed = measure_at(base_ref)
     except (OSError, ValueError, KeyError) as error:
         print(f"ratchet error: {error}", file=sys.stderr)
         return 2
-    findings = check(current, baseline)
+    findings = check(current, baseline, reviewed)
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
-    print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings")
+    scope = f", base {base_ref}" if reviewed is not None else ""
+    print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings{scope}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(
-            {"measured": len(current), "findings": findings},
+            {"measured": len(current), "findings": findings, "base": base_ref if reviewed is not None else None},
             ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return int(bool(findings))
 

@@ -55,7 +55,9 @@ def top_module_of(rel_parts):
     return rel_parts[0] if rel_parts else "<root>"
 
 
-def analyze_crate(crate):
+def analyze_crate(crate, root=None):
+    """Analyze one crate; `root` is the workspace it is measured relative to."""
+    root = Path(root) if root else ROOT
     src = crate / "src"
     if not src.is_dir():
         return None
@@ -175,7 +177,7 @@ def analyze_crate(crate):
                 type_users[t].add(top)
     core_types = sorted(t for t, users in type_users.items() if len(users) >= 2)
     try:
-        name = crate.relative_to(ROOT).as_posix()
+        name = crate.relative_to(root).as_posix()
     except ValueError:
         name = crate.as_posix()
     return {

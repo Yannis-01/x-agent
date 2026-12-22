@@ -35,6 +35,43 @@ class Ratchet(unittest.TestCase):
         cur = {'new': {'crate': 'new', 'lines': 10, 'islands': 1}}
         self.assertTrue(any(x['rule'] == 'unregistered-crate' for x in rt.check(cur, [])))
 
+    def test_reviewed_floor_absorbs_base_growth(self):
+        # master grew c to 130 (already reviewed there); PR keeps it at 130 -> ok
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 130, 'islands': 1}}
+        reviewed = {'c': {'lines': 130, 'islands': 1}}
+        self.assertEqual(rt.check(cur, base, reviewed), [])
+
+    def test_reviewed_floor_still_blocks_growth_beyond_base(self):
+        # master grew c to 130; PR adds 5 more -> blocked for the 5 only
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 135, 'islands': 1}}
+        reviewed = {'c': {'lines': 130, 'islands': 1}}
+        f = rt.check(cur, base, reviewed)
+        self.assertEqual(len(f), 1, f)
+        self.assertEqual(f[0]['rule'], 'size-growth')
+        self.assertIn('+5', f[0]['message'])
+
+    def test_reviewed_island_growth_absorbed_but_not_extra(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 2}]
+        reviewed = {'c': {'lines': 100, 'islands': 3}}
+        self.assertEqual(rt.check({'c': {'crate': 'c', 'lines': 100, 'islands': 3}}, base, reviewed), [])
+        f = rt.check({'c': {'crate': 'c', 'lines': 100, 'islands': 4}}, base, reviewed)
+        self.assertTrue(any(x['rule'] == 'island-growth' for x in f), f)
+
+    def test_crate_registered_on_base_is_not_unregistered_here(self):
+        cur = {'new': {'crate': 'new', 'lines': 10, 'islands': 1}}
+        reviewed = {'new': {'lines': 10, 'islands': 1}}
+        # baseline file on this branch may lag; master already registered it
+        self.assertEqual(rt.check(cur, [], reviewed), [])
+        # but a crate master does not know still must be registered
+        self.assertTrue(any(x['rule'] == 'unregistered-crate' for x in rt.check(cur, [], {})))
+
+    def test_without_reviewed_behaviour_is_unchanged(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 101, 'islands': 1}}
+        self.assertTrue(any(x['rule'] == 'size-growth' for x in rt.check(cur, base)))
+
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
         cur = {'c': {'crate': 'c', 'lines': 9000, 'islands': 1}}

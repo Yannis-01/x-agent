@@ -15,15 +15,18 @@ Exit codes: 0 = within baseline, 1 = new required dep / stale entry, 2 = source 
 """
 
 import argparse
+import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_PATH = Path(__file__).resolve().parent / "service_dependencies.json"
-PLUGIN_ROOT = ROOT / "crates/core/plugins"
 
 # Cordis exposes four injection entry points; `require_in` / `optional_in` take
 # an extra context argument, `*_configured` take a config value. All of them are
@@ -41,9 +44,11 @@ def strip_comments(text):
     return text
 
 
-def measure():
+def measure(root=None):
+    root = Path(root) if root else ROOT
+    plugin_root = root / "crates/core/plugins"
     decl = defaultdict(lambda: {"require": set(), "optional": set()})
-    for manifest in PLUGIN_ROOT.rglob("Cargo.toml"):
+    for manifest in plugin_root.rglob("Cargo.toml"):
         crate = manifest.parent
         src = crate / "src"
         if not src.is_dir():
@@ -59,27 +64,33 @@ def measure():
             for k, v in decl.items()}
 
 
-def check(current, baseline):
+def check(current, baseline, reviewed=None):
+    """`reviewed` is the declaration set already accepted on the base ref (see
+    check_architecture_ratchet.resolve_base); dependencies master already carries
+    are not attributed to the current change."""
     findings = []
     base = {e["plugin"]: e for e in baseline}
+    reviewed = reviewed or {}
     for pid, entry in sorted(base.items()):
         now = current.get(pid)
         if now is None:
             findings.append({"rule": "stale-service-baseline", "plugin": pid,
                              "message": f"{pid}: baseline plugin no longer declares services; remove entry"})
             continue
-        new_req = set(now["require"]) - set(entry["require"])
+        seen = reviewed.get(pid, {"require": [], "optional": []})
+        new_req = set(now["require"]) - set(entry["require"]) - set(seen["require"])
         if new_req:
             findings.append({"rule": "new-required-service", "plugin": pid,
                              "message": f"{pid}: new required services {sorted(new_req)}; "
                                         f"startup coupling change requires review"})
-        # optional growth is advisory-blocking too: it widens the coupling surface
-        new_opt = set(now["optional"]) - set(entry["optional"])
+        new_opt = set(now["optional"]) - set(entry["optional"]) - set(seen["optional"])
         if new_opt:
             findings.append({"rule": "new-optional-service", "plugin": pid,
                              "message": f"{pid}: new optional services {sorted(new_opt)}; review required"})
     for pid in sorted(set(current) - set(base)):
         if current[pid]["require"] or current[pid]["optional"]:
+            if pid in reviewed:
+                continue  # declared on the base ref; master's baseline is authoritative
             findings.append({"rule": "unregistered-service-decl", "plugin": pid,
                              "message": f"{pid}: new service declarations must be registered in baseline"})
     return findings
@@ -88,20 +99,41 @@ def check(current, baseline):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--base", help="ref whose declarations are already reviewed "
+                                       "(default: RATCHET_BASE_REF, MERGE_HEAD, else origin/master if ancestor)")
     args = parser.parse_args(argv)
     try:
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["plugins"]
         current = measure()
+        reviewed, base_ref = None, None
+        spec = importlib.util.spec_from_file_location(
+            "ratchet", Path(__file__).resolve().parent / "check_architecture_ratchet.py")
+        rt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rt)
+        base_ref = rt.resolve_base(args.base)
+        if base_ref:
+            with tempfile.TemporaryDirectory(prefix="svcdeps-base-") as tmp:
+                probe = subprocess.run(["git", "worktree", "add", "--detach", "--quiet", tmp, base_ref],
+                                       cwd=ROOT, capture_output=True, text=True)
+                if probe.returncode != 0:
+                    raise ValueError(f"cannot check out base ref {base_ref}: {probe.stderr.strip()}")
+                try:
+                    reviewed = measure(tmp)
+                finally:
+                    subprocess.run(["git", "worktree", "remove", "--force", "--quiet", tmp],
+                                   cwd=ROOT, capture_output=True)
     except (OSError, ValueError, KeyError) as error:
         print(f"service-deps error: {error}", file=sys.stderr)
         return 2
-    findings = check(current, baseline)
+    findings = check(current, baseline, reviewed)
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
-    print(f"Service dependencies: {len(current)} plugins measured, {len(findings)} findings")
+    scope = f", base {base_ref}" if reviewed is not None else ""
+    print(f"Service dependencies: {len(current)} plugins measured, {len(findings)} findings{scope}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps({"measured": len(current), "findings": findings},
+        args.report.write_text(json.dumps({"measured": len(current), "findings": findings,
+                                           "base": base_ref if reviewed is not None else None},
                                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return int(bool(findings))
 

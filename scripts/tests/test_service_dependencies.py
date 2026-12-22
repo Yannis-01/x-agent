@@ -30,6 +30,26 @@ class ServiceDeps(unittest.TestCase):
         self.assertEqual(sd.REQ.findall(src), ["Other"])
         self.assertEqual(sd.OPT.findall(src), ["Opt"])
 
+    def test_reviewed_absorbs_base_declarations(self):
+        base = [{'plugin': 'p', 'require': ['A'], 'optional': []}]
+        cur = {'p': {'require': ['A', 'B'], 'optional': ['C']}}
+        reviewed = {'p': {'require': ['A', 'B'], 'optional': ['C']}}
+        self.assertEqual(sd.check(cur, base, reviewed), [])
+
+    def test_reviewed_still_blocks_decls_beyond_base(self):
+        base = [{'plugin': 'p', 'require': ['A'], 'optional': []}]
+        cur = {'p': {'require': ['A', 'B', 'D'], 'optional': []}}
+        reviewed = {'p': {'require': ['A', 'B'], 'optional': []}}
+        f = sd.check(cur, base, reviewed)
+        self.assertEqual(len(f), 1, f)
+        self.assertEqual(f[0]['rule'], 'new-required-service')
+        self.assertIn("['D']", f[0]['message'])
+
+    def test_plugin_declared_on_base_not_unregistered_here(self):
+        cur = {'new': {'require': ['A'], 'optional': []}}
+        self.assertEqual(sd.check(cur, [], {'new': {'require': ['A'], 'optional': []}}), [])
+        self.assertTrue(any(f['rule'] == 'unregistered-service-decl' for f in sd.check(cur, [], {})))
+
     def test_shrink_passes(self):
         base = [{'plugin': 'p', 'require': ['A', 'B'], 'optional': ['C']}]
         cur = {'p': {'require': ['A'], 'optional': []}}
