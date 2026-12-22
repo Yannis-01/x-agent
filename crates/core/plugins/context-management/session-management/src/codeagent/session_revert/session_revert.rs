@@ -186,6 +186,11 @@ impl SessionRevert {
         match agent_runtime.api.status(session_id) {
             Ok(snapshot) => is_busy_status(snapshot.agent_state.status),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_revert_agent_status_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -210,6 +215,12 @@ impl SessionRevert {
             .get_session(session_id)
             .await
             .map_err(map_session_error)?;
+        agent_telemetry::event!(
+            Info,
+            "session_revert_skipped_busy",
+            session_id = session_id.as_str(),
+            message_id = message_id.0.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -275,6 +286,12 @@ impl SessionRevert {
             .get_session(session_id)
             .await
             .map_err(map_session_error)?;
+        agent_telemetry::event!(
+            Info,
+            "session_revert_summarize_completed",
+            session_id = session_id.as_str(),
+            message_id = message_id.0.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -374,6 +391,11 @@ impl SessionRevert {
             {
                 Ok(report) => diff = report.diff_stats,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_revert_file_rollback_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -390,6 +412,11 @@ impl SessionRevert {
                     .await,
             );
         } else {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_file_rollback_skipped",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -438,6 +465,12 @@ impl SessionRevert {
             .as_ref()
             .map(|stats| (stats.files_changed.len(), stats.insertions, stats.deletions))
             .unwrap_or((0, 0, 0));
+        agent_telemetry::event!(
+            Info,
+            "session_revert_completed",
+            session_id = session_id.as_str(),
+            message_id = message_id.0.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -489,6 +522,11 @@ impl SessionRevert {
         let mut reverted = 0_u32;
         for child in children {
             let Some((first, last)) = self.child_message_bounds(&child.session_id) else {
+                agent_telemetry::event!(
+                    Debug,
+                    "session_revert_subagent_effects_view_unavailable",
+                    session_id = child.session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = child.session_id.as_str(),
@@ -508,6 +546,11 @@ impl SessionRevert {
                     merged = merge_diff_stats(merged, report.diff_stats);
                 }
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_revert_subagent_effects_failed",
+                        session_id = child.session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = child.session_id.as_str(),
@@ -519,6 +562,11 @@ impl SessionRevert {
             }
         }
         // 只记计数，不记路径与文件内容。
+        agent_telemetry::event!(
+            Info,
+            "session_revert_subagent_effects_reverted",
+            session_id = session_id.as_str(),
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -555,6 +603,11 @@ impl SessionRevert {
                 .last()
                 .map(|message| message.head().id.clone()),
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_revert_turn_end_view_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -565,6 +618,11 @@ impl SessionRevert {
             }
         };
         let Some(message_id) = message_id else {
+            agent_telemetry::event!(
+                Debug,
+                "session_revert_turn_end_without_messages",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),

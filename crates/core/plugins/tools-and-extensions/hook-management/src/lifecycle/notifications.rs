@@ -44,6 +44,7 @@ impl Notifications {
             .filter(|id| session.running.contains(*id))
             .cloned();
         if target.is_none() {
+            agent_telemetry::event!(Debug, "hook.rewake.target_invocation_gone");
             tracing::debug!("hook.rewake.target_invocation_gone");
         }
         if session
@@ -54,6 +55,7 @@ impl Notifications {
                 pending.hook_id == result.hook_id && pending.target_invocation_id == target
             })
         {
+            agent_telemetry::event!(Warn, "hook.rewake.duplicate");
             tracing::warn!("hook.rewake.duplicate");
             return;
         }
@@ -63,6 +65,7 @@ impl Notifications {
         } else {
             if session.pending.len() == PENDING_CAPACITY {
                 session.pending.pop_front();
+                agent_telemetry::event!(Warn, "hook.rewake.queue_overflow");
                 tracing::warn!("hook.rewake.queue_overflow");
             }
             session.pending.push_back(result);
@@ -79,6 +82,7 @@ impl Notifications {
 }
 fn ready(session: &mut Session, result: HookResult) {
     if session.ready.len() == NOTIFICATION_CAPACITY {
+        agent_telemetry::event!(Warn, "hook.rewake.queue_overflow");
         tracing::warn!("hook.rewake.queue_overflow");
         return;
     }
@@ -101,6 +105,7 @@ impl HookNotifications for Notifications {
                 .is_some_and(|id| !session.running.contains(id))
             {
                 notification.target_invocation_id = None;
+                agent_telemetry::event!(Debug, "hook.rewake.target_invocation_gone");
                 tracing::debug!("hook.rewake.target_invocation_gone");
             }
             seen.insert((

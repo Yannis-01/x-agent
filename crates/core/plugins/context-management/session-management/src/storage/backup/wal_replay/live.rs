@@ -120,6 +120,7 @@ pub(in super::super) fn stage_segment(
     }
     if let Some(frame_number) = unreadable_frame {
         // 常态分支：只记退出时的一条，不逐帧记录。
+        agent_telemetry::event!(Debug, "live_wal_frame_verification_ended_capture_early");
         tracing::debug!(
             target: LOG_TARGET,
             wal_frame = frame_number,

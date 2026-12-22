@@ -286,6 +286,7 @@ impl Drop for BuiltinRuntime {
                 match handle.dispose().await {
                     Ok(report) if !report.cleanup_failures.is_empty() => {
                         eprintln!("runtime drop disposed {} with failures", id.as_str());
+                        agent_telemetry::event!(Warn, "plugin cleanup incomplete");
                         tracing::warn!(
                             plugin = id.as_str(),
                             failures = report.cleanup_failures.len(),
@@ -294,6 +295,7 @@ impl Drop for BuiltinRuntime {
                     }
                     Err(error) => {
                         eprintln!("runtime drop dispose {} error: {error}", id.as_str());
+                        agent_telemetry::event!(Warn, "plugin disposal interrupted");
                         tracing::warn!(plugin = id.as_str(), %error, "plugin disposal interrupted")
                     }
                     Ok(_) => eprintln!("runtime drop disposed {}", id.as_str()),
@@ -303,6 +305,7 @@ impl Drop for BuiltinRuntime {
                 eprintln!("runtime drop closing loader");
                 if let Err(error) = loader.close().await {
                     eprintln!("runtime drop loader close error: {error}");
+                    agent_telemetry::event!(Warn, "plugin Loader cleanup incomplete");
                     tracing::warn!(%error, "plugin Loader cleanup incomplete");
                 }
                 eprintln!("runtime drop loader closed");

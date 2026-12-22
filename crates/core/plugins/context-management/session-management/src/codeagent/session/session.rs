@@ -182,6 +182,11 @@ impl Session {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
                 ) => {}
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_swap_dir_cleanup_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -199,6 +204,7 @@ impl Session {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
+                agent_telemetry::event!(Warn, "session_swap_root_cleanup_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = %error,
@@ -335,6 +341,11 @@ impl Session {
             return;
         }
         if let Err(error) = self.inner.transcript.api.flush(session_id).await {
+            agent_telemetry::event!(
+                Warn,
+                "session_transcript_flush_failed",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -716,6 +727,7 @@ fn handle_of(entry: Option<&SessionEntry>) -> Option<SessionHandle> {
 
 /// 注册表锁中毒：此前某个持锁的临界区 panic 过。
 fn registry_poisoned() -> SessionError {
+    agent_telemetry::event!(Warn, "session_registry_poisoned");
     tracing::warn!(target: LOG_TARGET, "session_registry_poisoned");
     SessionError::Internal(REGISTRY_POISONED.into())
 }

@@ -209,6 +209,11 @@ impl SessionMeta {
                     expected_metadata_projection_revision: None,
                 };
                 if let Err(error) = self.set(write).await {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_meta_create_metadata_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -258,6 +263,11 @@ impl SessionMeta {
 
     /// 恢复失败：保留旧 cache，按当前 checkpoint（或空水位）发一次带 failed 的 resume。
     async fn report_restore_failure(&self, session_id: &SessionId, error: MetaError) {
+        agent_telemetry::event!(
+            Warn,
+            "session_meta_restore_failed",
+            session_id = session_id.as_str(),
+        );
         tracing::warn!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -308,6 +318,11 @@ impl SessionMeta {
                 cache.remove(session_id);
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_cache_poisoned",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -505,6 +520,11 @@ impl SessionMeta {
                 cache.remove(session_id);
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_cache_poisoned",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),

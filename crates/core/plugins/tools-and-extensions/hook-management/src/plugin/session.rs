@@ -98,6 +98,7 @@ impl SessionStartGate {
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() || tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                agent_telemetry::event!(Warn, "hook.session_start_barrier_timeout");
                 tracing::warn!("hook.session_start_barrier_timeout");
                 return;
             }
@@ -415,6 +416,7 @@ pub(super) fn register_session_ready(
                     .await;
                     gate.mark_setup_done(&session);
                     if batch.decision.is_some() || !batch.blocking_errors.is_empty() {
+                        agent_telemetry::event!(Warn, "hook.setup_decision_ignored");
                         tracing::warn!("hook.setup_decision_ignored");
                     }
                 }
@@ -469,6 +471,7 @@ async fn prepare(engine: &HooksHandle, session_id: &str, cwd: &Path) {
         .await
         .is_err()
     {
+        agent_telemetry::event!(Warn, "hook.session_settings_preparation_failed");
         tracing::warn!("hook.session_settings_preparation_failed");
     }
 }
@@ -512,6 +515,7 @@ async fn emit_session_start(
         .await
         .is_err()
     {
+        agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
         tracing::warn!("hook.notification_delivery_failed");
     }
     engine
@@ -532,6 +536,7 @@ async fn emit_session_start(
         .any(|result| result.effects.reload_skills == Some(true))
         && engine.0.reload_extensions(cwd).await.is_err()
     {
+        agent_telemetry::event!(Warn, "hook.reload_skills_failed");
         tracing::warn!("hook.reload_skills_failed");
     }
     if matches!(source, "startup" | "resume" | "fork")
@@ -552,6 +557,7 @@ async fn emit_session_start(
             })
             .await;
         if !matches!(outcome, Ok(Ok(()))) {
+            agent_telemetry::event!(Warn, "hook.session_title_save_failed");
             tracing::warn!("hook.session_title_save_failed");
         }
     }
@@ -594,6 +600,7 @@ async fn emit_initial_user_message(
         .await
         .is_err()
     {
+        agent_telemetry::event!(Warn, "hook.initial_user_message_append_failed");
         tracing::warn!("hook.initial_user_message_append_failed");
     }
 }

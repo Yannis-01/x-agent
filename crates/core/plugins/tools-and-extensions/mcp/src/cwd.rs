@@ -29,6 +29,10 @@ pub(crate) fn mount(context: &PluginRunContext, registry: Arc<Registry>) -> io::
                     async move {
                         let result = registry.switch_directory(directory, trusted).await;
                         if result.failed > 0 {
+                            agent_telemetry::event!(
+                                Warn,
+                                "MCP servers could not fully follow the new working directory",
+                            );
                             tracing::warn!(
                                 failed = result.failed,
                                 errors = ?result.errors,

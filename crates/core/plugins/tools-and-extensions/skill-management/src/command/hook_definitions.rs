@@ -44,10 +44,12 @@ pub(crate) async fn collect(source: &HookSource) {
     let current = match tokio::task::spawn_blocking(move || catalog.current_commands()).await {
         Ok(Ok(commands)) => commands,
         Ok(Err(error)) => {
+            agent_telemetry::event!(Warn, "command_hook_input_unavailable");
             tracing::warn!(error = %error, "command_hook_input_unavailable");
             return;
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "command_hook_input_task_failed");
             tracing::warn!(error = %error, "command_hook_input_task_failed");
             return;
         }
@@ -70,6 +72,7 @@ pub(crate) async fn collect(source: &HookSource) {
         Ok(returned) => returned,
         Err(error) => {
             // 钩子失败时保留上一次的修改，与重构前的实现一致。
+            agent_telemetry::event!(Warn, "command_definitions_hook_failed");
             tracing::warn!(
                 event = CommandDefinitionsHook::NAME,
                 error = ?error,
@@ -84,9 +87,11 @@ pub(crate) async fn collect(source: &HookSource) {
     match applied {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
+            agent_telemetry::event!(Warn, "command_hook_edits_not_applied");
             tracing::warn!(error = %error, "command_hook_edits_not_applied");
         }
         Err(error) => {
+            agent_telemetry::event!(Warn, "command_hook_edits_task_failed");
             tracing::warn!(error = %error, "command_hook_edits_task_failed");
         }
     }

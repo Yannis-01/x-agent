@@ -11,6 +11,7 @@ plugin_id = "execution_plans"
 logical_plugins = ["execution_plans"]
 
 [dependencies]
+agent-telemetry.workspace = true
 agent-plugin-http = { path = "../../../../common/plugin-http" }
 agent-runtime-contracts = { workspace = true }
 axum = "0.8"

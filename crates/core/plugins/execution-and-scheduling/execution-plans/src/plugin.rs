@@ -189,6 +189,10 @@ impl Plugin for ExecutionPlansPlugin {
         if let Some(service) = &attachments {
             register_goal_context_serializer(service);
         } else {
+            agent_telemetry::event!(
+                Warn,
+                "the context attachments service is absent; the goal context serializer is skipped",
+            );
             tracing::warn!(
                 "the context attachments service is absent; the goal context serializer is skipped"
             );

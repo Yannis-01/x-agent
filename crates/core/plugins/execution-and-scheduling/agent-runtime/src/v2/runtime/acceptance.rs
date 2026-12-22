@@ -219,6 +219,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
 
     /// 受理顺序以 State 提交为准，直接注入的内部消息错过末轮时也经此交接。
     pub(super) fn enqueue(&self, data: Arc<PromptData>) -> Result<usize, AgentError> {
+        agent_telemetry::event!(
+            Debug,
+            "runtime_prompt_enqueued",
+            session_id = &self.session_id
+        );
         tracing::debug!(session_id=%self.session_id, submission_id=%data.submission_id,
             sequence=data.sequence, source=?data.source, "runtime_prompt_enqueued");
         let key = core_runtime_services::recovery::TurnPoint::digest(&(

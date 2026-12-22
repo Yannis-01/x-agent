@@ -55,6 +55,11 @@ pub(crate) async fn append_accumulated_tokens(
         .append_entry(session_id, entry, None, None)
         .await
     {
+        agent_telemetry::event!(
+            Warn,
+            "session_revert_token_compensation_failed",
+            session_id = session_id.as_str(),
+        );
         tracing::warn!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),

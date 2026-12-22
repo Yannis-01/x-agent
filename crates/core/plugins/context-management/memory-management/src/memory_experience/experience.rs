@@ -301,6 +301,7 @@ impl MemoryExperience {
                 if let Err(error) =
                     stats.degrade_memory_stat(memory_dir, filename, DegradeReason::NegativeFeedback)
                 {
+                    agent_telemetry::event!(Warn, "memory_experience_degrade_failed");
                     warn!(error = %error.kind(), "memory_experience_degrade_failed");
                 }
             }

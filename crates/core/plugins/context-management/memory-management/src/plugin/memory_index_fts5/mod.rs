@@ -61,8 +61,10 @@ impl Plugin for MemoryIndexFts5Plugin {
                         &payload.filename,
                         Some(&payload.memory_type),
                     ) {
+                        agent_telemetry::event!(Warn, "memory_index_write_sync_failed");
                         warn!(error = %error.kind(), "memory_index_write_sync_failed");
                     } else {
+                        agent_telemetry::event!(Debug, "memory_index_write_synced");
                         debug!("memory_index_write_synced");
                     }
                     Ok(())
@@ -79,8 +81,10 @@ impl Plugin for MemoryIndexFts5Plugin {
                     if let Err(error) =
                         delete_index.delete_memory(&payload.memory_dir, &payload.filename)
                     {
+                        agent_telemetry::event!(Warn, "memory_index_delete_sync_failed");
                         warn!(error = %error.kind(), "memory_index_delete_sync_failed");
                     } else {
+                        agent_telemetry::event!(Debug, "memory_index_delete_synced");
                         debug!("memory_index_delete_synced");
                     }
                     Ok(())

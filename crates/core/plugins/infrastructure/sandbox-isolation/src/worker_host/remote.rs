@@ -512,6 +512,7 @@ impl ReadOnlyRemote {
             }
             _ => WorkerFaultCode::TransportUnavailable,
         };
+        agent_telemetry::event!(Warn, "sandbox_worker_transport_failed");
         tracing::warn!(
             target: crate::LOG_TARGET,
             fault_code = ?code,

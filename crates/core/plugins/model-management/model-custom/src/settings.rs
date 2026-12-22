@@ -772,6 +772,10 @@ pub(super) fn resolve_published_choice(
             .map(|provider| provider.id.as_str()),
     );
     if result.is_none() {
+        agent_telemetry::event!(
+            Debug,
+            "Configured model has no unambiguous available provider"
+        );
         tracing::debug!("Configured model has no unambiguous available provider");
     }
     result
@@ -804,6 +808,7 @@ fn opened_gateway(
 }
 
 fn warn_unavailable(provider_id: &str, reason: &'static str) {
+    agent_telemetry::event!(Warn, "Skipping an unavailable custom model provider");
     tracing::warn!(
         target: MODEL_GATEWAY_LOG_TARGET,
         provider_id,

@@ -12,6 +12,7 @@
 "logical_plugins" = ["runtime_diagnostics"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
 "futures-util" = "0.3"
 "tracing" = "0.1"
 

@@ -725,6 +725,10 @@ pub(super) fn strip_line_end(line: &[u8]) -> &[u8] {
 }
 
 pub(super) fn log_partial_tail(path: &Path) {
+    agent_telemetry::event!(
+        Debug,
+        "streaming transcript read stopped at a trailing partial line"
+    );
     tracing::debug!(
         target: LOG_TARGET,
         file = %path.display(),

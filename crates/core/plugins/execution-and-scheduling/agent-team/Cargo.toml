@@ -11,6 +11,7 @@ plugin_id = "agent_team"
 logical_plugins = ["agent_team"]
 
 [dependencies]
+agent-telemetry.workspace = true
 environment-management-contracts = { workspace = true }
 agent-team-contracts = { workspace = true }
 hook-management-contracts = { workspace = true }

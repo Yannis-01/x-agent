@@ -25,6 +25,11 @@ impl SessionMeta {
     ) {
         let source_session_id = origin.source_session_id.as_str();
         if fork_origin::is_persistence_disabled(params) {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_fork_inherit_skipped_without_transcript",
+                session_id = target.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = target.as_str(),
@@ -34,6 +39,11 @@ impl SessionMeta {
             return;
         }
         let Ok(source) = self.snapshot(&origin.source_session_id).await else {
+            agent_telemetry::event!(
+                Warn,
+                "session_meta_fork_source_unreadable",
+                session_id = target.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = target.as_str(),
@@ -43,6 +53,11 @@ impl SessionMeta {
             return;
         };
         let Ok(present) = self.snapshot(target).await else {
+            agent_telemetry::event!(
+                Warn,
+                "session_meta_fork_target_unreadable",
+                session_id = target.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = target.as_str(),
@@ -60,6 +75,11 @@ impl SessionMeta {
                 Ok(_) => inherited += 1_usize,
                 // pre hook 按策略放行了这个键之外的其余键：被拒的键不进入新会话。
                 Err(MetaError::Rejected { name, .. }) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "session_meta_fork_key_rejected",
+                        session_id = target.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = target.as_str(),
@@ -68,6 +88,11 @@ impl SessionMeta {
                     );
                 }
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_meta_fork_inherit_stopped",
+                        session_id = target.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = target.as_str(),
@@ -81,6 +106,11 @@ impl SessionMeta {
             }
         }
         if inherited > 0 {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_fork_metadata_inherited",
+                session_id = target.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = target.as_str(),

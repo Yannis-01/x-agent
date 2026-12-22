@@ -190,6 +190,7 @@ impl LoopEngine {
         match plugin_ctx.get::<ToolRuntimeService>() {
             Ok(service) => Some(ToolRuntimeAccess { service }),
             Err(error) => {
+                agent_telemetry::event!(Debug, "tool_runtime_service_lookup_failed");
                 tracing::debug!(target: LOG_TARGET, error = ?error, "tool_runtime_service_lookup_failed");
                 None
             }

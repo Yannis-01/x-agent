@@ -294,6 +294,7 @@ impl MemoryAutoWorkspace {
     }
 
     fn emit_gate_log(&self, session_id: &str, gate: &GateResult) {
+        agent_telemetry::event!(Info, "auto_gate");
         tracing::info!(
             target: "codeagent_memory_auto_workspace",
             session_id_hash = session_hash(session_id),
@@ -413,6 +414,7 @@ impl MemoryAutoWorkspace {
             state.turns_since_last_extraction = 0_u32;
             record_success(&mut state.breaker);
             crate::memory_auto_workspace::delta::advance_cursor(&mut state.covered, &eligible);
+            agent_telemetry::event!(Debug, "memory_auto_workspace_main_agent_write_mutex");
             debug!(
                 target: "codeagent_memory_auto_workspace",
                 session_id_hash = session_hash(&request.session_id),
@@ -468,6 +470,7 @@ impl MemoryAutoWorkspace {
                     config.gate.cooldown_ms,
                     aborted,
                 );
+                agent_telemetry::event!(Warn, "memory_auto_workspace_extraction_failed");
                 warn!(
                     target: "codeagent_memory_auto_workspace",
                     session_id_hash = session_hash(&request.session_id),
@@ -504,6 +507,7 @@ impl MemoryAutoWorkspace {
             && let Err(error) =
                 eliminate.enforce_memory_limit(&request.memory_dir, CancellationToken::new())
         {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_enforce_limit_failed");
             warn!(
                 target: "codeagent_memory_auto_workspace",
                 error_kind = error.kind(),
@@ -518,6 +522,7 @@ impl MemoryAutoWorkspace {
             MAX_SCAN_FILES,
         );
         if scan.timed_out {
+            agent_telemetry::event!(Warn, "memory.scan.timeout");
             warn!(
                 target: "codeagent_memory_auto_workspace",
                 session_id_hash = session_hash(&request.session_id),
@@ -598,6 +603,7 @@ impl MemoryAutoWorkspace {
         written.dedup();
         written.retain(|relative| Path::new(&request.memory_dir).join(relative).is_file());
         if let Err(error) = validate_memory_index(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_validate_index_failed");
             warn!(
                 target: "codeagent_memory_auto_workspace",
                 error_kind = error.kind(),

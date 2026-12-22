@@ -213,6 +213,15 @@ fn log_run_failure(payload: &ev::AgentCompleted) {
     let last = payload.errors.last();
     let error_phase = last.map(|error| format!("{:?}", error.phase));
     let error_reason = last.map(|error| format!("{:?}", error.reason));
+    agent_telemetry::event!(
+        Warn,
+        "the agent run ended in failure",
+        session_id = &payload.identity.session_id,
+        run_id = &payload.run_id,
+        optional_turn_id = last
+            .and_then(|error| error.turn_id.as_ref())
+            .map(core_contracts::TurnId::as_str),
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         session_id = %payload.identity.session_id,

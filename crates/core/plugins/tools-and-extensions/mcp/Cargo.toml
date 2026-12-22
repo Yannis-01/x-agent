@@ -10,6 +10,7 @@ plugin_id = "mcp"
 logical_plugins = ["mcp"]
 
 [dependencies]
+agent-telemetry.workspace = true
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 environment-management-contracts.workspace = true
 agent-plugin-http = { path = "../../../../common/plugin-http" }

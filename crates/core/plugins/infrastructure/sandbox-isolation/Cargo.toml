@@ -14,6 +14,7 @@
 "source_components" = ["agent-worker-host", "agent-executor", "agent-wasm-host"]
 
 [ "dependencies" ]
+agent-telemetry.workspace = true
 
 
 [ "dependencies"."agent-runtime-health" ]

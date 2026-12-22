@@ -222,6 +222,7 @@ impl ViewLog {
     pub(crate) fn restored(store: Arc<MessageStore>, view_slots: Vec<SlotId>) -> Self {
         let mut log = Self::with_store(store);
         if let Err(error) = log.store.set_slots_live(&view_slots, true) {
+            agent_telemetry::event!(Warn, "message_view_restore_mark_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = %error,
@@ -255,6 +256,7 @@ impl ViewLog {
         trailing_slots: Vec<SlotId>,
     ) -> Self {
         if let Err(error) = self.store.set_slots_live(&prefix_slots, true) {
+            agent_telemetry::event!(Warn, "message_view_restore_prefix_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = %error,
@@ -262,6 +264,7 @@ impl ViewLog {
             );
         }
         if let Err(error) = self.store.set_slots_live(&trailing_slots, true) {
+            agent_telemetry::event!(Warn, "message_view_restore_trailing_live_failed");
             tracing::warn!(
                 target: "codeagent_session",
                 error = %error,

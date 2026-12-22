@@ -11,6 +11,7 @@ logical_plugins = ["tool_shell"]
 source_components = ["tool-execution"]
 
 [dependencies]
+agent-telemetry.workspace = true
 codeagent-plugin-tool-runtime.path = "../tool-runtime"
 cordis-plugin-sdk.workspace = true
 core-contracts.workspace = true

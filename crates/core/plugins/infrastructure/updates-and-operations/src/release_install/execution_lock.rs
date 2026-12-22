@@ -35,6 +35,7 @@ impl Drop for UpdateLock {
         if let Some(path) = &self.path
             && let Err(error) = remove_if_same(path, &self.file.0)
         {
+            agent_telemetry::event!(Warn, "could not remove the release update lease");
             tracing::warn!(kind = ?error.kind(), "could not remove the release update lease");
         }
     }
@@ -130,6 +131,7 @@ impl ReleaseInstall {
                 if !lease.is_stale() || !remove_if_same(&path, &file.0)? {
                     return Err(busy_lease());
                 }
+                agent_telemetry::event!(Debug, "removed a stale release update lease");
                 tracing::debug!(pid = lease.pid, "removed a stale release update lease");
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

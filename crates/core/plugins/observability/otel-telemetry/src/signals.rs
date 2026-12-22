@@ -300,20 +300,69 @@ impl Encoder {
         encode_metrics(&self.id, metrics(spans, start, end))
     }
 
-    pub fn logs(&self, spans: &[Span]) -> Option<Vec<u8>> {
+    pub fn logs(&self, spans: &[Span], records: Vec<LogRecord>) -> Option<Vec<u8>> {
+        let mut records = coalesce_debug(records);
         let observed = now();
-        let records: Vec<_> = spans
-            .iter()
-            .filter_map(|s| diagnostic(s, observed))
-            .collect();
+        records.extend(spans.iter().filter_map(|s| diagnostic(s, observed)));
         (!records.is_empty()).then(|| encode_logs(&self.id, records))
     }
+}
+
+// Registration bursts can contain hundreds of identical DEBUG messages. Merge
+// only consecutive, unscoped diagnostics in this one bounded export batch.
+// Preserve the first timestamp and never collapse measurements or span logs.
+fn coalesce_debug(records: Vec<LogRecord>) -> Vec<LogRecord> {
+    if records.len() < 2 {
+        return records;
+    }
+    let mut output = Vec::with_capacity(records.len());
+    let mut entries = records.into_iter().peekable();
+    while let Some(mut first) = entries.next() {
+        if first.severity_number == 5
+            && first.trace_id.is_empty()
+            && first.span_id.is_empty()
+            && first.event_name.starts_with("codeagent.business.")
+            && first.attributes.iter().all(|a| {
+                matches!(
+                    a.key.as_str(),
+                    "code.namespace" | "code.line.number" | "codeagent.log.source"
+                )
+            })
+        {
+            let mut occurrences = 1;
+            while entries
+                .next_if(|next| {
+                    next.severity_number == first.severity_number
+                        && next.trace_id.is_empty()
+                        && next.span_id.is_empty()
+                        && next.event_name == first.event_name
+                        && next.body == first.body
+                        && next.attributes == first.attributes
+                })
+                .is_some()
+            {
+                occurrences += 1;
+            }
+            if occurrences > 1 {
+                first
+                    .attributes
+                    .push(crate::wire::count("codeagent.log.occurrences", occurrences));
+            }
+        }
+        output.push(first);
+    }
+    output
+}
+
+pub(crate) enum Observation {
+    Span(Span),
+    Business(LogRecord),
 }
 
 pub(crate) async fn run(
     metric_target: Option<Destination>,
     log_target: Option<Destination>,
-    mut rx: mpsc::Receiver<Span>,
+    mut rx: mpsc::Receiver<Observation>,
     stats: &Diagnostics,
 ) {
     if log_target.is_none() && metric_target.is_none() {
@@ -326,18 +375,24 @@ pub(crate) async fn run(
         let mut encoder = Encoder::new();
         while let Some(first) = rx.recv().await {
             let until = Instant::now() + Duration::from_secs(1);
-            let mut spans = vec![first];
-            while spans.len() < 64 {
-                match timeout_at(until, rx.recv()).await {
-                    Ok(Some(s)) => spans.push(s),
-                    _ => break,
+            let mut spans = Vec::new();
+            let mut records = Vec::new();
+            let mut next = Some(first);
+            while let Some(item) = next {
+                match item {
+                    Observation::Span(span) => spans.push(span),
+                    Observation::Business(log) => records.push(log),
                 }
+                if spans.len() + records.len() >= 64 {
+                    break;
+                }
+                next = timeout_at(until, rx.recv()).await.ok().flatten();
             }
-            if enabled.0 && mtx.try_send(encoder.metrics(&spans)).is_err() {
+            if enabled.0 && !spans.is_empty() && mtx.try_send(encoder.metrics(&spans)).is_err() {
                 stats.metric_failures.inc();
             }
             if enabled.1
-                && let Some(body) = encoder.logs(&spans)
+                && let Some(body) = encoder.logs(&spans, records)
                 && ltx.try_send(body).is_err()
             {
                 stats.log_failures.inc();

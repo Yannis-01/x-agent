@@ -65,6 +65,7 @@ impl DreamEventEmitter for ContextDreamEvents {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_dream_write_event_dispatch_failed");
             debug!("memory_dream_write_event_dispatch_failed");
         }
     }
@@ -74,6 +75,7 @@ impl DreamEventEmitter for ContextDreamEvents {
         let envelope =
             public_envelope(DreamStartedEvent::NAME, &timestamp, &session_id, properties);
         if self.context.emit::<DreamStartedEvent>(envelope).is_err() {
+            agent_telemetry::event!(Debug, "memory_dream_started_event_dispatch_failed");
             debug!("memory_dream_started_event_dispatch_failed");
         }
     }
@@ -87,6 +89,7 @@ impl DreamEventEmitter for ContextDreamEvents {
             properties,
         );
         if self.context.emit::<DreamProgressEvent>(envelope).is_err() {
+            agent_telemetry::event!(Debug, "memory_dream_progress_event_dispatch_failed");
             debug!("memory_dream_progress_event_dispatch_failed");
         }
     }
@@ -100,6 +103,7 @@ impl DreamEventEmitter for ContextDreamEvents {
             properties,
         );
         if self.context.emit::<DreamCompletedEvent>(envelope).is_err() {
+            agent_telemetry::event!(Debug, "memory_dream_completed_event_dispatch_failed");
             debug!("memory_dream_completed_event_dispatch_failed");
         }
     }
@@ -108,6 +112,7 @@ impl DreamEventEmitter for ContextDreamEvents {
         let session_id = properties.session_id.clone();
         let envelope = public_envelope(DreamFailedEvent::NAME, &timestamp, &session_id, properties);
         if self.context.emit::<DreamFailedEvent>(envelope).is_err() {
+            agent_telemetry::event!(Debug, "memory_dream_failed_event_dispatch_failed");
             debug!("memory_dream_failed_event_dispatch_failed");
         }
     }
@@ -117,6 +122,7 @@ impl DreamEventEmitter for ContextDreamEvents {
         let envelope =
             public_envelope(DreamAbortedEvent::NAME, &timestamp, &session_id, properties);
         if self.context.emit::<DreamAbortedEvent>(envelope).is_err() {
+            agent_telemetry::event!(Debug, "memory_dream_aborted_event_dispatch_failed");
             debug!("memory_dream_aborted_event_dispatch_failed");
         }
     }
@@ -140,6 +146,7 @@ fn register_public_events(context: &PluginRunContext, registry: &PublicEventMapp
         EventMapping::<DreamAbortedEvent>::envelope_typed(EventDelivery::Instance).into(),
     ];
     if let Err(error) = registry.register(context, mappings) {
+        agent_telemetry::event!(Warn, "memory_dream_public_event_register_failed");
         warn!(error = ?error, "memory_dream_public_event_register_failed");
     }
 }
@@ -186,6 +193,7 @@ impl Plugin for MemoryDreamPlugin {
         if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>()
             && let Err(error) = registry.register_fields(field_registration())
         {
+            agent_telemetry::event!(Warn, "memory_dream_settings_registration_failed");
             warn!(error = %error, "memory_dream_settings_registration_failed");
         }
         let non_interactive = context

@@ -145,6 +145,7 @@ impl Plugin for SessionStatuslinePlugin {
 /// 未配置，端点照常报告未执行。
 fn register_config_fields(registry: &ConfigSchemaRegistry) {
     if let Err(error) = register_fields(registry) {
+        agent_telemetry::event!(Warn, "session_statusline_settings_registration_failed");
         tracing::warn!(
             target: LOG_TARGET,
             owner = SETTINGS_OWNER,

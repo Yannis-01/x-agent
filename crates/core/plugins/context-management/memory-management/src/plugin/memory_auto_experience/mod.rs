@@ -45,6 +45,7 @@ impl MemoryWriteEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_experience_write_event_dispatch_failed");
             debug!("memory_auto_experience_write_event_dispatch_failed");
         }
     }
@@ -56,6 +57,7 @@ impl MemoryWriteEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Debug, "memory_auto_experience_delete_event_dispatch_failed");
             debug!("memory_auto_experience_delete_event_dispatch_failed");
         }
     }
@@ -85,6 +87,7 @@ impl ExperienceSystemMessageEmitter for ContextMessageEmitter {
             let message = Message::System(body);
             let target = SessionId::from(session_id);
             if let Err(error) = sessions.api.append_message(&target, message, None).await {
+                agent_telemetry::event!(Warn, "memory_auto_experience_system_message_failed");
                 warn!(
                     target: "codeagent_memory_auto_experience",
                     error_kind = ?error,
@@ -102,6 +105,7 @@ struct ExperienceServiceMaintainer {
 impl ExperienceIndexMaintainer for ExperienceServiceMaintainer {
     fn rebuild(&self, memory_dir: &str) -> Result<(), MemoryError> {
         let Some(service) = self.service.as_ref() else {
+            agent_telemetry::event!(Warn, "memory_auto_experience_index_service_unavailable");
             warn!(
                 target: "codeagent_memory_auto_experience",
                 "memory_auto_experience_index_service_unavailable"

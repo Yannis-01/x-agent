@@ -59,7 +59,10 @@ impl LoopEngine {
             );
             // 整轮在同一 future 作用域内轮询，包括模型流、并行工具和续推裁决。
             let context = turn.as_ref().map(Observation::context);
-            let decision = agent_observation::in_turn(context, self.drive_turn(ctx)).await;
+            let decision = agent_telemetry::Scope::current()
+                .turn(ctx.current_turn().turn_id.as_str())
+                .during(agent_observation::in_turn(context, self.drive_turn(ctx)))
+                .await;
             if let Some(turn) = turn {
                 turn.finish(match &decision {
                     TurnDecision::NextTurn => "continued",

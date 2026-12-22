@@ -160,6 +160,10 @@ fn register_attachment_serializers(context: &PluginRunContext) {
         )
         .is_err()
     {
+        agent_telemetry::event!(
+            Warn,
+            "memory_auto_workspace_attachment_serializer_register_failed",
+        );
         warn!(
             attachment_subtype = ATTACHMENT_SESSION_MEMORY_PROMPT,
             "memory_auto_workspace_attachment_serializer_register_failed"
@@ -234,6 +238,7 @@ fn spawn_turn_extraction(
     tokio::spawn(async move {
         let _guard = guard;
         let Some(executor) = executor else {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_subagent_unavailable");
             warn!("memory_auto_workspace_subagent_unavailable");
             return;
         };
@@ -252,6 +257,7 @@ fn spawn_turn_extraction(
             signal: context_management_contracts::CancellationToken::new(),
         };
         if let Err(error) = workspace.run_turn_end(request, executor.as_ref()).await {
+            agent_telemetry::event!(Warn, "memory_auto_workspace_turn_extraction_failed");
             warn!(
                 target: "codeagent_memory_auto_workspace",
                 error_kind = error.kind(),
@@ -314,6 +320,10 @@ fn register_compact_pre_listener(
                                 .run_turn_end(request, executor.as_ref())
                                 .await
                             {
+                                agent_telemetry::event!(
+                                    Warn,
+                                    "memory_auto_workspace_compact_extraction_failed",
+                                );
                                 warn!(
                                     target: "codeagent_memory_auto_workspace",
                                     error_kind = error.kind(),
@@ -372,6 +382,10 @@ fn register_compact_completed_listener(
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     if let Ok(Some(_)) = compact_session_notes(&home_text, session_id.as_str()) {
+                        agent_telemetry::event!(
+                            Debug,
+                            "memory_auto_workspace_session_notes_compacted",
+                        );
                         debug!(
                             target: "codeagent_memory_auto_workspace",
                             "memory_auto_workspace_session_notes_compacted"

@@ -108,6 +108,7 @@ pub fn load_session_memory_prompt(home_dir: Option<&str>) -> String {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
+                agent_telemetry::event!(Warn, "session_memory_template_read_failed");
                 warn!(
                     target: "codeagent_memory_auto_workspace",
                     error_kind = ?error.kind(),

@@ -288,6 +288,11 @@ impl SessionMeta {
             Admission::Detached => self.commit_detached(&session_id, fact.checkpoint).await,
         };
         if written.stale {
+            agent_telemetry::event!(
+                Warn,
+                "session_meta_projection_cache_stale",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -413,6 +418,11 @@ impl SessionMeta {
                     }
                     Ok(_) => self.read_only_write(session_id),
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_meta_detached_projection_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
@@ -453,6 +463,11 @@ impl SessionMeta {
             // 事件本身已耐久提交（事实不受影响），订阅方以 transcript 修订读事实。
             // 先放掉锁守卫再记，不持锁做格式化。
             drop(_guard);
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_notification_skipped_after_generation_change",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -515,6 +530,11 @@ impl SessionMeta {
             }
             Ok(_) => None,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_bootstrap_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -614,6 +634,11 @@ impl SessionMeta {
                 }
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_gap_replay_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -654,6 +679,11 @@ impl SessionMeta {
                 entry.stale = false;
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_cache_poisoned",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -692,6 +722,11 @@ impl SessionMeta {
             Ok(true) => false,
             Ok(false) => {
                 // 库中已有更新的快照：本次较旧，保持库里的新值，不算失败。
+                agent_telemetry::event!(
+                    Debug,
+                    "session_meta_projection_write_superseded",
+                    session_id = session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -700,6 +735,11 @@ impl SessionMeta {
                 false
             }
             Err(reason) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_write_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),

@@ -78,6 +78,7 @@ pub(super) fn mount(
                 Ok(Ok(Some(properties))) => properties,
                 Ok(Ok(None)) => continue,
                 _ => {
+                    agent_telemetry::event!(Warn, "Global configuration projection failed");
                     tracing::warn!("Global configuration projection failed");
                     request_refresh(&ctx).await;
                     continue;
@@ -114,6 +115,7 @@ async fn request_refresh(ctx: &PluginRunContext) {
         .await
         .is_err()
     {
+        agent_telemetry::event!(Warn, "Global configuration refresh notification failed");
         tracing::warn!("Global configuration refresh notification failed");
     }
 }

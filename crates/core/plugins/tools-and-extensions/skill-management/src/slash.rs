@@ -259,6 +259,7 @@ impl SkillSlashSync {
             ) {
                 Ok(registration) => registered.push(registration),
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "skill slash registration skipped");
                     tracing::warn!(command = %name, error = %error, "skill slash registration skipped")
                 }
             }
@@ -276,10 +277,12 @@ impl SkillSlashSync {
         match tokio::task::spawn_blocking(move || catalog.list_available()).await {
             Ok(Ok(skills)) => Some(skills),
             Ok(Err(error)) => {
+                agent_telemetry::event!(Warn, "skill slash sync skipped");
                 tracing::warn!(error = %error, "skill slash sync skipped");
                 None
             }
             Err(error) => {
+                agent_telemetry::event!(Warn, "skill slash sync task failed");
                 tracing::warn!(error = %error, "skill slash sync task failed");
                 None
             }

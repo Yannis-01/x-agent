@@ -62,6 +62,7 @@ impl FactDelivery {
             }
         } else {
             // 事实已从队列取出；未绑定发射器时只能丢弃，这里只记已有条数。
+            agent_telemetry::event!(Debug, "session_facts_dropped_without_emitter");
             tracing::debug!(
                 target: LOG_TARGET,
                 facts = dropped,

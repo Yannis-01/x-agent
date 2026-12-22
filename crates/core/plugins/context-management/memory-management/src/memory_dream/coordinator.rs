@@ -236,6 +236,7 @@ impl MemoryDream {
     }
 
     fn log_gate_skipped(session_id: &str, reason: &str, config: &DreamConfig) {
+        agent_telemetry::event!(Debug, "auto_dream.gate.skipped", session_id = &session_id);
         debug!(
             target: "codeagent_memory_dream",
             session_id,
@@ -289,6 +290,7 @@ impl MemoryDream {
             ),
             None => {
                 Self::log_gate_skipped("", DreamGateReason::LockHeld.as_str(), &config);
+                agent_telemetry::event!(Debug, "auto_dream.lock.acquire.failed");
                 tracing::debug!(
                     target: "codeagent_memory_dream",
                     reason = "lock_held",
@@ -332,6 +334,7 @@ impl MemoryDream {
             hours_since: request.hours_since,
             sessions_reviewing: request.sessions_reviewing,
         });
+        agent_telemetry::event!(Info, "auto_dream.started", session_id = &request.session_id);
         tracing::info!(
             target: "codeagent_memory_dream",
             session_id = %request.session_id,
@@ -387,6 +390,7 @@ impl MemoryDream {
             operation_id: request.operation_id.clone(),
             error: Some(message.clone()),
         });
+        agent_telemetry::event!(Warn, "auto_dream.failed", session_id = &request.session_id);
         tracing::warn!(
             target: "codeagent_memory_dream",
             session_id = %request.session_id,
@@ -432,6 +436,7 @@ impl MemoryDream {
         let report = activity::generate_report(&activity);
         let date = format_date_utc(request.now_ms);
         if let Err(error) = activity::write_report(&request.memory_dir, &date, &report) {
+            agent_telemetry::event!(Warn, "memory_dream_report_write_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -439,6 +444,7 @@ impl MemoryDream {
             );
         }
         if let Err(error) = rebuild_experience_index_files(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_dream_index_rebuild_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -446,6 +452,7 @@ impl MemoryDream {
             );
         }
         if let Err(error) = validate_memory_index(&request.memory_dir) {
+            agent_telemetry::event!(Warn, "memory_dream_validate_index_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -473,6 +480,11 @@ impl MemoryDream {
             files_touched_count: files_touched_count as f64,
             tool_use_count: outcome.tool_use_count as f64,
         });
+        agent_telemetry::event!(
+            Info,
+            "auto_dream.completed",
+            session_id = &request.session_id
+        );
         info!(
             target: "codeagent_memory_dream",
             session_id = %request.session_id,
@@ -498,6 +510,7 @@ impl MemoryDream {
         };
         let existing: HashSet<String> = snapshot_memory_files(memory_dir).into_keys().collect();
         if let Err(error) = stats.cleanup_orphaned_stats(memory_dir, &existing) {
+            agent_telemetry::event!(Warn, "memory_dream_stats_cleanup_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -505,6 +518,7 @@ impl MemoryDream {
             );
         }
         if let Err(error) = stats.merge_archived_stats(memory_dir) {
+            agent_telemetry::event!(Warn, "memory_dream_stats_merge_failed");
             warn!(
                 target: "codeagent_memory_dream",
                 error_kind = error.kind(),
@@ -520,6 +534,7 @@ impl MemoryDream {
             operation_id: operation_id.to_owned(),
             error: Some("user aborted".into()),
         });
+        agent_telemetry::event!(Warn, "auto_dream.aborted", session_id = &session_id);
         tracing::warn!(
             target: "codeagent_memory_dream",
             session_id,

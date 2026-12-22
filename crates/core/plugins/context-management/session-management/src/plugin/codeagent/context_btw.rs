@@ -91,6 +91,7 @@ impl Plugin for ContextBtwPlugin {
         // 登记 `btwUseCount`：配置模块只返回登记过的字段，写入也按所有者校验。
         if let Ok(registry) = ctx.service_snapshot::<ConfigSchemaRegistry>() {
             if let Err(error) = registry.register_fields(use_count_registration()) {
+                agent_telemetry::event!(Warn, "btwUseCount declaration was not registered");
                 tracing::warn!(%error, "btwUseCount declaration was not registered");
             }
         }

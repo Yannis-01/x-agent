@@ -520,12 +520,19 @@ impl GoalTurnAccounting {
             }
             // 没有目标：这次 Loop 不属于任何目标。
             Ok(None) => {}
-            Err(error) => tracing::warn!(
-                target: LOG_TARGET,
-                session_id = session.as_str(),
-                error = ?error,
-                "goal usage could not be accounted"
-            ),
+            Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "goal usage could not be accounted",
+                    session_id = session.as_str(),
+                );
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session.as_str(),
+                    error = ?error,
+                    "goal usage could not be accounted"
+                )
+            },
         }
         hook
     }
@@ -538,6 +545,11 @@ impl GoalTurnAccounting {
         if check_budget(tokens_before, budget) == BudgetCheck::Below
             && check_budget(goal.tokens_used, budget) == BudgetCheck::Warning
         {
+            agent_telemetry::event!(
+                Info,
+                "goal token budget is nearly used up",
+                session_id = session.as_str(),
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = session.as_str(),
@@ -673,6 +685,11 @@ impl GoalContinuationListener {
                 Ok(Some(_))
             );
         if reconciled {
+            agent_telemetry::event!(
+                Warn,
+                "goal usage could not be reconciled",
+                session_id = session.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session.as_str(),
@@ -705,6 +722,11 @@ impl GoalContinuationListener {
         match self.service.get(session).await {
             Ok(goal) => goal,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "goal could not be read for continuation",
+                    session_id = session.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session.as_str(),
@@ -788,6 +810,11 @@ impl GoalContinuationListener {
             })
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "goal pause validation could not be recorded",
+                session_id = session.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session.as_str(),
@@ -862,6 +889,11 @@ impl GoalContinuationListener {
             Ok(Outcome::Written(goal)) => goal,
             // 目标被别的写入方改过，或者写入失败：本次变更没有生效，不续推。
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "goal evaluation could not be recorded",
+                    session_id = session.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session.as_str(),
@@ -944,6 +976,11 @@ impl GoalContinuationListener {
         match service.api.get_session_messages(session, None) {
             Ok(view) => evidence::build(&view.messages, first_message_id),
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "goal evidence could not be read",
+                    session_id = session.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session.as_str(),
@@ -962,6 +999,11 @@ impl GoalContinuationListener {
             // 用量校正可能已经把目标转成了想要的状态：核算时发现预算触顶，目标已经转成了
             // `budget_limited`。这时同一个状态迁移会被拒绝，但目标已经停下，不算失败。
             if !self.already_stopped(session, &error).await {
+                agent_telemetry::event!(
+                    Warn,
+                    "goal change for continuation failed",
+                    session_id = session.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session.as_str(),
@@ -1011,6 +1053,11 @@ impl GoalContinuationListener {
             })
             .await
         {
+            agent_telemetry::event!(
+                Warn,
+                "goal idle round count could not be recorded",
+                session_id = session.as_str(),
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session.as_str(),

@@ -171,6 +171,10 @@ fn or_default(parsed: Option<u32>, default: u32, name: &str, value: &str) -> u32
 
 /// 记一次门控设置回退告警；正文固定，变化的值只进属性。
 fn warn_invalid(name: &str, value: &str) {
+    agent_telemetry::event!(
+        Warn,
+        "the gate setting is not a valid value; falling back to the default",
+    );
     tracing::warn!(
         target: crate::LOG_TARGET,
         setting = name,

@@ -116,9 +116,11 @@ impl RequestTrace {
             .get::<super::panic::CaughtPanic>()
             .is_some()
         {
+            agent_telemetry::event!(Error, "HTTP request panicked");
             tracing::error!(target: crate::LOG_TARGET, trace_id, span_id, status_code, plugin, route_operation_id,
                 "error.type" = "panic", "HTTP request panicked");
         } else {
+            agent_telemetry::event!(Warn, "http_request_failed");
             tracing::warn!(target: crate::LOG_TARGET, trace_id, span_id, status_code, plugin, route_operation_id,
                 "http_request_failed");
         }

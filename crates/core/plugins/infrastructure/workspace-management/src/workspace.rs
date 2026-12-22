@@ -222,6 +222,7 @@ impl WorkspaceService {
         let details = Details::from_request(request);
         let _write = self.state.write.lock().await;
         let record = self.state.ensure(&root, &details).await?;
+        agent_telemetry::event!(Info, "workspace_registered");
         tracing::info!(
             target: crate::LOG_TARGET,
             workspace_id = record.id.as_str(),
@@ -313,6 +314,7 @@ impl WorkspaceService {
         trusted: bool,
     ) -> Result<TrustStateResponse, WorkspaceError> {
         let response = self.state.set_trust(directory.as_ref(), trusted).await?;
+        agent_telemetry::event!(Info, "workspace_trust_changed");
         tracing::info!(
             target: crate::LOG_TARGET,
             scope = "directory",
@@ -339,6 +341,7 @@ impl WorkspaceService {
     ) -> Result<TrustStateResponse, WorkspaceError> {
         let directory = self.workspace_directory(workspace_id).await?;
         let response = self.state.set_trust(&directory, trusted).await?;
+        agent_telemetry::event!(Info, "workspace_trust_changed");
         tracing::info!(
             target: crate::LOG_TARGET,
             scope = "workspace",
@@ -366,6 +369,7 @@ impl WorkspaceService {
         let _write = self.state.write.lock().await;
         let removed = self.state.repository.delete_workspace(id.as_str()).await?;
         if removed {
+            agent_telemetry::event!(Info, "workspace_deleted");
             tracing::info!(
                 target: crate::LOG_TARGET,
                 workspace_id = id.as_str(),

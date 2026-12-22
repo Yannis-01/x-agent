@@ -119,6 +119,7 @@ async fn post(
         workspace: _workspace,
     } = query;
     let Some(guard) = recap.try_begin_recap(&id) else {
+        agent_telemetry::event!(Info, "recap_conflict", session_id = id.as_str());
         tracing::info!(
             target: LOG_TARGET,
             session_id = id.as_str(),

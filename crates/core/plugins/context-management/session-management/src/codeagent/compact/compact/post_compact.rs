@@ -48,6 +48,11 @@ impl Compact {
             })
             .await;
         if let Err(publish) = decision {
+            agent_telemetry::event!(
+                Warn,
+                "post_compact_failure_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

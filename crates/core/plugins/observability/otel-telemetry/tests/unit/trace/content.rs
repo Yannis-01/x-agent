@@ -87,7 +87,9 @@ fn only_matching_prompt_and_successful_last_turn_reach_the_root() {
         assert_eq!(child.parent_span_id, root.span_id);
     }
     for _ in 0..4 {
-        let summary = summaries.try_recv().unwrap();
+        let crate::signals::Observation::Span(summary) = summaries.try_recv().unwrap() else {
+            panic!("expected span projection")
+        };
         assert!(
             !summary
                 .attributes

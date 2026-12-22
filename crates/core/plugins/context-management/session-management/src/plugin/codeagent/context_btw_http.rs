@@ -95,6 +95,11 @@ async fn post(
         Ok(reply) => Ok(Json(ok_response(&id, reply))),
         Err(BtwFailure::SessionUnavailable) => Err(session_unavailable()),
         Err(BtwFailure::Btw(error)) => {
+            agent_telemetry::event!(
+                Debug,
+                "side_question_finished_without_text",
+                session_id = id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = id.as_str(),

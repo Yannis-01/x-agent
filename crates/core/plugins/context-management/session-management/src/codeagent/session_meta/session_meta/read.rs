@@ -138,6 +138,11 @@ impl SessionMeta {
             Err(_) => {
                 // 投影表读失败会被当成"没有基线"，回退成从修订 1 全量重放。这里在会话写锁内，
                 // 只记已算好的稳定分类，不格式化错误。
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_baseline_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -310,6 +315,11 @@ impl SessionMeta {
         match stored {
             Ok(checkpoint) => checkpoint,
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "session_meta_projection_baseline_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),

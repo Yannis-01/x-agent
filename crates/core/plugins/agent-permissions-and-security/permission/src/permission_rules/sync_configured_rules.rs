@@ -82,6 +82,7 @@ impl SyncConfiguredPermissionRules {
         let settings = match self.read_settings.read_permission_settings(directory).await {
             Ok(settings) => settings,
             Err(_) => {
+                agent_telemetry::event!(Error, "permission_settings_read_failed_rules_cleared");
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     scope = if directory.is_some() { "workspace" } else { "default" },

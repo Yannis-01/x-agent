@@ -9,6 +9,7 @@ plugin_id = "workspace_management"
 logical_plugins = ["workspace_management"]
 
 [dependencies]
+agent-telemetry.workspace = true
 configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }

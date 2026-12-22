@@ -509,6 +509,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             })
             .await
             .unwrap_or_else(|error| {
+                agent_telemetry::event!(
+                    Warn,
+                    "run_continuation_inquiry_failed",
+                    session_id = &self.session_id,
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %self.session_id,

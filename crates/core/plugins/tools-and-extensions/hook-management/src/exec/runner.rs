@@ -382,6 +382,7 @@ impl HooksEngine {
             return;
         }
         if self.prepare_settings(None, cwd, false).await.is_err() {
+            agent_telemetry::event!(Warn, "hook.settings_prewarm_failed");
             tracing::warn!("hook.settings_prewarm_failed");
         }
     }
@@ -527,6 +528,7 @@ impl HooksEngine {
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "hook.settings_refresh_failed");
                 tracing::warn!("hook.settings_refresh_failed");
             }
         }
@@ -975,6 +977,7 @@ impl HooksEngine {
         if !directory.reserve(context.len() as u64) {
             result.additional_context = Some(context.chars().take(CONTEXT_PREVIEW_CHARS).collect());
             result.diagnostics.push("hook.context.disk_full".into());
+            agent_telemetry::event!(Warn, "hook.context.disk_full");
             tracing::warn!("hook.context.disk_full");
             return Ok(());
         }
@@ -1006,6 +1009,7 @@ impl HooksEngine {
             .iter()
             .any(|diagnostic| diagnostic == "hook.invalid_permission_decision")
         {
+            agent_telemetry::event!(Warn, "hook.invalid_permission_decision");
             tracing::warn!("hook.invalid_permission_decision");
         }
         if level == HookLevel::Project {
@@ -1431,9 +1435,11 @@ impl HooksEngine {
                 .try_emit(record))),
             Ok(Ok(()))
         ) {
+            agent_telemetry::event!(Warn, "hook.report.dropped");
             tracing::warn!("hook.report.dropped");
         }
 
+        agent_telemetry::event!(Debug, "Hook execution completed.");
         tracing::debug!(event=%request.hook_name,decision=?result.decision,diagnostic_count=result.diagnostics.len(),"Hook execution completed.");
         result
     }
@@ -1529,6 +1535,7 @@ impl HooksEngine {
                 continue;
             }
             if snapshot.settings_disabled && entry.origin.kind == HookSourceKind::Builtin {
+                agent_telemetry::event!(Debug, "hook.config.disable_all_hooks_partial");
                 tracing::debug!("hook.config.disable_all_hooks_partial");
             }
             if request
@@ -1571,6 +1578,7 @@ impl HooksEngine {
                 let matched = if request.decision_only {
                     crate::config::prefilter::evaluate(rule, &request.input).unwrap_or_else(|()| {
                         batch.diagnostics.push("hook.recheck.if_unsafe".into());
+                        agent_telemetry::event!(Warn, "hook.recheck.if_unsafe");
                         tracing::warn!("hook.recheck.if_unsafe");
                         false
                     })
@@ -2148,6 +2156,7 @@ fn restrict_managed_plugin_batch(batch: &mut HookBatchResult) {
 struct TraceReports;
 impl HookReportSink for TraceReports {
     fn try_emit(&self, record: HookExecutionRecord) -> Result<(), Box<HookExecutionRecord>> {
+        agent_telemetry::event!(Debug, "Hook execution completed.");
         tracing::debug!(event=%record.event,outcome=?record.outcome,generation=record.generation,"Hook execution completed.");
         Ok(())
     }
