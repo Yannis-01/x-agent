@@ -39,6 +39,7 @@ use fs_contracts::{
 };
 use subagent_contracts::BoxFuture;
 
+use super::observe;
 use super::state::{MemberTrigger, transition};
 
 use super::types::{TeamPaths, directory_missing, is_single_segment};
@@ -555,6 +556,7 @@ fn retryable(error: &FsError) -> bool {
 /// fs 插件的错误文案会把 `path.display()` 拼进 message，而错误对象可能进入工具载荷与日志；
 /// 这里只保留稳定的错误码（[`FsErrorCode::as_str`]），文案本身是固定的一句话。
 fn archive_error(error: &FsError) -> AgentTeamError {
+    observe::storage_operation_failed("archive", error.code.as_str());
     AgentTeamError::Archive {
         detail: format!("the team archive operation failed: {}", error.code.as_str()),
     }

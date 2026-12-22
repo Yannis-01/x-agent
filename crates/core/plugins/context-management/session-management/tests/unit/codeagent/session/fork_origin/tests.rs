@@ -36,6 +36,7 @@ fn agent_fork_carries_the_agent_id_the_parent_type_and_the_title() {
     let params = origin.clone().into_create_params(ForkRequestParams {
         title: Some(" 分叉 "),
         disable_persistence: false,
+        permission_mode: None,
     });
     assert_eq!(
         params.get(FORK_AGENT_ID),
@@ -56,6 +57,7 @@ fn blank_titles_are_not_attached() {
     let params = origin.into_create_params(ForkRequestParams {
         title: Some("  \t"),
         disable_persistence: false,
+        permission_mode: None,
     });
     assert!(!params.contains_key(FORK_TITLE));
 }
@@ -66,6 +68,7 @@ fn an_in_memory_fork_declares_that_it_has_no_transcript() {
     let params = origin.into_create_params(ForkRequestParams {
         title: None,
         disable_persistence: true,
+        permission_mode: None,
     });
     assert_eq!(
         params.get(DISABLE_PERSISTENCE_PARAM),
@@ -134,4 +137,27 @@ fn unknown_values_fall_back_without_dropping_the_fork() {
             Some("agent-1".to_owned())
         ))
     );
+}
+
+#[test]
+fn a_fork_carries_the_inherited_permission_mode() {
+    let origin = ForkOrigin::new(SessionId::from("source"), ForkMode::Clone, None);
+    let params = origin.into_create_params(ForkRequestParams {
+        title: None,
+        disable_persistence: true,
+        permission_mode: Some(" bypassPermissions "),
+    });
+    assert_eq!(
+        params.get(FORK_PERMISSION_MODE),
+        Some(&serde_json::json!("bypassPermissions"))
+    );
+    assert!(is_persistence_disabled(&params));
+
+    let blank = ForkOrigin::new(SessionId::from("source"), ForkMode::Clone, None)
+        .into_create_params(ForkRequestParams {
+            title: None,
+            disable_persistence: false,
+            permission_mode: Some("  \t"),
+        });
+    assert!(!blank.contains_key(FORK_PERMISSION_MODE));
 }

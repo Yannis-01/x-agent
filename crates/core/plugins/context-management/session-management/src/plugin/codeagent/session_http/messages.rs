@@ -1,4 +1,4 @@
-//! `GET /session/{session_id}/message` 的处理：参数解析、会话归属断言、子代理展开、
+//! `GET /session/{sessionID}/message` 的处理：参数解析、会话归属断言、子代理展开、
 //! 角色过滤、消息 ID 游标分页，以及既有的消息投影与合并。
 //!
 //! 契约是 `core-wire` 的 `SessionMessagesQuery` 与 `MessageWithPartsArrayWithCursor`；
@@ -8,7 +8,7 @@
 mod stream;
 
 use super::super::super::session_view::{check_session_id, ensure_session_open, session_error};
-use super::invalid_request;
+use super::{QueryFlag, invalid_request};
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::view;
@@ -23,55 +23,30 @@ use context_management_contracts::session::{
 use context_management_contracts::transcript::SubSessionSummary;
 use context_management_contracts::transcript::service::TranscriptService;
 use core_contracts::SessionId;
-use serde::Deserialize;
+use core_wire::requests::session::{SessionMessagesQuery, SessionMessagesQueryRole};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// `limit` 契约上限（OpenAPI 的 `9007199254740991`）。
 const LIMIT_MAX: i64 = 9_007_199_254_740_991_i64;
 
-/// `GET /session/{session_id}/message` 的 query param；字段名与对外 API 一致。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct MessagesQuery {
-    /// 契约保留参数：接受但不参与定位或归属校验。
-    #[serde(rename = "directory")]
-    _directory: Option<String>,
-    /// 契约保留参数：接受但不参与定位或归属校验。
-    #[serde(rename = "workspace")]
-    _workspace: Option<String>,
-    /// 页大小；缺省返回全量。
-    limit: Option<i64>,
-    /// 取该消息之前的消息（开区间）。
-    before: Option<String>,
-    /// 取该消息之后的消息（开区间）。
-    after: Option<String>,
-    /// 以该消息为锚点取窗口（包含锚点）。
-    around: Option<String>,
-    /// `user` 只返回投影后的用户侧消息，`all` 返回全部。
-    role: Option<String>,
-    /// 为真时不通过全局转录扫描恢复未登记会话。
-    skip_global_scan: Option<bool>,
-    /// 为真时把下级子代理会话的消息并入结果。
-    expand_subagent: Option<bool>,
-    /// 父会话 ID：给出即表示这条会话挂在它的 `subagents/` 下。
-    parent_session_id: Option<String>,
-}
-
-impl MessagesQuery {
-    /// 缺省参数且不展开子代理：走槽位快照流式渲染，保持原默认响应逐字段一致。
-    fn is_streaming_default(&self) -> bool {
-        self._directory.is_none()
-            && self._workspace.is_none()
-            && self.limit.is_none()
-            && self.before.is_none()
-            && self.after.is_none()
-            && self.around.is_none()
-            && self.role.is_none()
-            && self.skip_global_scan.is_none()
-            && self.expand_subagent.is_none()
-            && self.parent_session_id.is_none()
-    }
+/// 仅当所有字段都缺省时走快照流式渲染。显式 false 仍走带参查询。
+fn is_streaming_default(query: &SessionMessagesQuery) -> bool {
+    matches!(
+        query,
+        SessionMessagesQuery {
+            directory: None,
+            workspace: None,
+            limit: None,
+            before: None,
+            after: None,
+            around: None,
+            role: None,
+            skip_global_scan: None,
+            expand_subagent: None,
+            parent_session_id: None,
+        }
+    )
 }
 
 /// 读取会话消息并投影为线上结构：缺省查询走流式快路径，带参数查询沿用完整查询实现。
@@ -81,9 +56,9 @@ pub(super) async fn handle_messages(
     transcripts: &TranscriptService,
     settings: Option<&SettingsProvider>,
     session_id: String,
-    query: MessagesQuery,
+    query: SessionMessagesQuery,
 ) -> Result<Response, ApiError> {
-    if query.is_streaming_default() {
+    if is_streaming_default(&query) {
         return stream::messages(
             sessions,
             local_sessions,
@@ -105,32 +80,24 @@ enum Cursor {
     Around(String),
 }
 
-/// 角色过滤。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RoleFilter {
-    All,
-    User,
-}
-
 /// 读取会话消息并投影为线上结构。
 pub(super) async fn messages(
     sessions: &SessionService,
     transcripts: &TranscriptService,
     settings: Option<&SettingsProvider>,
     session_id: String,
-    query: MessagesQuery,
+    query: SessionMessagesQuery,
 ) -> Result<Json<Value>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     let parent_session_id = parse_parent(query.parent_session_id)?;
     let limit = limit_param(query.limit)?;
-    let role = parse_role(query.role)?;
     let cursor = parse_cursor(query.before, query.after, query.around)?;
     let mut view = load_view(
         sessions,
         &session_id,
         parent_session_id.as_ref(),
-        query.skip_global_scan == Some(true),
+        query.skip_global_scan.is_some_and(QueryFlag::into_bool),
     )
     .await?;
     let messages = display_messages(
@@ -143,14 +110,14 @@ pub(super) async fn messages(
     )
     .await;
     let mut data = render_session(session_id.as_str(), &messages);
-    if query.expand_subagent == Some(true) {
+    if query.expand_subagent.is_some_and(QueryFlag::into_bool) {
         let mut expanded = expand_subagents(sessions, transcripts, settings, &session_id).await?;
         for (child_id, child_messages) in expanded.drain(..) {
             data.extend(render_session(child_id.as_str(), &child_messages));
         }
         sort_by_created(&mut data);
     }
-    if role == RoleFilter::User {
+    if query.role == Some(SessionMessagesQueryRole::User) {
         data.retain(|entry| entry["info"]["role"] == "user");
     }
     let (data, previous, next) = paginate(data, limit, cursor)?;
@@ -184,14 +151,6 @@ fn limit_param(value: Option<i64>) -> Result<Option<usize>, ApiError> {
     usize::try_from(value)
         .map(Some)
         .map_err(|_| invalid_request("limit is out of range"))
-}
-
-fn parse_role(role: Option<String>) -> Result<RoleFilter, ApiError> {
-    match role.as_deref() {
-        None | Some("all") => Ok(RoleFilter::All),
-        Some("user") => Ok(RoleFilter::User),
-        Some(_) => Err(invalid_request("role must be one of: user, all")),
-    }
 }
 
 /// `before` / `after` / `around` 至多给出一个。

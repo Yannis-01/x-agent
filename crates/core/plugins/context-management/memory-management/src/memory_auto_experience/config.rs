@@ -11,6 +11,8 @@ pub struct AutoExperienceConfig {
     pub auto_memory_enabled: bool,
     /// Experience feature switch.
     pub experience_enabled: bool,
+    /// Optional `autoMemoryDirectory` settings override.
+    pub auto_memory_directory: Option<String>,
     /// Headless idle timeout in milliseconds.
     pub idle_timeout_ms: i64,
     /// Whether idle timeout applies (headless mode).
@@ -24,6 +26,7 @@ impl Default for AutoExperienceConfig {
         Self {
             auto_memory_enabled: true,
             experience_enabled: true,
+            auto_memory_directory: None,
             idle_timeout_ms: DEFAULT_FORK_IDLE_TIMEOUT_MS,
             headless: false,
             max_trailing_runs: MAX_TRAILING_RUNS,
@@ -72,6 +75,14 @@ pub async fn read_auto_experience_config(
             .and_then(SettingsValue::as_bool)
         {
             config.experience_enabled = value;
+        }
+        if let Some(value) = document
+            .get("autoMemoryDirectory")
+            .and_then(SettingsValue::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            config.auto_memory_directory = Some(value.to_owned());
         }
     }
     apply_env_overrides(&mut config);

@@ -303,3 +303,31 @@ async fn command_list_and_detail_carry_the_body_as_template() {
     assert_eq!(body["commandId"], "probe");
     assert!(body.get("template").is_none(), "{body}");
 }
+
+#[tokio::test]
+async fn v1_detail_and_delete_use_the_same_decoded_command_name() {
+    let user = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_command(user.path(), "safe-edit", "Edit with care.");
+    let (_runtime, router) = start(user.path(), project.path()).await;
+    let path = "/api/v1/command/safe%2Dedit";
+
+    let (status, detail) = call(&router, "GET", path, Some(RequestPrincipal::Launcher), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["name"], "safe-edit");
+
+    let (status, removed) = call(
+        &router,
+        "DELETE",
+        path,
+        Some(RequestPrincipal::Launcher),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(
+        removed,
+        json!({"success": true, "message": "command safe-edit removed"})
+    );
+    assert!(!user.path().join("safe-edit.md").exists());
+}

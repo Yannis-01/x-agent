@@ -52,11 +52,12 @@ pub use prompt::{
     truncate_entrypoint_content, validate_memory_index,
 };
 pub use session_memory::{
-    COMPACT_SECTION_CHAR_LIMIT, DEFAULT_SESSION_MEMORY_TEMPLATE, SECTION_TOKEN_LIMIT,
-    SESSION_MEMORY_GATE_ENABLED, SESSION_MEMORY_SECTION_COUNT, SectionAnalysis, TOTAL_TOKEN_LIMIT,
-    analyze_section_sizes, build_session_memory_update_prompt, compact_session_notes,
-    is_session_memory_empty, load_session_memory_prompt, read_session_notes, session_memory_base,
-    session_memory_config_dir, session_notes_path, setup_session_memory_file,
+    ATTACHMENT_SESSION_MEMORY_PROMPT, COMPACT_SECTION_CHAR_LIMIT, DEFAULT_SESSION_MEMORY_TEMPLATE,
+    SECTION_TOKEN_LIMIT, SESSION_MEMORY_GATE_ENABLED, SESSION_MEMORY_SECTION_COUNT,
+    SectionAnalysis, SessionMemoryInjectionState, TOTAL_TOKEN_LIMIT, analyze_section_sizes,
+    build_session_memory_update_prompt, compact_session_notes, is_session_memory_empty,
+    load_session_memory_prompt, read_session_notes, session_memory_base, session_memory_config_dir,
+    session_memory_prompt_attachment, session_notes_path, setup_session_memory_file,
     should_extract_session_memory, substitute_variables, truncate_session_memory,
     truncate_session_memory_for_compact, write_session_notes,
 };

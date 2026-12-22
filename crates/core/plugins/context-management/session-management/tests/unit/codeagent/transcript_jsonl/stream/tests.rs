@@ -24,13 +24,13 @@ fn path() -> PathBuf {
     PathBuf::from("transcript.jsonl")
 }
 
-/// 一条消息条目（默认 `type=user`）：`format` 只在首行给出，`_codeagentRevision` 模拟当前写入端。
+/// 一条消息条目（默认 `type=user`）：`format` 只在首行给出，`revision` 模拟当前写入端。
 fn entry_line(revision: Revision, format: Option<u64>, type_name: &str) -> String {
     let mut value = serde_json::json!({
         "type": type_name,
         "uuid": format!("u-{revision}"),
         "message": { "role": "user", "content": "x" },
-        "_codeagentRevision": revision,
+        "revision": revision,
     });
     if let Some(format) = format {
         value["format"] = serde_json::json!(format);
@@ -81,7 +81,7 @@ fn large_entry_line(
         "type": type_name,
         "uuid": format!("u-{revision}"),
         "message": { "role": "user", "content": "x".repeat(payload) },
-        "_codeagentRevision": revision,
+        "revision": revision,
     });
     if let Some(format) = format {
         value["format"] = serde_json::json!(format);
@@ -94,7 +94,7 @@ fn summary_line(revision: Revision, format: Option<u64>) -> String {
     let mut value = serde_json::json!({
         "type": "summary",
         "uuid": format!("s-{revision}"),
-        "_codeagentRevision": revision,
+        "revision": revision,
     });
     if let Some(format) = format {
         value["format"] = serde_json::json!(format);
@@ -105,7 +105,7 @@ fn summary_line(revision: Revision, format: Option<u64>) -> String {
 /// 一条 `file-history-snapshot` 条目（现代格式）。
 fn snapshot_line(revision: Revision) -> String {
     format!(
-        "{{\"type\":\"file-history-snapshot\",\"uuid\":\"f-{revision}\",\"_codeagentRevision\":{revision}}}\n"
+        "{{\"type\":\"file-history-snapshot\",\"uuid\":\"f-{revision}\",\"revision\":{revision}}}\n"
     )
 }
 
@@ -637,23 +637,22 @@ fn select_prefilter_decides_without_parsing_json() {
         },
         ReadChunk::Single,
     );
-    let modern_user = br#"{"type":"user","uuid":"u","_codeagentRevision":1}"#;
-    let modern_summary = br#"{"type":"summary","uuid":"s","_codeagentRevision":2}"#;
+    let modern_user = br#"{"type":"user","uuid":"u","revision":1}"#;
+    let modern_summary = br#"{"type":"summary","uuid":"s","revision":2}"#;
     assert!(selected.skips_before_parsing(modern_user, false));
     assert!(!selected.skips_before_parsing(modern_summary, false));
     // 现代文件确认后只看行首的 type/subtype，同样得到正确结论。
     assert!(selected.skips_before_parsing(modern_user, true));
     assert!(!selected.skips_before_parsing(modern_summary, true));
     assert!(selected.skips_before_parsing(
-        br#"{"type":"attachment","subtype":"metadata-change/cwd","_codeagentRevision":1,"name":"cwd"}"#,
+        br#"{"type":"attachment","subtype":"metadata-change/cwd","revision":1,"name":"cwd"}"#,
         true
     ));
+    assert!(
+        selected.skips_before_parsing(br#"{"type":"system","subtype":"init","revision":0}"#, true)
+    );
     assert!(selected.skips_before_parsing(
-        br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#,
-        true
-    ));
-    assert!(selected.skips_before_parsing(
-        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#,
+        br#"{"type":"user","message":{"type":"summary"},"revision":1}"#,
         true
     ));
 
@@ -665,29 +664,26 @@ fn select_prefilter_decides_without_parsing_json() {
         false,
     ));
     // 键值含转义、重复键等无法可靠判别的情况交给完整解析。
+    assert!(!selected.skips_before_parsing(br#"{"\u0074ype":"user","revision":1}"#, false,));
     assert!(
-        !selected.skips_before_parsing(br#"{"\u0074ype":"user","_codeagentRevision":1}"#, false,)
+        !selected.skips_before_parsing(br#"{"type":"user","type":"summary","revision":1}"#, false)
     );
-    assert!(!selected.skips_before_parsing(
-        br#"{"type":"user","type":"summary","_codeagentRevision":1}"#,
-        false
-    ));
     assert!(!selected.skips_before_parsing(b"not json", false));
     assert!(!selected.skips_before_parsing(b"not json", true));
     // 只看顶层 type：嵌套 message.type 不影响。
     assert!(selected.skips_before_parsing(
-        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#,
+        br#"{"type":"user","message":{"type":"summary"},"revision":1}"#,
         false,
     ));
     assert!(selected.skips_before_parsing(
-        br#"{"type":"user","message":{"type":"summary"},"_codeagentRevision":1}"#,
+        br#"{"type":"user","message":{"type":"summary"},"revision":1}"#,
         true,
     ));
     // 按 subtype 判别的 system 条目同样预判准确。
-    assert!(selected.skips_before_parsing(
-        br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#,
-        false,
-    ));
+    assert!(
+        selected
+            .skips_before_parsing(br#"{"type":"system","subtype":"init","revision":0}"#, false,)
+    );
 
     // 没开 select / 跳过快照时从不预判。
     let plain = plan(ReadStreamParams::default(), ReadChunk::Single);
@@ -702,14 +698,8 @@ fn select_prefilter_decides_without_parsing_json() {
         },
         ReadChunk::Single,
     );
-    assert!(skip.skips_before_parsing(
-        br#"{"type":"file-history-snapshot","_codeagentRevision":3}"#,
-        false,
-    ));
-    assert!(skip.skips_before_parsing(
-        br#"{"type":"file-history-snapshot","_codeagentRevision":3}"#,
-        true,
-    ));
+    assert!(skip.skips_before_parsing(br#"{"type":"file-history-snapshot","revision":3}"#, false,));
+    assert!(skip.skips_before_parsing(br#"{"type":"file-history-snapshot","revision":3}"#, true,));
     assert!(!skip.skips_before_parsing(modern_user, false));
 }
 
@@ -798,4 +788,52 @@ fn select_and_snapshot_filters_work_in_both_directions() {
         )),
         vec![vec![3], vec![1]],
     );
+}
+
+#[test]
+fn parallel_forward_matches_sequential_for_large_modern_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.jsonl");
+    let mut content = String::new();
+    // 首行带 format 与行内修订号（走并行路径），后面混入无行内修订号的行验证消费端顺序补号。
+    for revision in 0..15000_u64 {
+        if revision == 0 {
+            content.push_str(&entry_line(revision, Some(2), "user"));
+        } else if revision % 1000 == 7 {
+            let value = serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{revision}"),
+                "message": { "role": "user", "content": "legacy-like" },
+            });
+            content.push_str(&format!("{value}\n"));
+        } else {
+            content.push_str(&entry_line(revision, None, "user"));
+        }
+    }
+    assert!(
+        content.len() > 1024 * 1024,
+        "fixture must cross the parallel threshold"
+    );
+    std::fs::write(&path, content.as_bytes()).unwrap();
+
+    let params = ReadStreamParams::default();
+    let chunk = ReadChunk::Batch(256);
+    let sequential: Vec<EntryRecord> = forward(content.as_bytes(), params.clone(), chunk)
+        .flat_map(|batch| batch.unwrap())
+        .collect();
+    assert!(crate::codeagent::transcript_jsonl::stream_parallel::eligible(&path, &params, chunk));
+    let parallel = crate::codeagent::transcript_jsonl::stream_parallel::ParallelForward::new(
+        path,
+        session(),
+        chunk,
+    )
+    .unwrap();
+    let parallel: Vec<EntryRecord> = parallel.flat_map(|batch| batch.unwrap()).collect();
+    let normalize = |records: Vec<EntryRecord>| {
+        records
+            .into_iter()
+            .map(|record| (record.revision, record.entry.to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(normalize(parallel), normalize(sequential));
 }

@@ -66,7 +66,7 @@
 ## 4. 如何从现场事件排查
 
 1. 记录会话 ID、事件时间、`data.message` 和 `data.ref`。例如 `runtime-10-i2-r3/1` 表示运行 `runtime-10-i2-r3` 的第 1 轮。
-2. 在 `model-management.log` 中查找同会话同时间段的 `model_api_call`。当调用方提供轮次标识时用 `turn_id` 精确匹配。主调用绑定时可能只有运行标识，按 `run_id` 缩小范围，结合时间、调用用途和模型区分多轮请求。运行标识本身不能唯一确定一次调用。
+2. 在 `logs/core.log.<UTC 日期>` 中查找同会话同时间段的 `model_api_call`。当调用方提供轮次标识时用 `turn_id` 精确匹配。主调用绑定时可能只有运行标识，按 `run_id` 缩小范围，结合时间、调用用途和模型区分多轮请求。运行标识本身不能唯一确定一次调用。
 3. 查看 `error_detail`、`failure_stage`、`cause`、`http_status`、`mapped_status`、`request_id` 和 `attempt`。响应读取失败还可核对 `io_error_kind`、`received_sse_frames` 与 `terminal_received`。日志内部原因 `body_read_failed` 对应公开码 `response_body_read_failed`。
 4. 对照网关和服务端同一时间窗口的记录。连接被重置本身无法证明哪一端造成断开。没有新诊断的历史事件不能补推原因。
 

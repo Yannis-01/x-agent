@@ -25,7 +25,7 @@
     },
     {
       "crate": "crates/common/event-journal",
-      "lines": 1330,
+      "lines": 1346,
       "islands": 1
     },
     {
@@ -52,6 +52,16 @@
       "crate": "crates/common/model-management/model-inference-support",
       "lines": 1854,
       "islands": 10
+    },
+    {
+      "crate": "crates/common/observability/codegen",
+      "lines": 416,
+      "islands": 1
+    },
+    {
+      "crate": "crates/common/observability/sdk",
+      "lines": 1509,
+      "islands": 1
     },
     {
       "crate": "crates/common/plugin-http",
@@ -111,12 +121,12 @@
     },
     {
       "crate": "crates/core/bootstrap-cli",
-      "lines": 7077,
+      "lines": 7080,
       "islands": 1
     },
     {
       "crate": "crates/core/bootstrap-plan",
-      "lines": 1038,
+      "lines": 1040,
       "islands": 3
     },
     {
@@ -138,7 +148,7 @@
     },
     {
       "crate": "crates/core/contracts/agent-team-contracts",
-      "lines": 1812,
+      "lines": 1827,
       "islands": 3
     },
     {
@@ -153,7 +163,7 @@
     },
     {
       "crate": "crates/core/contracts/context-management-contracts",
-      "lines": 9918,
+      "lines": 10006,
       "islands": 4
     },
     {
@@ -163,7 +173,7 @@
     },
     {
       "crate": "crates/core/contracts/core-openapi",
-      "lines": 6541,
+      "lines": 6544,
       "islands": 4
     },
     {
@@ -173,7 +183,7 @@
     },
     {
       "crate": "crates/core/contracts/core-runtime-services",
-      "lines": 3186,
+      "lines": 3203,
       "islands": 12,
       "baseline_review": "!761 hook-output-reportable 公开事件契约扩展；2026-12-20 随 !705 同步 master 核准"
     },
@@ -255,7 +265,7 @@
     },
     {
       "crate": "crates/core/contracts/subagent-contracts",
-      "lines": 1664,
+      "lines": 1673,
       "islands": 2
     },
     {
@@ -289,6 +299,11 @@
       "islands": 1
     },
     {
+      "crate": "crates/core/contracts/workflow-contracts",
+      "lines": 100,
+      "islands": 1
+    },
+    {
       "crate": "crates/core/model-management/model-selection-storage",
       "lines": 425,
       "islands": 1
@@ -300,7 +315,7 @@
     },
     {
       "crate": "crates/core/plugins/agent-permissions-and-security/permission",
-      "lines": 9702,
+      "lines": 9756,
       "islands": 3
     },
     {
@@ -320,12 +335,12 @@
     },
     {
       "crate": "crates/core/plugins/context-management/memory-management",
-      "lines": 22622,
+      "lines": 23371,
       "islands": 2
     },
     {
       "crate": "crates/core/plugins/context-management/session-management",
-      "lines": 96787,
+      "lines": 99048,
       "islands": 3,
       "migration": "开发视图 §14.4：存储引擎归 storage、产品特性外移、非会话表迁出",
       "baseline_review": "!762 preempt-cancel 会话 HTTP 契约对齐；2026-12-20 随 !705 同步 master 核准"
@@ -342,7 +357,7 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/agent-team",
-      "lines": 12904,
+      "lines": 13962,
       "islands": 4
     },
     {
@@ -357,7 +372,7 @@
     },
     {
       "crate": "crates/core/plugins/execution-and-scheduling/subagent",
-      "lines": 11583,
+      "lines": 11595,
       "islands": 3
     },
     {
@@ -513,19 +528,19 @@
     },
     {
       "crate": "crates/core/plugins/interfaces-and-services/http-server",
-      "lines": 1805,
+      "lines": 2017,
       "islands": 3,
       "baseline_review": "acff985c0 回复中止错误映射；2026-12-20 随 !705 同步 master 核准"
     },
     {
       "crate": "crates/core/plugins/interfaces-and-services/sdk-integration",
-      "lines": 8461,
+      "lines": 8596,
       "islands": 2,
       "baseline_review": "acff985c0 回复中止错误映射（SDK 投递）；2026-12-20 随 !705 同步 master 核准"
     },
     {
       "crate": "crates/core/plugins/model-management/cac-llm",
-      "lines": 12650,
+      "lines": 12692,
       "islands": 2
     },
     {
@@ -545,7 +560,7 @@
     },
     {
       "crate": "crates/core/plugins/model-management/model-selection",
-      "lines": 3010,
+      "lines": 3020,
       "islands": 1
     },
     {
@@ -565,7 +580,7 @@
     },
     {
       "crate": "crates/core/plugins/session-controller",
-      "lines": 6192,
+      "lines": 6218,
       "islands": 3
     },
     {
@@ -576,7 +591,7 @@
     },
     {
       "crate": "crates/core/plugins/task-jobs",
-      "lines": 1776,
+      "lines": 1778,
       "islands": 2
     },
     {
@@ -633,7 +648,7 @@
     },
     {
       "crate": "crates/core/plugins/tools-and-extensions/tool-ask-user",
-      "lines": 2544,
+      "lines": 2545,
       "islands": 2
     },
     {
@@ -706,11 +721,6 @@
       "crate": "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
       "lines": 719,
       "islands": 2
-    },
-    {
-      "crate": "crates/core/contracts/workflow-contracts",
-      "lines": 100,
-      "islands": 1
     }
   ]
 }

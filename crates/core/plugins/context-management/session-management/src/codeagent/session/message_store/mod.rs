@@ -41,6 +41,9 @@ impl SlotFlags {
     const IS_ASSISTANT: u16 = 1 << 6;
     const USER_SIDE: u16 = 1 << 7;
     const COMPACT_BOUNDARY: u16 = 1 << 8;
+    const IS_USER_MESSAGE: u16 = 1 << 9;
+    const ASSISTANT_HAS_TEXT: u16 = 1 << 10;
+    const EMPTY_MESSAGE_ID: u16 = 1 << 11;
 
     pub(crate) fn from_message(message: &Message) -> Self {
         let head = message.head();
@@ -57,14 +60,27 @@ impl SlotFlags {
         if head.is_mute {
             flags.0 |= Self::MUTE;
         }
+        if head.id.0.is_empty() {
+            flags.0 |= Self::EMPTY_MESSAGE_ID;
+        }
         match message {
             Message::System(_) | Message::RevertBoundary(_) => flags.0 |= Self::SKIP_DISPLAY,
             Message::CompactBoundary(_) => {
                 flags.0 |= Self::SKIP_DISPLAY | Self::COMPACT_BOUNDARY;
             }
             Message::Attachment(_) | Message::Extension(_) => flags.0 |= Self::IS_ATTACHMENT,
-            Message::Assistant(_) => flags.0 |= Self::IS_ASSISTANT,
-            Message::User(_) | Message::Tool(_) => flags.0 |= Self::USER_SIDE,
+            Message::Assistant(body) => {
+                flags.0 |= Self::IS_ASSISTANT;
+                if body
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, MessageBlock::Text { .. }))
+                {
+                    flags.0 |= Self::ASSISTANT_HAS_TEXT;
+                }
+            }
+            Message::User(_) => flags.0 |= Self::USER_SIDE | Self::IS_USER_MESSAGE,
+            Message::Tool(_) => flags.0 |= Self::USER_SIDE,
         }
         for block in message.blocks() {
             match block {
@@ -110,6 +126,18 @@ impl SlotFlags {
 
     pub(crate) fn has_compact_boundary(self) -> bool {
         self.0 & Self::COMPACT_BOUNDARY != 0
+    }
+
+    pub(crate) fn is_user_message(self) -> bool {
+        self.0 & Self::IS_USER_MESSAGE != 0
+    }
+
+    pub(crate) fn assistant_has_text(self) -> bool {
+        self.0 & Self::IS_ASSISTANT != 0 && self.0 & Self::ASSISTANT_HAS_TEXT != 0
+    }
+
+    pub(crate) fn empty_message_id(self) -> bool {
+        self.0 & Self::EMPTY_MESSAGE_ID != 0
     }
 }
 
@@ -258,10 +286,9 @@ impl MessageStore {
             .map_err(|_| MessageStoreError::SwapIo("message store poisoned".to_owned()))?;
         let mut scratch = std::mem::take(&mut state.scratch);
         scratch.clear();
-        let encoded = rmp_serde::encode::write(&mut scratch, message);
-        if let Err(error) = encoded {
+        if let Err(error) = page::encode_message(&mut scratch, message) {
             state.scratch = scratch;
-            return Err(MessageStoreError::Codec(error.to_string()));
+            return Err(error);
         }
         let result = (|| {
             loop {
@@ -306,6 +333,64 @@ impl MessageStore {
         })();
         state.scratch = scratch;
         result
+    }
+
+    /// 标准 user 文本直写（消息标识按字节传入，冷启动历史空 id 可使用栈缓冲 UUID）。
+    pub(crate) fn insert_simple_user_text_bytes(
+        &self,
+        id: &[u8],
+        uuid: &str,
+        timestamp: &str,
+        text: &str,
+    ) -> Result<SlotId, MessageStoreError> {
+        let body_len = page::simple_user_body_len(id, uuid, timestamp, text)?;
+        let record_len = body_len.saturating_add(4);
+        let mut flags = SlotFlags::default();
+        flags.0 |= SlotFlags::PERSIST | SlotFlags::USER_SIDE | SlotFlags::IS_USER_MESSAGE;
+        if id.is_empty() {
+            flags.0 |= SlotFlags::EMPTY_MESSAGE_ID;
+        }
+        let uuid_hash = hash_uuid(uuid);
+        let message_id_hash = fnv1a(id);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| MessageStoreError::SwapIo("message store poisoned".to_owned()))?;
+        loop {
+            if state.active.is_none() {
+                Self::ensure_active_page(&mut state);
+            }
+            let needs_roll = state.active.as_ref().is_some_and(|active| {
+                !active.bytes.is_empty()
+                    && active.bytes.len().saturating_add(record_len) > state.segment_size
+            });
+            if needs_roll {
+                self.seal_active(&mut state);
+                continue;
+            }
+            let Some(active) = state.active.as_mut() else {
+                return Err(MessageStoreError::SwapIo(
+                    "active segment not available".to_owned(),
+                ));
+            };
+            let (offset, body_len) =
+                page::append_simple_user_record(&mut active.bytes, id, uuid, timestamp, text)?;
+            let page_id = active.id;
+            let slot = state.slots.len() as SlotId;
+            state.slots.push(SlotMeta {
+                page: page_id,
+                offset,
+                len: body_len,
+                uuid_hash,
+                message_id_hash,
+                flags,
+                kind: SlotKind::Transcript,
+            });
+            if let Some(page) = state.pages.get_mut(page_id as usize) {
+                page.live_count = page.live_count.saturating_add(1);
+            }
+            return Ok(slot);
+        }
     }
 
     fn ensure_active_page(state: &mut StoreState) {

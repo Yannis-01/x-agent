@@ -25,7 +25,7 @@ use crate::codeagent::event_envelope::public_envelope_for;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::file_backup::{
-    FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
+    FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload, SessionFile,
 };
 use context_management_contracts::session::service::file_backup::FileHistoryUpdatedEvent;
 use context_management_contracts::session::service::{
@@ -37,11 +37,14 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
-use core_wire::requests::session::SessionTurnDiffsQuery;
+use core_wire::requests::session::{
+    SessionFilesPath, SessionTurnDiffSummaryPath, SessionTurnDiffsPath, SessionTurnDiffsQuery,
+};
 use core_wire::responses::session::{
-    TurnDiffArray, TurnDiffArrayValueItem, TurnDiffArrayValueItemFilesItem,
-    TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
-    TurnDiffSummaryArrayValueItem, TurnDiffSummaryArrayValueItemStats,
+    SessionFile as WireSessionFile, SessionFilesResponse, TurnDiffArray, TurnDiffArrayValueItem,
+    TurnDiffArrayValueItemFilesItem, TurnDiffArrayValueItemFilesItemHunksItem,
+    TurnDiffArrayValueItemStats, TurnDiffSummaryArray, TurnDiffSummaryArrayValueItem,
+    TurnDiffSummaryArrayValueItemStats,
 };
 use git_contracts::GitService;
 use hook_management_contracts::services::PostToolUseHook;
@@ -262,13 +265,13 @@ fn mount_http(
     sessions: Arc<SessionService>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
-        let files = format!("{prefix}/session/{{session_id}}/files");
-        let turn_diffs = format!("{prefix}/session/{{session_id}}/turn-diffs");
-        let turn_diff_summary = format!("{prefix}/session/{{session_id}}/turn-diffs/summary");
+        let files = format!("{prefix}/session/{{sessionID}}/files");
+        let turn_diffs = format!("{prefix}/session/{{sessionID}}/turn-diffs");
+        let turn_diff_summary = format!("{prefix}/session/{{sessionID}}/turn-diffs/summary");
         http.register(ctx, Method::GET, &files, {
             let backup = Arc::clone(&backup);
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
+            move |Path(SessionFilesPath { session_id }): Path<SessionFilesPath>| {
                 let backup = Arc::clone(&backup);
                 let sessions = Arc::clone(&sessions);
                 async move { files_of(&backup, &sessions, session_id).await }
@@ -277,7 +280,8 @@ fn mount_http(
         http.register(ctx, Method::GET, &turn_diffs, {
             let backup = Arc::clone(&backup);
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>, Query(query): Query<SessionTurnDiffsQuery>| {
+            move |Path(SessionTurnDiffsPath { session_id }): Path<SessionTurnDiffsPath>,
+                  Query(query): Query<SessionTurnDiffsQuery>| {
                 let backup = Arc::clone(&backup);
                 let sessions = Arc::clone(&sessions);
                 async move {
@@ -297,7 +301,9 @@ fn mount_http(
         http.register(ctx, Method::GET, &turn_diff_summary, {
             let backup = Arc::clone(&backup);
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
+            move |Path(SessionTurnDiffSummaryPath { session_id }): Path<
+                SessionTurnDiffSummaryPath,
+            >| {
                 let backup = Arc::clone(&backup);
                 let sessions = Arc::clone(&sessions);
                 async move {
@@ -314,20 +320,25 @@ async fn files_of(
     backup: &FileBackup,
     sessions: &SessionService,
     session_id: String,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<SessionFilesResponse>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
     ensure_session_open(sessions, &session_id).await?;
-    let files = backup.get_session_files(&session_id).map_err(file_error)?;
-    Ok(Json(serde_json::json!({
-        "files": files
-            .iter()
-            .map(|file| serde_json::json!({
-                "filePath": file.file_path.to_string_lossy(),
-                "size": file.size,
-                "lastReadAt": epoch_ms_to_iso8601(file.last_read_at),
-            }))
-            .collect::<Vec<_>>(),
-    })))
+    let files = backup
+        .get_session_files(&session_id)
+        .map_err(file_error)?
+        .into_iter()
+        .map(wire_session_file)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(SessionFilesResponse { files }))
+}
+
+fn wire_session_file(file: SessionFile) -> Result<WireSessionFile, ApiError> {
+    Ok(WireSessionFile {
+        file_path: file.file_path.to_string_lossy().into_owned(),
+        size: i64::try_from(file.size)
+            .map_err(|_| ApiError::internal("session file size is out of range"))?,
+        last_read_at: epoch_ms_to_iso8601(file.last_read_at),
+    })
 }
 
 /// 无 Git 的项目沿用会话编辑记录。Git 查询失败时不得以该结果冒充工作树差异。
@@ -547,3 +558,7 @@ pub(super) fn file_error(error: FileHistoryError) -> ApiError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/codeagent/file_backup.rs"]
+mod tests;

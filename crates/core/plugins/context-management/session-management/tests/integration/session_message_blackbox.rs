@@ -65,7 +65,7 @@ const SESSION_ROUTES: usize = 4 * 2;
 /// 测试收集器使用的提供方类型。
 const NOTE_SUBTYPE: &str = "note";
 
-const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
+const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/message");
 
 /// 当前视图里每条消息的简写。
 async fn describe_live(process: &Process, session_id: &SessionId) -> Vec<String> {
@@ -1183,7 +1183,7 @@ async fn ids_of(process: &Process, session_id: &SessionId) -> Vec<String> {
 /// 升级前写法的一条会话消息：角色在顶层 `type`，内容块以 `type` 判别。
 fn legacy_message(index: usize, role: &str, text: &str, cwd: &str) -> Value {
     json!({
-        "_codeagentRevision": index,
+        "revision": index,
         "cwd": cwd,
         "isSidechain": false,
         "message": {
@@ -1230,7 +1230,7 @@ async fn a_transcript_written_before_this_change_is_rejected_after_a_restart() {
     assert!(header.contains("\"format\":2"), "{header}");
     let cwd = workspace.to_string_lossy();
     let init = json!({
-        "_codeagentRevision": 0_u64,
+        "revision": 0_u64,
         "cwd": cwd,
         "isMeta": true,
         "isSidechain": false,
@@ -1594,7 +1594,7 @@ async fn the_message_endpoint_merges_a_reply_split_into_block_entries() {
 /// 主转录，但消息视图照常可读、父会话照常登记。
 #[tokio::test]
 async fn the_fork_endpoint_keeps_an_in_memory_child_out_of_the_transcripts() {
-    const FORK: (Method, &str) = (Method::POST, "/api/v1/session/{session_id}/fork");
+    const FORK: (Method, &str) = (Method::POST, "/api/v1/session/{sessionID}/fork");
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();

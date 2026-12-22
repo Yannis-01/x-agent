@@ -266,6 +266,50 @@ async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
 }
 
 #[tokio::test]
+async fn skill_exists_respects_scope_and_preserves_missing_id_errors() {
+    let (_runtime, router, user, _project) = start().await;
+    write_skill(user.path(), "safe-edit", "Edit with care.");
+    for version in ["v1", "v2"] {
+        let path = format!("/api/{version}/skill/exists");
+        for (query, expected) in [
+            ("id=safe-edit", true),
+            (
+                "id=safe-edit&isProject=false&directory=.&workspace=test",
+                true,
+            ),
+            ("id=safe-edit&isProject=true", false),
+        ] {
+            let (status, body) = call(
+                &router,
+                "GET",
+                &format!("{path}?{query}"),
+                Some(RequestPrincipal::Launcher),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"]["isExist"], expected);
+        }
+        let mut errors = Vec::new();
+        for query in ["isProject=true", "id=%20"] {
+            let (status, body) = call(
+                &router,
+                "GET",
+                &format!("{path}?{query}"),
+                Some(RequestPrincipal::Launcher),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            errors.push(body["error"].clone());
+        }
+        assert_eq!(errors[0], errors[1]);
+        let (status, _) = call(&router, "GET", &path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn blank_skill_inputs_are_rejected_before_catalog_lookup() {
     let (_runtime, router, _user, _project) = start().await;
     for version in ["v1", "v2"] {
@@ -290,6 +334,31 @@ async fn blank_skill_inputs_are_rejected_before_catalog_lookup() {
                 body["error"]["details"]["validation_errors"][0]["path"],
                 json!([field])
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn skill_write_receipts_match_on_both_versions() {
+    for version in ["v1", "v2"] {
+        let (_runtime, router, user, _project) = start().await;
+        write_skill(user.path(), "safe-edit", "Edit with care.");
+        for (method, suffix, message) in [
+            ("POST", "/disable", "skill safe-edit disabled"),
+            ("POST", "/enable", "skill safe-edit set to on"),
+            ("DELETE", "", "skill safe-edit removed"),
+        ] {
+            let path = format!("/api/{version}/skill{suffix}");
+            let (status, body) = call(
+                &router,
+                method,
+                &path,
+                Some(RequestPrincipal::Launcher),
+                Some(r#"{"id":"safe-edit"}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body, json!({"success":true,"message":message}), "{path}");
         }
     }
 }

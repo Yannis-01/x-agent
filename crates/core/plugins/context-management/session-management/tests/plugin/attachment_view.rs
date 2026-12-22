@@ -30,7 +30,7 @@ const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 /// 会话插件在 v1 与 v2 各注册 4 个端点。
 const SESSION_ROUTES: usize = 4 * 2;
 
-const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
+const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/message");
 
 /// 向消息端点发请求，返回状态码与 JSON 响应体。
 async fn list_messages(

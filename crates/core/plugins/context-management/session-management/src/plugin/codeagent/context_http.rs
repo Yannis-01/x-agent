@@ -15,23 +15,12 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, SessionError};
 use context_management_contracts::validate_session_id;
 use core_contracts::{ModelRef, SessionId};
-use serde::Deserialize;
+use core_wire::requests::session::{SessionContextPath, SessionContextQuery};
 use std::{io, sync::Arc};
 
 /// `GET /session/{sessionID}/context` 的 V1 与 V2 路径，处理相同。
-const CONTEXT_V1: &str = "/api/v1/session/{session_id}/context";
-const CONTEXT_V2: &str = "/api/v2/session/{session_id}/context";
-
-/// `GET /session/{sessionID}/context` 的 query param；字段名与对外 API 一致，全部可选。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ContextQuery {
-    // 上游会带这两个参数，本端点按会话 ID 计量，暂不消费。
-    #[allow(dead_code)]
-    directory: Option<String>,
-    #[allow(dead_code)]
-    workspace: Option<String>,
-}
+const CONTEXT_V1: &str = "/api/v1/session/{sessionID}/context";
+const CONTEXT_V2: &str = "/api/v2/session/{sessionID}/context";
 
 /// 把上下文端点注册到当前运行代次的 HTTP 路由上。
 pub(crate) fn register(
@@ -48,7 +37,8 @@ pub(crate) fn register(
             let breakdown = Arc::clone(&breakdown);
             let root = root.clone();
             let session = session.clone();
-            move |Path(session_id): Path<String>, Query(_): Query<ContextQuery>| {
+            move |Path(SessionContextPath { session_id }): Path<SessionContextPath>,
+                  Query(_): Query<SessionContextQuery>| {
                 let context = Arc::clone(&context);
                 let breakdown = Arc::clone(&breakdown);
                 let root = root.clone();

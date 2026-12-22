@@ -30,7 +30,14 @@ use serde_json::{Value, json};
 use crate::codeagent::session::ids::APP_VERSION;
 
 mod fast;
-use fast::fast_project;
+pub(crate) use fast::SimpleUserText;
+
+use fast::{fast_project, fast_project_owned};
+
+/// 取走标准 user 文本字段（冷启动免构造 `Message` 的快速路径）。
+pub(crate) fn take_simple_user_text(entry: &mut EntryValue) -> Option<SimpleUserText> {
+    fast::take_simple_user_text(entry)
+}
 
 /// init 条目顶层 `subtype` 的取值。
 pub const INIT_SUBTYPE: &str = "init";
@@ -334,7 +341,10 @@ pub fn project(entry: &EntryValue) -> Projected {
 /// 消费条目所有权做投影：不需要像 [`project`] 那样先克隆整棵 `Value` 树。
 ///
 /// 供恢复 / 重放这类逐条消费已读记录的路径使用；语义与 [`project`] 完全一致。
-pub fn project_owned(entry: EntryValue) -> Projected {
+pub fn project_owned(mut entry: EntryValue) -> Projected {
+    if let Some(fast) = fast_project_owned(&mut entry) {
+        return fast;
+    }
     if let Some(early) = project_non_message(&entry) {
         return early;
     }
@@ -461,7 +471,8 @@ fn extension_metadata(mut meta: BTreeMap<String, Value>) -> BTreeMap<String, Val
         "userType",
         "version",
         "format",
-        "_codeagentRevision",
+        "revision",
+        "msg_count",
     ] {
         meta.remove(field);
     }

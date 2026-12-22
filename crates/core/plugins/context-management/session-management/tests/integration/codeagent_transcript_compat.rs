@@ -700,14 +700,14 @@ fn a_deleted_session_on_the_primary_backend_no_longer_exists() {
 fn session_harness(
     primary: &InMemoryBackend,
     slot: &FakeCompatSlot,
-) -> (tempfile::TempDir, Session) {
+) -> (tempfile::TempDir, Session, support::FakeMetaApi) {
     let dir = tempfile::tempdir().unwrap();
     let transcript = transcript_with(primary, slot);
     let pending = transcript.pending_inits();
     let service = Arc::new(TranscriptService {
         api: Box::new(transcript),
     });
-    let (meta_service, _meta) = support::meta_service();
+    let (meta_service, meta) = support::meta_service();
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
@@ -720,7 +720,7 @@ fn session_harness(
         support::test_config(dir.path()),
         pending,
     );
-    (dir, session)
+    (dir, session, meta)
 }
 
 async fn create(core: &Session, id: &str) -> SessionId {
@@ -744,7 +744,7 @@ async fn session_exists_covers_registered_imported_and_unknown_sessions() {
         vec![legacy_init("legacy"), legacy_user("hello")],
     );
     let primary = InMemoryBackend::new();
-    let (_dir, core) = session_harness(&primary, &slot);
+    let (_dir, core, _meta) = session_harness(&primary, &slot);
     let registered = create(&core, "registered").await;
 
     assert!(core.session_exists(&registered).await.unwrap());
@@ -767,7 +767,7 @@ async fn session_exists_waits_for_compat_translation_and_never_answers_false_ear
     );
     slot.delays_translation(Duration::from_millis(50));
     let primary = InMemoryBackend::new();
-    let (_dir, core) = session_harness(&primary, &slot);
+    let (_dir, core, _meta) = session_harness(&primary, &slot);
     let legacy = session("legacy");
 
     let (first, second) = tokio::join!(core.session_exists(&legacy), core.session_exists(&legacy));
@@ -788,7 +788,7 @@ async fn session_operations_open_a_compat_session_after_translation() {
         vec![legacy_init("legacy"), legacy_user("hello")],
     );
     let primary = InMemoryBackend::new();
-    let (_dir, core) = session_harness(&primary, &slot);
+    let (_dir, core, _meta) = session_harness(&primary, &slot);
 
     core.append_message(
         &session("legacy"),
@@ -814,7 +814,7 @@ async fn session_operations_open_a_compat_session_after_translation() {
 async fn a_closed_session_exists_only_if_it_was_persisted() {
     let slot = FakeCompatSlot::new(LEGACY_KIND);
     let primary = InMemoryBackend::new();
-    let (_dir, core) = session_harness(&primary, &slot);
+    let (_dir, core, _meta) = session_harness(&primary, &slot);
     let untouched = create(&core, "untouched").await;
     let written = create(&core, "written").await;
     core.append_message(&written, support::user_message("m", "hello"), None)
@@ -844,7 +844,17 @@ async fn listing_sessions_with_sub_sessions_includes_compat_children() {
         vec![legacy_init("child"), legacy_user("child hello")],
     );
     let primary = InMemoryBackend::new();
-    let (_dir, core) = session_harness(&primary, &slot);
+    let (_dir, core, meta) = session_harness(&primary, &slot);
+    meta.insert(
+        &session("parent"),
+        "first_prompt",
+        serde_json::json!("parent hello"),
+    );
+    meta.insert(
+        &session("child"),
+        "first_prompt",
+        serde_json::json!("child hello"),
+    );
 
     let responses = core
         .list_sessions(ListSessionsParams {

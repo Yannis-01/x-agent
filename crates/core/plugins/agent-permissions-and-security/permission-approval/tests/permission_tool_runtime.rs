@@ -679,6 +679,18 @@ async fn mount_listener<E>(
     .unwrap();
 }
 
+async fn mode(root: &cordis_plugin_sdk::Context) -> String {
+    use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
+    root.get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+        .unwrap()
+        .call_async(|s, _| async move { s.get_session_permission_mode("s".into()).await })
+        .await
+        .unwrap()
+        .unwrap()
+        .binding
+        .mode_id
+}
+
 async fn invoke(
     service: &Arc<ToolRuntimeService>,
     name: &str,

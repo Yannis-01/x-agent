@@ -83,7 +83,8 @@ use context_management_contracts::services::{EffectLedgerService, SnapshotCaptur
 use context_management_contracts::session::service::{
     FileBackupService, SessionArchiveService, SessionForkService, SessionHistoryService,
     SessionMediaService, SessionMetaCwdService, SessionMetaService, SessionMetaTagService,
-    SessionMetaTitleService, SessionRevertService, SessionService, SessionWorktreeService,
+    SessionMetaTitleService, SessionRevertService, SessionService, SessionViewLogService,
+    SessionWorktreeService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactPrepareService, CompactRangeService, CompactReactiveService,
@@ -272,6 +273,7 @@ fn default_open_phase(plan: &mut AssemblyPlan) {
     plan.push(
         service::<SessionService>(Batch::Domain)
             .provides(SessionDirectoryLookup::NAME)
+            .provides(SessionViewLogService::NAME)
             .requires(TranscriptService::NAME)
             .requires(PendingInits::NAME)
             .requires(SessionMetaService::NAME)

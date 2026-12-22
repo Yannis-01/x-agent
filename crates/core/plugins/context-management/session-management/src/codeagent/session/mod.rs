@@ -26,6 +26,7 @@
 
 pub mod codec;
 pub mod config;
+mod create;
 pub(crate) mod display;
 pub mod events;
 mod fork;
@@ -39,6 +40,8 @@ pub(crate) mod pre_compact;
 pub mod queries;
 pub mod registry;
 pub mod replay;
+mod restore;
+mod restore_prep;
 pub mod search;
 mod session;
 pub mod view;

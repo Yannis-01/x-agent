@@ -1,35 +1,20 @@
-//! 活动 Turn 的本地后台监督器。
+//! 宿主审批续期队列与维护排空。
 
 use crate::mock_runtime::agent_loop::{
-    CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
+    CheckpointSealKey, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use crate::mock_runtime::application::TurnSnapshot;
 use crate::{
-    ServerState,
-    approval::renewal::QueuedRenewal,
-    model_inference::BoundTurnRuntime,
-    observability::{self, component::ObservedProvider},
-    turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
+    ServerState, approval::renewal::QueuedRenewal, model_inference::BoundTurnRuntime,
+    observability::component::ObservedProvider, turn_runner::TurnRunnerError,
 };
 use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
-use codeagent_plugin_session_management::storage::{LinkedApprovalState, SqliteStore};
-use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
-use std::{
-    io,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use std::{io, sync::Arc, time::Duration};
 use tokio::sync::watch;
-use tracing::Instrument;
 
-mod approval_expiry;
-mod approval_ready;
 mod dispatch;
-use codeagent_plugin_agent_runtime::{
-    dispatch_supervisor::{self, DispatchApprovals, DispatchBackend, DispatchResult, DispatchTurn},
-    maintenance,
-};
+use codeagent_plugin_agent_runtime::maintenance;
 use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
@@ -71,7 +56,7 @@ impl From<&Runtime> for SchedulerSettings {
 
 mod model_observation;
 
-/// 监督本机 Provider 与纯文本能力，按各 Session 的执行槽选择已持久接纳的工作。
+/// 使用固定 Provider 处理审批续期，保留宿主已有的启动接口。
 pub struct TurnScheduler<P, G> {
     provider: P,
     provider_ready: Option<fn(&P) -> bool>,
@@ -110,7 +95,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         self
     }
 
-    /// 停止信号先封闭派发，再按 Profile 排空未完成的模型调用。
+    /// 停止接收新续期请求后等待在途请求完成。
     pub async fn run(
         &self,
         state: ServerState,
@@ -192,12 +177,13 @@ pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
     .await
 }
 
+/// 串行处理审批续期，维护期间拒绝新请求，停机时等待在途请求返回。
 async fn supervise(
     state: ServerState,
     maintenance_dispatch: Option<&MaintenanceDispatch>,
     settings: SchedulerSettings,
     checkpoint_key: Option<&CheckpointSealKey>,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
     dispatch: &impl DispatchRuntime,
 ) -> io::Result<()> {
     let store = state.storage.as_ref().ok_or_else(|| {
@@ -206,153 +192,40 @@ async fn supervise(
             "turn scheduler requires SQLite",
         )
     })?;
-    dispatch_supervisor::supervise(
-        &HostDispatch {
-            state: &state,
-            settings,
-            dispatch,
-            store,
-        },
-        Approvals {
-            state: &state,
-            expiry: approval_expiry::ApprovalExpiry::new(checkpoint_key),
-            ready: checkpoint_key.map(|_| approval_ready::ApprovalReady::default()),
-        },
-        maintenance_dispatch,
-        checkpoint_key.and_then(|key| state.reapprovals.attach(key)),
-        shutdown,
-        settings.drain_timeout,
-    )
-    .await
-}
-
-struct HostDispatch<'a, D> {
-    state: &'a ServerState,
-    settings: SchedulerSettings,
-    dispatch: &'a D,
-    store: &'a SqliteStore,
-}
-
-impl<D: DispatchRuntime> DispatchBackend for HostDispatch<'_, D> {
-    type Turn = HostTurn;
-    type Approval = LinkedApprovalState;
-    type Pending = PendingApproval;
-    type Renewal = QueuedRenewal;
-
-    fn faulted(&self) -> bool {
-        self.store.runtime_fault().is_some()
-    }
-
-    fn active(&self) -> io::Result<Option<Vec<HostTurn>>> {
-        match self.state.try_lock_app() {
-            Ok(app) => Ok(Some(app.active_turns().into_iter().map(HostTurn).collect())),
-            Err(crate::mock_runtime::application::AppAccessError::Busy) => Ok(None),
-            Err(_) => Err(io::Error::other("application state cannot be read")),
-        }
-    }
-
-    async fn execute(
-        &self,
-        turn: HostTurn,
-        shutdown: watch::Receiver<bool>,
-        cancel: CancellationToken,
-        approval: Option<LinkedApprovalState>,
-    ) -> (
-        HostTurn,
-        Option<LinkedApprovalState>,
-        DispatchResult<PendingApproval>,
-    ) {
-        let completion = execute_turn(
-            self.dispatch,
-            self.state,
-            turn.0,
-            self.settings,
-            shutdown,
-            cancel,
-            approval,
-        )
-        .await;
-        let result = crate::turn_runner::dispatch_result(completion.result);
-        (HostTurn(completion.turn), completion.approval, result)
-    }
-    async fn renew(&self, queued: QueuedRenewal, shutdown: watch::Receiver<bool>) {
-        renewal_job(
-            self.dispatch,
-            self.state,
-            queued,
-            self.settings.limits,
-            shutdown,
-        )
-        .await;
-    }
-    fn reject_renewal(&self, queued: QueuedRenewal) {
-        let _ = queued
-            .reply
-            .send(Err(RuntimeApprovalStoreError::StateConflict));
-    }
-}
-
-struct HostTurn(TurnSnapshot);
-
-impl DispatchTurn for HostTurn {
-    fn session(&self) -> &SessionId {
-        &self.0.session_id
-    }
-    fn id(&self) -> &TurnId {
-        &self.0.turn_id
-    }
-    fn version(&self) -> i64 {
-        self.0.state_version
-    }
-    fn running(&self) -> bool {
-        self.0.state == TurnState::Running
-    }
-    fn waiting_approval(&self) -> bool {
-        self.0.state == TurnState::WaitingApproval
-    }
-}
-
-struct Approvals<'a> {
-    state: &'a ServerState,
-    expiry: approval_expiry::ApprovalExpiry<'a>,
-    ready: Option<approval_ready::ApprovalReady>,
-}
-
-impl DispatchApprovals<HostTurn, LinkedApprovalState> for Approvals<'_> {
-    fn pending(&self) -> bool {
-        self.expiry.is_pending() || self.ready.as_ref().is_some_and(|ready| ready.is_pending())
-    }
-    fn scan(&mut self, turns: &[HostTurn]) {
-        let turns: Vec<_> = turns.iter().map(|turn| turn.0.clone()).collect();
-        self.expiry.schedule(self.state, &turns);
-        if let Some(ready) = &mut self.ready {
-            ready.scan(self.state, &turns);
-        }
-    }
-    fn disposition(&self, turn: &HostTurn) -> Option<LinkedApprovalState> {
-        self.ready
-            .as_ref()
-            .and_then(|ready| ready.disposition(&turn.0))
-    }
-    async fn complete(&mut self) {
-        if let Some(ready) = &mut self.ready {
-            tokio::select! {
-                biased;
-                () = self.expiry.complete() => {},
-                () = ready.complete() => {},
+    let mut maintenance = maintenance::Maintenance::attach(maintenance_dispatch)?;
+    let mut queue = checkpoint_key.and_then(|key| state.reapprovals.attach(key));
+    let mut renewals = FuturesUnordered::new();
+    while !*shutdown.borrow() && store.runtime_fault().is_none() {
+        maintenance.finish_if_idle(renewals.is_empty());
+        let deadline = maintenance.deadline();
+        tokio::select! {
+            biased;
+            signal = shutdown.changed() => {
+                if signal.is_err() || *shutdown.borrow() {
+                    break;
+                }
             }
-        } else {
-            self.expiry.complete().await;
+            command = maintenance.command() => maintenance.apply(command, settings.drain_timeout),
+            () = maintenance::wait_deadline(deadline) => maintenance.timed_out(),
+            Some(()) = renewals.next() => {}
+            Some(request) = receive_renewal(&mut queue), if renewals.is_empty() => {
+                if maintenance.serving() {
+                    renewals.push(renewal_job(
+                        dispatch, &state, request, settings.limits, maintenance.signal(&shutdown),
+                    ));
+                } else {
+                    let _ = request.reply.send(Err(RuntimeApprovalStoreError::StateConflict));
+                }
+            }
         }
     }
-    async fn drain(&mut self) {
-        self.expiry.drain().await;
-        if let Some(ready) = &mut self.ready {
-            ready.drain().await;
-        }
-    }
+    maintenance.close_fence();
+    drop(queue);
+    while renewals.next().await.is_some() {}
+    Ok(())
 }
 
+/// 检查存储健康状态，执行续期并回复请求方。
 async fn renewal_job(
     dispatch: &impl DispatchRuntime,
     state: &ServerState,
@@ -377,70 +250,16 @@ async fn renewal_job(
         .send(result.map_err(RuntimeApprovalStoreError::from));
 }
 
-struct Completion {
-    turn: TurnSnapshot,
-    result: Result<Option<TurnRunOutcome>, TurnRunnerError>,
-    approval: Option<LinkedApprovalState>,
+/// 未配置检查点密钥时只等待维护和停机事件。
+async fn receive_renewal(
+    queue: &mut Option<tokio::sync::mpsc::Receiver<QueuedRenewal>>,
+) -> Option<QueuedRenewal> {
+    match queue {
+        Some(queue) => queue.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
-async fn execute_turn(
-    dispatch: &impl DispatchRuntime,
-    state: &ServerState,
-    turn: TurnSnapshot,
-    settings: SchedulerSettings,
-    shutdown: watch::Receiver<bool>,
-    cancel: CancellationToken,
-    approval: Option<LinkedApprovalState>,
-) -> Completion {
-    if *shutdown.borrow()
-        || state
-            .storage
-            .as_ref()
-            .is_some_and(|store| store.runtime_fault().is_some())
-    {
-        return Completion {
-            turn,
-            result: Err(TurnRunnerError::Shutdown),
-            approval,
-        };
-    }
-    let request = format!("turn-execution:{}:{}", turn.turn_id, turn.state_version);
-    let span = observability::turn_span(approval.is_some());
-    // 仅在导出启用时使用追踪生成的关联标识。稳定请求标识和未配置导出时的接口行为保持原样。
-    let trace_id = observability::trace_id(&span).unwrap_or_else(|| request.clone());
-    // 本机单用户服务提供统一主体，消费者的承载协议不参与 Provider 身份选择。
-    let mut call = CallContext::new(
-        request.as_str().into(),
-        trace_id.into(),
-        Instant::now() + settings.limits.turn_timeout,
-        "local-user".into(),
-    );
-    call.session_id = Some(turn.session_id.clone());
-    call.turn_id = Some(turn.turn_id.clone());
-    call.cancellation_token = cancel;
-    let context = KernelContext {
-        call,
-        limits: settings.limits,
-    };
-    let result = async {
-        let result = dispatch
-            .execute(state, &turn, context, approval, shutdown)
-            .await;
-        let outcome = match &result {
-            Ok(Some(TurnRunOutcome::Completed { .. })) => "completed",
-            Ok(Some(TurnRunOutcome::WaitingApproval(_))) => "waiting_approval",
-            Ok(None) => "closed",
-            Err(TurnRunnerError::Shutdown) => "shutdown",
-            Err(_) => "failed",
-        };
-        tracing::Span::current().record("outcome", outcome);
-        result
-    }
-    .instrument(span)
-    .await;
-    Completion {
-        turn,
-        result,
-        approval,
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/scheduler.rs"]
+mod tests;

@@ -115,6 +115,8 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.approval.pending_asks", false),
             // 建成员时把团队允许路径写成会话级规则。
             ("codeagent.permission.rule-editing", false),
+            // 终止成员时移除工作副本。
+            ("codeagent.context.session-worktree", false),
             // 团队工具开关。
             ("codeagent.feature-flags", false),
             // 建队时读一次 `teammateDefaultModel`。

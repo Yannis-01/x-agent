@@ -1,8 +1,4 @@
 //! Dream coordinator, task execution and service ports.
-//!
-//! TODO(memory-external: 进程启动 dream 调度入口待定时后台服务另行设计)：
-//! 设计依据《详细设计-内核-上下文-记忆管理-记忆治理与生成.md》3.1.6.1/3.1.6.4；当前只有
-//! turn_end 触发的后台任务，进程启动调度需宿主定时后台服务提供周期端口后再接入。
 
 use std::{
     collections::HashSet,
@@ -216,14 +212,26 @@ impl MemoryDream {
             .unwrap_or(0_i64)
     }
 
-    /// Whether the throttled session touch scan may run now.
-    pub fn try_session_scan(&self, now_ms: i64) -> bool {
+    /// Whether the throttled session touch scan may start now.
+    ///
+    /// Checking does not advance the throttle; call [`Self::finish_session_scan`]
+    /// once the scan actually completes so a failed scan can be retried.
+    pub fn session_scan_due(&self, now_ms: i64) -> bool {
+        let last = *lock_generic(&self.last_session_scan);
+        should_scan_sessions(now_ms, last)
+    }
+
+    /// Record the outcome of a session touch scan.
+    ///
+    /// Only successful scans advance the throttle window; failed scans leave it
+    /// untouched so the next trigger retries instead of waiting a full interval.
+    pub fn finish_session_scan(&self, now_ms: i64, succeeded: bool) {
+        if !succeeded {
+            return;
+        }
         let mut last = lock_generic(&self.last_session_scan);
-        if should_scan_sessions(now_ms, *last) {
+        if now_ms > *last {
             *last = now_ms;
-            true
-        } else {
-            false
         }
     }
 

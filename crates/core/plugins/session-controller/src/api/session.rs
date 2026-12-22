@@ -18,7 +18,7 @@ use cordis_plugin_sdk::Context;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::prompt::PermissionModeInput;
-use core_wire::requests::session::SessionCreateRequestModel;
+use core_wire::requests::session::{SessionCreateQuery, SessionCreateRequestModel};
 use core_wire::responses::session::SessionParentType as WireSessionParentType;
 use model_access_contracts::ModelSelectionError;
 use model_selection_contracts::TranscriptModelWriter;
@@ -27,14 +27,6 @@ use std::{collections::BTreeMap, io, sync::Arc};
 
 /// 创建会话的 V1 与 V2 路径，处理相同。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
-
-/// `POST /session` 的 query param；字段名与对外 API 一致。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionQuery {
-    directory: Option<String>,
-    workspace: Option<String>,
-}
 
 /// `POST /session` 的 body；字段名与对外 API 一致，全部可选。
 #[derive(Default, Deserialize)]
@@ -91,7 +83,7 @@ pub fn register(
             let sessions = Arc::clone(&sessions);
             let context = context.clone();
             move |principal: Option<Extension<RequestPrincipal>>,
-                  Query(query): Query<SessionQuery>,
+                  Query(query): Query<SessionCreateQuery>,
                   Json(body): Json<serde_json::Value>| {
                 let sessions = Arc::clone(&sessions);
                 let context = context.clone();
@@ -117,7 +109,7 @@ async fn create(
     sessions: &SessionService,
     context: &Context,
     principal: Option<RequestPrincipal>,
-    query: SessionQuery,
+    query: SessionCreateQuery,
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let mut params: BTreeMap<String, serde_json::Value> = body

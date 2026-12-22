@@ -51,11 +51,7 @@ pub(crate) async fn serve(
                 biased;
                 _ = requests.cancelled() => agent_plugin_http::ApiError::from_status(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "service is shutting down").into_response(),
                 response = next.run(request) => {
-                    let is_sse = response.headers().get(axum::http::header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<mime::Mime>().ok())
-                        .is_some_and(|mime| mime.essence_str() == "text/event-stream");
-                    if is_sse {
+                    if is_sse(&response) {
                         response.map(|body| Body::from_stream(body.into_data_stream().take_until(streams.stop.cancelled_owned())))
                     } else {
                         response
@@ -66,12 +62,15 @@ pub(crate) async fn serve(
     }));
     tracing::info!(target: crate::LOG_TARGET, port, "HTTP listener started");
     let retiring = generation.clone();
-    let served = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            tokio::select! { _ = stop => {}, _ = generation.cancelled() => {} }
-            stop_streams.cancel();
-        })
-        .await;
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<LocalPeer>(),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::select! { _ = stop => {}, _ = generation.cancelled() => {} }
+        stop_streams.cancel();
+    })
+    .await;
     upgrades.stop.cancel();
     upgrades.handlers.close_and_drain().await;
     let reason = if served.is_err() {
@@ -83,6 +82,27 @@ pub(crate) async fn serve(
     };
     tracing::info!(target: crate::LOG_TARGET, port, reason, "HTTP listener stopped");
     served
+}
+
+pub(crate) fn is_sse(response: &axum::response::Response) -> bool {
+    response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .is_some_and(|mime| mime.essence_str() == "text/event-stream")
+}
+
+/// Derived from the accepted socket, never Host or proxy headers.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalPeer(pub bool);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Listener>>
+    for LocalPeer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Listener>) -> Self {
+        Self(stream.remote_addr().ip().is_loopback())
+    }
 }
 
 struct Listener {

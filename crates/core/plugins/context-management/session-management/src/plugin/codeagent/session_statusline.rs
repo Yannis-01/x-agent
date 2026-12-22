@@ -3,7 +3,7 @@
 //!
 //! 简报的业务实现在 [`codeagent::session_statusline`](crate::codeagent::session_statusline)：
 //! 模型取自模型选择器，权限模式取自权限插件，标题取自会话查询，上下文窗口取自计量服务。
-//! 本插件不持有业务状态，只把 `POST /api/v2/session/{session_id}/statusline` 注册到当前运行
+//! 本插件不持有业务状态，只把 `POST /api/v2/session/{sessionID}/statusline` 注册到当前运行
 //! 代次的路由表，代次退役时随插件一起撤销。
 //!
 //! 依赖：`SessionService` 是必需的；`SessionPermissionModeQueryService`、`ContextTokenMeterService`

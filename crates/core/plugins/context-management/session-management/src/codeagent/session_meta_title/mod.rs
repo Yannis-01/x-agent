@@ -13,7 +13,7 @@
 //!   `pre/session-meta-change` waterfall 上被拦截；AI 候选在落盘前做终点复查（门控④）。
 //! - 三个标题字段各自独立落盘、互不覆盖：`first_prompt` 在首次轮次开始时写一次，
 //!   `ai_title` 由生成写入，`custom_title` 由用户命名写入；显示链按 `custom_title`（占位
-//!   降级）→ `ai_title` → `first_prompt`（缺失时回退转录摘要）取第一个有效值。
+//!   降级）→ `ai_title` → `first_prompt`（session-meta 元数据）取第一个有效值。
 //! - AI 标题生成：描述取自会话消息视图里的对话文本；小模型经选模服务（`ModelSelection`，
 //!   `codeagent.model.selection`）按会话/部署选择解析（会话还没有选模记录时退回部署默认），
 //!   再用模型目录（`LlmRuntime`，`codeagent.model.catalog`）解析出可调用的 Provider。候选经

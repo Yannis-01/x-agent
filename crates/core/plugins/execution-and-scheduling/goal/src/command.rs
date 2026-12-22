@@ -101,8 +101,7 @@ pub enum Parsed {
         objective: String,
         /// `--tokens` 给出的 token 预算；没有给出时为空。
         ///
-        /// 为空表示不改动预算：新建的目标没有预算；重新提交文本相同的目标时，目标保留现有的
-        /// 预算。要清除预算用 [`Parsed::Budget`]（`/goal budget clear`）。
+        /// 为空表示清除预算。要清除预算也可以使用 [`Parsed::Budget`]（`/goal budget clear`）。
         token_budget: Option<u64>,
         /// 这是用户对替换的确认。
         confirmed: bool,
@@ -375,9 +374,9 @@ impl StatusChange {
 
 /// 提交目标：创建、更新、请求确认替换，或者按确认执行替换。
 ///
-/// 不带 `--tokens`（`token_budget` 为 `None`）表示不改动预算。重新提交文本相同的目标是对现有
-/// 目标的更新，这时目标保留现有的预算；要清除预算用 `/goal budget clear`。其余三种情况里目标是
-/// 一个新的目标，没有可以沿用的预算，不带 `--tokens` 就是没有预算。
+/// 不带 `--tokens`（`token_budget` 为 `None`）表示清除预算。重新提交文本相同的目标是对现有目标
+/// 的更新，缺失预算字段也按 3.2 的覆盖语义清除预算。其余三种情况里目标是一个新的目标，
+/// 不带 `--tokens` 同样表示没有预算。
 async fn execute_set(
     service: &GoalService,
     session: &SessionId,
@@ -392,18 +391,6 @@ async fn execute_set(
     let was_active = current
         .as_ref()
         .is_some_and(|goal| goal.status == GoalStatus::Active);
-    // 这次提交是对现有目标的更新：目标存在、没有完成、文本相同，而且不是在确认替换。
-    let updates_current = !confirmed
-        && current
-            .as_ref()
-            .is_some_and(|goal| goal.status != GoalStatus::Complete && goal.objective == objective);
-    let token_budget = match token_budget {
-        Some(budget) => Some(budget),
-        // 更新现有目标时没有给出预算：沿用目标现有的预算。
-        None if updates_current => current.as_ref().and_then(|goal| goal.token_budget),
-        // 新建、请求替换、确认替换：没有给出预算就是没有预算。
-        None => None,
-    };
     let outcome = match service
         .set(session, objective, token_budget, confirmed)
         .await

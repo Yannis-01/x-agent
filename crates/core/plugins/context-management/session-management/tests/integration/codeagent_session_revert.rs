@@ -1857,10 +1857,10 @@ async fn http_revert_endpoint_returns_the_reverted_session() {
         "v1 与 v2 各注册一条回退路由"
     );
     let v2 = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/revert")
+        .router(Method::POST, "/api/v2/session/{sessionID}/revert")
         .expect("v2 回退路由");
     let v1 = routes
-        .router(Method::POST, "/api/v1/session/{session_id}/revert")
+        .router(Method::POST, "/api/v1/session/{sessionID}/revert")
         .expect("v1 回退路由");
 
     let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
@@ -1964,7 +1964,7 @@ async fn http_revert_endpoint_maps_busy_to_conflict() {
 
     assert!(support::http::wait_for_routes(&routes, 2).await);
     let v2 = routes
-        .router(Method::POST, "/api/v2/session/{session_id}/revert")
+        .router(Method::POST, "/api/v2/session/{sessionID}/revert")
         .expect("v2 回退路由");
     let (status, body) = send(v2, "/api/v2/session/s/revert", r#"{"messageID":"m2"}"#).await;
     assert_eq!(status, 409, "{body}");

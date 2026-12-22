@@ -420,3 +420,83 @@ fn settings_id_is_rechecked_when_scoped_routes_change() {
             owner.dispose().await.unwrap();
         });
 }
+
+#[tokio::test]
+async fn project_snapshot_and_another_catalog_share_one_workspace() {
+    use codeagent_plugin_cac_llm::HttpsModelGateway;
+    use codeagent_plugin_model_custom::ProjectModelSnapshots;
+    use core_contracts::ModelRouteScope;
+
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let peer = ModelRef {
+        provider_id: Some("peer".into()),
+        model_id: "peer-model".into(),
+    };
+    let owner = codeagent_plugin_cac_llm::Factory
+        .activate(&context, peer.clone())
+        .await
+        .unwrap();
+    let scope = ModelRouteScope::new("owner", Some("workspace".into()));
+    let service = context.get::<LlmRuntime>().unwrap();
+    service
+        .call(|catalog, _| {
+            let info = ModelProviderInfo {
+                id: "peer".into(),
+                name: "Peer".into(),
+                models: vec![peer.model_id.clone()],
+                default_model: peer.model_id.clone(),
+            };
+            let adapter = Arc::new(FixtureProvider(peer.model_id.clone())) as Arc<dyn ModelAdapter>;
+            let routes = [(peer.model_id.clone(), adapter)].into();
+            let _peer = catalog
+                .register_scoped_adapters(&scope, vec![(info, routes)], vec![])
+                .unwrap();
+
+            let snapshots = ProjectModelSnapshots::new(
+                None,
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+                |_| unreachable!("fixture uses a plaintext key"),
+                |profile| profile == "openai-chat",
+            );
+            let load = |id: &str| {
+                let document = serde_json::from_value(serde_json::json!({
+                    "enterprise": { "providers": { (id): {
+                        "apiBaseUrl": "https://gateway.example/v1",
+                        "apiKey": "fixture",
+                        "mainModel": "local-model"
+                    }}}
+                }))
+                .unwrap();
+                snapshots.load(
+                    catalog,
+                    &scope,
+                    || Ok(Some(document)),
+                    |_, publish| publish(),
+                )
+            };
+            let local = |id: &str| ModelRef {
+                provider_id: Some(id.into()),
+                model_id: "local-model".into(),
+            };
+            load("local").unwrap();
+            assert_eq!(catalog.providers_for(&scope).len(), 2);
+            assert!(catalog.bind_model_for(&scope, &local("local")).is_ok());
+
+            assert_eq!(
+                load("peer").unwrap_err().to_string(),
+                ErrorCategory::Conflict.code()
+            );
+            assert!(catalog.bind_model_for(&scope, &local("local")).is_ok());
+            load("renamed").unwrap();
+            assert!(catalog.bind_model_for(&scope, &local("local")).is_err());
+            assert!(catalog.bind_model_for(&scope, &local("renamed")).is_ok());
+            assert!(catalog.bind_model_for(&scope, &peer).is_ok());
+
+            drop(snapshots);
+            assert_eq!(catalog.providers_for(&scope).len(), 1);
+            assert!(catalog.bind_model_for(&scope, &peer).is_ok());
+        })
+        .unwrap();
+    owner.dispose().await.unwrap();
+}

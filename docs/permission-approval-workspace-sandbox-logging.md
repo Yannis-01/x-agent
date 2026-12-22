@@ -5,20 +5,18 @@
 ## 1. 结论
 
 - 插件用 `tracing` 写日志，每个插件一个固定的 target。target 同时用来标识是哪个模块打的日志。
-- 输出由宿主 `crates/core/bootstrap/src/observability.rs` 决定。插件不写文件路径，也不自己管理输出。
+- 输出由宿主 `crates/core/bootstrap-runtime/src/observability.rs` 决定。插件不写文件路径，也不自己管理输出。
 - 每个插件的 target 必须登记在 `is_local_diagnostic` 的白名单里。没登记的 target 不报错，日志直接丢弃。
 - 不使用 Cordis 的 `ctx.logger()`。框架的日志对象只提供到导出器为止，仓库里没有任何导出器，写进去的内容不会落盘。
 
 ## 2. 日志落在哪里
 
-| 启动方式 | 输出位置 | 级别 |
+| 启动方式 | Core 统一文件 | CLI 标准错误 |
 |---|---|---|
-| SDK 以终端模式启动 | 服务数据目录下的 `logs/core-stderr.log` | 取决于下面的级别规则 |
-| 其他方式 | 服务进程的标准错误 | 同上 |
+| SDK 以终端模式启动 | 服务数据目录下的 `logs/core.log.<UTC 日期>` | 不镜像 tracing 诊断 |
+| 其他方式 | 启动工作目录下的 `logs/core.log.<UTC 日期>` | 保留原诊断输出 |
 
-级别规则：被 SDK 启动器拉起且没有设置 `CODEAGENT3_DEFAULT_DEBUG` 时只输出 WARN 及以上，其他情况输出 INFO 及以上。
-
-因此这四个插件的必要日志直接用 INFO、WARN 或 ERROR，不依赖 DEBUG。
+文件保留这四个插件的 INFO 及以上诊断（权限、审批此前进入 Runtime 文件的 DEBUG 诊断也保留）；详见 [Core 统一日志](logging-best-practices.md#core-统一日志)。CLI stderr 的级别规则不变：被 SDK 启动器拉起且没有设置 `CODEAGENT3_DEFAULT_DEBUG` 时只输出 WARN 及以上，其他情况输出 INFO 及以上。
 
 ## 3. 级别
 

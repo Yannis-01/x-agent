@@ -65,8 +65,8 @@ fn harness() -> Harness {
     let sink = RecordingEventSink {
         events: Arc::default(),
         fail: Arc::default(),
-     bindings: Arc::default(),
- };
+        bindings: Arc::default(),
+    };
     let session = Session::new(
         transcript,
         meta_service,
@@ -666,6 +666,7 @@ async fn unregistered_session_queries_report_the_cwd_metadata() {
         "cwd",
         MetaValue::String("/after-cd".to_owned()),
     );
+    h.meta.insert(&sid, "first_prompt", json!("hi"));
     let response = h.session.get_session(&sid).await.unwrap();
     assert_eq!(response.info.directory, Path::new("/after-cd"));
     let listed = h
@@ -2615,6 +2616,9 @@ fn seed_session(
     );
     h.backend.seed(&sid, entries);
     h.backend.touch(&sid, updated_at);
+    if let Some((_, text)) = messages.first() {
+        h.meta.insert(&sid, "first_prompt", json!(text));
+    }
     sid
 }
 
@@ -2650,6 +2654,7 @@ fn seed_session_in_workspace(
         ],
     );
     h.backend.touch(&sid, updated_at);
+    h.meta.insert(&sid, "first_prompt", json!("team"));
     sid
 }
 
@@ -2967,6 +2972,7 @@ fn seed_child_session(
         ],
     );
     h.backend.touch(&sid, updated_at);
+    h.meta.insert(&sid, "first_prompt", json!("child"));
     sid
 }
 
@@ -3290,17 +3296,24 @@ async fn list_sessions_searches_tags_and_metadata_values() {
     assert_eq!(tagged_row.title.as_deref(), Some("one"));
     assert_eq!(
         tagged_row.metadata,
-        Map::from_iter([("tag".to_owned(), json!("Work"))])
+        Map::from_iter([
+            ("first_prompt".to_owned(), json!("one")),
+            ("tag".to_owned(), json!("Work")),
+        ])
     );
     assert_eq!(
         noted_row.metadata,
         Map::from_iter([
             ("branch".to_owned(), json!("feature/NEEDLE-42")),
-            ("count".to_owned(), json!(7))
+            ("count".to_owned(), json!(7)),
+            ("first_prompt".to_owned(), json!("two")),
         ])
     );
     assert_eq!(plain.tag, None);
-    assert_eq!(plain.metadata, Map::new());
+    assert_eq!(
+        plain.metadata,
+        Map::from_iter([("first_prompt".to_owned(), json!("three"))])
+    );
     assert_eq!(plain.title.as_deref(), Some("three"));
 }
 
@@ -3338,6 +3351,7 @@ async fn get_session_reads_registered_sessions_from_the_registry() {
         .context
         .session_id;
     append(&h, &sid, "a").await;
+    h.meta.insert(&sid, "first_prompt", json!("a"));
     h.session.change_cwd(&sid, PathBuf::from("/moved")).unwrap();
     let response = h.session.get_session(&sid).await.unwrap();
     // 目录、父会话与创建时刻取注册表：目录是变更后的工作目录，创建时刻是登记时刻。
@@ -3356,7 +3370,7 @@ async fn get_session_reads_registered_sessions_from_the_registry() {
     assert_eq!(response.message_count, Some(1));
     assert!(response.file_size.unwrap() > 0);
     assert!(response.tag.is_none());
-    assert!(response.metadata.is_empty());
+    assert_eq!(response.metadata.get("first_prompt"), Some(&json!("a")));
     // 会话列表不经注册表：目录仍是 init 条目记录的创建目录。
     let listed = h
         .session
@@ -3376,6 +3390,7 @@ async fn get_session_describes_foreign_sessions_without_an_init_entry() {
         vec![serde_json::json!({"type":"user","uuid":"u1","timestamp":"t","cwd":"/old","message":{"content":[{"type":"text","text":"hi"}]}})],
     );
     h.backend.touch(&sid, 5);
+    h.meta.insert(&sid, "first_prompt", json!("hi"));
     let response = h.session.get_session(&sid).await.unwrap();
     // 既无登记也无 init：目录为空、版本取当前版本，其余来自转录摘要。
     assert_eq!(response.info.id, sid);
@@ -4511,6 +4526,7 @@ fn seed_sub_session(
     );
     h.backend.touch(&sid, updated_at);
     h.backend.set_parent(&sid, parent);
+    h.meta.insert(&sid, "first_prompt", json!("child"));
     sid
 }
 

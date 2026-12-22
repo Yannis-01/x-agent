@@ -149,6 +149,11 @@ fn ut_each_error_code_keeps_its_own_reason() {
             "too many subagents are already running for this session",
         ),
         (
+            "instance_limit",
+            "the agent runtime is at its instance limit, so another agent cannot start now; \
+             do not keep retrying, finish the task yourself or report the limit to the caller",
+        ),
+        (
             "unsupported_model_alias",
             "the model alias of the agent type is not supported yet",
         ),
@@ -171,6 +176,7 @@ fn ut_each_error_code_keeps_its_own_reason() {
         "catalogue_unavailable",
         "nested_depth_exceeded",
         "concurrency_exceeded",
+        "instance_limit",
         "nested_async_subagent_not_allowed",
         "background_unavailable",
         "inherit_fork_not_interactive",

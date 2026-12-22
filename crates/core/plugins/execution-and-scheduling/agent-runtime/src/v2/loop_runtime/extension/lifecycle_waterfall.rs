@@ -1,11 +1,11 @@
 //! Loop 生命周期扩展点和阶段通知的执行适配。
 
-use crate::v2::envelope::envelope;
 use crate::v2::loop_runtime::{
     LOG_TARGET, LoopContext, LoopEngine, LoopLifecycleHook, LoopLifecycleStage,
     LoopLifecycleWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
 };
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason};
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use std::time::Instant;
 impl LoopEngine {
@@ -20,16 +20,20 @@ impl LoopEngine {
                 .open_turn_context()
                 .map(|turn| turn.summary.turn_id.clone()),
         };
-        let _ = plugin_ctx.emit::<LoopStageEvent>(envelope(
-            LoopStageEvent::NAME,
-            ctx.input.session_id.to_string(),
-            LoopStageNotification {
-                session_id: ctx.input.session_id.clone(),
-                run_id: ctx.run_id().clone(),
-                turn_id,
-                stage,
-            },
-        ));
+        let _ = plugin_ctx.emit::<LoopStageEvent>(
+            ev::EventEnvelope::now(
+                LoopStageEvent::NAME,
+                LoopStageNotification {
+                    session_id: ctx.input.session_id.clone(),
+                    run_id: ctx.run_id().clone(),
+                    turn_id,
+                    stage,
+                },
+            )
+            .with_source(ev::SOURCE)
+            .with_session_id(ctx.input.session_id.to_string())
+            .with_visibility(LoopStageEvent::VISIBILITY),
+        );
     }
 
     /// 执行一个生命周期 waterfall；返回后读取停止信号，出错时只记录错误。

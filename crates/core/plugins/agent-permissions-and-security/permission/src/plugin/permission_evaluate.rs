@@ -1,4 +1,4 @@
-﻿//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
+//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
 use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, PermissionPolicy};
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;
@@ -422,15 +422,35 @@ impl Plugin for PermissionEvaluatePlugin {
             move |_, envelope: EventEnvelope<SessionCreatedPayload>| {
                 let session_id = envelope.session_id();
                 let payload = envelope.properties;
-                if let Some(mode) = payload
+                let explicit = payload
                     .params
                     // 键名与接口契约一致，是 `permission_mode`；`permissionMode` 是早期接口和命令行
                     // 使用的键名，继续兼容。
                     .get("permission_mode")
                     .or_else(|| payload.params.get("permissionMode"))
                     .and_then(serde_json::Value::as_str)
-                {
-                    creation_records.set_initial_mode(&session_id.to_string(), mode);
+                    .map(str::to_owned);
+                // 分叉或子会话没有携带显式模式时，沿用父会话当前生效的模式。
+                let mode = explicit.or_else(|| {
+                    payload
+                        .parent_session_id
+                        .as_ref()
+                        .and_then(|parent| {
+                            creation_records.find_session_permission_mode(parent.as_str())
+                        })
+                        .map(|snapshot| snapshot.binding.mode_id)
+                });
+                // 不落盘的派生会话没有转录，也没有可写的会话元数据：权限状态只保存在内存。
+                let in_memory = payload
+                    .params
+                    .get("disablePersistence")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if in_memory {
+                    creation_records
+                        .set_in_memory_session(&session_id.to_string(), mode.as_deref());
+                } else if let Some(mode) = mode {
+                    creation_records.set_initial_mode(&session_id.to_string(), &mode);
                 }
                 Ok(())
             },

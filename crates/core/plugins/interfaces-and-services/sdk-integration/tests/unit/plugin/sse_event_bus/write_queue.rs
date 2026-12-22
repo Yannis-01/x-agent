@@ -4,6 +4,7 @@ use super::*;
 
 fn entry(key: &str) -> WriteEntry {
     WriteEntry {
+        traceparent: None,
         request: BatchAppend {
             workspace: Some("/q".into()),
             publication_key: key.into(),

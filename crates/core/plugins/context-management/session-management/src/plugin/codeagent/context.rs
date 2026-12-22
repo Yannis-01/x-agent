@@ -29,7 +29,7 @@ use context_management_contracts::context::system_prompt_request::{
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionInfoGetEvent,
-    SessionService, SessionStateRestoredEvent,
+    SessionService, SessionStateRestoredEvent, SessionViewLogService,
 };
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
@@ -83,6 +83,7 @@ impl Plugin for ContextPlugin {
             .require::<ContextPromptService>()
             .optional::<HttpServerService>()
             .optional::<ContextTokenMeterService>()
+            .optional::<SessionViewLogService>()
             .optional::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
@@ -290,15 +291,13 @@ fn register_session_usage(
     sessions: &Arc<SessionService>,
 ) -> Result<(), ResourceError> {
     let sessions = Arc::clone(sessions);
-    let lookup = context
-        .service_snapshot::<crate::plugin::codeagent::session::SessionDirectoryLookup>()
-        .ok();
+    let view_log = context.service_snapshot::<SessionViewLogService>().ok();
     context.on(Listener::<SessionInfoGetEvent>::around(
         move |_ctx, mut body: serde_json::Value, next| {
             let sessions = Arc::clone(&sessions);
-            let lookup = lookup.clone();
+            let view_log = view_log.clone();
             Box::pin(async move {
-                fill_session_usage(&sessions, lookup.as_ref(), &mut body);
+                fill_session_usage(&sessions, view_log.as_ref(), &mut body).await;
                 next.run(body).await
             })
         },
@@ -308,9 +307,9 @@ fn register_session_usage(
 }
 
 /// 把累计用量写进会话响应体；响应体没有 `id` 或读不到消息时不做任何事。
-fn fill_session_usage(
+async fn fill_session_usage(
     sessions: &SessionService,
-    lookup: Option<&Arc<crate::plugin::codeagent::session::SessionDirectoryLookup>>,
+    view_log: Option<&Arc<SessionViewLogService>>,
     body: &mut serde_json::Value,
 ) {
     if body.get("tokens").is_some() {
@@ -323,19 +322,28 @@ fn fill_session_usage(
     else {
         return;
     };
-    if let Some(lookup) = lookup {
-        match lookup.session_usage_totals(&session_id) {
-            Ok(Some(tokens)) => body["tokens"] = tokens,
-            Ok(None) => {}
+    if let Some(service) = view_log {
+        let outcome = match service.api.view_log(&session_id).await {
+            Ok(view) => {
+                crate::codeagent::context::session_usage::sum_session_usage_from_view(view.as_ref())
+            }
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(Some(tokens)) => {
+                body["tokens"] = tokens;
+                return;
+            }
+            Ok(None) => return,
             Err(error) => {
                 tracing::debug!(
                     target: LOG_TARGET,
+                    session_id = %session_id,
                     error = ?error,
-                    "session_usage_unavailable"
+                    "session_usage_view_log_unavailable"
                 );
             }
         }
-        return;
     }
     match sessions.api.get_session_messages(&session_id, None) {
         Ok(view) => {

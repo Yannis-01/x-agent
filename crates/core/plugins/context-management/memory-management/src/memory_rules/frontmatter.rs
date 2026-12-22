@@ -27,26 +27,28 @@ impl ParsedRuleFrontmatter {
     }
 }
 
-fn frontmatter_block(text: &str) -> Result<Option<&str>, String> {
+const MAX_FRONTMATTER_LINES: usize = 30_usize;
+
+fn is_fence(line: &str) -> bool {
+    line.trim() == "---"
+}
+
+fn frontmatter_block(text: &str) -> Result<Option<String>, String> {
     let mut lines = text.lines();
     let Some(first) = lines.next() else {
         return Ok(None);
     };
-    if first.trim_end_matches('\r').trim() != "---" {
+    if !is_fence(first) {
         return Ok(None);
     }
-    let mut offsets = Vec::new();
-    let mut offset = first.len() + 1;
-    for line in lines.take(29_usize) {
-        offsets.push(offset);
-        offset += line.len() + 1;
-        if line.trim_end_matches('\r').trim() == "---" {
-            let end = offset - line.len() - 1 - if line.ends_with('\r') { 1 } else { 0 };
-            let start = first.len() + 1;
-            return Ok(text.get(start..end));
+    let mut yaml = String::new();
+    for line in lines.take(MAX_FRONTMATTER_LINES - 1_usize) {
+        if is_fence(line) {
+            return Ok(Some(yaml));
         }
+        yaml.push_str(line.trim_end_matches('\r'));
+        yaml.push('\n');
     }
-    let _ = offsets;
     Err("unterminated frontmatter".into())
 }
 
@@ -56,7 +58,7 @@ pub fn parse_frontmatter(text: &str) -> Result<ParsedRuleFrontmatter, String> {
         return Ok(ParsedRuleFrontmatter::default());
     };
     let value: serde_yaml::Value =
-        serde_yaml::from_str(block).map_err(|error| error.to_string())?;
+        serde_yaml::from_str(&block).map_err(|error| error.to_string())?;
     let Some(map) = value.as_mapping() else {
         return Ok(ParsedRuleFrontmatter::default());
     };
@@ -100,20 +102,21 @@ fn parse_globs(value: &serde_yaml::Value) -> Option<Vec<String>> {
 
 /// Body after frontmatter.
 pub fn strip_frontmatter(text: &str) -> &str {
-    let mut lines = text.lines();
-    match lines.next() {
-        Some(first) if first.trim_end_matches('\r').trim() == "---" => {
-            let mut offset = first.len() + 1;
-            for line in lines.take(30_usize) {
-                offset += line.len() + 1;
-                if line.trim_end_matches('\r').trim() == "---" {
-                    return text.get(offset.min(text.len())..).unwrap_or("");
-                }
-            }
-            text
-        }
-        _ => text,
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return text;
+    };
+    if !is_fence(first) {
+        return text;
     }
+    let mut offset = first.len();
+    for line in lines.take(MAX_FRONTMATTER_LINES - 1_usize) {
+        offset += line.len();
+        if is_fence(line) {
+            return text.get(offset..).unwrap_or("");
+        }
+    }
+    text
 }
 
 /// Remove HTML comments.
@@ -141,7 +144,7 @@ pub fn processed_content(text: &str) -> String {
 
 fn mapping_from_yaml(text: &str) -> Option<serde_yaml::Mapping> {
     let block = frontmatter_block(text).ok().flatten()?;
-    let value: serde_yaml::Value = serde_yaml::from_str(block).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&block).ok()?;
     value.as_mapping().cloned()
 }
 

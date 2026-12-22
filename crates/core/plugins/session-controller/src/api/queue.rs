@@ -16,34 +16,42 @@ use axum::{
 use context_management_contracts::session::SessionError;
 use cordis_plugin_sdk::{PluginRunContext, ServiceRef};
 use core_contracts::SessionId;
+use core_openapi::v2::session::{
+    QueueCommand, QueueItem, QueueItemPath, QueueReceipt, QueueRequest, QueueResponse,
+};
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::requests::prompt::SessionPreemptCancelPath;
+use core_wire::requests::session::SessionSummarizePath;
 use core_wire::{
     ErrorResponse,
     requests::{prompt::SessionPreemptCancelBody, session::SessionSummarizeBody},
     responses::prompt::{PreemptCancelResponse, PreemptCancelResult, PreemptCancelResultReason},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
 use session_state_contracts::{
     EnqueueRequest, SessionStateService, StateError, WorkCancelDecision, WorkDisplay, WorkKind,
     WorkPayload, WorkSource, WorkStatus, WorkView,
 };
 use std::{io, sync::Arc};
 
-const PATH: &str = "/api/v2/session/{session_id}/queue";
-const ITEM: &str = "/api/v2/session/{session_id}/queue/{id}";
-const PREEMPT_CANCEL: &str = "/api/v2/session/{session_id}/preempt_cancel";
+const PATH: &str = "/api/v2/session/{sessionID}/queue";
+const ITEM: &str = "/api/v2/session/{sessionID}/queue/{id}";
+const PREEMPT_CANCEL: &str = "/api/v2/session/{sessionID}/preempt_cancel";
 
-/// 只接收业务参数，执行者与工作标识由服务端决定。
+/// 不支持的命令和格式错误的请求使用不同的错误消息。仅在 SDK 解码失败时
+/// 检查旧格式，保留鉴权后才报告 invalid command 的行为。
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Command {
-    /// 仅允许 command，Prompt 使用原提交入口。
-    kind: String,
-    /// 允许执行的命令名。
-    name: String,
-    /// 直接复用 summarize 业务契约。
-    arguments: SessionSummarizeBody,
+#[serde(untagged, deny_unknown_fields)]
+enum QueueInput {
+    Request(QueueRequest),
+    Unsupported {
+        #[serde(rename = "kind")]
+        _kind: String,
+        #[serde(rename = "name")]
+        _name: String,
+        #[serde(rename = "arguments")]
+        _arguments: SessionSummarizeBody,
+    },
 }
 
 /// 本次操作的授权范围。
@@ -118,11 +126,12 @@ impl Queue {
     }
 
     /// 登记唯一的压缩命令；首项也必须经过 State 颁发执行资格。
-    fn enqueue(self, command: Command) -> ApiResult<Response> {
-        if command.kind != "command"
-            || command.name != "compact"
-            || !valid_arguments(&command.arguments)
-        {
+    fn enqueue(self, command: QueueRequest) -> ApiResult<Response> {
+        let QueueRequest::Command {
+            name: QueueCommand::Compact,
+            arguments,
+        } = command;
+        if !valid_arguments(&arguments) {
             return Err(state_error(StateError::InvalidInput));
         }
         let request = EnqueueRequest {
@@ -130,10 +139,10 @@ impl Queue {
             id: format!("command-{}", uuid::Uuid::new_v4()),
             principal: self.principal,
             owner: "compact".into(),
-            kind: WorkKind::Command(command.name),
+            kind: WorkKind::Command("compact".into()),
             source: WorkSource::Client,
             payload: WorkPayload::Command {
-                intent: compact_intent(&command.arguments),
+                intent: compact_intent(&arguments),
             },
             display: Some(WorkDisplay {
                 text: "/compact".into(),
@@ -146,9 +155,10 @@ impl Queue {
             .map_err(state_error)?;
         Ok((
             StatusCode::ACCEPTED,
-            Json(json!({
-                "commandUuid": receipt.id, "position": receipt.position,
-            })),
+            Json(QueueReceipt {
+                command_uuid: receipt.id,
+                position: receipt.position,
+            }),
         )
             .into_response())
     }
@@ -167,9 +177,11 @@ impl Queue {
         let items = view.items.into_iter().map(public_item).collect::<Vec<_>>();
         Ok((
             [("cache-control", "no-store")],
-            Json(json!({
-                "items": items, "readyCommand": view.ready_command, "revision": view.revision,
-            })),
+            Json(QueueResponse {
+                items,
+                ready_command: view.ready_command,
+                revision: view.revision,
+            }),
         )
             .into_response())
     }
@@ -247,7 +259,7 @@ impl Queue {
 }
 
 /// 显式投影公开字段，不能从展示文本推断命令类型。
-fn public_item(item: WorkView) -> Value {
+fn public_item(item: WorkView) -> QueueItem {
     let (kind, name) = match item.kind {
         WorkKind::Prompt => ("prompt", None),
         WorkKind::Command(name) => ("command", Some(name)),
@@ -256,10 +268,14 @@ fn public_item(item: WorkView) -> Value {
         WorkStatus::Pending => "pending",
         WorkStatus::Running => "running",
     };
-    json!({
-        "commandUuid": item.id, "kind": kind, "name": name, "status": status,
-        "text": item.display.map(|display| display.text), "queuedAtMs": item.queued_at_ms,
-    })
+    QueueItem {
+        command_uuid: item.id,
+        kind: kind.into(),
+        name,
+        status: status.into(),
+        text: item.display.map(|display| display.text),
+        queued_at_ms: item.queued_at_ms,
+    }
 }
 
 /// 三条路由共用本代次的鉴权与错误处理。
@@ -270,7 +286,9 @@ pub(crate) fn register(
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, PATH, {
         let generation = generation.clone();
-        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>, body: Body| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(SessionSummarizePath { session_id: sid }): Path<SessionSummarizePath>,
+              body: Body| {
             let generation = generation.clone();
             async move {
                 let generation = generation
@@ -281,14 +299,20 @@ pub(crate) fn register(
                     .map_err(error_response)?;
                 Queue::open(&generation, user, sid)
                     .await
-                    .and_then(|q| q.enqueue(command))
+                    .and_then(|q| match command {
+                        QueueInput::Request(request) => q.enqueue(request),
+                        QueueInput::Unsupported { .. } => {
+                            Err(state_error(StateError::InvalidInput))
+                        }
+                    })
                     .map_err(error_response)
             }
         }
     })?;
     http.register(ctx, Method::GET, PATH, {
         let generation = generation.clone();
-        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(SessionSummarizePath { session_id: sid }): Path<SessionSummarizePath>| {
             let generation = generation.clone();
             async move {
                 let generation = generation
@@ -303,7 +327,11 @@ pub(crate) fn register(
     })?;
     let delete_generation = generation.clone();
     http.register(ctx, Method::DELETE, ITEM, {
-        move |user: Option<Extension<RequestPrincipal>>, Path((sid, id)): Path<(String, String)>| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(QueueItemPath {
+                  session_id: sid,
+                  id,
+              }): Path<QueueItemPath>| {
             let generation = delete_generation.clone();
             async move {
                 let generation = generation
@@ -318,7 +346,9 @@ pub(crate) fn register(
     })?;
     let preempt_generation = generation.clone();
     http.register(ctx, Method::POST, PREEMPT_CANCEL, {
-        move |user: Option<Extension<RequestPrincipal>>, Path(sid): Path<String>, body: Body| {
+        move |user: Option<Extension<RequestPrincipal>>,
+              Path(SessionPreemptCancelPath { session_id: sid }): Path<SessionPreemptCancelPath>,
+              body: Body| {
             let generation = preempt_generation.clone();
             async move {
                 let generation = generation

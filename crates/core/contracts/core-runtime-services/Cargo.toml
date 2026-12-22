@@ -5,6 +5,7 @@
 "name" = "core-runtime-services"
 
 [ "dependencies" ]
+agent-observation = { path = "../../../common/observability/sdk", features = ["runtime"] }
 
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../../common/plugin-http"

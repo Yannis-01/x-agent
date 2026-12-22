@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 /// 转录存储只接受 UUID 形状的会话 ID。
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
-const ROUTE: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/context");
+const ROUTE: (Method, &str) = (Method::GET, "/api/v1/session/{sessionID}/context");
 
 /// 向已注册的 router 发请求，返回状态码与 JSON 响应体。
 async fn call(routes: &support::http::RecordedRoutes, path: &str) -> (u16, Value) {
@@ -75,7 +75,7 @@ async fn context_query_dispatches_the_post_query_waterfall() {
         }),
     )
     .await;
-    let path = format!("/api/v1/session/{SESSION_ID}/context");
+    let path = format!("/api/v1/session/{SESSION_ID}/context?directory=%2Ftmp&workspace=demo");
     let (status, body) = call(&routes, &path).await;
     assert_eq!(status, 200, "unexpected response: {body}");
     assert_eq!(

@@ -31,7 +31,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 /// 导出端点按设计只在 v2 提供。
-const ROUTE: &str = "/api/v2/session/{session_id}/export";
+const ROUTE: &str = "/api/v2/session/{sessionID}/export";
 
 /// 已挂载的插件栈；运行时与插件 fiber 必须活到测试结束，否则插件会被卸载。
 struct Stack {
@@ -163,13 +163,13 @@ async fn export_route_is_registered_for_v2_only() {
     let (_stack, routes) = mount(dir.path()).await;
     assert!(
         routes
-            .router(Method::POST, "/api/v2/session/{session_id}/export")
+            .router(Method::POST, "/api/v2/session/{sessionID}/export")
             .is_some(),
         "导出端点按设计是 v2-only 端点"
     );
     assert!(
         routes
-            .router(Method::POST, "/api/v1/session/{session_id}/export")
+            .router(Method::POST, "/api/v1/session/{sessionID}/export")
             .is_none(),
         "v1 不提供导出端点"
     );

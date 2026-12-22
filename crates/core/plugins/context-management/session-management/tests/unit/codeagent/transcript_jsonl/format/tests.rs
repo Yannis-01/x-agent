@@ -91,10 +91,22 @@ fn parse_record_skips_invalid_json_and_unknown_type() {
     );
 
     // 内部修订号覆盖调用方传入的行号，并从对外条目中剥离。
-    let line = br#"{"type":"user","uuid":"u2","_codeagentRevision":42}"#;
+    let line = br#"{"type":"user","uuid":"u2","revision":42}"#;
     let record = parse_record(line, 0).expect("user entry with internal revision parses");
     assert_eq!(record.revision, 42);
-    assert!(record.entry.get("_codeagentRevision").is_none());
+    assert!(record.entry.get("revision").is_none());
+
+    // 内部累积消息数同样剥离；专用解析函数能把它取出来，非无符号整数按缺失处理。
+    let line = br#"{"type":"user","uuid":"u3","msg_count":7}"#;
+    let (record, message_count) = parse_record_with_message_count(line, 0).unwrap();
+    assert_eq!(message_count, Some(7));
+    assert!(record.entry.get("msg_count").is_none());
+    assert_eq!(
+        parse_record_with_message_count(br#"{"type":"user","uuid":"u4","msg_count":"7"}"#, 0)
+            .unwrap()
+            .1,
+        None
+    );
 
     // 修订号原样透传，不做任何换算。
     let record = parse_record(br#"{"type":"assistant"}"#, Revision::MAX).unwrap();
@@ -358,7 +370,7 @@ fn encode_line_leads_with_type_subtype_uuid_timestamp_and_keeps_the_rest_sorted(
         "message": {"content": "你好"},
         "uuid": "u1",
         "type": "system",
-        "_codeagentRevision": 7,
+        "revision": 7,
         "cwd": "/w",
         "subtype": "compact_boundary",
     });
@@ -366,7 +378,7 @@ fn encode_line_leads_with_type_subtype_uuid_timestamp_and_keeps_the_rest_sorted(
         String::from_utf8(encode_line(&value)).unwrap(),
         concat!(
             r#"{"type":"system","subtype":"compact_boundary","uuid":"u1","#,
-            r#""timestamp":"2024-03-01T10:30:00.123Z","_codeagentRevision":7,"cwd":"/w","#,
+            r#""timestamp":"2024-03-01T10:30:00.123Z","revision":7,"cwd":"/w","#,
             r#""message":{"content":"你好"},"version":"1"}"#,
             "\n",
         )
@@ -435,7 +447,8 @@ fn branch_pointer_line_is_a_first_class_record() {
 
 #[test]
 fn scan_line_tags_reads_top_level_type_subtype_and_revision() {
-    let user = br#"{"type":"user","uuid":"u-1","_codeagentRevision":3,"message":{"role":"user","content":"x"}}"#;
+    let user =
+        br#"{"type":"user","uuid":"u-1","revision":3,"message":{"role":"user","content":"x"}}"#;
     assert_eq!(
         scan_line_tags(user),
         Some(LineTags {
@@ -444,7 +457,7 @@ fn scan_line_tags_reads_top_level_type_subtype_and_revision() {
         })
     );
 
-    let init = br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#;
+    let init = br#"{"type":"system","subtype":"init","revision":0}"#;
     assert_eq!(
         scan_line_tags(init),
         Some(LineTags {
@@ -464,7 +477,7 @@ fn scan_line_tags_reads_top_level_type_subtype_and_revision() {
     );
 
     // 顶层与嵌套同名键：只看顶层 `type` / `message.type` 不参与判别。
-    let nested = br#"{"message":{"type":"summary"},"_codeagentRevision":1,"type":"user"}"#;
+    let nested = br#"{"message":{"type":"summary"},"revision":1,"type":"user"}"#;
     assert_eq!(
         scan_line_tags(nested),
         Some(LineTags {
@@ -477,14 +490,14 @@ fn scan_line_tags_reads_top_level_type_subtype_and_revision() {
 #[test]
 fn scan_line_tags_agrees_with_entry_type_for_plain_lines() {
     let cases = [
-        r#"{"type":"user","_codeagentRevision":0}"#,
-        r#"{"type":"assistant","_codeagentRevision":0}"#,
-        r#"{"type":"system","subtype":"compact_boundary","_codeagentRevision":0}"#,
-        r#"{"type":"system","subtype":"revert_boundary","_codeagentRevision":0}"#,
-        r#"{"type":"operation","subtype":"replace","_codeagentRevision":0}"#,
-        r#"{"type":"summary","_codeagentRevision":0}"#,
-        r#"{"type":"file-history-snapshot","_codeagentRevision":0}"#,
-        r#"{"type":"custom-title","_codeagentRevision":0}"#,
+        r#"{"type":"user","revision":0}"#,
+        r#"{"type":"assistant","revision":0}"#,
+        r#"{"type":"system","subtype":"compact_boundary","revision":0}"#,
+        r#"{"type":"system","subtype":"revert_boundary","revision":0}"#,
+        r#"{"type":"operation","subtype":"replace","revision":0}"#,
+        r#"{"type":"summary","revision":0}"#,
+        r#"{"type":"file-history-snapshot","revision":0}"#,
+        r#"{"type":"custom-title","revision":0}"#,
     ];
     for line in cases {
         let value: EntryValue = serde_json::from_str(line).unwrap();
@@ -497,20 +510,18 @@ fn scan_line_tags_agrees_with_entry_type_for_plain_lines() {
 #[test]
 fn scan_line_tags_bails_out_to_full_parse_when_unsure() {
     // 键或值含转义、重复键、尾随内容、非对象：交给完整解析。
-    assert!(scan_line_tags(br#"{"type":"u\u0073er","_codeagentRevision":0}"#).is_none());
-    assert!(
-        scan_line_tags(br#"{"type":"user","type":"summary","_codeagentRevision":0}"#).is_none()
-    );
-    assert!(scan_line_tags(br#"{"type":"user","_codeagentRevision":0} extra"#).is_none());
-    assert!(scan_line_tags(br#"{"type":"user","_codeagentRevision":0"#).is_none());
+    assert!(scan_line_tags(br#"{"type":"u\u0073er","revision":0}"#).is_none());
+    assert!(scan_line_tags(br#"{"type":"user","type":"summary","revision":0}"#).is_none());
+    assert!(scan_line_tags(br#"{"type":"user","revision":0} extra"#).is_none());
+    assert!(scan_line_tags(br#"{"type":"user","revision":0"#).is_none());
     assert!(scan_line_tags(b"not json").is_none());
 
     // 行内修订号不是无符号整数时按「没有行内修订号」处理（解析会回退到按条数编号）。
     for line in [
-        br#"{"type":"user","_codeagentRevision":"3"}"#.as_slice(),
-        br#"{"type":"user","_codeagentRevision":1.5}"#.as_slice(),
-        br#"{"type":"user","_codeagentRevision":-1}"#.as_slice(),
-        br#"{"type":"user","_codeagentRevision":null}"#.as_slice(),
+        br#"{"type":"user","revision":"3"}"#.as_slice(),
+        br#"{"type":"user","revision":1.5}"#.as_slice(),
+        br#"{"type":"user","revision":-1}"#.as_slice(),
+        br#"{"type":"user","revision":null}"#.as_slice(),
     ] {
         let tags = scan_line_tags(line).expect("line is scannable");
         assert!(
@@ -521,8 +532,7 @@ fn scan_line_tags_bails_out_to_full_parse_when_unsure() {
     }
 
     // 空白与换页不敏感。
-    let spaced =
-        br#" { "type" : "user" , "_codeagentRevision" : 7 , "message" : { "type" : "summary" } } "#;
+    let spaced = br#" { "type" : "user" , "revision" : 7 , "message" : { "type" : "summary" } } "#;
     let tags = scan_line_tags(spaced).unwrap();
     assert_eq!(tags.entry_type, Some(EntryType::TranscriptMessage));
     assert!(tags.has_inline_revision);
@@ -531,14 +541,15 @@ fn scan_line_tags_bails_out_to_full_parse_when_unsure() {
 #[test]
 fn scan_line_type_prefix_matches_full_scan_for_common_shapes() {
     let lines = [
-        br#"{"type":"user","uuid":"u","_codeagentRevision":1}"#.as_slice(),
-        br#"{"type":"assistant","uuid":"a","_codeagentRevision":2}"#.as_slice(),
-        br#"{"type":"attachment","message":{"type":"image"},"_codeagentRevision":3}"#.as_slice(),
-        br#"{"type":"system","subtype":"init","_codeagentRevision":0}"#.as_slice(),
-        br#"{"type":"attachment","subtype":"metadata-change/cwd","isMute":true,"_codeagentRevision":4}"#.as_slice(),
-        br#"{"type":"system","subtype":"metadata_changed","_codeagentRevision":4}"#.as_slice(),
-        br#"{"type":"summary","_codeagentRevision":5}"#.as_slice(),
-        br#"{"type":"operation","subtype":"replace","_codeagentRevision":6}"#.as_slice(),
+        br#"{"type":"user","uuid":"u","revision":1}"#.as_slice(),
+        br#"{"type":"assistant","uuid":"a","revision":2}"#.as_slice(),
+        br#"{"type":"attachment","message":{"type":"image"},"revision":3}"#.as_slice(),
+        br#"{"type":"system","subtype":"init","revision":0}"#.as_slice(),
+        br#"{"type":"attachment","subtype":"metadata-change/cwd","isMute":true,"revision":4}"#
+            .as_slice(),
+        br#"{"type":"system","subtype":"metadata_changed","revision":4}"#.as_slice(),
+        br#"{"type":"summary","revision":5}"#.as_slice(),
+        br#"{"type":"operation","subtype":"replace","revision":6}"#.as_slice(),
     ];
     for line in lines {
         let tags = scan_line_tags(line).expect("line is scannable");

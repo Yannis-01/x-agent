@@ -1,4 +1,4 @@
-//! `context-recap` 的 HTTP 端点：`POST /api/v2/session/{session_id}/recap`。
+//! `context-recap` 的 HTTP 端点：`POST /api/v2/session/{sessionID}/recap`。
 //!
 //! 端点由 [`super::ContextRecapPlugin`] 在 `apply` 中经 `HttpServerService` 注册，随该插件的运行
 //! 代次一起生效和退役；请求/响应 DTO 全部来自既有契约（`core_wire` 的
@@ -42,7 +42,8 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::validate_session_id;
 use core_contracts::SessionId;
 use core_wire::requests::session::{
-    SessionRecapBody, SessionRecapQuery, SessionRecapRequestLanguage, SessionRecapRequestTrigger,
+    SessionRecapBody, SessionRecapPath, SessionRecapQuery, SessionRecapRequestLanguage,
+    SessionRecapRequestTrigger,
 };
 use core_wire::responses::session::{RecapResponse, RecapResponseLanguage, RecapResponseResult};
 
@@ -52,7 +53,7 @@ use crate::codeagent::context_recap::{ContextRecap, PromptLanguage};
 const LOG_TARGET: &str = "codeagent_context_recap";
 
 /// 端点路径：只注册 v2，理由见模块文档。
-const RECAP_V2_PATH: &str = "/api/v2/session/{session_id}/recap";
+const RECAP_V2_PATH: &str = "/api/v2/session/{sessionID}/recap";
 
 /// 把回顾端点注册到当前运行代次的 HTTP 路由上。
 ///
@@ -68,7 +69,7 @@ pub(super) fn register(
     http.register(ctx, Method::POST, RECAP_V2_PATH, {
         let recap = recap.clone();
         let sessions = sessions.clone();
-        move |Path(session_id): Path<String>,
+        move |Path(SessionRecapPath { session_id }): Path<SessionRecapPath>,
               Query(query): Query<SessionRecapQuery>,
               Json(body): Json<SessionRecapBody>| {
             let recap = recap.clone();

@@ -1,4 +1,4 @@
-//! goal 的 HTTP 接口：`POST /api/v2/session/{session_id}/goal`（设计 9.3 节）。
+//! goal 的 HTTP 接口：`POST /api/v2/session/{sessionID}/goal`（设计 9.3 节）。
 //!
 //! 接口只有这一个，请求体里的 `action` 决定要做什么：查看、创建或替换目标、设置预算、暂停、
 //! 恢复、清除。它与 `/goal` 命令做的是同一组操作，都调用 goal 的业务接口，所以两条入口的行为
@@ -18,7 +18,9 @@ use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Pat
 use axum::response::IntoResponse;
 use context_management_contracts::SessionId;
 use cordis_plugin_sdk::PluginRunContext;
-use core_wire::requests::session::{GoalActionRequest, GoalActionRequestAction};
+use core_wire::requests::session::{
+    GoalActionRequest, GoalActionRequestAction, SessionGoalActionPath,
+};
 use core_wire::responses::session::ThreadGoal;
 
 use crate::goal::format::replacement_prompt;
@@ -29,8 +31,8 @@ use crate::goal::state::{GoalStatus, Rejection};
 use crate::goal::store::StoreError;
 use crate::goal::wire;
 
-/// 目标接口的路径。`{session_id}` 是路径参数，处理器用 `Path<String>` 取值。
-pub const GOAL_PATH: &str = "/api/v2/session/{session_id}/goal";
+/// 目标接口的路径。`{sessionID}` 是路径参数，处理器用 `SessionGoalActionPath` 取值。
+pub const GOAL_PATH: &str = "/api/v2/session/{sessionID}/goal";
 
 /// 登记目标接口的路由。
 ///
@@ -44,7 +46,8 @@ pub fn register(
         ctx,
         Method::POST,
         GOAL_PATH,
-        move |Path(session_id): Path<String>, Json(body): Json<GoalActionRequest>| {
+        move |Path(SessionGoalActionPath { session_id }): Path<SessionGoalActionPath>,
+              Json(body): Json<GoalActionRequest>| {
             let service = Arc::clone(&service);
             async move {
                 let session_id = SessionId::from(session_id);
@@ -59,8 +62,8 @@ pub fn register(
 
 /// 处理一次请求，返回操作之后的目标。
 ///
-/// `show` 和 `clear` 在没有目标时返回 `None`，序列化成 `null`。需要确认替换时返回 409，错误类别
-/// 是 `pending_goal_replacement`，错误信息里带有确认所需的内容。
+/// `show` 和 `clear` 在没有目标时返回 `None`，序列化成 `null`。需要确认替换时返回 409，错误码
+/// 是 `session.goal.pending_replacement`，错误信息里带有确认所需的内容。
 ///
 /// 与命令入口相同，这里不检查会话是否正在运行（设计 Q-19）。需要启动运行的操作在目标写入成功
 /// 之后向 Runtime 提交输入；提交失败时目标已经保存，请求以错误结束，错误信息说明运行为什么
@@ -154,22 +157,15 @@ async fn set(
     let was_active = current
         .as_ref()
         .is_some_and(|goal| goal.status == GoalStatus::Active);
-    // 重新提交文本相同的目标是对现有目标的更新。这时请求里没有 `tokenBudget` 字段表示不改动
-    // 预算，目标保留现有的预算。其余情况（没有目标、已有的目标已经完成、请求替换、确认替换）里
-    // 目标是一个新的目标，没有可以沿用的预算，按请求字面的内容处理：没有这个字段就是不带预算。
+    // 重新提交文本相同的目标是对现有目标的更新。按 3.2 的覆盖语义，请求里没有
+    // `tokenBudget` 字段也会清除现有预算。其余情况（没有目标、已有的目标已经完成、请求替换、
+    // 确认替换）里目标是一个新的目标，没有这个字段同样表示不带预算。
     //
     // 请求替换和确认替换必须按字面的内容：业务接口要求确认的内容与待替换记录一致，而记录里的
     // 预算是用户请求替换时给出的。
     //
     // 字段为 `null` 在任何情况下都表示清除预算。
     let token_budget = match token_budget {
-        None if !confirmed
-            && current.as_ref().is_some_and(|goal| {
-                goal.status != GoalStatus::Complete && goal.objective == objective
-            }) =>
-        {
-            current.as_ref().and_then(|goal| goal.token_budget)
-        }
         None => None,
         Some(budget) => budget.map(budget_from_wire).transpose()?,
     };
@@ -251,11 +247,25 @@ fn invalid_request(message: &str) -> ApiError {
 
 /// 目标接口上的错误：状态码、类别和信息。
 ///
-/// 错误原因由辅助库按请求路径生成（`session.<类别名>`），不在这里拼接。
+/// 错误原因使用 goal 接口的稳定命名空间，并保留 3.2 基线中的两个历史别名。
 fn goal_error(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> ApiError {
     ApiError::new(status, code, message)
         .expect("the goal error categories allow their statuses")
-        .with_request_path(GOAL_PATH)
+        .with_error_code(goal_error_code(code))
+}
+
+/// 返回 goal 接口对外暴露的稳定错误码。
+///
+/// `NoCurrentGoal` 和 `PendingGoalReplacement` 的内部类别名与 3.2 基线不同，分别保留为
+/// `not_found` 和 `pending_replacement`。其他类别沿用公共错误类别名，并统一加上 `session.goal`
+/// 命名空间。
+fn goal_error_code(code: ApiErrorCode) -> String {
+    let suffix = match code {
+        ApiErrorCode::NoCurrentGoal => "not_found",
+        ApiErrorCode::PendingGoalReplacement => "pending_replacement",
+        code => code.as_str(),
+    };
+    format!("session.goal.{suffix}")
 }
 
 /// 业务接口的错误在 HTTP 上的说法（设计 9.3.3 节）。

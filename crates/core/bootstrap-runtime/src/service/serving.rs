@@ -154,7 +154,7 @@ struct ServingServices {
 }
 
 impl LocalService {
-    /// 运行已配置的模型目录，同一调度器按持久绑定选择每个 Turn 的 Provider。
+    /// 运行已配置的模型目录，审批续期按持久绑定选择 Provider。
     pub async fn serve_with_model_catalog<P, G>(
         mut self,
         config: CatalogConfig<P>,
@@ -658,7 +658,7 @@ impl LocalService {
         self.serve_with_model(provider, gateway, stop).await
     }
 
-    /// Publish the same fixed provider to the session loop and the turn scheduler.
+    /// 将固定 Provider 发布给会话循环和审批续期服务。
     pub(super) async fn publish_fixed_model(&mut self, catalog: LlmRuntime) -> io::Result<()> {
         if let Err(error) = self
             .runtime
@@ -672,7 +672,7 @@ impl LocalService {
         super::runtime_plugins::mount_compact_llm(&mut self.runtime, false).await
     }
 
-    /// 运行本机服务及注入的模型。调度器从已持久化的执行槽取任务。
+    /// 运行本机服务及注入的模型，挂载对话运行时和审批续期服务。
     pub async fn serve_with_model<P, G>(
         mut self,
         provider: P,

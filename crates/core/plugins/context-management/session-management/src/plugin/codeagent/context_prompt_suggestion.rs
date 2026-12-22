@@ -15,7 +15,7 @@
 //! - 可选 `SettingsProvider`：在场时按会话 cwd 读取该字段，作为第二层开关；
 //! - 可选 `SessionPermissionModeQueryService`（`codeagent.permission.session_mode.query`）：
 //!   在场时提供计划模式门控；
-//! - 可选 `HttpServerService`：在场时注册 `POST /api/v2/session/{session_id}/suggestion`。
+//! - 可选 `HttpServerService`：在场时注册 `POST /api/v2/session/{sessionID}/suggestion`。
 //!
 //! 可选依赖都在 `apply` 里解析一次；任一发布、退役或重新发布时 Cordis 会重启本插件，新代次
 //! 按当时发布的服务重新装配。

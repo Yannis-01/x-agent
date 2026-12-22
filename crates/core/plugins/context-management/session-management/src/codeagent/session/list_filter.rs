@@ -58,7 +58,7 @@ impl Listed {
 
     /// 标题回退链的结果。
     fn title(&self) -> String {
-        resolve_title(&self.metas, self.summary.first_prompt.as_deref())
+        resolve_title(&self.metas, None)
     }
 
     /// 是否没有标题：标题回退链落到 [`DEFAULT_TITLE`]，即既没有用户自定义标题、也没有 AI 标题、
@@ -91,11 +91,6 @@ impl Listed {
     /// 经最后一项匹配。
     fn matches_search(&self, query: &str) -> bool {
         self.title().to_lowercase().contains(query)
-            || self
-                .summary
-                .first_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.to_lowercase().contains(query))
             || self.metas.values().any(|value| {
                 value
                     .as_str()
