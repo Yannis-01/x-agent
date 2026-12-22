@@ -281,13 +281,6 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(rt.check(cur, base, reviewed), [])
         self.assertTrue(any('pub_fanout' in n['message'] for n in rt.base_debt(cur, base, reviewed)))
 
-    def test_base_debt_blocking_emits_findings_with_align_hint(self):
-        base = [{'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 1}]
-        cur = {'c': {'crate': 'c', 'lines': 130, 'islands': 1}}
-        reviewed = {'c': {'lines': 130, 'islands': 1}}
-        notes = rt.base_debt(cur, base, reviewed, blocking=True)
-        self.assertEqual(notes[0]['rule'], 'stale-baseline-floor')
-        self.assertIn('align baseline to 130', notes[0]['message'])
 
     def test_trend_reports_fanout_change(self):
         snap = {'c': {'lines': 10, 'islands': 1, 'pub_fanout': 2}}
@@ -322,39 +315,8 @@ class Ratchet(unittest.TestCase):
             self.assertEqual(rt.resolve_base('override'), 'override')
             self.assertEqual(rt.resolve_base(), 'pinned')
 
-    # ---- MR868-011: debt blocking uses the merge result, not the base snapshot ----
-    def test_blocking_debt_ignores_debt_the_change_already_paid(self):
-        base = [{'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 1}]
-        cur = {'c': {'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 1}}   # shrunk back
-        reviewed = {'c': {'lines': 130, 'islands': 1, 'pub_fanout': 1}}            # master was at 130
-        self.assertEqual(rt.base_debt(cur, base, reviewed, blocking=True), [])
 
-    def test_blocking_debt_ignores_crate_deleted_by_the_change(self):
-        reviewed = {'gone': {'lines': 500, 'islands': 1, 'pub_fanout': 0}}
-        self.assertEqual(rt.base_debt({}, [], reviewed, blocking=True), [])
-        # non-blocking still reports it so master's debt stays visible
-        self.assertTrue(rt.base_debt({}, [], reviewed, blocking=False))
 
-    # ---- MR868-012: baseline_edited compares content actually read ----
-    def test_baseline_edited_detects_worktree_only_change(self):
-        import json as _json
-        with tempfile.TemporaryDirectory() as d:
-            repo = Path(d); subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base"], check=True)
-            base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-            (repo / "scripts").mkdir(); (repo / "scripts/architecture_ratchet.json").write_text(
-                _json.dumps({"crates": [{"crate": "c", "lines": 1, "islands": 1, "pub_fanout": 0}]}), encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "baseline"], check=True)
-            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-            with patch.object(rt, "ROOT", repo), patch.object(rt, "BASELINE_PATH", repo / "scripts/architecture_ratchet.json"):
-                same = [{"crate": "c", "lines": 1, "islands": 1, "pub_fanout": 0}]
-                edited = [{"crate": "c", "lines": 2, "islands": 1, "pub_fanout": 0}]
-                self.assertFalse(rt.baseline_edited(head, same))
-                # the work tree value differs from the committed one -> detected even without a commit
-                self.assertTrue(rt.baseline_edited(head, edited))
-                # base has no baseline file at all -> counts as edited
-                self.assertTrue(rt.baseline_edited(base, same))
 
     # ---- MR868-007/008: pub_fanout source-module accounting ----
     def test_pub_fanout_counts_multi_level_reexport_source(self):
@@ -380,6 +342,15 @@ class Ratchet(unittest.TestCase):
             (crate / "src/a.rs").write_text("pub struct A;\n", encoding="utf-8")
             self.assertEqual(co.analyze_crate(crate)["pub_fanout"], 0)
 
+
+    def test_master_debt_is_a_note_even_when_pr_edits_baseline(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 130, 'islands': 1, 'pub_fanout': 1}}
+        reviewed = {'c': {'lines': 130, 'islands': 1, 'pub_fanout': 1}}
+        self.assertEqual(rt.check(cur, base, reviewed), [])
+        notes = rt.base_debt(cur, base, reviewed)
+        self.assertEqual([n['rule'] for n in notes], ['base-debt'])
+        self.assertIn('master push gate', notes[0]['message'])
 
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]

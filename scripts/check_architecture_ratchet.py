@@ -129,69 +129,38 @@ def measure_at(ref):
                            cwd=ROOT, capture_output=True)
 
 
-def base_debt(current, baseline, reviewed=None, blocking=False):
+def base_debt(current, baseline, reviewed=None):
     """Growth the base ref already carries above the frozen baseline.
 
-    Returned separately from check(): these are not violations of *this* change,
-    but they must stay visible so master's own ratchet debt is not hidden by the
-    base-relative mode. With `blocking=True` they are emitted as findings instead
-    of notes -- used when the change itself edits the baseline file (so it cannot
-    merge with a stale floor) or when the master push gate runs.
+    Returned separately from check() and never a finding: this debt was caused by
+    other, already-reviewed merges. Reporting it keeps master's drift visible on
+    every PR build; the master-push build (strict mode, no base ref) is what
+    blocks on it.
     """
     notes = []
     reviewed = reviewed or {}
     base = {e["crate"]: e for e in baseline}
-    rule = "stale-baseline-floor" if blocking else "base-debt"
     for crate, seen in sorted(reviewed.items()):
         entry = base.get(crate)
-        now = current.get(crate)
-        # When blocking, only debt that still exists in the merge result counts.
-        # A change that shrank the crate (or deleted it together with its
-        # baseline entry) has already paid the debt and must not be told to
-        # restore the old numbers (MR868-011).
-        effective = now if (blocking and now is not None) else seen
         if entry is None:
-            if blocking and now is None:
-                continue  # deleted by this change; nothing to register
-            notes.append({"rule": rule, "crate": crate,
+            notes.append({"rule": "base-debt", "crate": crate,
                           "message": f"{crate}: crate exists on base but is not registered in the "
-                                     f"frozen baseline ({effective['lines']} lines); register it in this change"})
+                                     f"frozen baseline ({seen['lines']} lines); master must register it"})
             continue
-        if effective["lines"] > entry["lines"]:
-            hint = (f"; align baseline to {effective['lines']}" if blocking else
-                    "; tracked by the master push gate, not attributed to this change")
-            notes.append({"rule": rule, "crate": crate,
+        if seen["lines"] > entry["lines"]:
+            notes.append({"rule": "base-debt", "crate": crate,
                           "message": f"{crate}: base already {seen['lines']} lines > frozen baseline "
-                                     f"{entry['lines']} (+{effective['lines'] - entry['lines']}){hint}"})
-        if effective.get("islands", 1) > entry.get("islands", 1):
-            notes.append({"rule": rule, "crate": crate,
+                                     f"{entry['lines']} (+{seen['lines'] - entry['lines']}); "
+                                     f"tracked by the master push gate, not attributed to this change"})
+        if seen.get("islands", 1) > entry.get("islands", 1):
+            notes.append({"rule": "base-debt", "crate": crate,
                           "message": f"{crate}: base already {seen['islands']} islands > baseline "
-                                     f"{entry.get('islands', 1)}"
-                                     + ("; align baseline" if blocking else "; tracked by the master push gate")})
-        if entry.get("pub_fanout") is not None and effective.get("pub_fanout", 0) > entry["pub_fanout"]:
-            notes.append({"rule": rule, "crate": crate,
+                                     f"{entry.get('islands', 1)}; tracked by the master push gate"})
+        if entry.get("pub_fanout") is not None and seen.get("pub_fanout", 0) > entry["pub_fanout"]:
+            notes.append({"rule": "base-debt", "crate": crate,
                           "message": f"{crate}: base already pub_fanout {seen['pub_fanout']} > baseline "
-                                     f"{entry['pub_fanout']}"
-                                     + ("; align baseline" if blocking else "; tracked by the master push gate")})
+                                     f"{entry['pub_fanout']}; tracked by the master push gate"})
     return notes
-
-
-def baseline_edited(base_ref, baseline):
-    """True when the baseline the gate actually reads differs from the base ref.
-
-    Compares content, not commits: in a pre-merge workspace the baseline edits can
-    live only in the index or work tree, and `git diff base...HEAD` would miss
-    them (MR868-012). `baseline` is the parsed list main() is about to use.
-    """
-    if not base_ref:
-        return False
-    shown = _git("show", f"{base_ref}:{BASELINE_PATH.relative_to(ROOT).as_posix()}", check=False)
-    if shown.returncode != 0:
-        return True  # base has no baseline file at all -> this change introduces/edits it
-    try:
-        return json.loads(shown.stdout)["crates"] != baseline
-    except (ValueError, KeyError):
-        return True
 
 
 def check(current, baseline, reviewed=None):
@@ -342,9 +311,11 @@ def main(argv=None):
         print(f"Architecture snapshot written: {len(current)} crates -> {SNAPSHOT_PATH.name}")
         return 0
     findings = check(current, baseline, reviewed)
-    blocking_debt = reviewed is not None and baseline_edited(base_ref, baseline)
-    debt = base_debt(current, baseline, reviewed, blocking=blocking_debt) if reviewed is not None else []
-    findings.extend(debt) if blocking_debt else None
+    # Master's own debt is always reported as a note, never as a finding: it was
+    # caused by other, already-reviewed merges, and making the current PR pay for
+    # it just picks a random victim whenever master moves. The master-push build
+    # (no base ref -> strict mode) is where that debt actually blocks.
+    debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     moves, trend_error = [], None
     if not args.no_trend and SNAPSHOT_PATH.is_file():
         try:
@@ -358,11 +329,11 @@ def main(argv=None):
             moves = []
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
-    for n in (debt if not blocking_debt else []):
+    for n in debt:
         print(f"[note:{n['rule']}] {n['message']}")
-    if blocking_debt and debt:
-        print("[hint] this change edits the ratchet baseline, so master's outstanding growth "
-              "must be aligned here rather than deferred to the master push gate")
+    if debt:
+        print("[hint] master carries ratchet debt above the frozen baseline (see base-debt notes); "
+              "the master push gate blocks on it, this PR does not need to align it")
     if trend_error:
         print(f"[warning:trend-snapshot] ignored malformed {SNAPSHOT_PATH.name}: {trend_error}; "
               f"refresh it with --snapshot")
