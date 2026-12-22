@@ -13,7 +13,9 @@ use context_management_contracts::{session_slug, validate_session_id};
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
-use core_wire::responses::session::{Session as WireSession, SessionParentType, SessionTime};
+use core_wire::responses::session::{
+    Session as WireSession, SessionParentType, SessionRevert, SessionTime,
+};
 use permission_contracts::PERMISSION_MODE_META_NAME;
 
 /// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
@@ -151,33 +153,72 @@ pub(super) fn session_projection(item: &SessionResponse) -> SessionProjection {
     }
 }
 
-pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
-    serde_json::json!(session_projection(item))
+impl SessionProjection {
+    pub(super) fn with_revert(mut self, revert: SessionRevert) -> Self {
+        self.session.revert = Some(revert);
+        self
+    }
 }
 
-/// 派发 `post/session/get` waterfall：订阅方（会话元数据、用量、选模、生态兼容等领域）在会话对象上
-/// 就地补齐自己负责的字段。
-///
-/// 会话查询与分叉端点共用这一条链路：两者返回的都是同一个会话对象，只有经过 waterfall，客户端
-/// 才能读到顶层 `model` 等由领域补齐的字段。没有订阅方时原样返回；分发失败只留痕，不影响这次
-/// 只读查询的结果。
-pub(super) async fn dispatch_info_get_waterfall(
-    root: &Context,
-    body: serde_json::Value,
-) -> serde_json::Value {
-    let terminal_body = body.clone();
+/// 详情与分叉共用 Session 投影。插件补充的字段直接平铺，避免把整数用量转为 f64。
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum SessionInfoResponse {
+    Projected {
+        #[serde(flatten)]
+        session: Box<SessionProjection>,
+        #[serde(flatten)]
+        additions: serde_json::Map<String, serde_json::Value>,
+    },
+    // 订阅方也可以修改、删除原字段或替换整个响应，此时以插件的最终结果为准。
+    Replaced(serde_json::Value),
+}
+
+impl SessionInfoResponse {
+    fn from_waterfall(
+        session: SessionProjection,
+        original: &serde_json::Value,
+        result: serde_json::Value,
+    ) -> Self {
+        match (original.as_object(), result) {
+            (Some(base), serde_json::Value::Object(mut fields))
+                if base
+                    .iter()
+                    .all(|(key, value)| fields.get(key) == Some(value)) =>
+            {
+                fields.retain(|key, _| !base.contains_key(key));
+                Self::Projected {
+                    session: Box::new(session),
+                    additions: fields,
+                }
+            }
+            (_, result) => Self::Replaced(result),
+        }
+    }
+}
+
+/// 派发 post/session/get。订阅失败时仍返回基础会话。
+pub(super) async fn session_info(root: &Context, item: &SessionResponse) -> SessionInfoResponse {
+    let session = session_projection(item);
+    let original = serde_json::json!(&session);
     match root
-        .waterfall::<SessionInfoGetEvent, _, _>(body, move |body| async move { Ok(body) })
+        .waterfall::<SessionInfoGetEvent, _, _>(
+            original.clone(),
+            move |body| async move { Ok(body) },
+        )
         .await
     {
-        Ok(body) => body,
+        Ok(body) => SessionInfoResponse::from_waterfall(session, &original, body),
         Err(error) => {
             tracing::warn!(
                 target: "codeagent_session",
                 error = ?error,
                 "session_info_get_waterfall_failed"
             );
-            terminal_body
+            SessionInfoResponse::Projected {
+                session: Box::new(session),
+                additions: Default::default(),
+            }
         }
     }
 }

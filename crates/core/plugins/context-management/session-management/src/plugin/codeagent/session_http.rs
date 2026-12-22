@@ -15,8 +15,8 @@
 mod messages;
 
 use super::super::session_view::{
-    SessionProjection, check_session_id, dispatch_info_get_waterfall, ensure_session_exists,
-    session_error, session_json, session_projection,
+    SessionInfoResponse, SessionProjection, check_session_id, ensure_session_exists, session_error,
+    session_info, session_projection,
 };
 use crate::codeagent::session::Session;
 use crate::codeagent::session_archive::DELETE_TIMEOUT;
@@ -257,7 +257,7 @@ async fn get(
     root: &Context,
     session_id: String,
     parent_session_id: Option<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<SessionInfoResponse>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     ensure_session_exists(sessions, &session_id).await?;
@@ -273,9 +273,7 @@ async fn get(
         }
     }
     .map_err(session_error)?;
-    Ok(Json(
-        dispatch_info_get_waterfall(root, session_json(&response)).await,
-    ))
+    Ok(Json(session_info(root, &response).await))
 }
 
 /// 设置当前活跃会话，并通知扩展子系统按实例下发新的 `active`。

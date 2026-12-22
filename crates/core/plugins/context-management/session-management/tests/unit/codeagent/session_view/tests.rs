@@ -3,6 +3,10 @@ use super::*;
 use context_management_contracts::session::SessionInfo;
 use serde_json::Value;
 
+fn session_json(item: &SessionResponse) -> Value {
+    serde_json::json!(session_projection(item))
+}
+
 fn response(metadata: Value) -> SessionResponse {
     SessionResponse {
         info: SessionInfo {
@@ -92,4 +96,36 @@ fn session_list_preserves_integer_counts_and_optional_fields() {
     assert!(value[0].get("parentID").is_none());
     assert!(value[0].get("permission_mode").is_none());
     serde_json::from_value::<core_wire::responses::session::SessionListResponse200>(value).unwrap();
+}
+
+#[test]
+fn session_info_keeps_plugin_fields_and_integer_precision() {
+    let mut item = response(serde_json::json!({}));
+    item.file_size = Some(9_007_199_254_740_993);
+    let base = session_json(&item);
+    let mut enriched = base.clone();
+    enriched["tokens"] = serde_json::json!({"input": 9_007_199_254_740_993_u64});
+    enriched["model"] = serde_json::json!({"providerID":"provider","id":"model"});
+    enriched["customTitle"] = Value::Null;
+    let projected =
+        SessionInfoResponse::from_waterfall(session_projection(&item), &base, enriched.clone());
+    assert!(matches!(projected, SessionInfoResponse::Projected { .. }));
+    let bytes = serde_json::to_vec(&projected).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), enriched);
+    serde_json::from_slice::<WireSession>(&bytes).unwrap();
+}
+
+#[test]
+fn session_info_honors_plugin_replacements_and_deletions() {
+    let item = response(Value::Null);
+    let base = session_json(&item);
+    let mut renamed = base.clone();
+    renamed["title"] = serde_json::json!("edited");
+    let mut removed = base.clone();
+    removed.as_object_mut().unwrap().remove("metadata");
+    for result in [renamed, removed, Value::Null] {
+        let projected =
+            SessionInfoResponse::from_waterfall(session_projection(&item), &base, result.clone());
+        assert_eq!(serde_json::json!(projected), result);
+    }
 }
