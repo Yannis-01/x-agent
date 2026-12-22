@@ -576,7 +576,7 @@ fn agent_completed_envelope_translates_to_session_completed() {
 }
 
 #[test]
-fn model_timeout_is_a_terminal_connection_error_only_for_the_last_failed_request() {
+fn model_timeout_and_eof_are_connection_errors_only_for_the_last_failed_request() {
     let mut failed = completed_payload(LoopOutcome::Failed, false);
     let timeout = LoopError {
         turn_id: Some(TurnId::from("t")),
@@ -608,7 +608,34 @@ fn model_timeout_is_a_terminal_connection_error_only_for_the_last_failed_request
             "result": "error", "final": true, "retry": false
         })
     );
+    let eof = LoopError {
+        reason: LoopErrorReason::HandlerFailed,
+        message: "unexpected_eof".into(),
+        retryable: false,
+        ..timeout.clone()
+    };
+    let mut disconnected = failed.clone();
+    disconnected.errors.push(eof.clone());
+    let props = project(disconnected.clone());
+    assert_eq!(props["error"]["name"], "ConnectionError");
+    assert_eq!(props["error"]["data"]["code"], "unexpected_eof");
+    assert_eq!(
+        props["error"]["data"]["message"],
+        "Connection closed before the model finished responding"
+    );
+    assert_eq!(props["final"], true);
+    assert_eq!(props["retry"], false);
+    disconnected.abort_requested = true;
+    assert_eq!(project(disconnected)["error"]["name"], "MessageAbortedError");
     for other in [
+        LoopError {
+            phase: ErrorPhase::ToolExecution,
+            ..eof.clone()
+        },
+        LoopError {
+            message: "missing_sse_terminal".into(),
+            ..eof
+        },
         LoopError {
             message: "rate_limited".into(),
             ..timeout.clone()

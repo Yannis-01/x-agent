@@ -155,22 +155,37 @@ pub(super) fn streaming_fallback(event: &PublicEventEnvelope) -> Converted {
     .map(Some)
 }
 
-/// Agent Runtime stores the model's public code in LoopError.message.
-/// Transient alone also includes rate limiting. Never infer timeouts from free text.
-pub(super) fn terminal_timeout(error: &LoopError) -> Option<EventSessionErrorPropertiesError> {
-    if error.phase != ErrorPhase::ModelRequest
-        || error.reason != LoopErrorReason::Transient
-        || error.message != core_contracts::ErrorCategory::Timeout.code()
-    {
+/// 仅匹配最后一次模型请求的公开错误码，不按自由文本或失败大类推断。
+pub(super) fn terminal_connection_error(
+    error: &LoopError,
+) -> Option<EventSessionErrorPropertiesError> {
+    if error.phase != ErrorPhase::ModelRequest {
         return None;
     }
+    let (error_code, code, message) = match (&error.reason, error.message.as_str()) {
+        (LoopErrorReason::Transient, code)
+            if code == core_contracts::ErrorCategory::Timeout.code() =>
+        {
+            (
+                Some("ConnectionError_001".into()),
+                "api_timeout",
+                "Request timed out",
+            )
+        }
+        (LoopErrorReason::HandlerFailed, "unexpected_eof") => (
+            None,
+            "unexpected_eof",
+            "Connection closed before the model finished responding",
+        ),
+        _ => return None,
+    };
     Some(EventSessionErrorPropertiesError::ConnectionError(
         ConnectionError {
             name: ConnectionErrorName::ConnectionError,
-            error_code: Some("ConnectionError_001".into()),
+            error_code,
             data: ConnectionErrorData {
-                code: Some("api_timeout".into()),
-                message: "Request timed out".into(),
+                code: Some(code.into()),
+                message: message.into(),
                 provider_id: None,
             },
         },

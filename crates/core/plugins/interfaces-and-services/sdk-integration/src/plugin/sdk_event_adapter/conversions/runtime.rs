@@ -280,13 +280,13 @@ fn session_error_properties(
             None,
         )
     } else if payload.outcome == LoopOutcome::Failed
-        && let Some(timeout) = payload
+        && let Some(connection_error) = payload
             .errors
             .last()
-            .and_then(super::model::terminal_timeout)
+            .and_then(super::model::terminal_connection_error)
     {
         (
-            timeout,
+            connection_error,
             EventSessionErrorPropertiesResult::Error,
             Some(true),
             Some(false),

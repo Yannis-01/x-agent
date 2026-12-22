@@ -42,7 +42,7 @@ impl ModelAdapter for Attempts {
         }
         context.report_model_retry_after(Duration::ZERO);
         let failure = (self.first_failure)();
-        let error = if attempt == 0 || failure.category == ErrorCategory::Timeout {
+        let error = if attempt == 0 || failure.diagnostics().is_some() {
             failure
         } else {
             ErrorCategory::Validation.into()
@@ -149,20 +149,60 @@ fn idle_retry_requires_a_local_timeout_and_no_http_error() {
             ..Default::default()
         };
         assert_eq!(
-            retryable(ErrorCategory::Timeout, status, Some(&diagnostics)),
+            retry_reason(ErrorCategory::Timeout, status, Some(&diagnostics)).is_some(),
             allowed
         );
     }
 }
 
+fn eof_failure() -> ModelFailure {
+    ModelFailure::from_detail(ModelFailureDetail::Truncated).with_diagnostics(
+        core_contracts::ModelFailureDiagnostics {
+            stage: Some(core_contracts::ModelFailureStage::ResponseBody),
+            cause: Some(core_contracts::ModelFailureCause::UnexpectedEof),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn only_response_body_eof_allows_replay_after_deltas() {
+    use core_contracts::{ModelFailureCause as Cause, ModelFailureStage as Stage};
+    let mut d = *eof_failure().diagnostics().unwrap();
+    let allowed = |d: &core_contracts::ModelFailureDiagnostics, status| {
+        retry_reason(ErrorCategory::Unavailable, Some(status), Some(d))
+            .is_some_and(|r| r.stream_interrupted)
+    };
+    assert!(allowed(&d, 200));
+    assert!(!allowed(&d, 502));
+    d.stage = Some(Stage::Send);
+    assert!(!allowed(&d, 200));
+    d.stage = Some(Stage::ResponseBody);
+    for cause in [
+        Cause::MissingSseTerminal,
+        Cause::ConnectionReset,
+        Cause::BodyReadFailed,
+    ] {
+        d.cause = Some(cause);
+        assert!(!allowed(&d, 200));
+    }
+}
+
 #[tokio::test]
-async fn idle_retry_respects_attempt_budget_and_original_deadline() {
+async fn stream_interruptions_share_the_attempt_budget_and_original_deadline() {
+    for failure in [idle_failure as fn() -> ModelFailure, eof_failure] {
+        check_interruption_budget(failure).await;
+    }
+}
+
+async fn check_interruption_budget(failure: fn() -> ModelFailure) {
+    let category = failure().category;
     use core_contracts::structured_model::CallPurpose;
     for (max, expired, expected) in [(10, false, 6), (2, false, 3), (0, false, 1), (5, true, 1)] {
         let upstream = Arc::new(Attempts {
             calls: AtomicUsize::new(0),
             visible_failure: true,
-            first_failure: idle_failure,
+            first_failure: failure,
         });
         let adapter = RetryAdapter::wrap(upstream.clone(), max);
         let mut ctx = context();
@@ -190,7 +230,14 @@ async fn idle_retry_respects_attempt_budget_and_original_deadline() {
             adapter.stream_structured(call, ctx, 20).unwrap().collect(),
         )
         .await;
-        assert_eq!(timeouts.load(Ordering::SeqCst), expected - 1);
+        assert_eq!(
+            timeouts.load(Ordering::SeqCst),
+            if category == ErrorCategory::Timeout {
+                expected - 1
+            } else {
+                0
+            }
+        );
         assert_eq!(upstream.calls.load(Ordering::SeqCst), expected);
         assert_eq!(
             chunks
@@ -199,9 +246,7 @@ async fn idle_retry_respects_attempt_budget_and_original_deadline() {
                 .count(),
             1
         );
-        assert!(
-            matches!(chunks.last(), Some(Chunk::Finish(Err(e))) if e.category == ErrorCategory::Timeout)
-        );
+        assert!(matches!(chunks.last(), Some(Chunk::Finish(Err(e))) if e.category == category));
     }
 }
 
