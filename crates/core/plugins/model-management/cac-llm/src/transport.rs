@@ -4,7 +4,7 @@ use crate::https::{GatewayRequestOptions, invalid_gateway_url};
 use agent_model_inference_support::{
     observation::{HttpAttemptStage, ModelHttpAttempt, strip_model_trace_headers},
     protocol_failure,
-    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
+    sse::{STREAM_IDLE_TIMEOUT, SseTimers, body_frames, checked_body, read_bytes, within_call},
 };
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
@@ -41,15 +41,21 @@ mod tests;
 pub(crate) const JSON: &str = "application/json";
 pub(crate) const EVENT_STREAM: &str = "text/event-stream";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1800);
-const DEFAULT_STREAM_IDLE: Duration = Duration::from_secs(480);
-const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1800);
+const DEFAULT_NON_STREAM_TIMEOUT: Duration = Duration::from_secs(1800);
 
 pub(crate) fn attempt_timers(
     remaining: Duration,
+    streaming: bool,
     (idle, total): (Option<Duration>, Option<Duration>),
 ) -> TimerSet {
-    let end_to_end = remaining.min(total.unwrap_or(DEFAULT_ATTEMPT_TIMEOUT));
-    let stream_idle = idle.unwrap_or(DEFAULT_STREAM_IDLE).min(end_to_end);
+    // 流式请求只继承调用方预算和显式总时限，持续输出不受非流式默认时限影响。
+    let default_total = if streaming {
+        remaining
+    } else {
+        DEFAULT_NON_STREAM_TIMEOUT
+    };
+    let end_to_end = remaining.min(total.unwrap_or(default_total));
+    let stream_idle = idle.unwrap_or(STREAM_IDLE_TIMEOUT).min(end_to_end);
     TimerSet {
         connect: CONNECT_TIMEOUT.min(end_to_end),
         first_token: stream_idle,
@@ -278,23 +284,24 @@ impl HttpTransport {
             .map_err(local_failure)?;
             let sse_timers = SseTimers::from_durations(timers.first_token, timers.stream_idle);
             let mut context = self.context.clone();
-            if let Some(deadline) = Instant::now().checked_add(timers.end_to_end) {
+            let started = Instant::now();
+            if let Some(deadline) = started.checked_add(timers.end_to_end) {
                 context.deadline = context.deadline.min(deadline);
             }
             let method = request.method().clone();
             let mut observation = None;
             let response = within_call(&context, async {
                 self.debug.record(&request).await;
-                tokio::time::timeout_at(
-                    sse_timers.first_content,
-                    self.client.request(request, || {
-                        self.check_route(&context, signal)?;
-                        observation = Some(ModelHttpAttempt::start(&method));
-                        Ok(())
-                    }),
-                )
-                .await
-                .map_err(|_| ErrorCategory::Timeout)?
+                sse_timers
+                    .wait_for_headers(
+                        &context,
+                        self.client.request(request, || {
+                            self.check_route(&context, signal)?;
+                            observation = Some(ModelHttpAttempt::start(&method));
+                            Ok(())
+                        }),
+                    )
+                    .await
             })
             .await;
             let response = match response {
@@ -398,6 +405,10 @@ impl HttpTransport {
                         .map(move |frame| frame.map_err(|error| raw_stream_failure(error, status))),
                 ) as _
             } else {
+                // 网关回退为完整 JSON 时没有 SSE 空闲检测，保留原来的响应体保护。
+                if fallback && crate::env_access::timeouts(true).1.is_none() {
+                    context.deadline = context.deadline.min(started + DEFAULT_NON_STREAM_TIMEOUT);
+                }
                 Box::pin(stream::once(async move {
                     within_call(
                         &context,

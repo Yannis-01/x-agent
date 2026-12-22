@@ -21,6 +21,12 @@ pub type MetaKey = (String, String);
 /// 透明 KV 快照：`(plugin_name, name)` 到当前值。
 pub type MetaSnapshot = HashMap<MetaKey, MetaValue>;
 
+/// 创建/更新接口写入的用户元数据所属的插件名。
+pub const SESSION_METADATA_PLUGIN: &str = "session";
+
+/// 用户元数据 JSON 对象在 session-meta 里的字段名。
+pub const SESSION_METADATA_FIELD: &str = "metadata";
+
 /// 当前 projection-cache 的布局版本；缓存行的版本不一致时从事件日志完整重建。
 pub const META_PROJECTION_VERSION: u32 = 1;
 

@@ -7,10 +7,11 @@
 use agent_plugin_http::ApiError;
 use context_management_contracts::session::service::SessionInfoGetEvent;
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::session_meta::SESSION_METADATA_FIELD;
 use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::{session_slug, validate_session_id};
-use cordis_plugin_sdk::Context;
+use cordis_plugin_sdk::{Context, ServiceRef};
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::responses::session::{
@@ -84,6 +85,35 @@ pub(super) async fn ensure_session_open(
     Ok(())
 }
 
+/// 经可选服务引用确认会话存在，并在存在时尝试恢复登记（忽略恢复失败）。
+///
+/// 会话不存在返回 404；存在性查询本身失败按内部错误返回，不能当作“存在”放行。
+pub(super) async fn ensure_session_present(
+    sessions: &ServiceRef<SessionService>,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    let sid = session_id.clone();
+    let exists = sessions
+        .call_async(move |service, _| async move {
+            if !service.api.session_exists(&sid).await? {
+                return Ok::<bool, SessionError>(false);
+            }
+            let _ = service.api.open_session(&sid, None, None).await;
+            Ok(true)
+        })
+        .await
+        .map_err(|_| ApiError::internal("session read failed"))?
+        .map_err(session_error)?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(
+            "session.not_found",
+            "session not found",
+        ))
+    }
+}
+
 /// SDK 将两个计数声明为 f64。沿用整数输出，避免小数后缀及大整数精度损失。
 #[derive(serde::Serialize)]
 pub(super) struct SessionProjection {
@@ -112,7 +142,7 @@ pub(super) fn session_projection(item: &SessionResponse) -> SessionProjection {
         project_id: item.info.project_id.clone(),
         version: item.info.version.clone().unwrap_or_default(),
         title: item.title.clone().unwrap_or_default(),
-        metadata: Some(item.metadata.clone().into_iter().collect()),
+        metadata: Some(response_metadata(item)),
         time: SessionTime {
             created: time.created.unwrap_or_default() as f64,
             updated: time.updated.map(|ms| ms as f64),
@@ -150,6 +180,16 @@ pub(super) fn session_projection(item: &SessionResponse) -> SessionProjection {
         session,
         file_size: item.file_size,
         message_count: item.message_count,
+    }
+}
+
+/// HTTP Session 对象的 `metadata`：只输出用户 metadata 的 JSON 对象，内部插件字段不从这里输出。
+fn response_metadata(item: &SessionResponse) -> std::collections::BTreeMap<String, serde_json::Value> {
+    match item.metadata.get(SESSION_METADATA_FIELD) {
+        Some(serde_json::Value::Object(fields)) => {
+            fields.iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+        }
+        _ => Default::default(),
     }
 }
 

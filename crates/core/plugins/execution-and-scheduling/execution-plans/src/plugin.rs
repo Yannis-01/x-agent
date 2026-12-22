@@ -253,7 +253,7 @@ impl Plugin for ExecutionPlansPlugin {
             return Err(error);
         }
         // 8. HTTP 路由。
-        if let Err(error) = register_route(&context, Arc::clone(&service)) {
+        if let Err(error) = register_route(&context, Arc::clone(&service), Arc::clone(&session)) {
             tools::retire_tools(&tool_runtime, &registrations).await;
             return Err(error);
         }
@@ -342,6 +342,7 @@ fn register_command(
 fn register_route(
     context: &PluginRunContext,
     service: Arc<GoalService>,
+    session: Arc<SessionService>,
 ) -> Result<(), ExecutionPlansPluginError> {
     let Ok(http_server) =
         context.service_snapshot::<core_runtime_services::http_server::HttpServerService>()
@@ -351,6 +352,6 @@ fn register_route(
     let registrar = http_server
         .registrar_for(context)
         .map_err(|_| ExecutionPlansPluginError::RouteRegistration)?;
-    http::register(context, &registrar, service)
+    http::register(context, &registrar, service, session)
         .map_err(|_| ExecutionPlansPluginError::RouteRegistration)
 }

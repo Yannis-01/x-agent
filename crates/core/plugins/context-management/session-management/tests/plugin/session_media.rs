@@ -21,6 +21,7 @@ use tokio::runtime::Handle;
 
 use super::support;
 use super::support::http::{self, RecordedRoutes};
+use super::support::{FakeSession, FakeSessionPlugin};
 
 const SID: &str = "11111111-1111-4111-8111-111111111111";
 
@@ -32,8 +33,23 @@ struct Mounted {
 
 impl Mounted {
     async fn start(config_home: &Path) -> Self {
+        Self::mount(config_home, None).await
+    }
+
+    async fn start_with_session(config_home: &Path, session: Arc<FakeSession>) -> Self {
+        Self::mount(config_home, Some(session)).await
+    }
+
+    async fn mount(config_home: &Path, session: Option<Arc<FakeSession>>) -> Self {
         let runtime = Runtime::new(Handle::current());
         let routes = RecordedRoutes::default();
+        if let Some(session) = session {
+            runtime
+                .context()
+                .plugin(FakeSessionPlugin, session)
+                .await
+                .expect("mount fake session");
+        }
         runtime
             .context()
             .plugin(
@@ -194,4 +210,31 @@ async fn closing_a_session_clears_its_cache() {
             .expect_err("cleared"),
         context_management_contracts::session::session_media::MediaError::CacheMiss
     );
+}
+
+#[tokio::test]
+async fn media_endpoints_reject_unknown_and_failed_session_checks() {
+    let home = tempfile::tempdir().expect("temp home");
+    let unknown = Mounted::start_with_session(home.path(), Arc::new(FakeSession::new())).await;
+    let (status, body) = http::call(
+        &unknown.routes,
+        (Method::GET, "/api/v2/session/{sessionID}/media"),
+        &format!("/api/v2/session/{SID}/media"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["error_code"], "session.not_found");
+
+    let failing = Arc::new(FakeSession::new());
+    failing.fail_session_exists();
+    let failed = Mounted::start_with_session(home.path(), failing).await;
+    let (status, body) = http::call(
+        &failed.routes,
+        (Method::GET, "/api/v2/session/{sessionID}/media"),
+        &format!("/api/v2/session/{SID}/media"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 500, "{body}");
 }

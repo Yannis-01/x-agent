@@ -47,6 +47,7 @@ use core_wire::requests::session::{
 };
 use core_wire::responses::session::{RecapResponse, RecapResponseLanguage, RecapResponseResult};
 
+use super::super::session_view::ensure_session_present;
 use crate::codeagent::context_recap::{ContextRecap, PromptLanguage};
 
 /// 日志 target。
@@ -93,25 +94,7 @@ async fn post(
     // 会话不存在时直接 404：此前无转录会回答 200 `result: "no-turn"`，客户端无法区分
     // 「会话 ID 写错」和「这条会话还没有可回顾的轮次」，而且白白占一次单飞凭证。
     if let Some(sessions) = sessions.as_ref() {
-        let sid = id.clone();
-        let exists = sessions
-            .call_async(move |service, _| async move {
-                if !service.api.session_exists(&sid).await? {
-                    return Ok::<bool, context_management_contracts::session::SessionError>(false);
-                }
-                let _ = service.api.open_session(&sid, None, None).await;
-                Ok(true)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(true);
-        if !exists {
-            return Err(ApiError::not_found(
-                "session.not_found",
-                "session not found",
-            ));
-        }
+        ensure_session_present(sessions, &id).await?;
     }
     // `workspace` 是契约保留字段（工作区标识），本端点只按会话与 directory 覆写工作，不使用它。
     let SessionRecapQuery {

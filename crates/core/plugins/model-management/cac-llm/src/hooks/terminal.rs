@@ -148,6 +148,10 @@ fn resolve_failed(
     if output.abort {
         return Err(aborted_failure());
     }
+    // A timeout ends this call even if a failed hook supplied a replacement request.
+    if failure.category == core_contracts::ErrorCategory::Timeout {
+        return Ok(TerminalOutcome::Done(failure));
+    }
     if let Some(retry) = output.retry.filter(|_| allow_retry) {
         return Ok(TerminalOutcome::Retry {
             request: retry,

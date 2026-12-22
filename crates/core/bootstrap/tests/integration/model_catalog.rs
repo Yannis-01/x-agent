@@ -966,9 +966,7 @@ async fn assert_session_model(address: SocketAddr, id: &str, provider: &str, mod
         json!({"providerID":provider,"id":model}),
         "{body}"
     );
-    let saved = &body["metadata"]["current_model"];
-    assert_eq!(saved["provider_id"], provider, "{body}");
-    assert_eq!(saved["model_id"], model, "{body}");
+    assert!(body["metadata"].get("current_model").is_none(), "{body}");
 }
 
 #[tokio::test]
@@ -1282,7 +1280,7 @@ async fn empty_catalog_leaves_the_session_unselected_and_rejects_restore() {
     let (status, saved) = request(address, "GET", &format!("/api/v2/session/{id}"), None).await;
     assert_eq!(status, 200, "{saved}");
     assert!(
-        saved["model"].is_null() && saved["metadata"]["current_model"].is_null(),
+        saved["model"].is_null() && saved["metadata"].get("current_model").is_none(),
         "{saved}"
     );
     stop.send(()).unwrap();

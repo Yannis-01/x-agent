@@ -70,6 +70,8 @@ struct State {
     appends: usize,
     /// 为真时 `create_session` 一律失败：用于确认创建失败的错误映射。
     fail_create: bool,
+    /// 为真时 `session_exists` 一律失败：用于确认存在性查询失败不被当作“存在”。
+    fail_session_exists: bool,
     /// 为真时读取消息返回的修订号比写入路径认定的当前修订大 1：调用方按读到的修订提交时
     /// 必然得到修订冲突。用于驱动提交失败路径。
     stale_read_revision: bool,
@@ -98,6 +100,11 @@ impl FakeSession {
         let fake = Self::new();
         fake.locked().fail_create = true;
         fake
+    }
+
+    /// 让存在性查询一律失败的假会话存储。
+    pub fn fail_session_exists(&self) {
+        self.locked().fail_session_exists = true;
     }
 
     /// 登记会话，使读取与写入对该 `session_id` 可见。
@@ -227,6 +234,13 @@ impl SessionApi for FakeSession {
         &'a self,
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<bool, SessionError>> {
+        if self.locked().fail_session_exists {
+            return Box::pin(async {
+                Err(SessionError::Internal(
+                    "fake session existence query failed".into(),
+                ))
+            });
+        }
         let exists = self.locked().sessions.contains(session_id);
         Box::pin(async move { Ok(exists) })
     }

@@ -44,6 +44,15 @@ struct Mounted {
 impl Mounted {
     /// 挂载真实插件；`turns` 个完整轮次写进会话消息视图。
     async fn start(reply: Reply, turns: usize) -> Self {
+        let session = Arc::new(FakeSession::new());
+        let session_id = SessionId::from(SESSION_ID);
+        session.register(&session_id);
+        session.set_messages(conversation(turns));
+        Self::start_with_session(reply, session).await
+    }
+
+    /// 用调用方给定的会话假件挂载插件。
+    async fn start_with_session(reply: Reply, session: Arc<FakeSession>) -> Self {
         let calls = ModelCallLog::default();
         let catalog = Arc::new(fake_catalog(&[fake_model(
             "main",
@@ -54,10 +63,6 @@ impl Mounted {
         let runtime = Runtime::new(Handle::current());
         let ctx = runtime.context();
         let mut fibers = Vec::new();
-        let session = Arc::new(FakeSession::new());
-        let session_id = SessionId::from(SESSION_ID);
-        session.register(&session_id);
-        session.set_messages(conversation(turns));
         fibers.push(
             ctx.spawn(PreparedPlugin::prepare(FakeSessionPlugin, session).unwrap())
                 .await
@@ -221,6 +226,23 @@ async fn post_rejects_a_malformed_session_id() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_request");
     assert_eq!(body["error"]["error_code"], "session.invalid_request");
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn post_reports_unknown_session_and_existence_failure() {
+    let unknown = Arc::new(FakeSession::new());
+    let mounted = Mounted::start_with_session(Reply::Text("unused"), Arc::clone(&unknown)).await;
+    let (status, body) = send(&mounted.router(), request(SESSION_ID, "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "session.not_found");
+    mounted.dispose().await;
+
+    let failing = Arc::new(FakeSession::new());
+    failing.fail_session_exists();
+    let mounted = Mounted::start_with_session(Reply::Text("unused"), failing).await;
+    let (status, body) = send(&mounted.router(), request(SESSION_ID, "{}")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     mounted.dispose().await;
 }
 
