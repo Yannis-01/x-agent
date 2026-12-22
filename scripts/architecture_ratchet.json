@@ -77,7 +77,7 @@
     },
     {
       "crate": "crates/common/observability/sdk",
-      "lines": 1509,
+      "lines": 1510,
       "islands": 1,
       "pub_fanout": 1
     },
@@ -156,7 +156,7 @@
     },
     {
       "crate": "crates/core/bootstrap-plan",
-      "lines": 1040,
+      "lines": 1044,
       "islands": 3,
       "pub_fanout": 5
     },
@@ -200,7 +200,7 @@
     },
     {
       "crate": "crates/core/contracts/context-management-contracts",
-      "lines": 10006,
+      "lines": 10049,
       "islands": 4,
       "pub_fanout": 9
     },
@@ -412,7 +412,7 @@
     },
     {
       "crate": "crates/core/plugins/context-management/session-management",
-      "lines": 101959,
+      "lines": 102481,
       "islands": 3,
       "migration": "开发视图 §14.4：存储引擎归 storage、产品特性外移、非会话表迁出",
       "baseline_review": "!762 preempt-cancel 会话 HTTP 契约对齐；2026-12-20 随 !705 同步 master 核准",

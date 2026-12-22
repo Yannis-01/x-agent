@@ -62,7 +62,7 @@
       "pub_fanout": 0
     },
     "crates/common/observability/sdk": {
-      "lines": 1509,
+      "lines": 1510,
       "islands": 1,
       "pub_fanout": 1
     },
@@ -127,7 +127,7 @@
       "pub_fanout": 1
     },
     "crates/core/bootstrap-plan": {
-      "lines": 1040,
+      "lines": 1044,
       "islands": 2,
       "pub_fanout": 5
     },
@@ -162,7 +162,7 @@
       "pub_fanout": 5
     },
     "crates/core/contracts/context-management-contracts": {
-      "lines": 10006,
+      "lines": 10049,
       "islands": 2,
       "pub_fanout": 9
     },
@@ -337,7 +337,7 @@
       "pub_fanout": 2
     },
     "crates/core/plugins/context-management/session-management": {
-      "lines": 101959,
+      "lines": 102481,
       "islands": 3,
       "pub_fanout": 4
     },
