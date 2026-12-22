@@ -9,6 +9,7 @@ plugin_id = "http_server"
 logical_plugins = ["http_server"]
 
 [dependencies]
+agent-telemetry.workspace = true
 agent-observation = { path = "../../../../common/observability/sdk", features = ["runtime"] }
 tracing = "0.1"
 percent-encoding = "2"

@@ -84,6 +84,11 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 RecoveryPhase::Running,
             ) {
                 // 结算成“会话不可用”之前留下恢复端口的上游失败：运行报告只带稳定错误码。
+                agent_telemetry::event!(
+                    Warn,
+                    "session_unavailable",
+                    session_id = input.session_id.as_str(),
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = input.session_id.as_str(),

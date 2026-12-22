@@ -476,6 +476,11 @@ impl ContextRecap {
             match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Main) {
                 Ok(model) => return model,
                 Err(error) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "recap_session_model_unavailable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -528,6 +533,11 @@ impl ContextRecap {
         let messages = self.session_messages(session_id);
         if messages.is_empty() {
             // 内存消息缺失：转磁盘回退（AR-RECAP-04）。这是关键分支，单独留痕。
+            agent_telemetry::event!(
+                Info,
+                "recap_disk_fallback",
+                session_id = session_id.as_str()
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -542,6 +552,11 @@ impl ContextRecap {
         if turns < MIN_TURNS_FOR_RECAP {
             // 轮次与消息条数不是一回事：一次回复按内容块拆成多条消息，工具结果另算。
             // 把各类计数都留下，便于对照消息接口的返回定位「no turn」。
+            agent_telemetry::event!(
+                Debug,
+                "recap_insufficient_turns",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -590,6 +605,11 @@ impl ContextRecap {
             }
             Err(error) => {
                 // 设计稿：磁盘回退加载 IO 异常映射 `Failed`。
+                agent_telemetry::event!(
+                    Warn,
+                    "recap_transcript_read_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -610,6 +630,11 @@ impl ContextRecap {
             log_skipped(session_id, trigger, SKIP_EMPTY_TRANSCRIPT_DISK);
             return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));
         }
+        agent_telemetry::event!(
+            Debug,
+            "recap_disk_transcript_loaded",
+            session_id = session_id.as_str(),
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),
@@ -725,6 +750,11 @@ impl ContextRecap {
         let action = match reply {
             Ok(Ok(reply)) => reply.action,
             Ok(Err(failure)) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "recap_model_failed",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -738,6 +768,11 @@ impl ContextRecap {
                 )));
             }
             Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "recap_model_timed_out",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -748,6 +783,11 @@ impl ContextRecap {
             }
         };
         reply_text(action).inspect_err(|_| {
+            agent_telemetry::event!(
+                Warn,
+                "recap_reply_unusable",
+                session_id = session_id.as_str()
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -780,6 +820,11 @@ impl ContextRecap {
         match self.session.api.get_session_messages(session_id, None) {
             Ok(view) => view.messages,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "recap_session_messages_unavailable",
+                    session_id = session_id.as_str(),
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -825,6 +870,11 @@ impl ContextRecap {
         let signal = CancellationToken::new();
         // 单飞：自动路径拿不到凭证说明同会话已有回顾在途，本次跳过即可（不重试、不排队）。
         let Some(_guard) = self.try_begin_recap(session_id) else {
+            agent_telemetry::event!(
+                Debug,
+                "recap_generation_in_flight",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -922,6 +972,7 @@ pub fn build_window(
     match try_build_recap_messages(messages, meter) {
         Some(window) => window,
         None => {
+            agent_telemetry::event!(Debug, "recap_window_fallback");
             tracing::debug!(
                 target: LOG_TARGET,
                 input_messages = messages.len(),
@@ -1098,6 +1149,7 @@ fn measured_tokens(
     match meter.api.estimate_messages(messages, model) {
         Ok(tokens) => usize::try_from(tokens).unwrap_or(usize::MAX),
         Err(error) => {
+            agent_telemetry::event!(Debug, "recap_meter_fallback");
             tracing::debug!(
                 target: LOG_TARGET,
                 messages = messages.len(),
@@ -1243,6 +1295,11 @@ fn trigger_name(trigger: RecapTrigger) -> &'static str {
 /// 埋点实现是 tracing 结构化事件（见模块文档的映射表），只记会话、触发来源与操作 ID，不记
 /// 回顾内容。
 fn log_started(session_id: &SessionId, trigger: RecapTrigger, operation_id: &str) {
+    agent_telemetry::event!(
+        Info,
+        "recap_generation_started",
+        session_id = session_id.as_str()
+    );
     tracing::info!(
         target: LOG_TARGET,
         session_id = session_id.as_str(),
@@ -1256,6 +1313,7 @@ fn log_started(session_id: &SessionId, trigger: RecapTrigger, operation_id: &str
 ///
 /// 配置门控跳过（`auto_recap_disabled`）、轮次不足、磁盘路径的三个跳过分支与空消息都走这里。
 fn log_skipped(session_id: &SessionId, trigger: RecapTrigger, reason: &str) {
+    agent_telemetry::event!(Info, "recap_skipped", session_id = session_id.as_str());
     tracing::info!(
         target: LOG_TARGET,
         session_id = session_id.as_str(),
@@ -1276,32 +1334,41 @@ fn log_outcome(
     let session_id = session_id.as_str();
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     match result {
-        Ok(text) => tracing::info!(
-            target: LOG_TARGET,
-            session_id,
-            operation_id,
-            elapsed_ms,
-            text_chars = text.chars().count(),
-            result = "ok",
-            "recap_generation_finished"
-        ),
+        Ok(text) => {
+            agent_telemetry::event!(Info, "recap_generation_finished", session_id = &session_id);
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id,
+                operation_id,
+                elapsed_ms,
+                text_chars = text.chars().count(),
+                result = "ok",
+                "recap_generation_finished"
+            )
+        }
         // 中止不计失败，按设计稿发 skipped。
-        Err(RecapError::Aborted) => tracing::info!(
-            target: LOG_TARGET,
-            session_id,
-            operation_id,
-            elapsed_ms,
-            reason = "aborted",
-            "recap_skipped"
-        ),
-        Err(error) => tracing::warn!(
-            target: LOG_TARGET,
-            session_id,
-            operation_id,
-            elapsed_ms,
-            result = error_result(error),
-            "recap_generation_finished"
-        ),
+        Err(RecapError::Aborted) => {
+            agent_telemetry::event!(Info, "recap_skipped", session_id = &session_id);
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id,
+                operation_id,
+                elapsed_ms,
+                reason = "aborted",
+                "recap_skipped"
+            )
+        }
+        Err(error) => {
+            agent_telemetry::event!(Warn, "recap_generation_finished", session_id = &session_id);
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id,
+                operation_id,
+                elapsed_ms,
+                result = error_result(error),
+                "recap_generation_finished"
+            )
+        }
     }
 }
 

@@ -183,12 +183,14 @@ pub async fn read_compat_settings(
 /// 默认值继续工作。
 pub fn register_fields(registry: &ConfigSchemaRegistry) {
     if let Err(error) = registry.register_fields(skill_field_registration()) {
+        agent_telemetry::event!(Warn, "skill settings could not be registered");
         tracing::warn!(error = %error, "skill settings could not be registered");
     }
     if registry
         .register_fields(compatibility_field_registration())
         .is_err()
     {
+        agent_telemetry::event!(Warn, "compatibility asset settings could not be registered");
         tracing::warn!("compatibility asset settings could not be registered");
     }
 }

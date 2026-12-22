@@ -237,6 +237,7 @@ pub(crate) async fn record_metadata(
         .write_metadata(&location, metadata_for(plan, Utc::now(), worktree))
         .await
     {
+        agent_telemetry::event!(Warn, "the subagent metadata could not be persisted");
         tracing::warn!(
             target: crate::LOG_TARGET,
             agent_id = %plan.agent_id,
@@ -264,6 +265,10 @@ pub(crate) async fn record_terminal_metadata(
         Ok(Some(metadata)) => metadata,
         Ok(None) => return,
         Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "the subagent metadata could not be read before recording its terminal state",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 agent_id = %location.agent_id,
@@ -279,6 +284,10 @@ pub(crate) async fn record_terminal_metadata(
         ..existing
     };
     if let Err(error) = metadata_store.write_metadata(location, updated).await {
+        agent_telemetry::event!(
+            Warn,
+            "the subagent terminal state could not be persisted in its metadata",
+        );
         tracing::warn!(
             target: crate::LOG_TARGET,
             agent_id = %location.agent_id,

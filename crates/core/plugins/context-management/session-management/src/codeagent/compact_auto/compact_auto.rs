@@ -88,6 +88,11 @@ impl CompactAuto {
         // 会话不存在时整轮跳过：告警事件与跟踪状态都不该为一个不存在的会话产生，否则该 ID
         // 会留下永不回收的条目，并在连续失败后攒出一个打不开的熔断器。
         if !self.session_exists(&payload.session_id).await {
+            agent_telemetry::event!(
+                Debug,
+                "compact_auto_skipped_unknown_session",
+                session_id = &payload.session_id,
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %payload.session_id,
@@ -163,6 +168,11 @@ impl CompactAuto {
             .or_default()
             .abort_run(run_id);
         if cancelled {
+            agent_telemetry::event!(
+                Info,
+                "compact_auto_aborted_by_run",
+                session_id = &session_id
+            );
             tracing::info!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -188,6 +198,11 @@ impl CompactAuto {
         {
             Ok(Ok(exists)) => exists,
             Ok(Err(error)) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_auto_session_exists_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -197,6 +212,11 @@ impl CompactAuto {
                 false
             }
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_auto_session_service_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -264,6 +284,11 @@ impl CompactAuto {
         let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_auto_compact_service_unavailable",
+                    session_id = &payload.session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %payload.session_id,
@@ -278,6 +303,11 @@ impl CompactAuto {
         // agent loop 在这个生命周期里同步等待压缩完成；记下等待的起止，日志里才能把
         // 「轮次开始卡了多久」和 compact 主流程、模型调用的耗时对上。
         let waiting = Instant::now();
+        agent_telemetry::event!(
+            Info,
+            "compact_auto_turn_waiting",
+            session_id = &payload.session_id,
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = %payload.session_id,
@@ -313,6 +343,11 @@ impl CompactAuto {
         let succeeded = outcome.is_ok();
         self.record_outcome(&payload.session_id, &operation_id, tokens, outcome)
             .await;
+        agent_telemetry::event!(
+            Info,
+            "compact_auto_turn_resumed",
+            session_id = &payload.session_id,
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = %payload.session_id,
@@ -426,6 +461,11 @@ impl CompactAuto {
         let meter = match self.run.get::<ContextTokenMeterService>() {
             Ok(meter) => meter,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "compact_auto_meter_unavailable",
+                    session_id = &payload.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %payload.session_id,
@@ -457,6 +497,11 @@ impl CompactAuto {
                     true,
                 )
                 .map_err(|error| {
+                    agent_telemetry::event!(
+                        Debug,
+                        "compact_auto_token_estimate_failed",
+                        session_id = &payload.session_id,
+                    );
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = %payload.session_id,
@@ -472,6 +517,11 @@ impl CompactAuto {
                         .api
                         .get_effective_context_window_size(&payload.session_id, &payload.model)
                         .map_err(|error| {
+                            agent_telemetry::event!(
+                                Debug,
+                                "compact_auto_window_unavailable",
+                                session_id = &payload.session_id,
+                            );
                             tracing::debug!(
                                 target: LOG_TARGET,
                                 session_id = %payload.session_id,
@@ -489,6 +539,11 @@ impl CompactAuto {
             Ok(Some(measured)) => Some(measured),
             Ok(None) => None,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "compact_auto_meter_call_failed",
+                    session_id = &payload.session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %payload.session_id,
@@ -508,6 +563,11 @@ impl CompactAuto {
         let service = match self.run.get::<LlmRuntimeService>() {
             Ok(service) => service,
             Err(error) => {
+                agent_telemetry::event!(
+                    Debug,
+                    "compact_auto_llm_runtime_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -530,6 +590,11 @@ impl CompactAuto {
                 let api = match service.bind(context, routes.as_ref()) {
                     Ok(api) => api,
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Debug,
+                            "compact_auto_llm_bind_failed",
+                            session_id = &session_id,
+                        );
                         tracing::debug!(
                             target: LOG_TARGET,
                             session_id = %session_id,
@@ -580,6 +645,11 @@ impl CompactAuto {
                     TokenWarningStateChangedArgs { state },
                 ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_auto_warning_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -601,6 +671,11 @@ impl CompactAuto {
                     },
                 ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_auto_started_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -663,6 +738,11 @@ impl CompactAuto {
             }
         };
         if let Some((consecutive_failures, max_failures)) = opened {
+            agent_telemetry::event!(
+                Warn,
+                "compact_auto_breaker_opened",
+                session_id = &session_id
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -695,6 +775,11 @@ impl CompactAuto {
                         session_id, delta,
                     ))
             {
+                agent_telemetry::event!(
+                    Warn,
+                    "compact_auto_delta_publish_failed",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -722,6 +807,11 @@ impl CompactAuto {
                 session_id, ended,
             ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_auto_ended_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

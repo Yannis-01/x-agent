@@ -120,6 +120,7 @@ impl Plugin for SessionMetaTitlePlugin {
                 WorkspaceGlobalLanguage::new((*provider).clone(), Arc::clone(&session)),
             )),
             Err(error) => {
+                agent_telemetry::event!(Debug, "session_meta_title_settings_unavailable");
                 tracing::debug!(
                     target: LOG_TARGET,
                     error = %error,
@@ -199,6 +200,11 @@ fn mount_create_title(
             let title = title.clone();
             async move {
                 if let Err(error) = title.on_session_created(&session_id, &payload.params).await {
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_meta_title_create_failed",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -257,6 +263,11 @@ fn start_generation(
     let messages = match session.api.get_session_messages(&session_id, None) {
         Ok(view) => view.messages,
         Err(error) => {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_title_messages_unavailable",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -279,6 +290,11 @@ fn start_generation(
         }
     };
     if owner.spawn_task(generation).is_err() {
+        agent_telemetry::event!(
+            Debug,
+            "session_meta_title_generation_not_started",
+            session_id = session_id.as_str(),
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = session_id.as_str(),

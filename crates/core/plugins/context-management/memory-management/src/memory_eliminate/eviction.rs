@@ -167,6 +167,7 @@ fn delete_one(
                 .result
                 .errors
                 .push(format!("{}: {}", file.relative, error.kind()));
+            agent_telemetry::event!(Warn, "memory_eviction_unlink_failed");
             warn!(
                 target: "codeagent_memory_eliminate",
                 error_kind = ?error.kind(),

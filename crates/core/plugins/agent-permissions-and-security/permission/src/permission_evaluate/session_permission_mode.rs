@@ -347,6 +347,11 @@ impl SessionPermissionMode {
             Ok(next) => next,
             Err(_) if explicit.is_none() && target != DEFAULT_MODE_ID => {
                 // 保存的模式当前不可用：回退 default，并把回退结果保存。
+                agent_telemetry::event!(
+                    Error,
+                    "permission_mode_unavailable_fell_back_to_default",
+                    session_id = &session_id,
+                );
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     session_id,

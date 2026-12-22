@@ -138,6 +138,11 @@ impl PermissionApproval {
             match (self.prepare_effect)(id) {
                 Ok(start) => {
                     if let Err(error) = start() {
+                        agent_telemetry::event!(
+                            Error,
+                            "approval_maintenance_effect_start_failed",
+                            approval_id = &request_id,
+                        );
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             request_id = %request_id,
@@ -146,12 +151,19 @@ impl PermissionApproval {
                         );
                     }
                 }
-                Err(error) => tracing::error!(
-                    target: crate::LOG_TARGET,
-                            request_id = %request_id,
-                    error.type = approval_error_type(&error),
-                    "approval_maintenance_effect_prepare_failed"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(
+                        Error,
+                        "approval_maintenance_effect_prepare_failed",
+                        approval_id = &request_id,
+                    );
+                    tracing::error!(
+                        target: crate::LOG_TARGET,
+                                request_id = %request_id,
+                        error.type = approval_error_type(&error),
+                        "approval_maintenance_effect_prepare_failed"
+                    )
+                },
             }
         }
         Ok(())
@@ -304,6 +316,11 @@ impl PermissionApproval {
                 match (self.prepare_effect)(record.view.id.clone()) {
                     Ok(prepared) => (EffectPreparation::Queue, Some(prepared)),
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Error,
+                            "approval_reply_effect_prepare_failed",
+                            approval_id = &record.view.id,
+                        );
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             request_id = %record.view.id,
@@ -321,6 +338,11 @@ impl PermissionApproval {
                 }
             }
             _ => {
+                agent_telemetry::event!(
+                    Error,
+                    "approval_reply_effect_prepare_failed",
+                    approval_id = &record.view.id,
+                );
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     request_id = %record.view.id,
@@ -475,6 +497,11 @@ impl ManagePermissionApproval for PermissionApproval {
                 && let Some(start) = start
             {
                 if let Err(error) = start() {
+                    agent_telemetry::event!(
+                        Error,
+                        "approval_reply_effect_start_failed",
+                        approval_id = &result.request.id,
+                    );
                     tracing::error!(
                         target: crate::LOG_TARGET,
                         request_id = %result.request.id,

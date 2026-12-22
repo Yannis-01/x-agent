@@ -33,6 +33,11 @@ impl JsonlStore {
         let mut head = loaded.branch().cloned();
         while let Some(current) = head {
             if levels.len() > MAX_BRANCH_DEPTH {
+                agent_telemetry::event!(
+                    Warn,
+                    "branch baseline chain exceeds the supported depth; truncating",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: crate::codeagent::transcript_jsonl::store::LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -43,6 +48,11 @@ impl JsonlStore {
             }
             let parent = SessionId::new(current.parent_session_id.clone());
             if !visited.insert(parent.clone()) {
+                agent_telemetry::event!(
+                    Warn,
+                    "branch baseline cycle detected; truncating",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: crate::codeagent::transcript_jsonl::store::LOG_TARGET,
                     session_id = session_id.as_str(),

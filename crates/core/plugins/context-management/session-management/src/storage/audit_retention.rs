@@ -44,9 +44,18 @@ impl SqliteStore {
                 .await
                 {
                     Ok(Ok(0)) => {}
-                    Ok(Ok(pruned)) => tracing::debug!(pruned, "expired audit batch pruned"),
-                    Ok(Err(_)) => tracing::warn!("audit retention transaction failed"),
-                    Err(_) => tracing::warn!("audit retention worker failed"),
+                    Ok(Ok(pruned)) => {
+                        agent_telemetry::event!(Debug, "expired audit batch pruned");
+                        tracing::debug!(pruned, "expired audit batch pruned")
+                    }
+                    Ok(Err(_)) => {
+                        agent_telemetry::event!(Warn, "audit retention transaction failed");
+                        tracing::warn!("audit retention transaction failed")
+                    }
+                    Err(_) => {
+                        agent_telemetry::event!(Warn, "audit retention worker failed");
+                        tracing::warn!("audit retention worker failed")
+                    }
                 }
             }
         })

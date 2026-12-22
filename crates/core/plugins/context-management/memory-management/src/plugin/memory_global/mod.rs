@@ -70,6 +70,10 @@ impl Plugin for MemoryGlobalPlugin {
                     context
                         .defer("memory-global agents_md section", move || async move {
                             if let Err(error) = prompt.api.unregister_section(handle) {
+                                agent_telemetry::event!(
+                                    Warn,
+                                    "memory_global_section_unregister_failed",
+                                );
                                 warn!(error = ?error, "memory_global_section_unregister_failed");
                             }
                             Ok::<_, Infallible>(())
@@ -77,6 +81,7 @@ impl Plugin for MemoryGlobalPlugin {
                         .map_err(io::Error::other)?;
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "memory_global_section_register_failed");
                     warn!(error = ?error, "memory_global_section_register_failed");
                 }
             }

@@ -74,6 +74,7 @@ impl LoopEngine {
         emitted: Result<(), cordis_plugin_sdk::DispatchError>,
     ) {
         if let Err(error) = emitted {
+            agent_telemetry::event!(Debug, "runtime_event_emit_failed");
             tracing::debug!(
                 target: super::LOG_TARGET,
                 event,

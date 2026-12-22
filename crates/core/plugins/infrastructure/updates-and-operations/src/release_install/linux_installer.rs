@@ -197,6 +197,10 @@ pub(super) fn cleanup_execution_directories(updates: &Path) {
                 .is_ok_and(|mark| mark == b"v1")
             && let Err(error) = fs::remove_dir_all(entry.path())
         {
+            agent_telemetry::event!(
+                Warn,
+                "could not remove interrupted installer work directory"
+            );
             tracing::warn!(target: "codeagent_updates", kind = ?error.kind(), "could not remove interrupted installer work directory");
         }
     }

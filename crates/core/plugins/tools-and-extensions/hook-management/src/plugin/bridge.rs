@@ -209,6 +209,7 @@ async fn run_user_prompt_submit(
         match serde_json::from_value::<Prompt>(updated) {
             Ok(prompt) => return UserPromptOutcome::Rewrite(prompt),
             Err(error) => {
+                agent_telemetry::event!(Warn, "hook.prompt_update_invalid");
                 tracing::warn!("hook.prompt_update_invalid");
                 let _ = error;
             }
@@ -236,6 +237,7 @@ async fn run_user_prompt_submit(
             })
             .await;
         if !matches!(outcome, Ok(Ok(()))) {
+            agent_telemetry::event!(Warn, "hook.session_title_save_failed");
             tracing::warn!("hook.session_title_save_failed");
         }
     }
@@ -412,6 +414,7 @@ pub(super) fn register(
                 );
                 let batch = super::event_result(&engine, req.clone()).await;
                 if engine.0.deliver_notification(&req, batch).await.is_err() {
+                    agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
                     tracing::warn!("hook.notification_delivery_failed");
                 }
                 next.run(payload).await
@@ -452,6 +455,7 @@ pub(super) fn register(
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "hook.session_settings_preparation_failed");
                 tracing::warn!("hook.session_settings_preparation_failed");
             }
             let batch = super::event_result(&engine, req.clone()).await;
@@ -461,6 +465,7 @@ pub(super) fn register(
                 .await
                 .is_err()
             {
+                agent_telemetry::event!(Warn, "hook.notification_delivery_failed");
                 tracing::warn!("hook.notification_delivery_failed");
             }
             engine
@@ -653,6 +658,7 @@ pub(super) fn register(
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(Warn, "hook.settings_refresh_failed");
                     tracing::warn!("hook.settings_refresh_failed");
                 }
                 let mut batch = super::event_result(&engine, request.clone()).await;
@@ -860,6 +866,7 @@ pub(super) fn register(
                     }
                     // 改写只能在输入准入阶段生效；本路径已过该阶段，无法换输入。
                     UserPromptOutcome::Rewrite(_) => {
+                        agent_telemetry::event!(Warn, "hook.prompt_update_too_late");
                         tracing::warn!("hook.prompt_update_too_late");
                     }
                     UserPromptOutcome::Continue => {}

@@ -102,6 +102,11 @@ impl HistoryPruner {
         let view = match self.session.api.get_session_messages(session_id, None) {
             Ok(view) => view,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "history_prune_session_view_unavailable",
+                    session_id = &session_id,
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -193,12 +198,19 @@ impl HistoryPruner {
                     freed_tokens += group.freed_tokens;
                     splice_message_rows(&mut projected, &group.message_id, &group.rows);
                 }
-                Err(error) => tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "history_prune_write_back_failed"
-                ),
+                Err(error) => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "history_prune_write_back_failed",
+                        session_id = &session_id,
+                    );
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = %session_id,
+                        error = ?error,
+                        "history_prune_write_back_failed"
+                    )
+                }
             }
         }
         // 统计只报成功写回的部分；一条都没写回时调用方按 noop 处理。

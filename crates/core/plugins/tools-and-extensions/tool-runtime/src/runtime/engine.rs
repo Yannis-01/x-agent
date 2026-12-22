@@ -147,7 +147,10 @@ impl RuntimeEngine {
             }
         };
         NotificationTail {
-            future: Some(Box::pin(agent_observation::inherit_context(attempt))),
+            future: Some(Box::pin(
+                agent_telemetry::Scope::current()
+                    .during(agent_observation::inherit_context(attempt)),
+            )),
             permit: Some(permit),
             observation,
             outcome,
@@ -1201,6 +1204,18 @@ impl Call {
                 Ok(ToolOutcome::Deferred { .. }) => OperationOutcome::Abandoned,
                 Err(error) => super::diagnostics::error_outcome(error),
             };
+            agent_telemetry::event!(
+                Debug,
+                "tool_call_finished",
+                call_id = self.call.call_id.as_str(),
+                optional_session_id = self
+                    .context
+                    .request()
+                    .session_id
+                    .as_ref()
+                    .map(|id| id.as_str()),
+                duration_ms = self.created.elapsed().as_millis() as u64,
+            );
             tracing::debug!(
                 target: super::LOG_TARGET,
                 call_id = %super::observation::call_id(self.call.call_id.as_str()),

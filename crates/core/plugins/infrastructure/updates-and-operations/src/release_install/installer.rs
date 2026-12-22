@@ -274,6 +274,7 @@ impl ReleaseInstall {
         if let Err(error) = std::fs::remove_file(self.installer_path(kind))
             && error.kind() != io::ErrorKind::NotFound
         {
+            agent_telemetry::event!(Warn, "could not remove staged installer");
             tracing::warn!(target: "codeagent_updates", kind = ?error.kind(), "could not remove staged installer");
         }
     }

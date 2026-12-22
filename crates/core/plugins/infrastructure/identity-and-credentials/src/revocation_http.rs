@@ -109,6 +109,10 @@ async fn logout(
                     && let Some(Extension(OnLogout(refresh))) = refresh
                     && refresh(&crate::token_digest(secret)).is_err()
                 {
+                    agent_telemetry::event!(
+                        Warn,
+                        "could not refresh resident discovery after logout",
+                    );
                     tracing::warn!("could not refresh resident discovery after logout");
                 }
                 Ok::<_, CredentialError>(revoked)

@@ -10,6 +10,7 @@ plugin_id = "subagent_management"
 logical_plugins = ["subagent_management"]
 
 [dependencies]
+agent-telemetry.workspace = true
 codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 configuration-and-feature-flags-contracts = { workspace = true }
 context-management-contracts = { workspace = true }

@@ -66,10 +66,22 @@ async fn export_schema(
     let status = engine.export_user_schema().await.ok();
     if status != previous {
         match status {
-            Some(SchemaExport::Occupied) => tracing::warn!(
-                "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved"
-            ),
-            None => tracing::warn!("User settings schema export failed and will be retried"),
+            Some(SchemaExport::Occupied) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved",
+                );
+                tracing::warn!(
+                    "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved"
+                )
+            }
+            None => {
+                agent_telemetry::event!(
+                    Warn,
+                    "User settings schema export failed and will be retried",
+                );
+                tracing::warn!("User settings schema export failed and will be retried")
+            }
             Some(SchemaExport::Current) => {}
         }
     }
@@ -181,6 +193,10 @@ impl UserGlobalSettings {
                 Ok(model) => model,
                 Err(_) => {
                     // The write already succeeded, so it must not be retried as a failed write.
+                    agent_telemetry::event!(
+                        Warn,
+                        "Could not read the launcher preference after a model change",
+                    );
                     tracing::warn!("Could not read the launcher preference after a model change");
                     return Ok(committed);
                 }
@@ -465,6 +481,7 @@ impl Plugin for SettingsPlugin {
         let lease = engine.watch_lease();
         let stop = ctx.cancellation();
         if engine.initialize_user_settings().await.is_err() {
+            agent_telemetry::event!(Warn, "User settings file initialization failed");
             tracing::warn!("User settings file initialization failed");
         }
         // Establish the baseline before the first external file change.

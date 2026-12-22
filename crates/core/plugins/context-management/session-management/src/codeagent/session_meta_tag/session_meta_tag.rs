@@ -99,6 +99,11 @@ impl SessionMetaTag {
             None => reject("tag must be a string"),
         };
         if let MetaChangeDecision::Reject { reason } = &decision {
+            agent_telemetry::event!(
+                Debug,
+                "session_meta_tag_write_rejected",
+                session_id = payload.session_id.as_str(),
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = payload.session_id.as_str(),

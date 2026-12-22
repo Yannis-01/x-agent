@@ -23,6 +23,7 @@ impl TrustStore {
     /// 读取用户层配置，写入时用它的层哈希做并发校验。
     async fn layer(&self) -> Result<ConfigLayer, WorkspaceError> {
         self.provider.read_user().await.map_err(|error| {
+            agent_telemetry::event!(Warn, "workspace_trust_settings_failed");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 error_type = settings_error_type(&error),
@@ -71,6 +72,7 @@ impl TrustStore {
             )
             .await;
         if let Err(error) = &written {
+            agent_telemetry::event!(Warn, "workspace_trust_settings_failed");
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 error_type = settings_error_type(error),

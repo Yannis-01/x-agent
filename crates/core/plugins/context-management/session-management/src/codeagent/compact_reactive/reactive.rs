@@ -179,6 +179,7 @@ impl CompactReactive {
             Err(reason) => return self.stopped(session_id, attempt, reason),
         };
         let round = self.locate_round(session_id).await;
+        agent_telemetry::event!(Info, "compact_reactive_triggered", session_id = &session_id);
         tracing::info!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -235,6 +236,7 @@ impl CompactReactive {
     ) -> Option<Continuation> {
         match outcome {
             CompactOutcome::Shrunk => {
+                agent_telemetry::event!(Info, "compact_reactive_retry", session_id = &session_id);
                 tracing::info!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -251,6 +253,7 @@ impl CompactReactive {
 
     /// 记录恢复到此为止的原因；这是唯一把超限错误交回运行的地方。
     fn stopped(&self, session_id: &SessionId, attempt: u32, reason: &str) -> Option<Continuation> {
+        agent_telemetry::event!(Warn, "compact_reactive_stopped", session_id = &session_id);
         tracing::warn!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -271,6 +274,11 @@ impl CompactReactive {
         trim_step: usize,
     ) -> TrimReport {
         let report = self.trim_session(session_id, before, budget).await;
+        agent_telemetry::event!(
+            Info,
+            "compact_reactive_trim_finished",
+            session_id = &session_id
+        );
         tracing::info!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -357,6 +365,11 @@ impl CompactReactive {
                 );
                 if !aborted {
                     // 日志只记错误码，不记错误正文。
+                    agent_telemetry::event!(
+                        Warn,
+                        "compact_reactive_manual_takeover_failed",
+                        session_id = &session_id,
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = %session_id,
@@ -632,6 +645,11 @@ impl CompactReactive {
         operation_id: String,
     ) -> Result<CompactSummary, CompactError> {
         let compact = self.run.get::<CompactService>().map_err(|_| {
+            agent_telemetry::event!(
+                Warn,
+                "compact_reactive_compact_service_unavailable",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -736,6 +754,11 @@ impl CompactReactive {
                     },
                 ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_reactive_started_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -759,6 +782,11 @@ impl CompactReactive {
                     },
                 ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_reactive_delta_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
@@ -801,6 +829,11 @@ impl CompactReactive {
                     },
                 ))
         {
+            agent_telemetry::event!(
+                Warn,
+                "compact_reactive_ended_publish_failed",
+                session_id = &session_id,
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

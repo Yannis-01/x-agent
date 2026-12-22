@@ -331,6 +331,7 @@ fn now_ms() -> u64 {
 impl CordisMetaEvents {
     fn emit<E: Event>(&self, payload: E::Args) {
         if let Err(error) = self.ctx.emit::<E>(payload) {
+            agent_telemetry::event!(Warn, "session_meta_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = E::NAME,
@@ -363,6 +364,11 @@ impl MetaEventPort for CordisMetaEvents {
                             match slot.lock() {
                                 Ok(mut slot) => *slot = Some(args),
                                 Err(_) => {
+                                    agent_telemetry::event!(
+                                        Warn,
+                                        "session_meta_change_override_lost",
+                                        session_id = &session_id,
+                                    );
                                     tracing::warn!(
                                         target: LOG_TARGET,
                                         session_id = %session_id,
@@ -382,6 +388,11 @@ impl MetaEventPort for CordisMetaEvents {
                         Ok(mut slot) => slot.take(),
                         Err(_) => {
                             // 同上：终值槽中毒后拿不到终值，本次改写按 `Allow` 处理。
+                            agent_telemetry::event!(
+                                Warn,
+                                "session_meta_change_override_lost",
+                                session_id = &session_id,
+                            );
                             tracing::warn!(
                                 target: LOG_TARGET,
                                 session_id = %session_id,
@@ -428,6 +439,7 @@ impl MetaEventPort for CordisMetaEvents {
         Box::pin(async move {
             let envelope = envelope_for::<SessionMetaCreateEvent, _>(session_id, payload);
             if let Err(error) = self.ctx.parallel::<SessionMetaCreateEvent>(envelope).await {
+                agent_telemetry::event!(Warn, "session_meta_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionMetaCreateEvent::NAME,

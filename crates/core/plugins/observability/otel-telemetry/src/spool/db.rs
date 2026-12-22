@@ -149,13 +149,21 @@ impl Db {
                 requests.push((Signal::Trace, route, bytes, live));
             }
             if let Some(route) = keys.logs
-                && let Some(body) = self.encoder.logs(spans)
+                && let Some(body) = self.encoder.logs(spans, Vec::new())
             {
                 requests.push((Signal::Logs, route, body, None));
             }
             if let Some(route) = keys.metrics {
                 requests.push((Signal::Metrics, route, self.encoder.metrics(spans), None));
             }
+        }
+        // A business event is a log only. It must never increment operation counters
+        // or produce a phantom span, even for a batch containing no lifecycle events.
+        if let Some(route) = keys.logs
+            && !batch.logs.is_empty()
+            && let Some(body) = self.encoder.logs(&[], std::mem::take(&mut batch.logs))
+        {
+            requests.push((Signal::Logs, route, body, None));
         }
         let send = !requests.is_empty();
         let tx = self

@@ -279,6 +279,7 @@ pub fn rebuild_index(memory_dir: &str) -> Result<(), MemoryError> {
         if let Ok(parsed) = parse_experience_frontmatter(&text)
             && !parsed.unknown_fields.is_empty()
         {
+            agent_telemetry::event!(Warn, "memory_experience_frontmatter_unknown_fields");
             warn!(
                 field_count = parsed.unknown_fields.len(),
                 "memory_experience_frontmatter_unknown_fields"

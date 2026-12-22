@@ -509,6 +509,10 @@ impl JsonlStore {
                     Ok(state) => Some(state.file.clone()),
                     Err(TranscriptError::DeleteFenced { .. }) => None,
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "repairing adopted transcript failed; reading it without registering",
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             path = %file.display(),
@@ -575,6 +579,10 @@ impl JsonlStore {
             Ok(state) => Some(state.file.clone()),
             Err(TranscriptError::DeleteFenced { .. }) => None,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "repairing adopted sub session transcript failed; reading it without registering",
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     path = %file.display(),
@@ -639,6 +647,11 @@ impl JsonlStore {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.layout.project_dir(working_directory)),
             None => {
+                agent_telemetry::event!(
+                    Warn,
+                    "parent transcript not found; deriving the subagent transcript from the working directory",
+                    session_id = session_id.as_str(),
+                );
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
@@ -1289,6 +1302,11 @@ fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
 
 /// 删除栅栏命中后"尽力删除"失败：只记文件名与稳定的错误类别，不记全路径与错误原文。
 fn log_cleanup_failure(session_id: &SessionId, path: &Path, error: &std::io::Error) {
+    agent_telemetry::event!(
+        Warn,
+        "created_transcript_file_cleanup_failed",
+        session_id = session_id.as_str(),
+    );
     tracing::warn!(
         target: LOG_TARGET,
         session_id = session_id.as_str(),

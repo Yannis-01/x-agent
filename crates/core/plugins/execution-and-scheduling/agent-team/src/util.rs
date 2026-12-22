@@ -42,6 +42,10 @@ pub(crate) fn permission_mode(name: Option<&str>) -> Option<PermissionMode> {
         "bypassPermissions" | "bypass_permissions" => PermissionMode::BypassPermissions,
         "auto" => PermissionMode::Auto,
         other => {
+            agent_telemetry::event!(
+                Warn,
+                "the session permission mode is unknown; falling back to the session default mode",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 permission_mode = other,

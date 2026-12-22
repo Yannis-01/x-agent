@@ -668,6 +668,7 @@ impl SkillCatalog {
         for pattern in patterns {
             // 解析不了的模式在设计里已经被忽略；走到这里说明它只在运行时才暴露问题。
             if builder.add_line(None, pattern).is_err() {
+                agent_telemetry::event!(Warn, "skill path pattern ignored");
                 tracing::warn!(pattern = %pattern, "skill path pattern ignored");
                 return false;
             }
@@ -847,6 +848,7 @@ impl SkillCatalog {
                     }
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "skill provider skipped");
                     tracing::warn!(provider_id = id, error = %error, "skill provider skipped");
                 }
             }
@@ -985,6 +987,7 @@ impl SkillCatalogBackend for SkillCatalog {
                     skipped.extend(scan.skipped);
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "skill provider skipped");
                     tracing::warn!(provider_id = id, error = %error, "skill provider skipped");
                     skipped.push((format!("{} source", provider.scope()), error.to_string()));
                 }
@@ -1433,6 +1436,7 @@ fn walk(
             Err(error) => {
                 // 不记录完整路径：它包含用户主目录或项目位置。作用域加上条目名
                 // 足以定位是哪一项出了问题。
+                agent_telemetry::event!(Warn, "skill entry skipped");
                 tracing::warn!(
                     scope = %scope,
                     entry = ?path.file_name().and_then(|name| name.to_str()),
@@ -1516,6 +1520,7 @@ fn directory_name(path: &Path) -> Option<String> {
 }
 
 fn report_skipped(file: &Path, name: &str, error: AssetError) {
+    agent_telemetry::event!(Warn, "skill skipped");
     tracing::warn!(
         entry = ?file.file_name().and_then(|name| name.to_str()),
         name = %name,
@@ -1558,6 +1563,7 @@ fn load_skill(
         .collect();
     let (fields, report) = parse_skill_fields(&frontmatter);
     for issue in &report.issues {
+        agent_telemetry::event!(Warn, "skill field ignored");
         tracing::warn!(
             scope = %scope,
             name = %name,
@@ -1641,6 +1647,7 @@ fn read_states(path: Option<&Path>) -> Result<BTreeMap<String, SkillState>, Exte
         Err(error) => {
             // 状态文件只有一个，文件名足以识别；不记录它的目录，也不记录可能
             // 带有路径的系统错误文本，只记录错误类型。
+            agent_telemetry::event!(Warn, "skill state unreadable");
             tracing::warn!(
                 file = ?path.file_name().and_then(|name| name.to_str()),
                 kind = ?error.kind(),
@@ -1666,6 +1673,7 @@ fn read_states(path: Option<&Path>) -> Result<BTreeMap<String, SkillState>, Exte
             .filter(|(_, state)| *state != SkillState::On)
             .collect()),
         Ok(state) => {
+            agent_telemetry::event!(Warn, "skill state version unsupported");
             tracing::warn!(version = state.version, "skill state version unsupported");
             Err(ExtensionError::Unavailable(format!(
                 "skill state file has unsupported version {}",
@@ -1674,6 +1682,7 @@ fn read_states(path: Option<&Path>) -> Result<BTreeMap<String, SkillState>, Exte
         }
         Err(error) => {
             // 只记录 JSON 错误的类别，不记录路径；解析器的消息不包含文件内容。
+            agent_telemetry::event!(Warn, "skill state ignored");
             tracing::warn!(
                 file = ?path.file_name().and_then(|name| name.to_str()),
                 category = ?error.classify(),

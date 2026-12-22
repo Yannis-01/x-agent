@@ -127,6 +127,7 @@ impl WriteEngine {
         self.inner.fenced_dirs.write().unwrap().push(dir.clone());
         queues.retain(|file, queue| {
             if file.starts_with(&dir) {
+                agent_telemetry::event!(Debug, "dropped queued batch: delete fenced");
                 tracing::debug!(
                     target: LOG_TARGET,
                     path = %file.display(),
@@ -256,6 +257,7 @@ impl WriteEngine {
         let mut first_error = None;
         for (file, batch) in batches {
             if fenced_by(&fenced, &file) {
+                agent_telemetry::event!(Debug, "dropped queued batch: delete fenced");
                 tracing::debug!(
                     target: LOG_TARGET,
                     path = %file.display(),
@@ -304,6 +306,7 @@ impl WriteEngine {
                 }
                 continue;
             };
+            agent_telemetry::event!(Error, "append failed; rejecting the rest of the batch");
             tracing::error!(
                 target: LOG_TARGET,
                 path = %file.display(),
@@ -387,6 +390,10 @@ fn write_chunk(
     let original_len = file.metadata()?.len();
     if let Err(error) = writer.write_all(bytes) {
         if let Err(truncate_error) = truncate_to(file, path, original_len) {
+            agent_telemetry::event!(
+                Debug,
+                "rolling back a failed append failed; a partial line may remain",
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 path = %path.display(),

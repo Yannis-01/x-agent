@@ -37,6 +37,7 @@ impl MemoryEliminateEventEmitter for ContextEmitter {
             ))
             .is_err()
         {
+            agent_telemetry::event!(Warn, "memory_eliminate_delete_event_dispatch_failed");
             warn!("memory_eliminate_delete_event_dispatch_failed");
         }
     }
@@ -96,6 +97,7 @@ impl Plugin for MemoryEliminatePlugin {
         if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>()
             && let Err(error) = registry.register_fields(field_registration())
         {
+            agent_telemetry::event!(Warn, "memory_eliminate_settings_registration_failed");
             warn!(error = %error, "memory_eliminate_settings_registration_failed");
         }
         let config = read_eviction_config(provider.as_deref()).await;

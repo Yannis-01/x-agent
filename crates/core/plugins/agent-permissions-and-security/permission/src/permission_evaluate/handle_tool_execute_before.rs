@@ -142,6 +142,13 @@ pub async fn handle_tool_execute_before(
     input: &ToolPolicyInput,
 ) -> Result<PreToolDecision, PermissionError> {
     let call = input.call();
+    agent_telemetry::event!(
+        Info,
+        "permission_evaluation_triggered",
+        session_id = input.caller().session_id(),
+        optional_turn_id = input.origin().turn_id().map(|id| id.as_str()),
+        call_id = call.call_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         event = "tool.execute.before",
@@ -175,6 +182,14 @@ pub async fn handle_tool_execute_before(
     {
         Ok(summary) => summary,
         Err(error) => {
+            agent_telemetry::event!(
+                Error,
+                "permission_evaluation_failed",
+                session_id = input.caller().session_id(),
+                optional_turn_id = input.origin().turn_id().map(|id| id.as_str()),
+                call_id = call.call_id.as_str(),
+                error_type = permission_error_type(&error),
+            );
             tracing::error!(
                 target: crate::LOG_TARGET,
                 session_id = %input.caller().session_id(),
@@ -187,6 +202,13 @@ pub async fn handle_tool_execute_before(
             return Err(error);
         }
     };
+    agent_telemetry::event!(
+        Info,
+        "permission_decided",
+        session_id = input.caller().session_id(),
+        optional_turn_id = input.origin().turn_id().map(|id| id.as_str()),
+        call_id = call.call_id.as_str(),
+    );
     tracing::info!(
         target: crate::LOG_TARGET,
         session_id = %input.caller().session_id(),

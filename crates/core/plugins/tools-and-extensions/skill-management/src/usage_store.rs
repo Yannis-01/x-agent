@@ -97,6 +97,7 @@ impl ConfigUsageStore {
                 Request::Refresh => self.reload().await,
             };
             if let Err(error) = result {
+                agent_telemetry::event!(Warn, "skill usage could not be recorded");
                 tracing::warn!(%error, "skill usage could not be recorded");
             }
         }
@@ -106,9 +107,11 @@ impl ConfigUsageStore {
     /// 失败只记录日志：已有的记录仍然可以继续累加，旧文件留到下次启动再迁。
     pub(crate) async fn initialize(&self) {
         if let Err(error) = self.reload().await {
+            agent_telemetry::event!(Warn, "skill usage could not be read");
             tracing::warn!(%error, "skill usage could not be read");
         }
         if let Err(error) = self.move_earlier_records().await {
+            agent_telemetry::event!(Warn, "earlier skill usage records could not be moved");
             tracing::warn!(%error, "earlier skill usage records could not be moved");
         }
     }

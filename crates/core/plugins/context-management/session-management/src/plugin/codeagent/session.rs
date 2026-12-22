@@ -305,6 +305,7 @@ impl Plugin for SessionPlugin {
             )?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            agent_telemetry::event!(Info, "session_http_endpoints_not_registered");
             tracing::info!(
                 target: LOG_TARGET,
                 plugin_name = SessionService::NAME,
@@ -328,6 +329,7 @@ struct CordisEventSink {
 impl CordisEventSink {
     fn emit<E: Event>(&self, payload: E::Args) {
         if let Err(error) = self.ctx.emit::<E>(payload) {
+            agent_telemetry::event!(Warn, "session_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = E::NAME,
@@ -381,6 +383,7 @@ impl SessionEventSink for CordisEventSink {
             // 登记显示事实（目录、创建时刻、请求标题），供之后的关闭/删除通知带出。
             session_facts::record_created(&self.facts, &envelope);
             if let Err(error) = self.ctx.parallel::<SessionCreatedEvent>(envelope).await {
+                agent_telemetry::event!(Warn, "session_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCreatedEvent::NAME,
@@ -406,6 +409,7 @@ impl SessionEventSink for CordisEventSink {
                 .parallel::<SessionStateRestoredEvent>(envelope)
                 .await
             {
+                agent_telemetry::event!(Warn, "session_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionStateRestoredEvent::NAME,
@@ -505,6 +509,7 @@ impl SessionEventSink for CordisEventSink {
                 ))
                 .await
             {
+                agent_telemetry::event!(Warn, "session_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionDeletedEvent::NAME,

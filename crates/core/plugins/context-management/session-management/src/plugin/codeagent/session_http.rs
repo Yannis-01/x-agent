@@ -299,6 +299,7 @@ async fn activate(
     if let Err(error) =
         root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: Some(next) })
     {
+        agent_telemetry::event!(Warn, "active_session_changed_publish_failed");
         tracing::warn!(
             target: LOG_TARGET,
             error = %error,
@@ -356,6 +357,7 @@ fn clear_active_if_current(active: &ActiveSessionService, root: &Context, sessio
     if let Err(error) =
         root.emit::<ActiveSessionChangedEvent>(ActiveSessionChanged { active: None })
     {
+        agent_telemetry::event!(Warn, "active_session_changed_publish_failed");
         tracing::warn!(
             target: LOG_TARGET,
             error = %error,

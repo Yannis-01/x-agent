@@ -409,6 +409,11 @@ async fn persist_requested_model(
         return;
     }
     let Ok(writer) = generation.root.get::<TranscriptModelWriter>() else {
+        agent_telemetry::event!(
+            Debug,
+            "prompt_model_selection_service_unavailable",
+            session_id = &session_id,
+        );
         tracing::debug!(session_id, "prompt_model_selection_service_unavailable");
         return;
     };
@@ -422,12 +427,26 @@ async fn persist_requested_model(
         .await;
     match written {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(
-            session_id,
-            error = ?error,
-            "prompt_model_selection_not_persisted"
-        ),
-        Err(_) => tracing::warn!(session_id, "prompt_model_selection_service_unavailable"),
+        Ok(Err(error)) => {
+            agent_telemetry::event!(
+                Warn,
+                "prompt_model_selection_not_persisted",
+                session_id = &session_id,
+            );
+            tracing::warn!(
+                session_id,
+                error = ?error,
+                "prompt_model_selection_not_persisted"
+            )
+        }
+        Err(_) => {
+            agent_telemetry::event!(
+                Warn,
+                "prompt_model_selection_service_unavailable",
+                session_id = &session_id,
+            );
+            tracing::warn!(session_id, "prompt_model_selection_service_unavailable")
+        }
     }
 }
 

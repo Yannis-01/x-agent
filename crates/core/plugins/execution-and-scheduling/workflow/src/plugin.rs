@@ -102,10 +102,18 @@ pub async fn mount(
     use crate::workflow::layout::WorkspaceLayout;
 
     let Some(jobs) = optional::<TaskJobsService>(context) else {
+        agent_telemetry::event!(
+            Warn,
+            "the task jobs service is absent; the workflow tool and routes are skipped",
+        );
         tracing::warn!("the task jobs service is absent; the workflow tool and routes are skipped");
         return Ok(());
     };
     let Some(subagent) = optional::<SubagentService>(context) else {
+        agent_telemetry::event!(
+            Warn,
+            "the subagent service is absent; the workflow tool and routes are skipped",
+        );
         tracing::warn!("the subagent service is absent; the workflow tool and routes are skipped");
         return Ok(());
     };
@@ -141,6 +149,10 @@ pub async fn mount(
         crate::workflow::api::http::register(context, &http_registrar, Arc::clone(&service))
             .map_err(|_| WorkflowMountError::RouteRegistration)?;
     } else {
+        agent_telemetry::event!(
+            Warn,
+            "the http server service is absent; the workflow routes are skipped",
+        );
         tracing::warn!("the http server service is absent; the workflow routes are skipped");
     }
     let cancellation = context.cancellation();

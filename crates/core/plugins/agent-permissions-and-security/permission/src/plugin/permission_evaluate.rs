@@ -66,6 +66,7 @@ where
     let dispatch = match context.dispatch::<E>(EventRouting::Broadcast, args, DispatchMode::Emit) {
         Ok(dispatch) => dispatch,
         Err(_) => {
+            agent_telemetry::event!(Error, "permission_event_publish_failed");
             tracing::error!(
                 target: crate::LOG_TARGET,
                 event = E::NAME,
@@ -76,6 +77,7 @@ where
         }
     };
     if let Err(_) = dispatch.emit_contained(|_| {}) {
+        agent_telemetry::event!(Error, "permission_event_publish_failed");
         tracing::error!(
             target: crate::LOG_TARGET,
             event = E::NAME,
@@ -139,6 +141,7 @@ impl Plugin for PermissionEvaluatePlugin {
             if let Err(_) = registry.register_fields(
                 crate::permission_evaluate::read_permission_settings::permission_field_registration(),
             ) {
+                agent_telemetry::event!(Error, "permission_config_fields_registration_failed");
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     "permission_config_fields_registration_failed"
@@ -242,6 +245,11 @@ impl Plugin for PermissionEvaluatePlugin {
                     None,
                     payload,
                 );
+                agent_telemetry::event!(
+                    Info,
+                    "permission_mode_changed",
+                    session_id = &snapshot.session_id,
+                );
                 tracing::info!(
                     target: crate::LOG_TARGET,
                     session_id = %snapshot.session_id,
@@ -285,6 +293,11 @@ impl Plugin for PermissionEvaluatePlugin {
                         scope.workspace.as_deref(),
                         payload,
                     );
+                    agent_telemetry::event!(
+                        Info,
+                        "permission_rules_updated",
+                        session_id = scope.session.as_str(),
+                    );
                     tracing::info!(
                         target: crate::LOG_TARGET,
                         session_id = scope.session.as_str(),
@@ -317,6 +330,7 @@ impl Plugin for PermissionEvaluatePlugin {
                 .unwrap_or_default();
             // 配置读取失败不阻止插件启动：该目录的规则为空，下次判断时会重新加载。
             if let Err(_) = rule_sync.load_directory(directory.to_owned()).await {
+                agent_telemetry::event!(Error, "permission_rules_initial_load_failed");
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     "permission_rules_initial_load_failed"
@@ -404,6 +418,7 @@ impl Plugin for PermissionEvaluatePlugin {
                     let rule_sync = rule_sync.clone();
                     async move {
                         if let Err(_) = rule_sync.reload_changed_settings(&change).await {
+                            agent_telemetry::event!(Error, "permission_rules_reload_failed");
                             tracing::error!(
                                 target: crate::LOG_TARGET,
                                 "permission_rules_reload_failed"
@@ -533,6 +548,11 @@ impl Plugin for PermissionEvaluatePlugin {
                     None,
                     properties,
                 );
+                agent_telemetry::event!(
+                    Info,
+                    "working_directories_updated",
+                    session_id = &session_id,
+                );
                 tracing::info!(
                     target: crate::LOG_TARGET,
                     session_id,
@@ -557,6 +577,11 @@ impl Plugin for PermissionEvaluatePlugin {
                         .remove_session_permission_modes(session_id.clone())
                         .await
                     {
+                        agent_telemetry::event!(
+                            Error,
+                            "permission_session_modes_cleanup_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             session_id = session_id.as_str(),
@@ -564,6 +589,11 @@ impl Plugin for PermissionEvaluatePlugin {
                         );
                     }
                     if let Err(_) = session_rules.remove_session_rules(&session_id).await {
+                        agent_telemetry::event!(
+                            Error,
+                            "permission_session_rules_cleanup_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             session_id = session_id.as_str(),
@@ -585,6 +615,11 @@ impl Plugin for PermissionEvaluatePlugin {
                 let run = envelope.properties.run_id.to_string();
                 async move {
                     if let Err(_) = rules.remove_run_rules(&session, &run).await {
+                        agent_telemetry::event!(
+                            Error,
+                            "permission_run_rules_cleanup_failed",
+                            session_id = session.as_str(),
+                        );
                         tracing::error!(
                             target: crate::LOG_TARGET,
                             session_id = session.as_str(),

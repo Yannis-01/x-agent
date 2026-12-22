@@ -61,6 +61,7 @@ impl ReleaseQueryRuntime {
         let suppressed = match online.install.silent_suppressed() {
             Ok(suppressed) => suppressed,
             Err(error) => {
+                agent_telemetry::event!(Warn, "could not read silent update state");
                 tracing::warn!(target: "codeagent_updates", kind = ?error.kind(), "could not read silent update state");
                 return;
             }
@@ -139,11 +140,13 @@ impl ReleaseQueryRuntime {
                 }
                 Ok(_) | Err(UpdateError::Retired | UpdateError::StateConflict) => return,
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "silent update failed");
                     tracing::warn!(target: "codeagent_updates", code = error.code(), "silent update failed");
                     false
                 }
             };
             if let Err(error) = online.install.record_silent_result(success) {
+                agent_telemetry::event!(Warn, "could not record silent update result");
                 tracing::warn!(target: "codeagent_updates", kind = ?error.kind(), "could not record silent update result");
             }
             return;

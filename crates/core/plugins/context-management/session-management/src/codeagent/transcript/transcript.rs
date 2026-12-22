@@ -895,6 +895,7 @@ fn report_conflict(
     conflict_event: &'static str,
 ) -> Result<(), StoreError> {
     if matches!(&result, Err(StoreError::AlreadyRegistered { .. })) {
+        agent_telemetry::event!(Warn, "transcript_backend_registration_conflict");
         tracing::warn!(target: LOG_TARGET, backend_kind = %kind, "{conflict_event}");
     }
     result.map(|_| ())

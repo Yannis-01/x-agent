@@ -107,6 +107,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
                 session_id, payload,
             ))
         {
+            agent_telemetry::event!(Warn, "session_worktree_cwd_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,
@@ -128,6 +129,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
                 .parallel::<SessionCwdChangeSyncEvent>(envelope)
                 .await
             {
+                agent_telemetry::event!(Warn, "session_worktree_cwd_sync_event_emit_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCwdChangeSyncEvent::NAME,
@@ -144,6 +146,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
                 envelope_for::<SessionWorktreeEnterEvent, _>(session_id, payload),
             )
         {
+            agent_telemetry::event!(Warn, "session_worktree_enter_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeEnterEvent::NAME,
@@ -160,6 +163,7 @@ impl SessionWorktreeHost for CordisWorktreeHost {
                 session_id, payload,
             ))
         {
+            agent_telemetry::event!(Warn, "session_worktree_exit_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionWorktreeExitEvent::NAME,
@@ -242,6 +246,10 @@ fn register_settings(context: &PluginRunContext) -> Option<Arc<SettingsProvider>
         _ => {
             // An optional settings failure must not remove the tool escape guard
             // or make an unrelated owner's configuration authoritative.
+            agent_telemetry::event!(
+                Warn,
+                "Using default worktree settings because schema registration failed.",
+            );
             tracing::warn!(target: LOG_TARGET, "Using default worktree settings because schema registration failed.");
             return None;
         }

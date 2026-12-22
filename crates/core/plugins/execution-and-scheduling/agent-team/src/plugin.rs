@@ -318,6 +318,7 @@ impl Plugin for AgentTeamPlugin {
                     loop {
                         interval.tick().await;
                         if let Err(error) = watchdog.reap_stale_members_as().await {
+                            agent_telemetry::event!(Warn, "the team liveness scan failed");
                             tracing::warn!(
                                 target: crate::LOG_TARGET,
                                 code = error.code(),
@@ -327,10 +328,17 @@ impl Plugin for AgentTeamPlugin {
                     }
                 });
                 if timer.is_err() {
+                    agent_telemetry::event!(Warn, "the team liveness timer could not be scheduled");
                     tracing::warn!("the team liveness timer could not be scheduled");
                 }
             }
-            Err(_) => tracing::warn!("the team progress listeners could not be registered"),
+            Err(_) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the team progress listeners could not be registered",
+                );
+                tracing::warn!("the team progress listeners could not be registered")
+            },
         }
         // 任务历史保留期：启动时清理一次，此后每 24 小时一次。
         let history_team = Arc::clone(&team);
@@ -340,6 +348,7 @@ impl Plugin for AgentTeamPlugin {
             loop {
                 interval.tick().await;
                 if let Err(error) = history_team.prune_task_history_as().await {
+                    agent_telemetry::event!(Warn, "the task history retention scan failed");
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         code = error.code(),
@@ -349,12 +358,17 @@ impl Plugin for AgentTeamPlugin {
             }
         });
         if history_timer.is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "the task history retention timer could not be scheduled",
+            );
             tracing::warn!("the task history retention timer could not be scheduled");
         }
         // 存活状态 Mapper 要看的是同一份团队端口（同一个协调器实例）。
         let mapper_team: Arc<dyn agent_team_contracts::team::AgentTeam> = Arc::clone(&team_port);
         // 计划退出拦截：团队成员调 ExitPlanMode 时改成 Ask，由权限插件走审批。
         if crate::team::plan::register(&context, Arc::clone(&team_port)).is_err() {
+            agent_telemetry::event!(Warn, "the plan exit listener could not be registered");
             tracing::warn!("the plan exit listener could not be registered");
         }
         // HTTP 层还要一份团队端口：工具定义会拿走 `team_port` 的最后一份，路由需要自己的克隆。
@@ -362,6 +376,10 @@ impl Plugin for AgentTeamPlugin {
 
         // 4. 会话销毁清理：本会话登记的团队由这两个事件收尾（三时机里的第一时机）。
         if register_session_cleanup(&context, Arc::clone(&team)).is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "the team session cleanup listeners could not be registered",
+            );
             tracing::warn!("the team session cleanup listeners could not be registered");
         }
 
@@ -414,6 +432,10 @@ impl Plugin for AgentTeamPlugin {
                 match crate::team::attachments::register(service, source) {
                     Ok(handle) => Some(handle),
                     Err(error) => {
+                        agent_telemetry::event!(
+                            Warn,
+                            "the team context attachment section could not be registered",
+                        );
                         tracing::warn!(
                             target: crate::LOG_TARGET,
                             code = error.code(),
@@ -425,6 +447,10 @@ impl Plugin for AgentTeamPlugin {
             }
             None => {
                 // 设计 §7.5：服务缺席时整块跳过，只留一条 WARN。
+                agent_telemetry::event!(
+                    Warn,
+                    "the context attachments service is absent; the team attachments are skipped",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     "the context attachments service is absent; the team attachments are skipped"
@@ -441,6 +467,10 @@ impl Plugin for AgentTeamPlugin {
                 team: mapper_team,
             };
             if crate::team::attachments::register_mappers(&context, services).is_err() {
+                agent_telemetry::event!(
+                    Warn,
+                    "the team attachment mappers could not be registered",
+                );
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     "the team attachment mappers could not be registered"
@@ -477,6 +507,10 @@ impl Plugin for AgentTeamPlugin {
             // (a) 注销四个工具：先撤注册面，新的调用不再被受理。
             for registration in &cleanup_registrations {
                 if cleanup_runtime.unregister(registration).is_err() {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a team tool registration could not be withdrawn on dispose",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         "a team tool registration could not be withdrawn on dispose"
@@ -490,6 +524,10 @@ impl Plugin for AgentTeamPlugin {
                     .await
                     .is_err()
                 {
+                    agent_telemetry::event!(
+                        Warn,
+                        "a team tool registration could not be drained on dispose",
+                    );
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         "a team tool registration could not be drained on dispose"
@@ -533,6 +571,7 @@ impl Plugin for AgentTeamPlugin {
         let sweep = context.spawn_task(async move {
             match sweep_team.sweep_orphans_as().await {
                 Ok(deleted) if !deleted.is_empty() => {
+                    agent_telemetry::event!(Info, "orphan teams were reclaimed at startup");
                     tracing::info!(
                         teams = deleted.len(),
                         "orphan teams were reclaimed at startup"
@@ -540,11 +579,13 @@ impl Plugin for AgentTeamPlugin {
                 }
                 Ok(_) => {}
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "the startup orphan team sweep failed");
                     tracing::warn!(code = error.code(), "the startup orphan team sweep failed");
                 }
             }
         });
         if sweep.is_err() {
+            agent_telemetry::event!(Warn, "the startup orphan team sweep could not be scheduled");
             tracing::warn!("the startup orphan team sweep could not be scheduled");
         }
         Ok(())
@@ -586,6 +627,10 @@ fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
     match flags {
         Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, false),
         None => {
+            agent_telemetry::event!(
+                Warn,
+                "the feature flag service is absent; the team tools stay off",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 feature = TEAM_FEATURE,
@@ -644,17 +689,31 @@ fn register_session_cleanup(
 /// 处理残留目录。
 async fn reclaim_session_teams(team: &TeamCoordinator, session_id: &core_contracts::SessionId) {
     match team.reclaim_session_teams_as(session_id).await {
-        Ok(reclaimed) if !reclaimed.is_empty() => tracing::info!(
-            session_id = session_id.as_str(),
-            teams = reclaimed.len(),
-            "the teams of a closed session were reclaimed"
-        ),
+        Ok(reclaimed) if !reclaimed.is_empty() => {
+            agent_telemetry::event!(
+                Info,
+                "the teams of a closed session were reclaimed",
+                session_id = session_id.as_str(),
+            );
+            tracing::info!(
+                session_id = session_id.as_str(),
+                teams = reclaimed.len(),
+                "the teams of a closed session were reclaimed"
+            )
+        },
         Ok(_) => {}
-        Err(error) => tracing::warn!(
-            session_id = session_id.as_str(),
-            code = error.code(),
-            "the teams of a closed session could not be reclaimed"
-        ),
+        Err(error) => {
+            agent_telemetry::event!(
+                Warn,
+                "the teams of a closed session could not be reclaimed",
+                session_id = session_id.as_str(),
+            );
+            tracing::warn!(
+                session_id = session_id.as_str(),
+                code = error.code(),
+                "the teams of a closed session could not be reclaimed"
+            )
+        },
     }
 }
 
@@ -682,6 +741,10 @@ fn register_tool(
 async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistration]) {
     for registration in registrations {
         if runtime.unregister(registration).is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "a team tool registration could not be withdrawn after a failed assembly",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 "a team tool registration could not be withdrawn after a failed assembly"
@@ -690,6 +753,10 @@ async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistr
     }
     for registration in registrations {
         if runtime.drain_registration(registration).await.is_err() {
+            agent_telemetry::event!(
+                Warn,
+                "a team tool registration could not be drained after a failed assembly",
+            );
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 "a team tool registration could not be drained after a failed assembly"

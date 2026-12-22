@@ -284,6 +284,11 @@ impl Session {
                             result
                         }
                     });
+                    agent_telemetry::event!(
+                        Warn,
+                        "session_edit_truncated_after_persist_failure",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),

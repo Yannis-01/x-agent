@@ -93,6 +93,11 @@ impl Session {
             match self.get_session(session_id).await {
                 Ok(session) => session.info.time.created,
                 Err(_) => {
+                    agent_telemetry::event!(
+                        Debug,
+                        "session_restore_created_at_unavailable",
+                        session_id = session_id.as_str(),
+                    );
                     tracing::debug!(
                         target: super::session::LOG_TARGET,
                         session_id = session_id.as_str(),
@@ -190,6 +195,11 @@ impl Session {
         } = restored;
         // 汇总后只记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
         if dropped_unreadable > 0 {
+            agent_telemetry::event!(
+                Debug,
+                "transcript_entry_dropped_on_restore",
+                session_id = session_id.as_str(),
+            );
             tracing::debug!(
                 target: super::session::LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -209,6 +219,11 @@ impl Session {
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
         // 会话"变新"。都没有可靠时间时记 0（未知），不伪造当前时刻。
         if created_at_ms == 0 {
+            agent_telemetry::event!(
+                Warn,
+                "session_created_at_unavailable",
+                session_id = session_id.as_str(),
+            );
             tracing::warn!(
                 target: super::session::LOG_TARGET,
                 session_id = session_id.as_str(),

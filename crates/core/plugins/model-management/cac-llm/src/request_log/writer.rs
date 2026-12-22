@@ -132,6 +132,7 @@ impl Queue {
                     sent
                 }
                 Err(error) => {
+                    agent_telemetry::event!(Warn, "model request recorder could not start");
                     tracing::warn!(
                         error.type = ?error.kind(),
                         "model request recorder could not start"
@@ -198,6 +199,7 @@ impl Writer {
         if let Err(error) = self.write(entry) {
             self.write_failures = self.write_failures.saturating_add(1);
             if self.write_failures.is_power_of_two() {
+                agent_telemetry::event!(Warn, "model request recording failed");
                 tracing::warn!(
                     error.type = ?error.kind(),
                     write_failures = self.write_failures,

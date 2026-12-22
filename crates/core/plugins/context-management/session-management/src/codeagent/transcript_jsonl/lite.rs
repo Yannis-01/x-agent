@@ -140,6 +140,10 @@ fn scan_project_dir(
         };
         let session_id = SessionId::from(stem);
         if validate_session_id(&session_id).is_err() {
+            agent_telemetry::event!(
+                Debug,
+                "skipped non-session file: file name is not a session id",
+            );
             tracing::debug!(
                 target: LOG_TARGET,
                 path = %path.display(),
@@ -362,6 +366,7 @@ fn scan_file_legacy(
 }
 
 fn log_no_parseable_record(path: &Path, size: u64) {
+    agent_telemetry::event!(Debug, "skipped transcript file: no parseable record");
     tracing::debug!(
         target: LOG_TARGET,
         path = %path.display(),
@@ -649,6 +654,7 @@ fn scan_error(path: &Path, reason: impl fmt::Display) -> TranscriptError {
 
 /// 单文件 IO 错误的诊断：该文件被跳过，不影响其他文件。
 fn log_skip(path: &Path, error: &io::Error) {
+    agent_telemetry::event!(Debug, "skipped transcript file: read failed");
     tracing::debug!(
         target: LOG_TARGET,
         path = %path.display(),

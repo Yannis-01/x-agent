@@ -320,6 +320,7 @@ impl SessionStatusline {
         };
         // 判定放在读到配置之后、启动进程之前：没有配置命令时不产生信任查询。
         if !directory_trusted(self.trust.as_deref(), directory).await {
+            agent_telemetry::event!(Warn, "session_statusline_command_not_executed");
             tracing::warn!(
                 target: LOG_TARGET,
                 reason = "untrusted_workspace",

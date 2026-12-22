@@ -167,6 +167,7 @@ fn pump(inner: &Arc<Inner>) {
             .min_by_key(|(_, since)| *since)
             .map(|(session, _)| session);
         if selected.is_some() {
+            agent_telemetry::event!(Debug, "hook.queue.fairness_boost");
             tracing::debug!("hook.queue.fairness_boost");
         }
         for _ in 0..if selected.is_some() { 0 } else { rounds } {

@@ -124,6 +124,11 @@ impl Plugin for SessionMediaPlugin {
                 let media = media.clone();
                 async move {
                     if let Err(error) = media.purge_session_media(&session_id).await {
+                        agent_telemetry::event!(
+                            Warn,
+                            "session_media_purge_failed",
+                            session_id = session_id.as_str(),
+                        );
                         tracing::warn!(
                             target: LOG_TARGET,
                             session_id = session_id.as_str(),
@@ -142,6 +147,10 @@ impl Plugin for SessionMediaPlugin {
         }
         let interval = input.enforce_interval.unwrap_or(DEFAULT_ENFORCE_INTERVAL);
         if interval.is_zero() {
+            agent_telemetry::event!(
+                Warn,
+                "session_media_enforcement_interval_is_zero; using default",
+            );
             tracing::warn!(
                 target: LOG_TARGET,
                 "session_media_enforcement_interval_is_zero; using default"

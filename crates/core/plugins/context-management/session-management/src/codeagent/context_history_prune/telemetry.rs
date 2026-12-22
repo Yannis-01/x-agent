@@ -18,6 +18,7 @@ pub const LOG_TARGET: &str = "codeagent_context_history_prune";
 
 /// 已裁剪：档位、释放量、软/硬计数；投影只作用于本次请求，不落盘。
 pub fn applied(session_id: &SessionId, result: &HistoryPruneResult) {
+    agent_telemetry::event!(Info, "history_prune_projected", session_id = &session_id);
     tracing::info!(
         target: LOG_TARGET,
         event = "context.history_prune.applied",
@@ -36,6 +37,11 @@ pub fn applied(session_id: &SessionId, result: &HistoryPruneResult) {
 ///
 /// 错误文本来自计量服务，只放错误类别不放消息内容。
 pub fn estimate_failed(session_id: &SessionId, error: &str) {
+    agent_telemetry::event!(
+        Warn,
+        "history_prune_estimate_unavailable",
+        session_id = &session_id
+    );
     tracing::warn!(
         target: LOG_TARGET,
         event = "context.history_prune.noop",
@@ -61,6 +67,7 @@ pub fn cycle_reset(
         CycleResetReason::CompactCompleted | CycleResetReason::ManualCompactCompleted
     );
     if info_level {
+        agent_telemetry::event!(Info, "history_prune_cycle_reset", session_id = &session_id);
         tracing::info!(
             target: LOG_TARGET,
             event = "context.history_prune.cycle_reset",
@@ -74,6 +81,7 @@ pub fn cycle_reset(
             "history_prune_cycle_reset"
         );
     } else {
+        agent_telemetry::event!(Debug, "history_prune_cycle_reset", session_id = &session_id);
         tracing::debug!(
             target: LOG_TARGET,
             event = "context.history_prune.cycle_reset",

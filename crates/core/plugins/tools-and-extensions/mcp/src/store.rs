@@ -474,6 +474,10 @@ impl ProviderSettings {
         let mut document: Value = match serde_json::from_str(&text) {
             Ok(document) => document,
             Err(error) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "earlier local MCP servers could not be read from the settings file",
+                );
                 tracing::warn!(
                     %error,
                     "earlier local MCP servers could not be read from the settings file"
@@ -710,6 +714,7 @@ fn read_opencode_sources(
             })
         })();
         if source.is_none() {
+            agent_telemetry::event!(Warn, "OpenCode MCP configuration skipped");
             tracing::warn!(
                 entry = ?path.file_name().and_then(|name| name.to_str()),
                 "OpenCode MCP configuration skipped"
@@ -963,6 +968,10 @@ impl ConfigStore for LocalConfigStore {
                 entries.insert(name.to_owned(), entry);
             }
             Err(poisoned) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the in-memory MCP registry is unavailable; the entry was not stored",
+                );
                 tracing::warn!(
                     "the in-memory MCP registry is unavailable; the entry was not stored"
                 );
@@ -998,6 +1007,10 @@ impl ConfigStore for LocalConfigStore {
                 }
             }
             Err(poisoned) => {
+                agent_telemetry::event!(
+                    Warn,
+                    "the in-memory MCP registry is unavailable; the entry was not removed",
+                );
                 tracing::warn!(
                     "the in-memory MCP registry is unavailable; the entry was not removed"
                 );
@@ -1064,6 +1077,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
     let replaced = written.and_then(|()| replace_file(&temporary, path));
     if let Err(error) = replaced {
         if let Err(cleanup) = std::fs::remove_file(&temporary) {
+            agent_telemetry::event!(Warn, "the temporary configuration file cannot be removed");
             tracing::warn!(kind = ?cleanup.kind(), "the temporary configuration file cannot be removed");
         }
         return Err(error.into());

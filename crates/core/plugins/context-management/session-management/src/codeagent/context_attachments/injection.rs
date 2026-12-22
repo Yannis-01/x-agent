@@ -86,6 +86,11 @@ impl ContextAttachments {
                 DropReason::Duplicate => duplicate += 1,
             }
         }
+        agent_telemetry::event!(
+            Debug,
+            "attachment_injection_dropped",
+            session_id = &session_id
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,
@@ -109,6 +114,11 @@ impl ContextAttachments {
         let Some(attachment_type) = attachment_type.filter(|_| unmetered > 0) else {
             return;
         };
+        agent_telemetry::event!(
+            Debug,
+            "attachment_estimate_unavailable",
+            session_id = &session_id
+        );
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,

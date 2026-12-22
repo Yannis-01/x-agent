@@ -136,6 +136,7 @@ fn warn_on_cleanup(result: io::Result<()>) {
     if let Err(error) = result
         && error.kind() != io::ErrorKind::NotFound
     {
+        agent_telemetry::event!(Warn, "could not clean filesystem staging entry");
         tracing::warn!(
             target: "codeagent_observability",
             kind = ?error.kind(),

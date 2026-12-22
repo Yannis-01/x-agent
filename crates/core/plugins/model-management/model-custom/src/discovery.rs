@@ -76,6 +76,7 @@ impl RefreshReport {
         let succeeded = self.succeeded + project.succeeded;
         let failed = self.failed + project.failed;
         if failed > 0 {
+            agent_telemetry::event!(Warn, "Some model catalogs could not be refreshed");
             tracing::warn!(
                 succeeded,
                 failed,
@@ -242,6 +243,7 @@ impl RemoteModelsFetcher {
     }
 
     async fn fetch(&self) -> io::Result<CatalogSnapshot> {
+        agent_telemetry::event!(Debug, "fetching the custom model catalog from the gateway");
         tracing::debug!("fetching the custom model catalog from the gateway");
         let mut snapshot = CatalogSnapshot {
             fetched_at: Some(OffsetDateTime::now_utc()),
@@ -550,6 +552,7 @@ impl ActiveModelDiscovery {
                 }
                 Ok(None) => {}
                 Err(_) => {
+                    agent_telemetry::event!(Warn, "could not read the custom model catalog");
                     tracing::warn!("could not read the custom model catalog");
                     return None;
                 }
@@ -564,6 +567,7 @@ impl ActiveModelDiscovery {
     async fn persist(&self, current: &mut RefreshState, registration: &ProviderRegistration) {
         let Some(cache) = &self.cache else { return };
         let Ok(row) = self.fetcher.row(&current.snapshot, registration) else {
+            agent_telemetry::event!(Warn, "could not encode the custom model catalog");
             tracing::warn!("could not encode the custom model catalog");
             return;
         };
@@ -573,7 +577,13 @@ impl ActiveModelDiscovery {
             match cache.write(&self.key, &row, || self.is_active()).await {
                 Ok(true) => current.persisted = Some(row),
                 Ok(false) if !self.is_active() => {}
-                _ => tracing::warn!("could not confirm the custom model catalog write"),
+                _ => {
+                    agent_telemetry::event!(
+                        Warn,
+                        "could not confirm the custom model catalog write",
+                    );
+                    tracing::warn!("could not confirm the custom model catalog write")
+                }
             }
         }
     }
@@ -594,6 +604,7 @@ impl ActiveModelDiscovery {
             }
             Err(error) => {
                 current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+                agent_telemetry::event!(Warn, "could not discover remote custom models");
                 tracing::warn!(kind = ?error.kind(), "could not discover remote custom models");
                 Ok(restored)
             }
@@ -691,6 +702,7 @@ impl ActiveModelDiscovery {
                 Err(_) => {
                     failed = true;
                     current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+                    agent_telemetry::event!(Warn, "could not refresh the custom model catalog");
                     tracing::warn!("could not refresh the custom model catalog");
                     None
                 }
@@ -723,6 +735,7 @@ impl ActiveModelDiscovery {
         if result.is_err() {
             current.initialized = false;
             current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+            agent_telemetry::event!(Warn, "could not refresh the custom model catalog");
             tracing::warn!("could not refresh the custom model catalog");
         }
         if refresh_due {
