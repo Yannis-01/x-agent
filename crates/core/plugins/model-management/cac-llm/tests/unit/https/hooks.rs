@@ -321,21 +321,30 @@ async fn before_hook_blocks_the_request_with_a_custom_error() {
 
 #[tokio::test]
 async fn failed_hook_rewrites_the_request_body_and_retries() {
-    assert_failed_hook_retries(false, None).await;
+    assert_failed_hook_retries(false, None, http::StatusCode::INTERNAL_SERVER_ERROR).await;
 }
 
 #[tokio::test]
 async fn failed_hook_with_agent_preference_counts_each_attempt_once() {
-    assert_failed_hook_retries(true, None).await;
+    assert_failed_hook_retries(true, None, http::StatusCode::INTERNAL_SERVER_ERROR).await;
 }
 
 #[tokio::test]
 async fn custom_hook_retry_obeys_the_shared_budget_even_without_agent_preferences() {
-    assert_failed_hook_retries(false, Some(0)).await;
-    assert_failed_hook_retries(false, Some(1)).await;
+    assert_failed_hook_retries(false, Some(0), http::StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_failed_hook_retries(false, Some(1), http::StatusCode::INTERNAL_SERVER_ERROR).await;
 }
 
-async fn assert_failed_hook_retries(with_agent_preference: bool, retries: Option<u32>) {
+#[tokio::test]
+async fn timeout_does_not_consume_the_shared_hook_retry_budget() {
+    assert_failed_hook_retries(false, Some(1), http::StatusCode::GATEWAY_TIMEOUT).await;
+}
+
+async fn assert_failed_hook_retries(
+    with_agent_preference: bool,
+    retries: Option<u32>,
+    status: http::StatusCode,
+) {
     let started = Arc::new(AtomicUsize::new(0));
     let retried = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -354,7 +363,7 @@ async fn assert_failed_hook_retries(with_agent_preference: bool, retries: Option
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(body.to_vec());
                 if calls.fetch_add(1, Ordering::AcqRel) == 0 {
-                    return (http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+                    return (status, "boom").into_response();
                 }
                 Sse::new(stream::iter(sse_frames("ok"))).into_response()
             }
@@ -444,6 +453,17 @@ async fn assert_failed_hook_retries(with_agent_preference: bool, retries: Option
     };
     let source = crate::reasoning_policy::scope_stream(preference, source);
     let chunks: Vec<_> = with_attempt_observer(observer, source.collect()).await;
+    if status == http::StatusCode::GATEWAY_TIMEOUT {
+        assert!(
+            matches!(chunks.last(), Some(Chunk::Finish(Err(e))) if e.category == core_contracts::ErrorCategory::Timeout)
+        );
+        assert_eq!(budget.unwrap().remaining(), 1);
+        assert_eq!(retried.load(Ordering::Acquire), 0);
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert!(recv.try_recv().is_err());
+        server.abort();
+        return;
+    }
     if let Some(budget) = budget {
         assert_eq!(budget.remaining(), 0);
     }
