@@ -151,7 +151,10 @@ impl StartupStorage {
                     match backup_recovery::recover_with_deletion_fence(data_dir, &deletion_fence) {
                         Ok(recovered) => recovered,
                         Err(failure) => {
-                            tracing::warn!(%failure, "could not open maintenance backup");
+                            tracing::warn!(
+                                { "error.type" = crate::service::io_error_type(&failure) },
+                                "could not open maintenance backup"
+                            );
                             None
                         }
                     }
@@ -163,7 +166,10 @@ impl StartupStorage {
                     return Err(error);
                 };
                 // 备份以只读方式接入。原主库及其 WAL 和 SHM 留待检查。
-                tracing::info!(image = ?recovered.path.file_name(), "using verified backup for maintenance");
+                tracing::info!(
+                    completed_at_unix_seconds = recovered.manifest.completed_at_unix_seconds,
+                    "using verified backup for maintenance"
+                );
                 backup_status.record(recovered.manifest);
                 (recovered.store, Some(started))
             }
