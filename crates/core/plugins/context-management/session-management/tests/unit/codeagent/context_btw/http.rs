@@ -86,9 +86,9 @@ impl Mounted {
         )
         .await;
         // 需要确认会话是否存在的形态挂一个会话服务：`UnknownSession` 不登记会话。
-        if matches!(setup, Setup::Restorable | Setup::UnknownSession) {
+        if !matches!(setup, Setup::Unconfirmable) {
             let session = Arc::new(FakeSession::new());
-            if setup == Setup::Restorable {
+            if matches!(setup, Setup::Open | Setup::Restorable) {
                 session.register(&SessionId::from(SESSION_ID));
             }
             fibers.push(

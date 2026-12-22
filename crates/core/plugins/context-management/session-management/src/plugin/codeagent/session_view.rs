@@ -10,7 +10,7 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{ParentType, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::{session_slug, validate_session_id};
-use cordis_plugin_sdk::Context;
+use cordis_plugin_sdk::{Context, ServiceRef};
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::responses::session::{
@@ -82,6 +82,35 @@ pub(super) async fn ensure_session_open(
         .await
         .map_err(session_error)?;
     Ok(())
+}
+
+/// 经可选服务引用确认会话存在，并在存在时尝试恢复登记（忽略恢复失败）。
+///
+/// 会话不存在返回 404；存在性查询本身失败按内部错误返回，不能当作“存在”放行。
+pub(super) async fn ensure_session_present(
+    sessions: &ServiceRef<SessionService>,
+    session_id: &SessionId,
+) -> Result<(), ApiError> {
+    let sid = session_id.clone();
+    let exists = sessions
+        .call_async(move |service, _| async move {
+            if !service.api.session_exists(&sid).await? {
+                return Ok::<bool, SessionError>(false);
+            }
+            let _ = service.api.open_session(&sid, None, None).await;
+            Ok(true)
+        })
+        .await
+        .map_err(|_| ApiError::internal("session read failed"))?
+        .map_err(session_error)?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(
+            "session.not_found",
+            "session not found",
+        ))
+    }
 }
 
 /// SDK 将两个计数声明为 f64。沿用整数输出，避免小数后缀及大整数精度损失。
