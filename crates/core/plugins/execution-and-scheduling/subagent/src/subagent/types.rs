@@ -64,9 +64,9 @@ pub struct DispatchRecord {
 
 /// 派发层算出的执行计划：执行层只读它，不再回查定义目录。
 ///
-/// 一次派发一份计划，四种执行形态（同步、后台、继承型、静默 fork）共用同一个结构：形态之外的
-/// 差异由执行实现按 [`DispatchPlan::form`] 选取，计划本身不再分支。`depth` 与
-/// `parent_agent_id` 是嵌套判定的依据，派生一次少查一次台账。
+/// 一次派发一份计划，三种执行形态（同步、后台、继承型）共用同一个结构：形态之外的差异由执行
+/// 实现按 [`DispatchPlan::form`] 选取，计划本身不再分支。静默与否由 [`DispatchPlan::is_silent`]
+/// 回答，同样不额外分支形态。`depth` 与 `parent_agent_id` 是嵌套判定的依据，派生一次少查一次台账。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DispatchPlan {
     /// 本次派发分配的子代理标识。
@@ -113,9 +113,12 @@ impl DispatchPlan {
     /// 这次派发是否静默：不写 meta、不登记任务、不发通知、不写派发台账文件。
     ///
     /// 判断收在这里而不是散落在各执行器里：写入口（元数据、台账落盘）与协调器都只读这一个
-    /// 谓词。静默形态仍保留内存派发记录，否则 `wait_subagents` / `terminate` 无法按标识工作。
+    /// 谓词。静默派发仍保留内存派发记录，否则 `wait_subagents` / `terminate` 无法按标识工作。
+    /// 取值来自请求本身（[`DispatchInput::silent`]：`Some(true)` 为静默，`None` 与
+    /// `Some(false)` 都是非静默）。同步请求静默在派发层已被拒绝，因此执行层只在异步形态
+    /// （后台与继承型）上读到静默。
     pub fn is_silent(&self) -> bool {
-        matches!(self.form, SubagentForm::SilentFork)
+        self.input.silent.unwrap_or_default()
     }
 }
 

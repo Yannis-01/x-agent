@@ -183,6 +183,7 @@ fn ut_each_error_code_keeps_its_own_reason() {
         "concurrency_exceeded",
         "instance_limit",
         "nested_async_subagent_not_allowed",
+        "silent_requires_async",
         "background_unavailable",
         "inherit_fork_not_interactive",
         "session_not_found",

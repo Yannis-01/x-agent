@@ -42,6 +42,14 @@ pub trait Subagent: Send + Sync {
     /// [`DispatchInput::run_mode`] 只是请求，实际形态由路由规则决定；同步形态在本方法
     /// 内阻塞到子代理结束，后台与继承型在受理后立即返回。
     ///
+    /// [`DispatchInput::silent`] 只对异步形态（后台与继承型 fork）生效：静默只收窄落盘与可见性
+    /// ——不写元数据、不写派发台账、不登记任务、不发结果通知，也不出现在
+    /// [`Subagent::list_subagents`] 里；派发记录只留在内存，结果仍可按标识经
+    /// [`Subagent::wait_subagents`] 与 [`Subagent::get_subagent_result`] 取得，终止仍走
+    /// [`Subagent::terminate`]。同步请求静默（显式 `Sync`，或未给运行方式且定义未声明后台而
+    /// 落成同步）按 [`SubagentError::SilentRequiresAsync`] 拒绝。静默的异步派发不登记任务，
+    /// 因此不受后台能力检查约束。
+    ///
     /// 调用方限定：调用方必须是一个已受理的父代理或主会话，身份取自
     /// [`CallerContext`]；嵌套调用（父本身是子代理）只能同步派发。
     ///
@@ -53,10 +61,11 @@ pub trait Subagent: Send + Sync {
     /// - 门控类失败返回 [`SubagentError::NestedDepthExceeded`]、
     ///   [`SubagentError::ConcurrencyExceeded`]、
     ///   [`SubagentError::NestedAsyncSubagentNotAllowed`]（嵌套层请求后台或继承型，
-    ///   直接拒绝而不是静默降级）或 [`SubagentError::InheritForkNotInteractive`]；
-    /// - 宿主提供不了后台执行时，后台请求按同步执行并返回 [`DispatchResult::Sync`]；
-    ///   继承型请求在建立分叉之前就以 [`SubagentError::BackgroundUnavailable`] 拒绝
-    ///   （继承型强制后台）；
+    ///   直接拒绝而不是静默降级）、[`SubagentError::SilentRequiresAsync`]（同步请求静默）或
+    ///   [`SubagentError::InheritForkNotInteractive`]；
+    /// - 宿主提供不了后台执行时，非静默的后台请求按同步执行并返回 [`DispatchResult::Sync`]；
+    ///   非静默的继承型请求在建立分叉之前就以 [`SubagentError::BackgroundUnavailable`] 拒绝
+    ///   （继承型强制后台）；静默请求没有这条约束；
     /// - 上游运行时、会话或分叉失败按原因映射为 [`SubagentError::Runtime`]、
     ///   [`SubagentError::SessionNotFound`] 或 [`SubagentError::Internal`]。
     ///

@@ -364,8 +364,7 @@ impl Harness {
                 Arc::clone(&self.metadata),
                 self.workspace_port(),
             )),
-            inherited: Arc::new(self.tracked_fork()),
-            silent_fork: Arc::new(self.silent_fork()),
+            inherited: Arc::new(self.fork()),
             // 协调器与执行层、监控台账共用同一份（被装饰的）结果层：终止的认领、收场与
             // `notify_terminal` 因此都经过同一个装饰入口，脚本化失败才能覆盖到 terminate。
             results: Arc::clone(&self.results),
@@ -379,11 +378,12 @@ impl Harness {
         })
     }
 
-    /// 把本装配的会话服务、任务运行时替身、结果层与元数据存储装成可跟踪的继承型执行。
+    /// 把本装配的会话服务、任务运行时替身、结果层与元数据存储装成继承型执行。
     ///
-    /// 子会话由同一份会话服务分叉产生（`fork_session`），不再有独立的分叉服务槽。
-    fn tracked_fork(&self) -> ForkExecution {
-        ForkExecution::tracked(
+    /// 子会话由同一份会话服务分叉产生（`fork_session`），不再有独立的分叉服务槽；同一次执行走
+    /// 可跟踪还是静默口径由计划里的静默开关决定，因此只需要这一个实现。
+    fn fork(&self) -> ForkExecution {
+        ForkExecution::new(
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::new(self.tasks.clone()),
@@ -391,18 +391,6 @@ impl Harness {
             Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
-            self.workspace_port(),
-        )
-    }
-
-    /// 同一个分叉骨架的静默形态：不登记任务、不写元数据，只留内存记录。
-    fn silent_fork(&self) -> ForkExecution {
-        ForkExecution::silent(
-            self.runtime_service.clone(),
-            self.session_service.clone(),
-            Arc::clone(&self.results),
-            Arc::clone(&self.activations),
-            Arc::clone(&self.progress),
             self.workspace_port(),
         )
     }
@@ -471,7 +459,7 @@ impl Harness {
             .route_and_gate(resolved, &input, &caller)
             .await?;
         self.record_plan(&planned.plan);
-        let result = self.tracked_fork().execute(planned.plan).await;
+        let result = self.fork().execute(planned.plan).await;
         planned.slot.release();
         result
     }
@@ -714,10 +702,28 @@ pub fn inherit_input() -> DispatchInput {
     }
 }
 
-/// 显式请求静默 fork 的输入：派发层据此落成 `SubagentForm::SilentFork`。
+/// 显式请求静默派发的输入，但不指定 `run_mode`（形态随定义：非后台定义会落成同步并被拒绝）。
+///
+/// 异步静默请求用下面的 [`silent_background_input`] / [`silent_fork_input`]。
 pub fn silent_input() -> DispatchInput {
     DispatchInput {
-        run_mode: Some(RunMode::SilentFork),
+        silent: Some(true),
         ..input("say hi")
+    }
+}
+
+/// 显式请求静默后台的输入：静默不登记任务，因此不需要任务运行时也照样受理。
+pub fn silent_background_input() -> DispatchInput {
+    DispatchInput {
+        run_mode: Some(RunMode::Background),
+        ..silent_input()
+    }
+}
+
+/// 显式请求静默继承型的输入：分叉出子会话、不写盘、不登记任务，只留内存记录。
+pub fn silent_fork_input() -> DispatchInput {
+    DispatchInput {
+        run_mode: Some(RunMode::Fork),
+        ..silent_input()
     }
 }

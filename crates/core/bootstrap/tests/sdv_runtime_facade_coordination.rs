@@ -554,7 +554,7 @@ async fn sdv_background_subagent_via_facade_task_settlement() {
         .await
         .expect("record");
     let submission = record.submission_id.clone().expect("submission recorded");
-    assert_eq!(record.task_id, Some(background.task_id.clone()));
+    assert_eq!(record.task_id, background.task_id);
     assert_eq!(record.status, SubagentStatus::Running);
 
     // 后台监控台账经 facade 等内核终态：任务与记录都按报告结算。
@@ -564,7 +564,13 @@ async fn sdv_background_subagent_via_facade_task_settlement() {
     )
     .await;
     let finishes = harness.tasks.finishes();
-    assert_eq!(finishes[0].0, background.task_id);
+    assert_eq!(
+        finishes[0].0,
+        background
+            .task_id
+            .clone()
+            .expect("a background result carries the registered task id")
+    );
     assert_eq!(
         finishes[0].1.status,
         subagent_contracts::ports::TaskTerminalStatus::Completed
@@ -662,7 +668,7 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
         .await
         .expect("rekeyed record");
     let submission = record.submission_id.clone().expect("submission recorded");
-    assert_eq!(record.task_id, Some(inherited.task_id.clone()));
+    assert_eq!(record.task_id, inherited.task_id);
     wait_until(
         || !harness.tasks.finishes().is_empty(),
         "forked task did not settle",
@@ -710,7 +716,7 @@ async fn sdv_inherit_fork_via_facade_parent_identity_and_settlement() {
     assembly.retire().await;
 }
 
-/// 静默 fork 经 facade：不登记任务、只留内存记录；监控经 facade 等终态写回记录。
+/// 静默继承型经 facade：不登记任务、只留内存记录；监控经 facade 等终态写回记录。
 #[tokio::test]
 async fn sdv_silent_fork_via_facade_no_task_and_record_settlement() {
     let assembly = KernelAssembly::text_only(vec![
@@ -735,18 +741,18 @@ async fn sdv_silent_fork_via_facade_no_task_and_record_settlement() {
         .await
         .expect("parent wait");
 
-    let result = harness
-        .dispatch(plan(
-            "planned-silent",
-            SubagentForm::SilentFork,
-            "silent task",
-        ))
-        .await
-        .expect("silent fork");
-    let DispatchResult::SilentFork(silent) = result else {
-        panic!("expected silent fork result");
+    let mut requested = plan("planned-silent", SubagentForm::InheritFork, "silent task");
+    requested.input.silent = Some(true);
+    let result = harness.dispatch(requested).await.expect("silent fork");
+    // 静默不是独立结果形态：继承型仍是 `Inherited`，只是没有任务编号。
+    let DispatchResult::Inherited(inherited) = result else {
+        panic!("a silent fork is still an inherited fork");
     };
-    assert_eq!(silent.agent_id, AgentId::from("forked-child"));
+    assert_eq!(inherited.agent_id, AgentId::from("forked-child"));
+    assert!(
+        inherited.task_id.is_none(),
+        "a silent fork has no registered task id"
+    );
     assert!(
         harness.tasks.registrations().is_empty(),
         "silent fork registers no task"

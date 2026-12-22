@@ -2,8 +2,9 @@
 //!
 //! TODO(memory-external: SubagentService 缺少 fork 的 skipTranscript/clearSessionContext 参数、
 //! 工具 schema defer_loading 字段与 refreshTools 回调、运行时 canUseTool 权限回调)：
-//! AR-DREAM-D01/D02。当前优先 SilentFork（max_turns=5、ToolPolicy 白名单、system_prompt），父会话
-//! 非交互或 fork 不可用时降级 Sync；解除需 subagent/agent-runtime 契约扩展并暴露回调。
+//! AR-DREAM-D01/D02。当前优先继承型静默派发（`RunMode::Fork` + `silent`，max_turns=5、ToolPolicy
+//! 白名单、system_prompt），父会话非交互或 fork 不可用时降级 Sync；解除需 subagent/agent-runtime
+//! 契约扩展并暴露回调。
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -14,7 +15,7 @@ use context_management_contracts::session::{Message, MessageBlock, MessageExt};
 use context_management_contracts::{BoxFuture, SessionId};
 use subagent_contracts::SubagentService;
 use subagent_contracts::subagent::{
-    CallerContext, DispatchInput, DispatchResult, RunMode, SilentForkResult, SubagentStatus,
+    CallerContext, DispatchInput, DispatchResult, RunMode, SubagentStatus,
 };
 
 use crate::memory_dream::{DreamExecutionOutcome, DreamExecutor, DreamRequest};
@@ -99,6 +100,7 @@ impl SubagentDreamExecutor {
             task_prompt: append_extraction_marker(&request.prompt, &marker),
             agent_type: None,
             run_mode: Some(run_mode),
+            silent: None,
             isolation: None,
             model: None,
             permission_mode: None,
@@ -115,6 +117,7 @@ impl SubagentDreamExecutor {
                 deny: Vec::new(),
                 allow_background: Some(false),
             }),
+            extra: None,
             tool_call: None,
         }
     }
@@ -127,6 +130,7 @@ impl SubagentDreamExecutor {
     ) -> Result<DreamExecutionOutcome, MemoryError> {
         let input = DispatchInput {
             run_mode: Some(RunMode::Sync),
+            silent: None,
             ..base_input
         };
         match tokio::time::timeout(
@@ -236,7 +240,9 @@ impl DreamExecutor for SubagentDreamExecutor {
                 agent_id: core_contracts::AgentId::from(request.session_id.clone()),
                 agent_type: None,
             };
-            let base_input = self.dispatch_input(&request, RunMode::SilentFork);
+            let mut base_input = self.dispatch_input(&request, RunMode::Fork);
+            // 静默继承型 fork：与原来的静默 fork 同一口径，异步受理、不落盘、不登记任务。
+            base_input.silent = Some(true);
             let dispatch = tokio::time::timeout(
                 Duration::from_millis(crate::memory_dream::config::DREAM_FORK_TIMEOUT_MS),
                 self.subagent
@@ -245,8 +251,8 @@ impl DreamExecutor for SubagentDreamExecutor {
             )
             .await;
             match dispatch {
-                Ok(Ok(DispatchResult::SilentFork(SilentForkResult { agent_id }))) => {
-                    self.finish_silent(&caller, &session, agent_id, parent_baseline)
+                Ok(Ok(DispatchResult::Inherited(inherited))) if inherited.task_id.is_none() => {
+                    self.finish_silent(&caller, &session, inherited.agent_id, parent_baseline)
                         .await
                 }
                 Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {

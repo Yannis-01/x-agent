@@ -49,14 +49,13 @@ fn run_request(agent_id: &AgentId, message: &str, plan: &DispatchPlan) -> RunAge
 
 /// 一次派发结果实际落在哪个子代理标识上。
 ///
-/// 同步与后台形态取计划里铸造的标识；继承型与静默 fork 在分叉之后把记录与结果一起迁到子会话
-/// 标识上，因此这里必须读结果而不是回看计划（计划已经被执行层消费）。
+/// 同步与后台形态取计划里铸造的标识；继承型在分叉之后把记录与结果一起迁到子会话标识上，因此
+/// 这里必须读结果而不是回看计划（计划已经被执行层消费）。
 fn result_agent_id(result: &DispatchResult) -> &AgentId {
     match result {
         DispatchResult::Sync(sync) => &sync.agent_id,
         DispatchResult::Background(background) => &background.agent_id,
         DispatchResult::Inherited(inherited) => &inherited.agent_id,
-        DispatchResult::SilentFork(silent) => &silent.agent_id,
     }
 }
 
@@ -81,9 +80,7 @@ fn warn_dispatch_rejected(caller: &CallerContext, error: &SubagentError) {
 fn dispatch_outcome(result: &DispatchResult) -> &'static str {
     match result {
         DispatchResult::Sync(_) => "completed",
-        DispatchResult::Background(_)
-        | DispatchResult::Inherited(_)
-        | DispatchResult::SilentFork(_) => "accepted",
+        DispatchResult::Background(_) | DispatchResult::Inherited(_) => "accepted",
     }
 }
 
@@ -112,9 +109,9 @@ pub struct SubagentPorts {
     /// 后台执行：登记任务后立即返回，任务运行时不可用时降级同步。
     pub background: Arc<dyn SubagentExecution>,
     /// 继承型执行：分叉父会话后按后台推进，缺能力时在分叉之前拒绝。
+    ///
+    /// 静默的继承型也走这一个实现：收场口径由计划里的静默开关决定，不再单列一个执行端口。
     pub inherited: Arc<dyn SubagentExecution>,
-    /// 静默 fork：同一个分叉骨架，但不写盘、不登记任务，只留内存记录。
-    pub silent_fork: Arc<dyn SubagentExecution>,
     /// 结果层：台账的唯一写入口，也是查询、列表与批量等待的来源。
     pub results: Arc<dyn SubagentResults>,
     /// 恢复层：续命已停止的子代理、算出恢复候选、批量恢复。
@@ -152,12 +149,13 @@ impl SubagentCoordinator {
     }
 
     /// 按执行形态取实现：裁决 47 要求实现按形态各自注入，协调器只做选择。
+    ///
+    /// 静默不是形态，因此这里没有对应的分支：同一个形态的实现按计划里的静默开关收窄落盘行为。
     fn execution(&self, form: SubagentForm) -> &Arc<dyn SubagentExecution> {
         match form {
             SubagentForm::Sync => &self.ports.sync,
             SubagentForm::Background => &self.ports.background,
             SubagentForm::InheritFork => &self.ports.inherited,
-            SubagentForm::SilentFork => &self.ports.silent_fork,
         }
     }
 
@@ -165,7 +163,8 @@ impl SubagentCoordinator {
     ///
     /// 异步形态刚被受理、运行还在进行，写终态会谎报“已经结束”；它的终态由任务侧在收场时通知
     /// （[`SubagentResults::notify_terminal`] 只接受终态，本来也写不进去）。降级同步的后台请求
-    /// 返回的是 [`DispatchResult::Sync`]，因此照样写 `Completed`。
+    /// 返回的是 [`DispatchResult::Sync`]，因此照样写 `Completed`。静默派发没有任务编号，终态由
+    /// 无任务监视在收场时写回内存记录，这里不做结算。
     ///
     /// 结算失败只记一条固定告警：调用方拿到的是执行结果，台账写不进去是另一件事。
     async fn record_success(&self, agent_id: &AgentId, result: &DispatchResult) {
@@ -176,18 +175,14 @@ impl SubagentCoordinator {
                     .notify_terminal(agent_id, SubagentStatus::Completed, sync.content.as_deref())
                     .await
             }
-            DispatchResult::Background(background) => {
-                results
-                    .attach_task(agent_id, background.task_id.clone())
-                    .await
-            }
-            DispatchResult::Inherited(inherited) => {
-                results
-                    .attach_task(agent_id, inherited.task_id.clone())
-                    .await
-            }
-            // 静默 fork 没有任务编号，终态由无任务监视在收场时写回内存记录；这里不做结算。
-            DispatchResult::SilentFork(_) => Ok(()),
+            DispatchResult::Background(background) => match &background.task_id {
+                Some(task_id) => results.attach_task(agent_id, task_id.clone()).await,
+                None => Ok(()),
+            },
+            DispatchResult::Inherited(inherited) => match &inherited.task_id {
+                Some(task_id) => results.attach_task(agent_id, task_id.clone()).await,
+                None => Ok(()),
+            },
         };
         if let Err(error) = settled {
             agent_telemetry::event!(
@@ -433,7 +428,7 @@ impl Subagent for SubagentCoordinator {
                 Err(error) => self.record_failure(&planned_agent_id, error).await,
             }
             // 7. 原样返回执行结果（包括错误）；返回前补终态日志。同步形态至此是完整生命
-            //    周期；后台与两种 fork 的返回只是受理，终态由任务侧结算时另行落日志。
+            //    周期；后台与继承型的返回只是受理（静默派发同理），终态由任务侧结算时另行落日志。
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match &result {
                 Ok(result) => {

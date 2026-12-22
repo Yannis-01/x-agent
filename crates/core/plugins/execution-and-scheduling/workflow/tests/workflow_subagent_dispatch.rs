@@ -10,7 +10,7 @@ use core_contracts::{AgentId, SessionId};
 use serde_json::{Value, json};
 use subagent_contracts::SubagentError;
 use subagent_contracts::subagent::{
-    BoxFuture, CallerContext, DispatchInput, DispatchResult, IsolationMode, SilentForkResult,
+    BoxFuture, CallerContext, DispatchInput, DispatchResult, InheritedResult, IsolationMode,
     Subagent, SyncResult,
 };
 
@@ -42,8 +42,11 @@ impl Subagent for FakeSubagent {
         let silent = self.silent;
         Box::pin(async move {
             if silent {
-                Ok(DispatchResult::SilentFork(SilentForkResult {
+                Ok(DispatchResult::Inherited(InheritedResult {
                     agent_id: AgentId::new("child"),
+                    task_id: None,
+                    workspace_path: None,
+                    workspace_branch: None,
                 }))
             } else {
                 Ok(DispatchResult::Sync(SyncResult {

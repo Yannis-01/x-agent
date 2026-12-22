@@ -15,8 +15,8 @@
 | 调用方 | 派发/终止/续命：Tool Runtime 的 `invoke` → `Agent` 工具执行体；查询类：agent-loop 等经 trait 直接调用 |
 | 被调用方 | `SubagentCoordinator`（插件 `src/subagent/coordinator.rs`） |
 | 方法签名 | 8 个方法，全部 `fn .. -> BoxFuture<'a, T>`（对象安全，不用 `#[async_trait]`）：`dispatch(input, caller)`、`terminate(caller, agent_id)`、`resume_stopped(parent_session, agent_id, message)`、`query_recovery_candidates(parent_session)`、`batch_recover(parent_session, agent_ids)`、`get_subagent_result(parent_session, agent_id)`、`wait_subagents(parent_session, agent_ids, timeout)`、`list_subagents(parent_session)` |
-| 入参 | `DispatchInput { description, task_prompt, agent_type?, run_mode?, isolation? }` + `CallerContext { session_id, agent_id, agent_type? }`；`run_mode` 四态：`Sync` / `Background` / `Fork` / `SilentFork` |
-| 出参 | `Result<DispatchResult, AgentCoordinationError>`（`Sync(SyncResult)` / `Background(BackgroundResult)` / `Inherited(InheritedResult)` / `SilentFork(SilentForkResult { agent_id })`，按实际形态） |
+| 入参 | `DispatchInput { description, task_prompt, agent_type?, run_mode?, silent?, extra?, isolation? }` + `CallerContext { session_id, agent_id, agent_type? }`；`run_mode` 三态：`Sync` / `Background` / `Fork`；`silent: Option<bool>` 只对异步形态有效（`None` 按 `false`；显式 `Sync` 或落成同步的请求按 `silent_requires_async` 拒绝），`extra: Option<AgentExtras>` 原样透传给 `agent_runtime` 的 `AgentOptions::extras`（`None` 按空映射） |
+| 出参 | `Result<DispatchResult, AgentCoordinationError>`（`Sync(SyncResult)` / `Background(BackgroundResult)` / `Inherited(InheritedResult)`，按实际形态；静默派发落在同一组变体里，`task_id`/`output_path` 为 `None`） |
 | 异常约定 | `AgentCoordinationError`：NestedDepthExceeded / ConcurrencyExceeded / MissingField / AgentTypeNotFound / AgentModeNotSubagent / CatalogueUnavailable / UnsupportedModelAlias / InheritForkNotInteractive / NestedAsyncSubagentNotAllowed / BackgroundUnavailable / NotOwner / AgentNotFound / SessionRecordMissing / SessionNotFound / Runtime / Task / Internal / Cancelled；上游 AgentError/SessionError/ForkError 按 §3.1.6.9 映射 |
 | 备注 | 以 `ToolDefinition(name="Agent")` 注册到 Tool Runtime，执行体在插件内；`dispatch()` 内部：定义解析 → 门控（`DispatchGate`）→ 派生 agent_id(UUID) → `create_session`/`fork_session` → `run_agent`；同步再 `wait_submission` |
 
@@ -75,12 +75,12 @@
 | 接口名 | SubagentExecution |
 | 接口职责 | 执行层——把一份 `DispatchPlan` 落实成一次运行（先建子会话，再委托 `run_agent`） |
 | 调用方 | `SubagentCoordinator::execution(form)` |
-| 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（`tracked` 为继承型，`silent` 为静默 fork） |
+| 被调用方 | 各形态实现各自注入：`execute_sync::SyncExecution` / `execute_background::BackgroundExecution` / `execute_fork::ForkExecution`（同一个 `ForkExecution` 按计划里的静默开关决定是否落盘与登记任务） |
 | 方法签名 | `fn execute<'a>(&'a self, plan: DispatchPlan) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>` |
 | 入参 | plan: DispatchPlan（含父会话 ID、父 agent ID、子代理 ID、深度、形态、配置快照 `presenter`、隔离方式） |
 | 出参 | `Result<DispatchResult, AgentCoordinationError>` |
 | 异常约定 | 上游失败按 `crate::error` 映射；执行侧取消 → `Cancelled`，失败 → `Runtime`；继承型缺后台能力 → `BackgroundUnavailable`，分叉持久化失败 → `Internal` |
-| 备注 | 普通子代理 `create_session(session_id=agent_id)`，继承型 `fork_session`；后台/继承型 `TaskRuntimePort::register`，同步不登记；四种形态都按 `plan.isolation` 决定是否建立隔离副本：能力检查先于建会话/分叉，子会话建好后建立，运行收场后收尾。继承型结果里的 `workspace_path`/`workspace_branch` 只在请求隔离时有值，且同时有值或同时为 `None` |
+| 备注 | 普通子代理 `create_session(session_id=agent_id)`，继承型 `fork_session`；后台/继承型 `TaskRuntimePort::register`，同步不登记，静默派发（仅异步形态）不登记任务、不写元数据与派发台账、不发通知；同步请求静默按 `silent_requires_async` 拒绝；三种形态都按 `plan.isolation` 决定是否建立隔离副本：能力检查先于建会话/分叉，子会话建好后建立，运行收场后收尾。继承型结果里的 `workspace_path`/`workspace_branch` 只在请求隔离时有值，且同时有值或同时为 `None` |
 
 #### 1.5 SubagentResults（内部 trait）
 

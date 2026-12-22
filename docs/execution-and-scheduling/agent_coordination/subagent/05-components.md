@@ -232,7 +232,8 @@ pub trait Subagent: Send + Sync {
 
 > **与设计原稿的差异**：原稿把 `dispatch_sync`/`dispatch_background`/`dispatch_inherited` 当对外方法
 > （共 11 个），并且用 `#[async_trait]`。实际交付里**各形态是执行层的 `SubagentExecution` 实现**
-> （`SyncExecution`/`BackgroundExecution`/`ForkExecution`，后者按 `ForkPolicy` 承载继承型与静默 fork），
+> （`SyncExecution`/`BackgroundExecution`/`ForkExecution`；最后一个按计划里的静默开关承载可跟踪与
+> 静默两种收场口径），
 > 由 `plan.form` 在协调器内部选择，
 > 对外只有 `dispatch` 一个入口；trait 用 `BoxFuture` 保证对象安全（裁决 6）。返回类型是
 > `AgentCoordinationError`（原稿写作 `AgentCollabError`；现名以契约 crate 为准），标识一律 `core_contracts::AgentId`/`SessionId`。
@@ -278,9 +279,16 @@ pub struct DispatchInput {
     pub agent_type: Option<String>,
     /// 运行方式（可选；`None` 表示由派发层按默认规则决定）。
     ///
-    /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）/
-    /// `SilentFork`（静默 fork：异步受理、子会话不落盘、不写 meta、不登记任务、不发通知、不写台账）。
+    /// 唯一的形态入口：`Sync` / `Background` / `Fork`（可跟踪的继承型 fork）。
     pub run_mode: Option<RunMode>,
+    /// 是否静默派发（可选；`None` 与 `Some(false)` 等价，都表示不静默；只对异步形态有效：显式 `Sync`，
+    /// 或未给运行方式且定义未声明后台而落成同步的请求按 `silent_requires_async` 拒绝）。
+    ///
+    /// 静默不改变异步形态，只收窄落盘与可见性：不写 meta、不写派发台账、不登记任务、不发通知、
+    /// 不进列表，只留内存派发记录；静默的异步形态因此不依赖任务运行时。
+    pub silent: Option<bool>,
+    /// 调用方自定义的扩展值（可选；`None` 表示不透传任何扩展）；原样透传给 `agent_runtime` 的 `AgentOptions::extras`。
+    pub extra: Option<AgentExtras>,
     /// 隔离方式（可选；当前只支持临时工作区）
     pub isolation: Option<IsolationMode>,
 }
@@ -529,9 +537,9 @@ pub struct MetadataStoreLayer {
 
 > **为什么存储层不在 `SubagentPorts` 里**：协调器不写元数据——首次写入点是"子会话已经建好、
 > `run_agent` 还没受理"的那个时刻，只有执行实现各自知道它。因此存储层作为构造参数注入
-> `SyncExecution::new` / `BackgroundExecution::new` / `ForkExecution::tracked`（静默 fork 不写元数据，
-> 构造时就不接它），协调器只按 `plan.form` 选择实现。降级同步（后台不可用）复用 `SyncExecution`，
-> 元数据因此恰好写一次。
+> `SyncExecution::new` / `BackgroundExecution::new` / `ForkExecution::new`（静默派发不写元数据，
+> 执行时按 `plan.is_silent()` 跳过），协调器只按 `plan.form` 选择实现。降级同步（后台不可用）复用
+> `SyncExecution`，元数据因此恰好写一次。
 >
 > **终态回写走结果层**：`ResultLayer` 也持有同一份存储（构造参数第二项），在 `notify_terminal` 与
 > `settle_background` 首次写入台账终态时读回文件、补 `status`/`endTime`；重复的终态通知不改台账，

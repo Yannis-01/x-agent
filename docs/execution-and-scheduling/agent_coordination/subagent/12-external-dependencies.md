@@ -289,7 +289,7 @@ pub trait TaskRuntimePort: Send + Sync {
 | `close_session` | `session_id` | `Result<CloseReport, SessionError>` | 子代理收尾 | 租约归零才 dispose；失败返回 `CloseIncomplete` 并附报告 |
 | `delete_session` | `session_id` | `Result<(), SessionError>` | 显式清理 | 关会话 + 删元数据 + 删转录；父会话删除**不自动**级联子会话 |
 | `get_session_messages` | `session_id`、`revision?` | `Result<MessageView, SessionError>` | 恢复重建 | 读取会话消息视图（子代理自己的会话转录） |
-| `api.fork_session` | `&SessionId`、`ForkOptions { mode, agent_id, at_anchor, custom_title, full, disable_persistence }` | `Result<ForkOutcome, ForkError>` | 继承型 / 静默 fork 派发前 | 复制可达消息并登记新会话；继承型 `disable_persistence: false`（要能按会话回溯），静默型 `true`（子会话只存在于内存，不写转录与 init 条目）；`ForkOutcome.parent_session_id` 必须等于请求里的父会话，否则按实现违约报 `Internal` |
+| `api.fork_session` | `&SessionId`、`ForkOptions { mode, agent_id, at_anchor, custom_title, full, disable_persistence }` | `Result<ForkOutcome, ForkError>` | 继承型派发前 | 复制可达消息并登记新会话；非静默时 `disable_persistence: false`（要能按会话回溯），静默派发 `true`（子会话只存在于内存，不写转录与 init 条目）；`ForkOutcome.parent_session_id` 必须等于请求里的父会话，否则按实现违约报 `Internal` |
 
 **关键约束**
 

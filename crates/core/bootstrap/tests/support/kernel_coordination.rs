@@ -913,9 +913,9 @@ impl CoordHarness {
         )
     }
 
-    /// 可跟踪继承型 fork。
+    /// 继承型 fork：可跟踪与静默两种口径由计划里的静默开关决定。
     pub fn fork_tracked(&self) -> ForkExecution {
-        ForkExecution::tracked(
+        ForkExecution::new(
             Arc::clone(&self.runtime),
             Arc::clone(&self.session_service),
             Arc::new(self.tasks.clone()),
@@ -924,19 +924,6 @@ impl CoordHarness {
             Arc::clone(&self.activations),
             Arc::clone(&self.progress),
             Arc::clone(&self.metadata),
-            Arc::clone(&self.workspace),
-        )
-    }
-
-    /// 静默 fork。
-    pub fn fork_silent(&self) -> ForkExecution {
-        ForkExecution::silent(
-            Arc::clone(&self.runtime),
-            Arc::clone(&self.session_service),
-            Arc::clone(&self.results)
-                as Arc<dyn codeagent_plugin_subagent::subagent::SubagentResults>,
-            Arc::clone(&self.activations),
-            Arc::clone(&self.progress),
             Arc::clone(&self.workspace),
         )
     }
@@ -968,7 +955,7 @@ impl CoordHarness {
     /// 按协调器的固定顺序派发：台账登记 → 按形态执行 → 台账结算（成功路径）。
     ///
     /// 与 `SubagentCoordinator::dispatch` 同序：登记先于执行，同步成功写终态、
-    /// 后台/继承型受理写任务编号；静默 fork 只留内存记录。失败路径的台账结算
+    /// 后台/继承型受理写任务编号；静默派发没有任务编号，只留内存记录。失败路径的台账结算
     /// 不在本夹具重复（由协同插件自身用例覆盖）。
     pub async fn dispatch(
         &self,
@@ -980,7 +967,6 @@ impl CoordHarness {
             SubagentForm::Sync => Box::new(self.sync()),
             SubagentForm::Background => Box::new(self.background()),
             SubagentForm::InheritFork => Box::new(self.fork_tracked()),
-            SubagentForm::SilentFork => Box::new(self.fork_silent()),
         };
         let result = execution.execute(plan).await?;
         match &result {
@@ -994,16 +980,19 @@ impl CoordHarness {
                     .await?;
             }
             DispatchResult::Background(background) => {
-                self.results
-                    .attach_task(&background.agent_id, background.task_id.clone())
-                    .await?;
+                if let Some(task_id) = &background.task_id {
+                    self.results
+                        .attach_task(&background.agent_id, task_id.clone())
+                        .await?;
+                }
             }
             DispatchResult::Inherited(inherited) => {
-                self.results
-                    .attach_task(&inherited.agent_id, inherited.task_id.clone())
-                    .await?;
+                if let Some(task_id) = &inherited.task_id {
+                    self.results
+                        .attach_task(&inherited.agent_id, task_id.clone())
+                        .await?;
+                }
             }
-            DispatchResult::SilentFork(_) => {}
         }
         Ok(result)
     }
