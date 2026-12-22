@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tool_execution_contracts::{
     ToolBodyOutput, ToolDefinition, ToolEffect, ToolExecution, ToolName, ToolRawOutput, ToolResult,
@@ -114,8 +115,50 @@ pub fn run_with_caller(
     }))
 }
 
+/// 调用方会话是否为子代理的判定端口；装配方接会话服务，测试用假实现。
+pub trait SubagentGuard: Send + Sync {
+    /// 该会话是否是子代理会话。
+    fn is_subagent<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+}
+
+/// 执行前检查调用方不是子代理；通过后走 [`run_with_caller`]。
+pub async fn run_checked(
+    service: &WorkflowService,
+    arguments: &Value,
+    caller: Option<&CallerIdentity>,
+    guard: Option<&dyn SubagentGuard>,
+) -> Result<Value, ToolFailure> {
+    if let (Some(guard), Some(caller)) = (guard, caller) {
+        match guard.is_subagent(&caller.session_id).await {
+            Ok(true) => {
+                return Err(ToolFailure {
+                    code: "workflow_nested_not_allowed",
+                    reason: "the Workflow tool cannot be started from a subagent session"
+                        .to_owned(),
+                });
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return Err(ToolFailure {
+                    code: "workflow_caller_unresolved",
+                    reason: "the caller session could not be resolved".to_owned(),
+                });
+            }
+        }
+    }
+    run_with_caller(service, arguments, caller)
+}
+
 /// 构造 `Workflow` 的工具定义。
 pub fn definition(service: Arc<WorkflowService>) -> Result<ToolDefinition, ToolRuntimeError> {
+    definition_with_guard(service, None)
+}
+
+/// 构造带子代理判定端口的 `Workflow` 工具定义。
+pub fn definition_with_guard(
+    service: Arc<WorkflowService>,
+    guard: Option<Arc<dyn SubagentGuard>>,
+) -> Result<ToolDefinition, ToolRuntimeError> {
     let service = Arc::clone(&service);
     Ok(ToolDefinition::new(
         tool_name()?,
@@ -125,11 +168,19 @@ pub fn definition(service: Arc<WorkflowService>) -> Result<ToolDefinition, ToolR
         None,
         Arc::new(move |execution| {
             let service = Arc::clone(&service);
+            let guard = guard.clone();
             Box::pin(async move {
                 let caller = caller_of(&execution)?;
                 let arguments = execution.prepared().effective_arguments().clone();
                 Ok(
-                    match run_with_caller(service.as_ref(), &arguments, Some(&caller)) {
+                    match run_checked(
+                        service.as_ref(),
+                        &arguments,
+                        Some(&caller),
+                        guard.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(value) => ToolBodyOutput::Produced(ToolRawOutput::new(value)),
                         Err(failure) => ToolBodyOutput::Denied {
                             reason: failure.reason,
