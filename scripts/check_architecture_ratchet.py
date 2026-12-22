@@ -118,33 +118,52 @@ def measure_at(ref):
                            cwd=ROOT, capture_output=True)
 
 
-def base_debt(current, baseline, reviewed=None):
+def base_debt(current, baseline, reviewed=None, blocking=False):
     """Growth the base ref already carries above the frozen baseline.
 
     Returned separately from check(): these are not violations of *this* change,
     but they must stay visible so master's own ratchet debt is not hidden by the
-    base-relative mode. The strict (no base) master-push build is what blocks.
+    base-relative mode. With `blocking=True` they are emitted as findings instead
+    of notes -- used when the change itself edits the baseline file (so it cannot
+    merge with a stale floor) or when the master push gate runs.
     """
     notes = []
     reviewed = reviewed or {}
     base = {e["crate"]: e for e in baseline}
+    rule = "stale-baseline-floor" if blocking else "base-debt"
     for crate, seen in sorted(reviewed.items()):
         entry = base.get(crate)
         if entry is None:
-            notes.append({"rule": "base-debt", "crate": crate,
+            notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: crate exists on base but is not registered in the "
-                                     f"frozen baseline ({seen['lines']} lines); master must register it"})
+                                     f"frozen baseline ({seen['lines']} lines); register it in this change"})
             continue
         if seen["lines"] > entry["lines"]:
-            notes.append({"rule": "base-debt", "crate": crate,
+            hint = (f"; align baseline to {seen['lines']}" if blocking else
+                    "; tracked by the master push gate, not attributed to this change")
+            notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: base already {seen['lines']} lines > frozen baseline "
-                                     f"{entry['lines']} (+{seen['lines'] - entry['lines']}); tracked by the "
-                                     f"master push gate, not attributed to this change"})
+                                     f"{entry['lines']} (+{seen['lines'] - entry['lines']}){hint}"})
         if seen.get("islands", 1) > entry.get("islands", 1):
-            notes.append({"rule": "base-debt", "crate": crate,
+            notes.append({"rule": rule, "crate": crate,
                           "message": f"{crate}: base already {seen['islands']} islands > baseline "
-                                     f"{entry.get('islands', 1)}; tracked by the master push gate"})
+                                     f"{entry.get('islands', 1)}"
+                                     + ("; align baseline" if blocking else "; tracked by the master push gate")})
+        if entry.get("pub_fanout") is not None and seen.get("pub_fanout", 0) > entry["pub_fanout"]:
+            notes.append({"rule": rule, "crate": crate,
+                          "message": f"{crate}: base already pub_fanout {seen['pub_fanout']} > baseline "
+                                     f"{entry['pub_fanout']}"
+                                     + ("; align baseline" if blocking else "; tracked by the master push gate")})
     return notes
+
+
+def baseline_edited(base_ref):
+    """True when this change (HEAD vs base_ref) touches the baseline or snapshot."""
+    if not base_ref:
+        return False
+    out = _git("diff", "--name-only", f"{base_ref}...HEAD", "--",
+               str(BASELINE_PATH.relative_to(ROOT)), check=False)
+    return out.returncode == 0 and bool(out.stdout.strip())
 
 
 def check(current, baseline, reviewed=None):
@@ -181,6 +200,16 @@ def check(current, baseline, reviewed=None):
             findings.append({"rule": "island-growth", "crate": crate,
                              "message": f"{crate}: {now['islands']} islands > baseline {island_floor}; "
                                         f"responsibilities must not fragment further"})
+        # public-surface fan-out ratchet: the crate root may re-export from fewer or
+        # equal top-level modules, never more. Entries without the field predate the
+        # metric and are back-filled by --snapshot/--write-baseline, not blocked.
+        fan_base = entry.get("pub_fanout")
+        if fan_base is not None:
+            fan_floor = max(fan_base, reviewed.get(crate, {}).get("pub_fanout", 0))
+            if now.get("pub_fanout", 0) > fan_floor:
+                findings.append({"rule": "fanout-growth", "crate": crate,
+                                 "message": f"{crate}: pub_fanout {now['pub_fanout']} > baseline {fan_floor}; "
+                                            f"the crate root must not widen its public surface"})
     # new crates absent from baseline must be registered
     for crate in sorted(set(current) - set(base)):
         if crate in reviewed:
@@ -234,15 +263,18 @@ def trend(current, snapshot):
             continue
         d = now["lines"] - was["lines"]
         di = now["islands"] - was.get("islands", now["islands"])
-        if d or di:
+        df = now.get("pub_fanout", 0) - was.get("pub_fanout", now.get("pub_fanout", 0))
+        if d or di or df:
             rows.append({"crate": crate, "lines": now["lines"], "was": was["lines"], "delta": d,
-                         "islands": now["islands"], "islands_was": was.get("islands")})
+                         "islands": now["islands"], "islands_was": was.get("islands"),
+                         "fanout": now.get("pub_fanout"), "fanout_was": was.get("pub_fanout")})
     rows.sort(key=lambda r: (-r["delta"], r["crate"]))
     return rows
 
 
 def write_snapshot(current):
-    snap = {c: {"lines": m["lines"], "islands": m["islands"]} for c, m in sorted(current.items())}
+    snap = {c: {"lines": m["lines"], "islands": m["islands"], "pub_fanout": m.get("pub_fanout", 0)}
+            for c, m in sorted(current.items())}
     SNAPSHOT_PATH.write_text(json.dumps(
         {"_comment": "Per-crate measurement snapshot for trend reporting. Refresh with "
                      "`python scripts/check_architecture_ratchet.py --snapshot` on master and commit; "
@@ -274,6 +306,9 @@ def main(argv=None):
         print(f"Architecture snapshot written: {len(current)} crates -> {SNAPSHOT_PATH.name}")
         return 0
     findings = check(current, baseline, reviewed)
+    blocking_debt = reviewed is not None and baseline_edited(base_ref)
+    debt = base_debt(current, baseline, reviewed, blocking=blocking_debt) if reviewed is not None else []
+    findings.extend(debt) if blocking_debt else None
     moves, trend_error = [], None
     if not args.no_trend and SNAPSHOT_PATH.is_file():
         try:
@@ -285,11 +320,13 @@ def main(argv=None):
             # written.
             trend_error = f"{type(error).__name__}: {error}"
             moves = []
-    debt = base_debt(current, baseline, reviewed) if reviewed is not None else []
     for f in findings:
         print(f"[{f['rule']}] {f['message']}")
-    for n in debt:
+    for n in (debt if not blocking_debt else []):
         print(f"[note:{n['rule']}] {n['message']}")
+    if blocking_debt and debt:
+        print("[hint] this change edits the ratchet baseline, so master's outstanding growth "
+              "must be aligned here rather than deferred to the master push gate")
     if trend_error:
         print(f"[warning:trend-snapshot] ignored malformed {SNAPSHOT_PATH.name}: {trend_error}; "
               f"refresh it with --snapshot")
@@ -302,7 +339,9 @@ def main(argv=None):
             print(f"[trend:removed] {m['crate']}: {m['was']} lines -> removed ({m['delta']:+d})")
         else:
             print(f"[trend] {m['crate']}: {m['was']} -> {m['lines']} lines ({m['delta']:+d})"
-                  + (f", islands {m['islands_was']} -> {m['islands']}" if m["islands"] != m["islands_was"] else ""))
+                  + (f", islands {m['islands_was']} -> {m['islands']}" if m["islands"] != m["islands_was"] else "")
+                  + (f", pub_fanout {m.get('fanout_was')} -> {m.get('fanout')}"
+                     if m.get("fanout") != m.get("fanout_was") else ""))
     scope = f", base {base_ref}" if reviewed is not None else ""
     trend_s = f", trend {grown} grew / {shrunk} shrank" if moves or SNAPSHOT_PATH.is_file() else ""
     print(f"Architecture ratchet: {len(current)} crates measured, {len(findings)} findings, "
@@ -312,7 +351,8 @@ def main(argv=None):
         args.report.write_text(json.dumps(
             {"measured": len(current), "findings": findings, "base_debt": debt,
              "trend": moves, "trend_error": trend_error,
-             "crates": {c: {"lines": m["lines"], "islands": m["islands"]} for c, m in sorted(current.items())},
+             "crates": {c: {"lines": m["lines"], "islands": m["islands"], "pub_fanout": m.get("pub_fanout", 0)}
+                        for c, m in sorted(current.items())},
              "base": base_ref if reviewed is not None else None},
             ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return int(bool(findings))

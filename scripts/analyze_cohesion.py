@@ -180,9 +180,14 @@ def analyze_crate(crate, root=None):
         name = crate.relative_to(root).as_posix()
     except ValueError:
         name = crate.as_posix()
+    # public surface fan-out: how many distinct top-level modules the crate root
+    # re-exports from (explicit items + globs). A wide fan-out means the root is a
+    # grab-bag facade; unlike line counts it cannot be improved by deleting comments.
+    pub_fanout = len({owner for owner in root_type_owner.values()} | glob_modules)
     return {
         "crate": name,
         "lines": lines,
+        "pub_fanout": pub_fanout,
         "modules": nodes,
         "islands": len(components),
         "components": components,

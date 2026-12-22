@@ -247,9 +247,43 @@ class Ratchet(unittest.TestCase):
                 rc = rt.main(["--report", str(report)])
             self.assertEqual(rc, 0)
             data = json.loads(report.read_text(encoding="utf-8"))
-            self.assertEqual(data["crates"]["crates/x"], {"lines": 130, "islands": 1})
+            self.assertEqual(data["crates"]["crates/x"], {"lines": 130, "islands": 1, "pub_fanout": 0})
             self.assertEqual(data["trend"][0]["delta"], 30)
             self.assertIsNone(data["trend_error"])
+
+    def test_fanout_growth_blocks_when_baseline_has_field(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 3}]
+        cur = {'c': {'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 4}}
+        f = rt.check(cur, base)
+        self.assertEqual([x['rule'] for x in f], ['fanout-growth'], f)
+
+    def test_fanout_ignored_when_baseline_lacks_field(self):
+        # legacy entries without pub_fanout are not blocked until back-filled
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 99}}
+        self.assertEqual(rt.check(cur, base), [])
+
+    def test_fanout_absorbed_from_reviewed_base(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 3}]
+        cur = {'c': {'crate': 'c', 'lines': 100, 'islands': 1, 'pub_fanout': 5}}
+        reviewed = {'c': {'lines': 100, 'islands': 1, 'pub_fanout': 5}}
+        self.assertEqual(rt.check(cur, base, reviewed), [])
+        self.assertTrue(any('pub_fanout' in n['message'] for n in rt.base_debt(cur, base, reviewed)))
+
+    def test_base_debt_blocking_emits_findings_with_align_hint(self):
+        base = [{'crate': 'c', 'lines': 100, 'islands': 1}]
+        cur = {'c': {'crate': 'c', 'lines': 130, 'islands': 1}}
+        reviewed = {'c': {'lines': 130, 'islands': 1}}
+        notes = rt.base_debt(cur, base, reviewed, blocking=True)
+        self.assertEqual(notes[0]['rule'], 'stale-baseline-floor')
+        self.assertIn('align baseline to 130', notes[0]['message'])
+
+    def test_trend_reports_fanout_change(self):
+        snap = {'c': {'lines': 10, 'islands': 1, 'pub_fanout': 2}}
+        cur = {'c': {'lines': 10, 'islands': 1, 'pub_fanout': 3}}
+        moves = rt.trend(cur, snap)
+        self.assertEqual(moves[0]['delta'], 0)
+        self.assertEqual((moves[0]['fanout_was'], moves[0]['fanout']), (2, 3))
 
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]
