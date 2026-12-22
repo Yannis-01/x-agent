@@ -149,6 +149,10 @@ async fn gateway_accepts_only_empty_usage_placeholders_after_finish() {
         r#"{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":null,"tool_calls":[]}}"#,
         r#"{"index":0,"delta":null}"#,
         r#"{"index":0}"#,
+        r#"{}"#,
+        r#"{"index":0,"delta":{},"finish_reason":"stop"}"#,
+        r#"{"index":null,"delta":{"content":"","refusal":"","extra":null},"x":1}"#,
+        r#"{"delta":{"metadata":{"cached":true}},"finish_reason":"stop"}"#,
     ] {
         let tail = format!(r#"{{"choices":[{choice}],"usage":{MATCHING_USAGE}}}"#);
         let output = gateway_with_tail(&tail, UsageMode::GatewayFinal)
@@ -170,6 +174,26 @@ async fn gateway_accepts_only_empty_usage_placeholders_after_finish() {
 }
 
 #[tokio::test]
+async fn gateway_does_not_relax_choice_validation_before_finish() {
+    for choice in [r#"{"delta":{}}"#, r#"{"index":0}"#, r#"{"delta":null}"#] {
+        let body = format!(
+            "data: {{\"choices\":[{choice}],\"usage\":{MATCHING_USAGE}}}\n\n{GATEWAY_REPLY}data: [DONE]\n\n"
+        );
+        let output = chunks(
+            Full::new(Bytes::from(body)),
+            &[],
+            test_context(),
+            UsageMode::GatewayFinal,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            matches!(output.last(), Some(ModelChunk::Finish(Err(e))) if e.public_code()=="protocol")
+        );
+    }
+}
+
+#[tokio::test]
 async fn gateway_never_discards_late_output_or_conflicting_receipts() {
     for choices in [
         r#"[{"index":0,"delta":{"content":"late"}}]"#,
@@ -179,7 +203,12 @@ async fn gateway_never_discards_late_output_or_conflicting_receipts() {
         r#"[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]"#,
         r#"[{"index":0,"delta":{"function_call":{}}}]"#,
         r#"[{"index":0,"delta":{"role":"user"}}]"#,
-        r#"[{"index":0,"delta":{},"finish_reason":"stop"}]"#,
+        r#"[{"index":0,"delta":{},"finish_reason":"length"}]"#,
+        r#"[{"delta":{"content":"late"},"finish_reason":"stop"}]"#,
+        r#"[{"delta":{"thinking":"late"}}]"#,
+        r#"[{"delta":{"extra":[{"text":"late"}]}}]"#,
+        r#"[{"delta":{"tool_calls":[{}]},"finish_reason":"stop"}]"#,
+        r#"[{"index":-1,"delta":{}}]"#,
         r#"[{"index":1,"delta":{}}]"#,
         r#"[{"index":0},{"index":0}]"#,
         r#"[{"index":0,"message":{"content":"late"}}]"#,

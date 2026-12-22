@@ -13,6 +13,7 @@ use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::{StreamExt, stream::BoxStream};
 use model_access_contracts::inference::{Chunk as OutputChunk, ReasoningDelta, ToolCallDelta};
 use serde::{Deserialize, de::IgnoredAny};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 const MAX_TOOL_ARGUMENT_BYTES: usize = 512 * 1024;
@@ -31,16 +32,16 @@ struct Chunk<C = Choice> {
 // Some gateways send a placeholder choice with the final usage receipt. Decode
 // it separately: a missing delta is still invalid during content generation.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UsagePlaceholder {
-    index: u32,
-    finish_reason: Option<IgnoredAny>,
+    index: Option<u32>,
+    finish_reason: Option<String>,
     logprobs: Option<IgnoredAny>,
     delta: Option<EmptyDelta>,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct EmptyDelta {
     role: Option<String>,
     content: Option<String>,
@@ -49,14 +50,31 @@ struct EmptyDelta {
     reasoning_details: Option<Vec<IgnoredAny>>,
     tool_calls: Option<Vec<IgnoredAny>>,
     function_call: Option<IgnoredAny>,
-    refusal: Option<IgnoredAny>,
+    refusal: Option<String>,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+// Accept flags, counters and explicit metadata, but never silently swallow
+// text or structured output under an unfamiliar field name.
+fn metadata_only(fields: &BTreeMap<String, Value>) -> bool {
+    fields.iter().all(|(key, value)| match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(object) => object.is_empty() || key == "metadata",
+    })
 }
 
 impl UsagePlaceholder {
-    fn is_empty(&self) -> bool {
-        self.index == 0
-            && self.finish_reason.is_none()
+    fn is_empty_for(&self, finish: &str) -> bool {
+        matches!(self.index, None | Some(0))
+            && self
+                .finish_reason
+                .as_deref()
+                .is_none_or(|reason| reason == finish)
             && self.logprobs.is_none()
+            && metadata_only(&self.extensions)
             && self.delta.as_ref().is_none_or(|d| {
                 matches!(d.role.as_deref(), None | Some("assistant"))
                     && d.content.as_ref().is_none_or(String::is_empty)
@@ -65,7 +83,8 @@ impl UsagePlaceholder {
                     && d.reasoning_details.as_ref().is_none_or(Vec::is_empty)
                     && d.tool_calls.as_ref().is_none_or(Vec::is_empty)
                     && d.function_call.is_none()
-                    && d.refusal.is_none()
+                    && d.refusal.as_ref().is_none_or(String::is_empty)
+                    && metadata_only(&d.extensions)
             })
     }
 }
@@ -204,8 +223,8 @@ pub(super) fn read_sse<'a>(
                     Err(ModelFailure::from(ErrorCategory::ResourceExhausted))?;
                 }
             }
-            let gateway_tail = reply.finish_reason.is_some() && matches!(usage_mode, UsageMode::GatewayFinal);
-            let Some(frame) = parse_frame(frame, gateway_tail)? else {
+            let gateway_finish = reply.finish_reason.as_deref().filter(|_| matches!(usage_mode, UsageMode::GatewayFinal));
+            let Some(frame) = parse_frame(frame, gateway_finish)? else {
                 observation::record_terminal();
                 yield SseEvent::Done(reply);
                 return;
@@ -231,7 +250,7 @@ pub(super) fn read_sse<'a>(
 /// Decode the shared Chat SSE envelope. Only the protocol terminator maps to None.
 fn parse_frame(
     frame: model_access_contracts::inference::Frame,
-    gateway_tail: bool,
+    gateway_finish: Option<&str>,
 ) -> Result<Option<Chunk>, ModelFailure> {
     if frame.event.as_deref() == Some("error") {
         let error = UpstreamError::from_body(&frame.data).unwrap_or_default();
@@ -240,11 +259,11 @@ fn parse_frame(
     if frame.data.as_slice() == b"[DONE]" {
         return Ok(None);
     }
-    if gateway_tail {
+    if let Some(finish) = gateway_finish {
         let tail: Chunk<UsagePlaceholder> = parse_chunk(&frame.data)?;
         match tail.choices.as_slice() {
             [] => {}
-            [choice] if tail.usage.is_some() && choice.is_empty() => {}
+            [choice] if tail.usage.is_some() && choice.is_empty_for(finish) => {}
             _ => return Err(protocol_failure(ErrorCategory::Validation)),
         }
         // Reuse the normal receipt validation, including duplicate accounting.
