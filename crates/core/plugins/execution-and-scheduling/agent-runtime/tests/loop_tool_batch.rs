@@ -1796,3 +1796,59 @@ async fn prepare_passes_origin_to_call_context() {
         "the origin names the assistant message that carries the call"
     );
 }
+
+/// 通过真正的 Runtime worker 驱动两轮，在模型流及并行工具的 future 内核对 Turn。
+#[tokio::test]
+async fn model_stream_and_parallel_tools_share_only_their_turn() {
+    use agent_observation::{current_context, for_run, run_root};
+
+    let (tx, mut turns) = tokio::sync::mpsc::unbounded_channel();
+    let first = AtomicBool::new(true);
+    let model = TestModel(move |_| {
+        let turn = current_context().expect("model preparation inside turn");
+        tx.send(turn.clone()).unwrap();
+        let chunks = if first.swap(false, Ordering::SeqCst) {
+            call_chunks(&[call_block("a", "fast"), call_block("b", "fast")])
+        } else {
+            answer_chunks()
+        };
+        Ok(prepared(move |_| {
+            futures_util::stream::iter(chunks)
+                .then(move |chunk| {
+                    let turn = turn.clone();
+                    async move {
+                        tokio::task::yield_now().await;
+                        assert_eq!(current_context().unwrap().span_id(), turn.span_id());
+                        chunk
+                    }
+                })
+                .boxed()
+        }))
+    });
+    let (_host, runtime, fake, _sessions) = runtime_with_tools(model).await;
+    let submission = submit(&runtime).await;
+    wait_started(&fake, 2).await;
+    let first = turns.try_recv().unwrap();
+    assert!(current_context().is_none());
+    fake.release("b");
+    fake.release("a");
+    let report = run_report(&runtime, submission).await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let second = turns.try_recv().unwrap();
+    let run = report.run_id.as_str();
+    let root = run_root("s", run).unwrap();
+    for (index, turn) in [(1, &first), (2, &second)] {
+        assert_eq!(turn.trace_id(), root.trace_id());
+        assert_eq!(turn.parent_span_id(), Some(root.span_id()));
+        assert_eq!(turn.operation_id(), Some(run));
+        assert_eq!(turn.turn_id().unwrap(), format!("{run}/{index}"));
+    }
+    assert_ne!(first.span_id(), second.span_id());
+    assert_eq!(for_run("s", run).unwrap().span_id(), second.span_id());
+    assert_eq!(fake.ended_ids().len(), 2);
+    assert!(
+        fake.observed_spans()
+            .iter()
+            .all(|span| span.as_deref() == Some(first.span_id()))
+    );
+}

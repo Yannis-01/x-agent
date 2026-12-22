@@ -10,6 +10,7 @@ logical_plugins = ["agent_runtime"]
 source_components = ["agent-runtime"]
 
 [dependencies]
+agent-observation = { path = "../../../../common/observability/sdk", features = ["runtime"] }
 session-state-contracts = { workspace = true }
 codeagent-plugin-task-jobs = { path = "../../task-jobs" }
 core-contracts = { workspace = true }

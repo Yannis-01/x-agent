@@ -1528,7 +1528,6 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                     bearer: parse_bearer("test").unwrap(),
                     request_options: Arc::default(),
                     context: context.clone(),
-                    model: "model".into(),
                     active: Arc::new(|| true),
                     require_current_route: false,
                     has_model_content: codec.has_model_content,

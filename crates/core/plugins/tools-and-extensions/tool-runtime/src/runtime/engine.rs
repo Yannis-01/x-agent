@@ -1,5 +1,6 @@
 use super::{
     LocalToolRegistry,
+    observation::CallTrace,
     owner::{HostInner, NotificationPermit, in_call_owner},
     schema::{InputSchema, within_depth},
 };
@@ -146,7 +147,7 @@ impl RuntimeEngine {
             }
         };
         NotificationTail {
-            future: Some(Box::pin(attempt)),
+            future: Some(Box::pin(agent_observation::inherit_context(attempt))),
             permit: Some(permit),
             observation,
             outcome,
@@ -266,6 +267,7 @@ impl RuntimeEngine {
         call: ToolCall,
         context: ToolCallContext,
     ) -> Result<Arc<Call>, ToolRuntimeError> {
+        let trace = CallTrace::start(call.call_id.as_str(), &call.name);
         let diagnostics = self.host.diagnostics.call();
         let signal = CancellationToken::new();
         let fused = (|| {
@@ -283,6 +285,7 @@ impl RuntimeEngine {
         let fused = match fused {
             Ok(value) => value,
             Err(error) => {
+                trace.finish(Err(&error));
                 diagnostics.complete(
                     OperationCompletion::new(super::diagnostics::error_outcome(&error))
                         .with_execution(OperationExecutionState::NotStarted),
@@ -292,6 +295,7 @@ impl RuntimeEngine {
         };
         let (completed, _) = watch::channel(None);
         Ok(Arc::new(Call {
+            trace,
             diagnostics,
             context_data: super::context::ContextCollector::new(&self.host.limits),
             progress: super::progress::ProgressCollector::new(&self.host.limits),
@@ -983,6 +987,7 @@ pub(super) struct PermissionPrecheck {
 }
 
 pub(super) struct Call {
+    trace: CallTrace,
     pub(super) diagnostics: super::diagnostics::Span,
     pub(super) context_data: Arc<super::context::ContextCollector>,
     progress: super::progress::ProgressCollector,
@@ -1179,6 +1184,7 @@ impl Call {
         // The unique initializer has released the OnceLock. Recording ends the
         // same call from its actual frozen value, never from a second waiter.
         if frozen_here {
+            self.trace.finish(result.outcome().as_ref());
             self.diagnostics.fact(OperationFact::Rewrite {
                 attempted: self.rewrite_attempted.load(Ordering::Acquire) as u64,
                 applied: self.rewrite_applied.load(Ordering::Acquire) as u64,
@@ -1197,7 +1203,7 @@ impl Call {
             };
             tracing::debug!(
                 target: super::LOG_TARGET,
-                call_id = %self.call.call_id,
+                call_id = %super::observation::call_id(self.call.call_id.as_str()),
                 tool_name = %self.call.name,
                 outcome = ?outcome,
                 elapsed_ms = self.created.elapsed().as_millis() as u64,
@@ -1497,15 +1503,14 @@ fn denied(reason: String, code: Option<String>) -> ToolOutcome {
         code: code.or(Some("policy_denied".into())),
     }
 }
-impl ToolGateway for RuntimeEngine {
-    fn prepare<'a>(
-        &'a self,
-        call: ToolCall,
-        context: ToolCallContext,
-    ) -> ToolPreparationFuture<'a> {
-        Box::pin(async move {
-            let transfer = approval::Transfer::capture();
-            let call = self.new_call(call, context)?;
+impl RuntimeEngine {
+    fn prepare_call(
+        &self,
+        call: Arc<Call>,
+        transfer: approval::Transfer,
+    ) -> impl Future<Output = Result<ToolPreparation, ToolRuntimeError>> {
+        // Both spawned owners capture this child before the caller gets Ready.
+        agent_observation::in_turn(call.trace.context(), async move {
             let permit = match self.require_active().and_then(|_| {
                 self.host.reserve(
                     self.generation.clone(),
@@ -1563,6 +1568,20 @@ impl ToolGateway for RuntimeEngine {
             Ok(result)
         })
     }
+}
+
+impl ToolGateway for RuntimeEngine {
+    fn prepare<'a>(
+        &'a self,
+        call: ToolCall,
+        context: ToolCallContext,
+    ) -> ToolPreparationFuture<'a> {
+        Box::pin(async move {
+            let transfer = approval::Transfer::capture();
+            let call = self.new_call(call, context)?;
+            self.prepare_call(call, transfer).await
+        })
+    }
     fn execution_mode(
         &self,
         prepared: &ToolPreparedCall,
@@ -1609,7 +1628,13 @@ impl ToolGateway for RuntimeEngine {
         context: ToolCallContext,
         error: ToolRuntimeError,
     ) -> ToolRuntimeFuture<'a, Arc<ToolInvocationResult>> {
-        Box::pin(async move { Ok(self.new_call(call, context)?.finish(self, Err(error)).await) })
+        Box::pin(async move {
+            let call = self.new_call(call, context)?;
+            Ok(
+                agent_observation::in_turn(call.trace.context(), call.finish(self, Err(error)))
+                    .await,
+            )
+        })
     }
 }
 

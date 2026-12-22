@@ -4,6 +4,7 @@
 mod input_origin;
 /// 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
 pub mod loop_runtime;
+mod observation;
 /// 已领取的当轮输入及其附件投递。
 mod queue;
 pub use session_state_contracts::{
