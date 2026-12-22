@@ -42,6 +42,7 @@ use core_wire::requests::marketplace::{
     MarketplaceAddBody, MarketplaceAutoUpdateRequest, MarketplaceDetailPath,
     MarketplacePluginDetailPath, MarketplaceRefreshPath, MarketplaceRemovePath,
 };
+use core_wire::requests::plugin::PluginEnableRequest;
 use core_wire::responses::marketplace::{
     MarketplaceAddResponse, MarketplaceAutoUpdateResponse, MarketplaceDetail,
     MarketplaceDetailResponse, MarketplaceListResponse, MarketplaceOwner, MarketplacePluginDetail,
@@ -654,7 +655,7 @@ impl HttpState {
         if let Err(response) = require_root(principal) {
             return response;
         }
-        let Ok(body) = parse_body::<EnableBody>(&body) else {
+        let Some(body) = enable_request(&body) else {
             return validation("the request body does not match the contract");
         };
         let Ok(plugin_id) = plugin_id(&body.plugin_id) else {
@@ -936,14 +937,28 @@ impl HttpState {
     }
 }
 
-/// `POST /api/v2/plugin/enable` 的兼容请求体，保留既有的可空目录处理。
-#[derive(serde::Deserialize)]
-struct EnableBody {
-    #[serde(rename = "pluginId")]
-    plugin_id: String,
-    enabled: bool,
-    #[serde(default)]
-    directory: Option<String>,
+/// 旧客户端允许 directory 为 null，也可能附带未使用的 scope、workspace。
+/// 只在标准请求解码失败时按旧规则读取三个业务字段。
+fn enable_request(bytes: &[u8]) -> Option<PluginEnableRequest> {
+    if let Ok(request) = serde_json::from_slice(bytes) {
+        return Some(request);
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyEnable {
+        plugin_id: String,
+        enabled: bool,
+        directory: Option<String>,
+    }
+    let legacy: LegacyEnable = serde_json::from_slice(bytes).ok()?;
+    Some(PluginEnableRequest {
+        plugin_id: legacy.plugin_id,
+        enabled: legacy.enabled,
+        directory: legacy.directory,
+        scope: None,
+        workspace: None,
+        additional_properties: Default::default(),
+    })
 }
 
 /// 为当前代次登记全部插件管理路由。任何一条登记失败都会阻止插件激活。
