@@ -19,6 +19,16 @@ require_cordis_access() {
 
 require_cordis_access
 
+# AgentDesign is the authority the architecture gates cite. CI has no sibling
+# checkout, so materialize the pinned commit (scripts/design.lock) and point the
+# gates at it; without this the design-authority and spec-traceability gates
+# silently skip their drift checks.
+design_root="$(python3 -B scripts/checkout_design.py)" || {
+    echo "✖ 无法检出 scripts/design.lock 锁定的 AgentDesign 提交" >&2
+    exit 1
+}
+export CODEAGENT_DESIGN_ROOT="${design_root}"
+
 # SSOT and public-boundary checks must fail the build before compiling.
 python3 -B scripts/check_ssot_layout.py
 echo "检查插件目录是否与 contracts/core-plugins.json 同步"

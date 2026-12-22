@@ -1,0 +1,6 @@
+# AgentDesign commit the architecture gates are reviewed against.
+# Upgrade the same way as a Contracts dependency: bump the commit, run
+# `python scripts/check_design_authority.py` locally with CODEAGENT_DESIGN_ROOT
+# pointing at that checkout, and record the review in the PR.
+repository = "https://gitcode.com/rit-cac/AgentDesign.git"
+commit = "1cc17b3c6189301ebb64edee79734e0f382a72ac"
