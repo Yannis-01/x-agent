@@ -40,13 +40,7 @@ pub const PARENT_UUID: &str = "parentUuid";
 pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
 /// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
 pub const INTERNAL_REVISION: &str = "revision";
-/// Legacy v2 revision key that existing Runtime histories carry on disk.
-///
-/// Read-only compatibility: the parser and write-side scan recognize this key so
-/// already persisted files keep their revision numbering.  Writers must never emit
-/// it (`!828`): [`INTERNAL_REVISION`] is the only write key, and append strips this
-/// key from caller-supplied entries before encoding.
-pub const LEGACY_INTERNAL_REVISION: &str = "_codeagentRevision";
+
 /// 内部消息计数（`msg_count`）：写入端为每条记录写入截至本条（含）的累积消息数，列表摘要从
 /// 尾行直接读取；读取时剥离，不暴露给调用方。
 pub const INTERNAL_MESSAGE_COUNT: &str = "msg_count";
@@ -71,24 +65,17 @@ pub const SESSION_ID: &str = "sessionId";
 )]
 pub const MESSAGE: &str = "message";
 
-/// The source of a record revision.  This is kept separate from `EntryRecord`
-/// because both internal revision keys are stripped before a record is exposed.
+/// 修订号的来源。行内 [`INTERNAL_REVISION`] 会在记录暴露前被剥离，所以来源单独保存。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RevisionSource {
+    /// 行内没有修订号，按文件位置推算。
     Fallback,
-    Modern,
-    Legacy,
+    /// 行内显式修订号，是写入端分配好的磁盘事实，读取与续号时原样保留。
+    Explicit,
 }
 
 /// 落盘行顶层最先写出的键，按此顺序；条目里没有的键跳过。
-const LEADING_KEYS: [&str; 6] = [
-    TYPE,
-    SUBTYPE,
-    UUID,
-    TIMESTAMP,
-    INTERNAL_REVISION,
-    LEGACY_INTERNAL_REVISION,
-];
+const LEADING_KEYS: [&str; 5] = [TYPE, SUBTYPE, UUID, TIMESTAMP, INTERNAL_REVISION];
 
 /// 按 `type` / `subtype` 判定条目类别。
 ///
@@ -206,8 +193,7 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 
 /// 解析一行 JSON 为记录；空行、JSON 解析失败、非对象或类别未知的行返回 `None`。
 ///
-/// 行内修订号原样透传；优先读取当前 `revision`，兼容读取 Runtime v2 的
-/// `_codeagentRevision`；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
+/// 行内修订号（`revision`）原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
 /// `operation_id` 恒为 `None`。
 pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
     parse_record_with_message_count(line, revision).map(|(record, _)| record)
@@ -248,19 +234,12 @@ fn parse_record_with_message_count_and_source(
         value
             .as_object_mut()
             .map_or((revision, None, RevisionSource::Fallback), |fields| {
-                // Prefer the current key when both keys are present, regardless of
-                // their order in the JSON object.  A null/invalid current key does
-                // not hide a valid legacy value.
-                let modern = fields
+                let explicit = fields
                     .remove(INTERNAL_REVISION)
                     .and_then(|revision| revision.as_u64());
-                let legacy = fields
-                    .remove(LEGACY_INTERNAL_REVISION)
-                    .and_then(|revision| revision.as_u64());
-                let (revision, source) = match (modern, legacy) {
-                    (Some(revision), _) => (revision, RevisionSource::Modern),
-                    (None, Some(revision)) => (revision, RevisionSource::Legacy),
-                    (None, None) => (revision, RevisionSource::Fallback),
+                let (revision, source) = match explicit {
+                    Some(revision) => (revision, RevisionSource::Explicit),
+                    None => (revision, RevisionSource::Fallback),
                 };
                 let message_count = fields
                     .remove(INTERNAL_MESSAGE_COUNT)
@@ -294,7 +273,7 @@ pub(crate) fn entry_message_count(entry: &EntryValue) -> u64 {
 
 /// 编码为一行：紧凑 JSON + 末尾 `\n`。
 ///
-/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp` 以及当前/兼容修订键，便于按行
+/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp` 以及修订键，便于按行
 /// 浏览与检索；
 /// 其余键（含嵌套对象里的键）按键名排序排在其后。读取方按键取值，不依赖键序。
 pub fn encode_line(value: &EntryValue) -> Vec<u8> {
@@ -385,10 +364,6 @@ pub struct LineTags {
 /// 返回 `None` 表示不能可靠判别（不是 JSON 对象、键值含转义、重复键或结构异常），
 /// 调用方必须回退到完整 JSON 解析。扫描不构建 `Value`，只走一遍字节。
 pub fn scan_line_tags(line: &[u8]) -> Option<LineTags> {
-    scan_line_tags_with_revision_source(line).map(|(tags, _)| tags)
-}
-
-fn scan_line_tags_with_revision_source(line: &[u8]) -> Option<(LineTags, RevisionSource)> {
     let mut at = skip_json_ws(line, 0);
     if line.get(at) != Some(&b'{') {
         return None;
@@ -396,8 +371,7 @@ fn scan_line_tags_with_revision_source(line: &[u8]) -> Option<(LineTags, Revisio
     at += 1;
     let mut disk_type: Option<Option<&[u8]>> = None;
     let mut subtype: Option<Option<&[u8]>> = None;
-    let mut modern_revision: Option<bool> = None;
-    let mut legacy_revision: Option<bool> = None;
+    let mut inline_revision: Option<bool> = None;
     loop {
         at = skip_json_ws(line, at);
         if line.get(at) == Some(&b'}') {
@@ -431,19 +405,11 @@ fn scan_line_tags_with_revision_source(line: &[u8]) -> Option<(LineTags, Revisio
                 at = next;
             }
             b"revision" => {
-                if modern_revision.is_some() {
+                if inline_revision.is_some() {
                     return None;
                 }
                 let (flag, next) = scan_inline_revision(line, at)?;
-                modern_revision = Some(flag);
-                at = next;
-            }
-            b"_codeagentRevision" => {
-                if legacy_revision.is_some() {
-                    return None;
-                }
-                let (flag, next) = scan_inline_revision(line, at)?;
-                legacy_revision = Some(flag);
+                inline_revision = Some(flag);
                 at = next;
             }
             _ => at = skip_json_value(line, at)?,
@@ -469,22 +435,11 @@ fn scan_line_tags_with_revision_source(line: &[u8]) -> Option<(LineTags, Revisio
         Some(Some(bytes)) => Some(std::str::from_utf8(bytes).ok()?),
         _ => None,
     };
-    let revision_source = if modern_revision == Some(true) {
-        RevisionSource::Modern
-    } else if legacy_revision == Some(true) {
-        RevisionSource::Legacy
-    } else {
-        RevisionSource::Fallback
-    };
-    Some((
-        LineTags {
-            entry_type: disk_type.and_then(|disk_type| EntryType::from_disk(disk_type, subtype)),
-            has_inline_revision: !matches!(revision_source, RevisionSource::Fallback),
-        },
-        revision_source,
-    ))
+    Some(LineTags {
+        entry_type: disk_type.and_then(|disk_type| EntryType::from_disk(disk_type, subtype)),
+        has_inline_revision: inline_revision == Some(true),
+    })
 }
-
 
 /// 只看行首的 `type`（`type=system` / `type=attachment` 时继续找紧随其后的顶层 `subtype`）
 /// 预判条目类别。

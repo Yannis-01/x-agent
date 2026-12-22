@@ -262,48 +262,35 @@ fn streaming_scan_matches_full_load_for_large_file() {
     assert_eq!(scan_blocking_impl(&path, true).identity.len(), 6001);
     let _ = std::fs::remove_file(path);
 }
-
 #[test]
-fn mixed_revision_keys_prefer_modern_key_regardless_of_order() {
-    // 旧键排在前、现代键排在后的双键记录：续号与 uuid 精确查找都要按现代键取值。
-    let lines = vec![
-        encode(json!({"type": "system", "subtype": "init", "uuid": "init", "format": 2})),
-        b"{\"type\":\"user\",\"uuid\":\"u-1\",\"_codeagentRevision\":42,\"revision\":2,\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n".to_vec(),
-        b"{\"type\":\"user\",\"uuid\":\"u-2\",\"revision\":3,\"_codeagentRevision\":9,\"message\":{\"role\":\"user\",\"content\":\"b\"}}\n".to_vec(),
-    ];
-    let path = write("mixed-keys.jsonl", &lines);
-    assert_matches_loaded(&path);
-    let loaded = load_from_disk(&path);
-    assert_eq!(loaded.records[1].revision, 2);
-    assert_eq!(loaded.records[2].revision, 3);
-    let init = scan_blocking(&path);
-    assert_eq!(init.revision, 4, "续号不能按旧键 42 推进");
-    let identity = scan_blocking_impl(&path, true).identity;
-    assert_eq!(identity.get("u-1"), Some(2));
-    assert_eq!(identity.get("u-2"), Some(3));
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn branch_pointer_offsets_explicit_and_positional_revisions_alike() {
-    // 分支文件：指针之后只有旧键的记录按显式值读取，再统一扣除指针占的一位；
-    // 写侧续号起点必须与读取结果一致（都是 1），不能一个减一一个不减。
+fn branch_pointer_keeps_explicit_and_offsets_positional_revisions() {
+    // 分支文件：指针之后带行内修订号的记录按显式值读取（不扣位）；
+    // 无行内修订号的记录按位置编号并扣除指针占的一位。写侧续号起点必须与读取结果一致。
     let lines = vec![
         encode(json!({"type": "branch", "parentSessionId": "p", "parentRevision": 1, "format": 2})),
-        b"{\"type\":\"user\",\"uuid\":\"u-1\",\"_codeagentRevision\":1,\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n".to_vec(),
-        b"{\"type\":\"user\",\"uuid\":\"u-2\",\"revision\":2,\"message\":{\"role\":\"user\",\"content\":\"b\"}}\n".to_vec(),
-        b"{\"type\":\"user\",\"uuid\":\"u-3\",\"message\":{\"role\":\"user\",\"content\":\"no inline revision\"}}\n".to_vec(),
+        encode(json!({"type": "user", "uuid": "u-1", "revision": 1, "message": {"content": "a"}})),
+        encode(json!({"type": "user", "uuid": "u-2", "revision": 2, "message": {"content": "b"}})),
+        encode(
+            json!({"type": "user", "uuid": "u-3", "message": {"content": "no inline revision"}}),
+        ),
     ];
     let path = write("branch-mixed.jsonl", &lines);
     assert_matches_loaded(&path);
     let loaded = load_from_disk(&path);
-    let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
+    let revisions: Vec<_> = loaded
+        .records
+        .iter()
+        .map(|record| record.revision)
+        .collect();
     // 显式编号 1、2 原样保留；分支指针只影响位置编号（索引 3 → 位置 2），
-    // 再与 max+1=3 取较大值 → 3。读到的编号与续号起点一致（MR906-017）。
+    // 再与 max+1=3 取较大值 → 3。读到的编号与续号起点一致。
     assert_eq!(revisions, vec![0, 1, 2, 3]);
     let init = scan_blocking(&path);
     assert_eq!(init.revision, 4);
-    assert_eq!(init.branch.as_ref().map(|branch| branch.parent_revision), Some(1));
+    assert_eq!(
+        init.branch.as_ref().map(|branch| branch.parent_revision),
+        Some(1)
+    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -321,8 +308,12 @@ fn positional_records_never_collide_with_prior_explicit_revisions() {
     let path = write("holes.jsonl", &lines);
     assert_matches_loaded(&path);
     let loaded = load_from_disk(&path);
-    let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
-    // 首条位置编号（init）与后一条显式编号 0 重号，补号为 1；显式编号 0、5 原样保留（MR906-016）。
+    let revisions: Vec<_> = loaded
+        .records
+        .iter()
+        .map(|record| record.revision)
+        .collect();
+    // init 位置编号本为 0，但后一条显式编号 0 已占用，补号为 1；显式编号 0、5 原样保留。
     assert_eq!(revisions, vec![1, 0, 5, 6, 7]);
     let init = scan_blocking(&path);
     assert_eq!(init.revision, 8);
@@ -332,19 +323,25 @@ fn positional_records_never_collide_with_prior_explicit_revisions() {
 
 #[test]
 fn branch_gap_then_positional_keeps_explicit_and_advances_append_cursor() {
-    // MR906-017：分支文件里显式编号跳号（1、2 后接 9），再接无编号记录；
+    // 分支文件里显式编号跳号（1、2 后接 9），再接无编号记录；
     // 显式编号原样保留，位置编号只扣除指针位并与 max+1 取较大值，续号起点大于所有已落盘编号。
     let lines = vec![
         encode(json!({"type": "branch", "parentSessionId": "p", "parentRevision": 1, "format": 2})),
-        b"{\"type\":\"user\",\"uuid\":\"u-1\",\"revision\":1,\"message\":{\"content\":\"a\"}}\n".to_vec(),
-        b"{\"type\":\"user\",\"uuid\":\"u-2\",\"revision\":2,\"message\":{\"content\":\"b\"}}\n".to_vec(),
-        b"{\"type\":\"user\",\"uuid\":\"u-3\",\"revision\":9,\"message\":{\"content\":\"gap\"}}\n".to_vec(),
-        b"{\"type\":\"user\",\"uuid\":\"u-4\",\"message\":{\"content\":\"positional\"}}\n".to_vec(),
+        encode(json!({"type": "user", "uuid": "u-1", "revision": 1, "message": {"content": "a"}})),
+        encode(json!({"type": "user", "uuid": "u-2", "revision": 2, "message": {"content": "b"}})),
+        encode(
+            json!({"type": "user", "uuid": "u-3", "revision": 9, "message": {"content": "gap"}}),
+        ),
+        encode(json!({"type": "user", "uuid": "u-4", "message": {"content": "positional"}})),
     ];
     let path = write("branch-gap.jsonl", &lines);
     assert_matches_loaded(&path);
     let loaded = load_from_disk(&path);
-    let revisions: Vec<_> = loaded.records.iter().map(|record| record.revision).collect();
+    let revisions: Vec<_> = loaded
+        .records
+        .iter()
+        .map(|record| record.revision)
+        .collect();
     // 指针 0；显式 1、2、9 不扣位；位置编号 = max(索引 4 − 1 = 3, 9 + 1) = 10。
     assert_eq!(revisions, vec![0, 1, 2, 9, 10]);
     let init = scan_blocking(&path);

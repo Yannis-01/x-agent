@@ -18,7 +18,7 @@ use super::{
 };
 use crate::codeagent::transcript_jsonl::format::{
     AGENT_ID, FORMAT, FORMAT_VERSION, INTERNAL_MESSAGE_COUNT, INTERNAL_REVISION, IS_SIDECHAIN,
-    LEGACY_INTERNAL_REVISION, UUID, encode_line, entry_message_count, normalize_entry,
+    UUID, encode_line, entry_message_count, normalize_entry,
 };
 use crate::codeagent::transcript_jsonl::identity::{IdentityOutcome, assign_identity};
 use crate::codeagent::transcript_jsonl::time;
@@ -345,10 +345,8 @@ impl JsonlStore {
         // 文件的第一条条目声明格式版本：空文件由这次写入补上，之后不再写。
         let declared_format = rt.format_pending;
         if let Value::Object(fields) = &mut value {
-            // 写入键固定为 `revision`（!828 起不再写 `_codeagentRevision`）；旧键只在读取侧兼容。
-            // 调用方自带的两个内部键都先剥离：读回值与回执必须使用同一个分配值。
+            // 写入键固定为 `revision`。调用方自带的修订号先剥离：读回值与回执必须使用同一个分配值。
             fields.remove(INTERNAL_REVISION);
-            fields.remove(LEGACY_INTERNAL_REVISION);
             fields.insert(INTERNAL_REVISION.to_owned(), Value::from(revision));
             fields.insert(
                 INTERNAL_MESSAGE_COUNT.to_owned(),

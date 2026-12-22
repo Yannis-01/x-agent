@@ -639,7 +639,10 @@ async fn append_is_rejected_when_revision_space_is_exhausted() {
         .append_entry(&session, message_entry("overflow"), None, None)
         .await
         .expect_err("revision space must be exhausted");
-    assert!(matches!(error, TranscriptError::IoError { ref reason, .. } if reason.contains("revision space exhausted")), "unexpected error: {error:?}");
+    assert!(
+        matches!(error, TranscriptError::IoError { ref reason, .. } if reason.contains("revision space exhausted")),
+        "unexpected error: {error:?}"
+    );
     // 文件未被追加，游标没有回绕：第二次追加同样被拒绝，而不是写出 revision 0。
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert!(

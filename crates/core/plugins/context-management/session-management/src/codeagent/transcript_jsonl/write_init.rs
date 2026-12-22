@@ -111,7 +111,6 @@ pub(super) fn from_records(records: &[EntryRecord], format: Option<u64>) -> Writ
     }
 }
 
-
 /// 在阻塞线程池外调用：读取并扫描整份转录，返回写侧初始化状态。结果不缓存，也不保留记录。
 pub(super) async fn scan(path: std::path::PathBuf) -> WriteInit {
     match tokio::task::spawn_blocking(move || scan_blocking(&path)).await {
@@ -373,7 +372,7 @@ fn process_line(line: &[u8], state: &mut ScanState) {
     while state.explicit_revisions.contains(&fallback) {
         fallback = fallback.saturating_add(1);
     }
-    let Some((record, revision_source)) = parse_record_with_revision_source(line, fallback) else {
+    let Some((record, _revision_source)) = parse_record_with_revision_source(line, fallback) else {
         return;
     };
     let kind = record_kind(&record.entry);
@@ -386,7 +385,6 @@ fn process_line(line: &[u8], state: &mut ScanState) {
             revision = 0;
         }
     }
-    let _ = revision_source;
     if state.branch.is_none() {
         state.branch = branch_head(&record.entry);
     }
@@ -448,7 +446,7 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
     let mut at = skip_ws(line, next);
     let mut uuid: Option<String> = None;
     let mut uuid_seen = false;
-    let mut modern_revision: Option<Revision> = None;
+    let mut revision: Option<Revision> = None;
     loop {
         // 快扫不能凭旧键下结论：同一行里旧键可能排在现代键之前，遇到旧键即回退完整解析，
         // 由它统一执行“现代键优先”的规则；只有读到现代键且 uuid 已知时才能提前返回。
@@ -473,24 +471,23 @@ fn scan_modern_line(line: &[u8]) -> Option<ScannedLine> {
                 at = skip_ws(line, next);
             }
             b"revision" => {
-                if modern_revision.is_some() {
+                if revision.is_some() {
                     return None;
                 }
                 let (value, next) = parse_u64(line, at)?;
-                modern_revision = Some(value);
+                revision = Some(value);
                 at = skip_ws(line, next);
             }
-            // 旧键行交给完整解析：它可能同时带现代键，优先级必须由完整解析统一裁决。
-            b"_codeagentRevision" => return None,
+
             b"message" | b"content" => return None,
             _ => {
                 at = skip_json_value(line, at)?;
                 at = skip_ws(line, at);
             }
         }
-        if uuid_seen && modern_revision.is_some() {
+        if uuid_seen && revision.is_some() {
             return Some(ScannedLine {
-                revision: modern_revision.unwrap_or_default(),
+                revision: revision?,
                 uuid,
                 message_count,
             });
