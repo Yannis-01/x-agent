@@ -5,7 +5,7 @@
 //! 两条路径都不会回退成“空答案”——那会让模型把未经用户确认的结果当成真实答复。
 
 use crate::question::{
-    AskUserQuestionTool, NoopQuestionEvents, PendingQuestionStore, QuestionAsked,
+    ASK_USER_QUESTION_TOOL_NAME, AskUserQuestionTool, NoopQuestionEvents, PendingQuestionStore, QuestionAsked,
     QuestionAskedProperties, QuestionEvent, QuestionEvents, QuestionOrigin, QuestionRejected,
     QuestionRejectedProperties, QuestionReplied, QuestionRepliedProperties,
 };
@@ -16,6 +16,7 @@ use cordis_plugin_sdk::{
 use core_domain_events::EventEnvelope;
 use core_runtime_services::http_server::HttpServerService;
 use core_runtime_services::public_events::PublicEventMappingService;
+use permission_contracts::PermissionExemptToolsService;
 use std::sync::Arc;
 use tool_execution_contracts::{ScopeKey, ToolCatalog, ToolRegistrationOptions};
 
@@ -73,6 +74,27 @@ impl AskUserQuestionService {
         };
         let registration =
             discovery.register(scope, self.0.definition()?, options, presentation)?;
+        // 问答工具本身就是用户作答的通道：再套一层权限审批只会把提问登记推迟到审批
+        // 之后。向权限插件登记豁免；登记表缺席时照常进入权限判断。
+        if let Ok(exempt) = context.service_snapshot::<PermissionExemptToolsService>() {
+            let source = tool_execution_contracts::ToolSourceId::new(crate::PLUGIN_ID)?;
+            let name = tool_execution_contracts::ToolName::new(ASK_USER_QUESTION_TOOL_NAME)?;
+            let receipt = permission_contracts::ManagePermissionExemptTools::register(
+                exempt.as_ref(),
+                source,
+                Some(vec![name]),
+            );
+            let exempt = exempt.clone();
+            context
+                .defer_sync("ask-user-question-permission-exempt", move || {
+                    permission_contracts::ManagePermissionExemptTools::unregister(
+                        exempt.as_ref(),
+                        &receipt,
+                    );
+                    Ok::<(), std::io::Error>(())
+                })
+                .map_err(|_| tool_execution_contracts::ToolRuntimeError::Unavailable)?;
+        }
         let runtime = runtime.clone();
         context
             .defer("ask-user-question", move || async move {
@@ -196,6 +218,7 @@ impl Plugin for AskUserQuestionToolPlugin {
         InjectSpec::none()
             .optional::<tool_execution_contracts::ToolRuntimeService>()
             .optional::<ToolSessionDiscoveryService>()
+            .optional::<PermissionExemptToolsService>()
             .optional::<HttpServerService>()
             .optional::<PublicEventMappingService>()
     }

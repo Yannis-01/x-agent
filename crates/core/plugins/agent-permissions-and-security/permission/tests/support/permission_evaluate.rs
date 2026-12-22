@@ -215,7 +215,7 @@ pub fn session_modes(root: &Context) -> Arc<dyn ManageSessionPermissionMode> {
 
 /// 用挂载的真实插件构造权限判断对象。
 pub fn evaluator(root: &Context) -> EvaluatePermission {
-    EvaluatePermission::new(
+    let engine = EvaluatePermission::new(
         Arc::new(CordisGetPermissionMode(root.clone())),
         Arc::new(CordisGetPermissionCheckRules(root.clone())),
         session_modes(root),
@@ -223,7 +223,14 @@ pub fn evaluator(root: &Context) -> EvaluatePermission {
             plan_mode_exit_context: Some(root.clone()),
             ..Default::default()
         },
-    )
+    );
+    // 豁免登记表由插件发布；挂载了就接上，和真实装配保持一致。
+    match root.get::<permission_contracts::PermissionExemptToolsService>() {
+        Ok(registry) => engine.with_exempt_tools(
+            codeagent_plugin_permission::permission_evaluate::ExemptToolRegistry::cordis(registry),
+        ),
+        Err(_) => engine,
+    }
 }
 
 pub async fn evaluate(root: &Context) -> Result<PermissionDecision, PermissionError> {

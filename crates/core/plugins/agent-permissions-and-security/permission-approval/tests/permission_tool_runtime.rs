@@ -116,21 +116,6 @@ fn call_context(authority: &ToolAuthority) -> ToolCallContext {
     ToolCallContext::new(request, access).unwrap()
 }
 
-async fn mode(root: &cordis_plugin_sdk::Context) -> String {
-    use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
-
-    root.get::<
-        codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService,
-    >()
-    .unwrap()
-    .call_async(|s, _| async move { s.get_session_permission_mode("s".into()).await })
-    .await
-    .unwrap()
-    .unwrap()
-    .binding
-    .mode_id
-}
-
 fn call(tool: &str, id: &str) -> ToolCall {
     ToolCall {
         call_id: ToolCallId::from(id.to_owned()),

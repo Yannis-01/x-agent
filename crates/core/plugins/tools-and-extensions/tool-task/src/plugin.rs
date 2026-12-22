@@ -12,6 +12,7 @@ use tool_execution_contracts::{
 };
 
 use crate::tools::TaskTools;
+use crate::tools::TASK_OUTPUT_TOOL_NAME;
 
 /// The assembled task tools. Both definitions share one port to the registry.
 #[derive(Clone)]
@@ -48,9 +49,31 @@ impl TaskToolService {
         );
         let output = runtime.register(scope, self.0.output_definition()?, options.clone())?;
         let stop = runtime.register(scope, self.0.stop_definition()?, options)?;
+        // TaskOutput 只读取任务状态：向权限插件登记豁免。TaskStop 会终止任务，照常进入
+        // 权限判断。登记表缺席时两者都照常判断。
+        let source = tool_execution_contracts::ToolSourceId::new(crate::PLUGIN_ID)?;
+        let output_name = tool_execution_contracts::ToolName::new(TASK_OUTPUT_TOOL_NAME)?;
+        let exempt = context
+            .service_snapshot::<permission_contracts::PermissionExemptToolsService>()
+            .ok()
+            .map(|registry| {
+                permission_contracts::ManagePermissionExemptTools::register(
+                    registry.as_ref(),
+                    source.clone(),
+                    Some(vec![output_name.clone()]),
+                )
+            });
+        let exempt_registry =
+            context.service_snapshot::<permission_contracts::PermissionExemptToolsService>().ok();
         let runtime = runtime.clone();
         context
             .defer("task-tools", move || async move {
+                if let (Some(registry), Some(receipt)) = (exempt_registry, exempt) {
+                    permission_contracts::ManagePermissionExemptTools::unregister(
+                        registry.as_ref(),
+                        &receipt,
+                    );
+                }
                 use tool_execution_contracts::ToolCatalog;
                 runtime.unregister(&output)?;
                 runtime.unregister(&stop)?;
@@ -89,7 +112,9 @@ impl Plugin for TaskToolPlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // The tool runtime is optional: without it the plugin only publishes its service.
-        InjectSpec::none().optional::<ToolRuntimeService>()
+        InjectSpec::none()
+            .optional::<ToolRuntimeService>()
+            .optional::<permission_contracts::PermissionExemptToolsService>()
     }
 
     async fn apply(

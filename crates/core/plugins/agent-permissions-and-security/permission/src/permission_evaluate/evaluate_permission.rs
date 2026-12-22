@@ -23,6 +23,8 @@ pub struct EvaluatePermission {
     rewrite_context: Option<cordis_plugin_sdk::Context>,
     /// 派发退出 plan 模式拦截事件的上下文；没有时直接放行。
     plan_mode_exit_context: Option<cordis_plugin_sdk::Context>,
+    /// 工具插件登记的权限豁免表；没有登记表时所有工具都进入权限判断。
+    exempt_tools: Option<Arc<dyn permission_contracts::ManagePermissionExemptTools>>,
 }
 
 /// 一次判断最终由哪一层给出结论。只用于诊断日志，不参与判断。
@@ -78,7 +80,25 @@ impl EvaluatePermission {
             config,
             rewrite_context,
             plan_mode_exit_context,
+            exempt_tools: None,
         }
+    }
+
+    /// 接入工具插件登记的豁免表；权限判断前按调用资料查表，命中则跳过判断。
+    pub fn with_exempt_tools(
+        mut self,
+        exempt_tools: Arc<dyn permission_contracts::ManagePermissionExemptTools>,
+    ) -> Self {
+        self.exempt_tools = Some(exempt_tools);
+        self
+    }
+
+    /// 这次调用登记的工具是否豁免权限判断；没有登记表时一律不豁免。
+    pub(crate) fn is_tool_exempt(&self, source: &tool_execution_contracts::ToolSourceId, name: &str) -> bool {
+        self.exempt_tools.as_ref().is_some_and(|registry| {
+            tool_execution_contracts::ToolName::new(name)
+                .is_ok_and(|name| registry.is_exempt(source, &name))
+        })
     }
 
     /// 退出 plan 模式拦截事件的派发上下文。

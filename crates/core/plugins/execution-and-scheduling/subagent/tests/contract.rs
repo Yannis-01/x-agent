@@ -106,6 +106,8 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.execution.task-jobs", true),
             // 定义未声明权限模式时，派发继承调用方会话的当前模式。
             ("codeagent.permission.session_mode.query", false),
+            // 派发与投递两个工具向权限豁免登记表登记；登记表缺席时照常进入权限判断。
+            ("codeagent.permission.exempt_tools", false),
             // 定义里出现角色别名时消费；缺席时别名按不可解析失败。
             ("codeagent.model.selection", false),
             // 隔离工作副本：宿主没有会话 worktree 服务时请求隔离的派发被拒绝，其余派发不受影响。

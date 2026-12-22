@@ -10,6 +10,7 @@ use core_contracts::SessionId;
 use serde_json::json;
 use std::{path::Path, sync::Arc};
 use support::mount;
+use support::{RecordedCall, RecordingRegistry};
 use task_jobs_contracts::{
     JobEvent, JobKind, JobSpec, OutputMode, TaskJobs, TaskJobsConfig, Terminal, Termination,
 };
@@ -63,6 +64,38 @@ fn spec(owner: &str, termination: Termination) -> JobSpec {
         output_limit: None,
         liveness: Default::default(),
     }
+}
+
+/// TaskOutput 只读取任务状态，向权限插件登记豁免；TaskStop 会终止任务，不登记。
+#[tokio::test]
+async fn registers_only_task_output_as_permission_exempt_and_unregisters_on_retire() {
+    let dir = tempfile::tempdir().unwrap();
+    let exempt = RecordingRegistry::default();
+    let mounted = support::mount_with(registry(dir.path()), Some(exempt.clone()))
+        .await
+        .unwrap();
+
+    let registered = exempt.calls.lock().unwrap().clone();
+    assert_eq!(
+        registered,
+        vec![RecordedCall::Register {
+            source: codeagent_plugin_tool_task::PLUGIN_ID.to_owned(),
+            tools: Some(vec!["TaskOutput".to_owned()]),
+        }]
+    );
+
+    mounted.retire().await;
+    let retired = exempt.calls.lock().unwrap().clone();
+    assert_eq!(
+        retired,
+        vec![
+            RecordedCall::Register {
+                source: codeagent_plugin_tool_task::PLUGIN_ID.to_owned(),
+                tools: Some(vec!["TaskOutput".to_owned()]),
+            },
+            RecordedCall::Unregister,
+        ]
+    );
 }
 
 #[tokio::test]
