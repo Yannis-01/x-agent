@@ -1,5 +1,6 @@
 //! 将公开模型事实转换为 SDK 契约。会话标识只信任已绑定的外层。
 use super::{AdaptedEvent, EventAdapter};
+use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopError, LoopErrorReason};
 use core_contracts::sse_event::PublicEventEnvelope;
 use core_wire::events::model::{
     EventModelCatalogEmptyProperties, EventModelPermissionLostProperties,
@@ -9,8 +10,9 @@ use core_wire::events::{
     catalog::EventCatalogModelUpdatedProperties,
     providers::EventProvidersRefreshedProperties,
     session::{
-        EventSessionErrorProperties, EventSessionErrorPropertiesError,
-        EventSessionErrorPropertiesResult, UnknownError, UnknownErrorData, UnknownErrorName,
+        ConnectionError, ConnectionErrorData, ConnectionErrorName, EventSessionErrorProperties,
+        EventSessionErrorPropertiesError, EventSessionErrorPropertiesResult, UnknownError,
+        UnknownErrorData, UnknownErrorName,
     },
     streaming::EventStreamingFallbackProperties,
 };
@@ -151,6 +153,28 @@ pub(super) fn streaming_fallback(event: &PublicEventEnvelope) -> Converted {
         message,
     })
     .map(Some)
+}
+
+/// Agent Runtime stores the model's public code in LoopError.message.
+/// Transient alone also includes rate limiting. Never infer timeouts from free text.
+pub(super) fn terminal_timeout(error: &LoopError) -> Option<EventSessionErrorPropertiesError> {
+    if error.phase != ErrorPhase::ModelRequest
+        || error.reason != LoopErrorReason::Transient
+        || error.message != core_contracts::ErrorCategory::Timeout.code()
+    {
+        return None;
+    }
+    Some(EventSessionErrorPropertiesError::ConnectionError(
+        ConnectionError {
+            name: ConnectionErrorName::ConnectionError,
+            error_code: Some("ConnectionError_001".into()),
+            data: ConnectionErrorData {
+                code: Some("api_timeout".into()),
+                message: "Request timed out".into(),
+                provider_id: None,
+            },
+        },
+    ))
 }
 
 pub(super) fn session_retry(event: &PublicEventEnvelope) -> Converted {

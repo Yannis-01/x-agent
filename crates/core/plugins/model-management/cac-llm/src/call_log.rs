@@ -8,8 +8,7 @@ use model_access_contracts::inference::{
 };
 use std::time::Instant;
 
-/// 用于将模型调用摘要路由到 `model-management.log` 的 tracing target。
-pub const MODEL_API_CALL_LOG_TARGET: &str = "codeagent_model_management";
+pub use agent_model_inference_support::observation::MODEL_API_CALL_LOG_TARGET;
 
 /// 在首次消费时开始计时，在交付终态前写摘要。调用方丢弃流时由守卫收尾。
 pub(super) fn observe_stream(

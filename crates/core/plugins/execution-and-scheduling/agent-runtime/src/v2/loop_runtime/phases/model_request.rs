@@ -35,9 +35,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 单次模型调用的最长等待时间；取消由本次运行的取消令牌负责，这里只做兜底。
-const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
-
 impl LoopEngine {
     /// 解析调用依赖并执行本轮已准备好的模型请求。
     pub(in crate::v2::loop_runtime) async fn llm_request(
@@ -132,7 +129,8 @@ pub(in crate::v2::loop_runtime) fn call_context(
     let mut context = CallContext::new(
         request_id.unwrap_or_else(|| RequestId::new(run_id.clone())),
         TraceId::new(run_id),
-        Instant::now() + MODEL_CALL_TIMEOUT,
+        // CallContext 必须有截止时间。用远期占位值，实际超时由模型域控制，运行取消仍即时生效。
+        Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60),
         SubjectId::from(crate::PLUGIN_ID),
     );
     context.session_id = Some(input.session_id.clone());

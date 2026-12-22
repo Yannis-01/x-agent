@@ -170,7 +170,7 @@ async fn transient_http_errors_retry_but_auth_validation_and_missing_routes_do_n
     ] {
         let gateway = Gateway::new(None, 1, status, "0").await;
         let result = gateway.send(context(), CallPurpose::Primary, 0).await;
-        let retry = matches!(status, 408 | 429 | 500 | 502 | 503 | 504);
+        let retry = matches!(status, 429 | 500 | 502 | 503);
         assert_eq!(
             gateway.received(),
             if retry { 2 } else { 1 },

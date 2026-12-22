@@ -182,6 +182,85 @@ fn configured_fixture(
     (catalog, model, sends)
 }
 
+#[tokio::test(start_paused = true)]
+async fn active_agent_stream_crosses_thirty_minutes_and_respects_explicit_limits() {
+    use core_contracts::structured_model::CallBudget;
+    struct SlowModel;
+    impl ModelAdapter for SlowModel {
+        fn protocol_profile(&self) -> Option<&str> {
+            Some("openai-chat")
+        }
+        fn stream<'a>(&'a self, _: KernelModelRequest<'a>, _: CallContext) -> ModelChunkStream<'a> {
+            unreachable!()
+        }
+        fn stream_structured(
+            &self,
+            _: AdapterCall,
+            _: CallContext,
+            _: u64,
+        ) -> Result<ChunkStream, ErrorCategory> {
+            Ok(Box::pin(async_stream::stream! {
+                for delay in [210; 10] {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    yield Chunk::TextDelta { block_index: 0, text: "x".into() };
+                }
+                yield Chunk::Finish(Ok(ModelReply {
+                    message_id: None,
+                    content: vec![ContentBlock::Text { text: "x".repeat(10), citations: None, cache_control: None }],
+                    usage: ModelUsage::default(),
+                    finish: StopReason::EndTurn,
+                }));
+            }))
+        }
+    }
+    let model = ModelRef {
+        provider_id: Some("test".into()),
+        model_id: "model".into(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(SlowModel);
+    let catalog = crate::model_catalog(
+        model.clone(),
+        vec![ModelProviderInfo {
+            id: "test".into(),
+            name: "test".into(),
+            models: vec!["model".into()],
+            default_model: "model".into(),
+        }],
+        BTreeMap::from([(model, adapter)]),
+    );
+    let mut api = runtime(&catalog).with_fixed_target(ModelTargetOptions {
+        route: Some("test".into()),
+        model_id: Some("model".into()),
+    });
+    api.context.session_id = Some("session".into());
+    api.context.subject_id = "workspace-owner".into();
+    api.context.deadline = Instant::now() + Duration::from_secs(3600);
+    let original = api.context.deadline;
+    let prepare =
+        || SessionModelFallback::Initial.scope(&api.context, api.prepare_call(None, None));
+    let mut limited = call(1);
+    limited.budget = Some(CallBudget {
+        deadline: Instant::now() + Duration::from_secs(30),
+        max_attempts: NonZeroU32::MIN,
+    });
+    let result = prepare()
+        .await
+        .unwrap()
+        .complete(limited)
+        .await
+        .unwrap_err();
+    assert_eq!(result.category, ErrorCategory::Timeout);
+    let started = tokio::time::Instant::now();
+    let result = prepare().await.unwrap().complete(call(1)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(started.elapsed() >= Duration::from_secs(2100));
+    assert_eq!(api.context.deadline, original);
+    let prepared = prepare().await.unwrap();
+    api.context.cancellation_token.cancel();
+    let failure = prepared.complete(call(1)).await.unwrap_err();
+    assert_eq!(failure.category, ErrorCategory::Cancelled);
+}
+
 #[tokio::test]
 async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes() {
     let model_id = "org/model";

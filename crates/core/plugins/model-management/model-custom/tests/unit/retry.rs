@@ -41,8 +41,9 @@ impl ModelAdapter for Attempts {
             });
         }
         context.report_model_retry_after(Duration::ZERO);
-        let error = if attempt == 0 {
-            (self.first_failure)()
+        let failure = (self.first_failure)();
+        let error = if attempt == 0 || failure.category == ErrorCategory::Timeout {
+            failure
         } else {
             ErrorCategory::Validation.into()
         };
@@ -104,30 +105,124 @@ fn context() -> CallContext {
 }
 
 #[tokio::test]
-async fn retry_reports_hidden_timeout_before_reopening() {
-    use cac_llm_contracts::request_log::{AttemptEvent, with_attempt_observer};
+async fn timeout_before_output_is_terminal_even_with_retry_budget() {
+    use cac_llm_contracts::request_log::with_attempt_observer;
     let upstream = Arc::new(Attempts {
         calls: AtomicUsize::new(0),
         visible_failure: false,
         first_failure: || ErrorCategory::Timeout.into(),
     });
-    let adapter = RetryAdapter::wrap(upstream, 1);
-    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured = events.clone();
+    let adapter = RetryAdapter::wrap(upstream.clone(), 2);
     let chunks: Vec<_> = with_attempt_observer(
-        Arc::new(move |event| {
-            captured.lock().unwrap().push(match event {
-                AttemptEvent::RetryScheduled(_) => "scheduled",
-                AttemptEvent::RetryTimeout => "timeout",
-                AttemptEvent::Start => "start",
-                _ => "unexpected",
-            });
-        }),
+        Arc::new(|_| panic!("a terminal timeout must not schedule or start a retry")),
         adapter.stream(request(), context()).collect(),
     )
     .await;
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(chunks.as_slice(), [ModelChunk::Start(_), ModelChunk::Finish(Err(e))]
+        if e.category == ErrorCategory::Timeout)
+    );
+}
+
+fn idle_failure() -> ModelFailure {
+    ModelFailure::from(ErrorCategory::Timeout).with_diagnostics(
+        core_contracts::ModelFailureDiagnostics {
+            cause: Some(core_contracts::ModelFailureCause::StreamIdleTimeout),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn idle_retry_requires_a_local_timeout_and_no_http_error() {
+    use core_contracts::{ModelFailureCause as Cause, ModelFailureDiagnostics};
+    for (cause, status, allowed) in [
+        (Cause::StreamIdleTimeout, Some(200), true),
+        (Cause::FirstTokenTimeout, None, true),
+        (Cause::RequestTimeout, None, false),
+        (Cause::StreamIdleTimeout, Some(408), false),
+        (Cause::FirstTokenTimeout, Some(504), false),
+    ] {
+        let diagnostics = ModelFailureDiagnostics {
+            cause: Some(cause),
+            ..Default::default()
+        };
+        assert_eq!(
+            retryable(ErrorCategory::Timeout, status, Some(&diagnostics)),
+            allowed
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_retry_respects_attempt_budget_and_original_deadline() {
+    use core_contracts::structured_model::CallPurpose;
+    for (max, expired, expected) in [(10, false, 6), (2, false, 3), (0, false, 1), (5, true, 1)] {
+        let upstream = Arc::new(Attempts {
+            calls: AtomicUsize::new(0),
+            visible_failure: true,
+            first_failure: idle_failure,
+        });
+        let adapter = RetryAdapter::wrap(upstream.clone(), max);
+        let mut ctx = context();
+        if expired {
+            ctx.deadline = Instant::now();
+        }
+        let call = AdapterCall {
+            messages: Vec::new(),
+            system: Vec::new(),
+            tools: Vec::new(),
+            metadata: Default::default(),
+            purpose: CallPurpose::Primary,
+            budget: None,
+            task_budget: None,
+            signal: ctx.cancellation_token.clone(),
+        };
+        let timeouts = Arc::new(AtomicUsize::new(0));
+        let recorded = timeouts.clone();
+        let chunks: Vec<_> = cac_llm_contracts::request_log::with_attempt_observer(
+            Arc::new(move |event| {
+                if matches!(event, AttemptEvent::RetryTimeout) {
+                    recorded.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            adapter.stream_structured(call, ctx, 20).unwrap().collect(),
+        )
+        .await;
+        assert_eq!(timeouts.load(Ordering::SeqCst), expected - 1);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), expected);
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|c| matches!(c, Chunk::Finish(_)))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(chunks.last(), Some(Chunk::Finish(Err(e))) if e.category == ErrorCategory::Timeout)
+        );
+    }
+}
+
+#[tokio::test]
+async fn connection_reset_before_output_still_recovers() {
+    let upstream = Arc::new(Attempts {
+        calls: AtomicUsize::new(0),
+        visible_failure: false,
+        first_failure: || {
+            ModelFailure::from(ErrorCategory::Unavailable).with_diagnostics(
+                core_contracts::ModelFailureDiagnostics {
+                    cause: Some(core_contracts::ModelFailureCause::ConnectionReset),
+                    ..Default::default()
+                },
+            )
+        },
+    });
+    let adapter = RetryAdapter::wrap(upstream.clone(), 1);
+    let chunks: Vec<_> = adapter.stream(request(), context()).collect().await;
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
     assert!(matches!(chunks.last(), Some(ModelChunk::Finish(Ok(_)))));
-    assert_eq!(*events.lock().unwrap(), ["scheduled", "timeout", "start"]);
 }
 
 #[tokio::test]

@@ -576,6 +576,72 @@ fn agent_completed_envelope_translates_to_session_completed() {
 }
 
 #[test]
+fn model_timeout_is_a_terminal_connection_error_only_for_the_last_failed_request() {
+    let mut failed = completed_payload(LoopOutcome::Failed, false);
+    let timeout = LoopError {
+        turn_id: Some(TurnId::from("t")),
+        phase: ErrorPhase::ModelRequest,
+        reason: LoopErrorReason::Transient,
+        message: "timeout".into(),
+        retryable: true,
+    };
+    failed.errors.push(timeout.clone());
+    let project = |payload| {
+        let event = envelope(
+            "agent-runtime/agent.failed",
+            "2026-12-17T00:00:01.000Z",
+            payload,
+        );
+        let (kind, props) = adapt_public_event(&event).unwrap();
+        assert_eq!(kind, "session.error");
+        props
+    };
+    assert_eq!(
+        project(failed.clone()),
+        json!({
+            "sessionID": "s",
+            "error": {
+                "name": "ConnectionError",
+                "error_code": "ConnectionError_001",
+                "data": {"code": "api_timeout", "message": "Request timed out"}
+            },
+            "result": "error", "final": true, "retry": false
+        })
+    );
+    for other in [
+        LoopError {
+            message: "rate_limited".into(),
+            ..timeout.clone()
+        },
+        LoopError {
+            reason: LoopErrorReason::HandlerFailed,
+            ..timeout.clone()
+        },
+        LoopError {
+            phase: ErrorPhase::ToolExecution,
+            ..timeout.clone()
+        },
+    ] {
+        let mut later = failed.clone();
+        later.errors.push(other);
+        assert_eq!(project(later)["error"]["name"], "UnknownError");
+    }
+    failed.abort_requested = true;
+    assert_eq!(project(failed)["error"]["name"], "MessageAbortedError");
+    let mut recovered = completed_payload(LoopOutcome::Completed, false);
+    recovered.errors.push(timeout);
+    let event = envelope(
+        "agent-runtime/agent.failed",
+        "2026-12-17T00:00:01.000Z",
+        recovered,
+    );
+    assert!(matches!(
+        runtime::session_error(&event),
+        Err(SseOutputError::InvalidEnvelope)
+    ));
+}
+
+#[test]
 fn agent_failed_envelope_translates_to_session_error() {
     // 请求过中止按用户取消报告。
     let aborted = envelope(
