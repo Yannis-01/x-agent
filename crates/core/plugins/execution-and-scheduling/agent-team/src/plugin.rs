@@ -406,9 +406,11 @@ impl Plugin for AgentTeamPlugin {
             for definition in team_tools {
                 let definition = match definition {
                     Ok(definition) => definition,
-                    Err(_) => {
+                    Err(error) => {
                         retire_tools(&tool_runtime, &registrations).await;
-                        return Err(io::Error::other("a team tool definition is invalid"));
+                        return Err(io::Error::other(format!(
+                            "a team tool definition is invalid: {error}"
+                        )));
                     }
                 };
                 if let Err(error) = register_tool(
@@ -728,7 +730,9 @@ fn register_tool(
     let options = ToolRegistrationOptions::new(ToolRegistrationOwner::new(), source.clone());
     let registration = runtime
         .register(scope, definition, options)
-        .map_err(|_| io::Error::other("a team tool could not be registered"))?;
+        .map_err(|error| {
+            io::Error::other(format!("a team tool could not be registered: {error}"))
+        })?;
     registrations.push(registration);
     Ok(())
 }
