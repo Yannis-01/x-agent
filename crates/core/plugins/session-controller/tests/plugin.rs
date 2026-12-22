@@ -2647,7 +2647,25 @@ async fn session_status_is_empty_without_live_instances() {
     assert_eq!(body_json(response).await, serde_json::json!({}));
 }
 
-/// `session.status` 的 v1 与 v2 契约由同一控制器提供，两个版本都返回空状态映射。
+/// 已登记但尚未提交 prompt 的会话也必须出现在状态映射中。
+#[tokio::test]
+async fn session_status_includes_registered_idle_sessions() {
+    let host = start().await;
+    host.mount().await;
+    host.state
+        .api
+        .register_session(&SessionId::from(SESSION))
+        .expect("register session state");
+
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({ SESSION: { "type": "idle" } })
+    );
+}
+
+/// `session.status` 的 v1 与 v2 契约由同一控制器提供。
 #[tokio::test]
 async fn session_status_is_served_on_both_versions() {
     let host = start().await;
