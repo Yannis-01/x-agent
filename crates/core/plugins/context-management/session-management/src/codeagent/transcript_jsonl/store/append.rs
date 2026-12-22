@@ -327,6 +327,14 @@ impl JsonlStore {
             IdentityOutcome::Write(value) => value,
         };
         let revision = rt.revision;
+        // 修订号空间耗尽必须在任何状态变更之前以明确错误拒绝：
+        // 既不能让 uuid 索引记下无法续号的值，也不能让游标回绕到 0 后与历史重号。
+        let Some(next_revision) = revision.checked_add(1) else {
+            return Err(io_error(
+                session_id,
+                "transcript revision space exhausted; refusing to append",
+            ));
+        };
         let uuid = value.get(UUID).and_then(Value::as_str).map(str::to_owned);
         if let Some(uuid) = &uuid {
             rt.identity.insert(uuid, revision);
@@ -351,7 +359,7 @@ impl JsonlStore {
             }
         }
         let line = encode_line(&value);
-        rt.revision += 1;
+        rt.revision = next_revision;
         rt.message_count = message_count;
         rt.format_pending = false;
         let receipt =

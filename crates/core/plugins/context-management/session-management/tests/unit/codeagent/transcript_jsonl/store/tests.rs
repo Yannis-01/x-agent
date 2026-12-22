@@ -615,3 +615,38 @@ fn deletion_removes_the_session_dir_without_a_transcript_file() {
     assert!(!dir.exists(), "会话数据目录必须随删除一起清掉");
     assert!(other_dir.exists(), "别的会话目录不能被连带删除");
 }
+
+/// 修订号空间耗尽时必须在任何状态变更之前拒绝追加（MR906-018）：
+/// 文件不变、游标不回绕、再次追加仍然被拒绝。
+#[tokio::test]
+async fn append_is_rejected_when_revision_space_is_exhausted() {
+    let home = tempfile::tempdir().unwrap();
+    let store = store(home.path());
+    let session = session();
+    store
+        .create_transcripts(&session, from_directory(), None)
+        .await
+        .unwrap();
+    let file = session_file(home.path(), from_directory(), &session);
+    let near_max = u64::MAX - 1;
+    let line = format!(
+        "{{\"type\":\"user\",\"uuid\":\"u-max\",\"format\":2,\"revision\":{near_max},\"msg_count\":1,\"message\":{{\"role\":\"user\",\"content\":\"last\"}}}}\n"
+    );
+    std::fs::write(&file, &line).unwrap();
+    let before = std::fs::read(&file).unwrap();
+
+    let error = store
+        .append_entry(&session, message_entry("overflow"), None, None)
+        .await
+        .expect_err("revision space must be exhausted");
+    assert!(matches!(error, TranscriptError::IoError { ref reason, .. } if reason.contains("revision space exhausted")), "unexpected error: {error:?}");
+    // 文件未被追加，游标没有回绕：第二次追加同样被拒绝，而不是写出 revision 0。
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(
+        store
+            .append_entry(&session, message_entry("overflow again"), None, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
