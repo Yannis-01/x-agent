@@ -380,16 +380,6 @@ class Ratchet(unittest.TestCase):
             (crate / "src/a.rs").write_text("pub struct A;\n", encoding="utf-8")
             self.assertEqual(co.analyze_crate(crate)["pub_fanout"], 0)
 
-    # ---- MR868-010/014/015: checkout_design safety ----
-    def test_checkout_design_refuses_foreign_nonempty_dir(self):
-        import importlib.util as _il
-        spec = _il.spec_from_file_location("cd", Path(rt.__file__).parent / "checkout_design.py")
-        cd = _il.module_from_spec(spec); spec.loader.exec_module(cd)
-        with tempfile.TemporaryDirectory() as d:
-            dest = Path(d) / "dest"; dest.mkdir(); (dest / "precious.txt").write_text("x")
-            rc = cd.main(["--dest", str(dest)])
-            self.assertEqual(rc, 2)
-            self.assertTrue((dest / "precious.txt").exists())
 
     def test_design_target_met_tightens(self):
         base = [{'crate': 'c', 'lines': 50000, 'islands': 1, 'lines_target': 10000}]

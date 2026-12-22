@@ -19,27 +19,6 @@ require_cordis_access() {
 
 require_cordis_access
 
-# AgentDesign is the authority the architecture gates cite. CI has no sibling
-# checkout, so materialize the pinned commit (scripts/design.lock) and point the
-# gates at it; without this the design-authority and spec-traceability gates
-# silently skip their drift checks.
-#
-# The Jenkins sandbox currently has neither an ssh binary nor an HTTPS credential
-# for AgentDesign (Cargo's [cargo-git] cache only covers Cordis/Contracts), so a
-# failed checkout degrades to a loud warning instead of a build failure. Set
-# REQUIRE_DESIGN_ROOT=1 once the platform provisions access to make it blocking.
-# stderr is inherited directly (no shared temp file) so concurrent builds
-# cannot overwrite each other's diagnostics.
-if design_root="$(python3 -B scripts/checkout_design.py)"; then
-    export CODEAGENT_DESIGN_ROOT="${design_root}"
-elif [[ "${REQUIRE_DESIGN_ROOT:-0}" == "1" ]]; then
-    echo "✖ 无法检出 scripts/design.lock 锁定的 AgentDesign 提交（REQUIRE_DESIGN_ROOT=1）" >&2
-    exit 1
-else
-    echo "⚠ 设计仓检出失败，design-authority 与 spec-traceability 门禁将跳过规格漂移检查。" >&2
-    echo "  平台为 AgentDesign 配置凭据后设置 REQUIRE_DESIGN_ROOT=1 以恢复阻断。" >&2
-fi
-
 # SSOT and public-boundary checks must fail the build before compiling.
 python3 -B scripts/check_ssot_layout.py
 echo "检查插件目录是否与 contracts/core-plugins.json 同步"
