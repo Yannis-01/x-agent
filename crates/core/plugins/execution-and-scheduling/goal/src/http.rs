@@ -15,7 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, StatusCode};
-use axum::response::IntoResponse;
+use axum::{extract::Request, response::IntoResponse};
 use context_management_contracts::SessionId;
 use cordis_plugin_sdk::PluginRunContext;
 use core_wire::requests::session::{
@@ -47,9 +47,15 @@ pub fn register(
         Method::POST,
         GOAL_PATH,
         move |Path(SessionGoalActionPath { session_id }): Path<SessionGoalActionPath>,
-              Json(body): Json<GoalActionRequest>| {
+              request: Request| {
             let service = Arc::clone(&service);
             async move {
+                let Json(body) = Json::<GoalActionRequest>::from_request_with_error_code(
+                    request,
+                    &(),
+                    "session.goal.invalid_request",
+                )
+                .await?;
                 let session_id = SessionId::from(session_id);
                 handle(&service, &session_id, body)
                     .await

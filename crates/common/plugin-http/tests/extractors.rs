@@ -2,14 +2,16 @@ use agent_plugin_http::{Json, Path, Query};
 use axum::{
     Router,
     body::{Body, to_bytes},
+    extract::Request as AxumRequest,
     http::{Request, StatusCode},
+    response::Response,
     routing::post,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tower::Service;
+use tower::{Service, ServiceExt};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Item {
     hours: u32,
 }
@@ -59,6 +61,13 @@ async fn submit(
     Json(batch): Json<Batch>,
 ) -> Json<u32> {
     Json(project + id + page.limit + batch.items.iter().map(|item| item.hours).sum::<u32>())
+}
+
+async fn submit_with_explicit_error_code(request: AxumRequest) -> Result<Json<Item>, Response> {
+    let Json(item) =
+        Json::<Item>::from_request_with_error_code(request, &(), "session.goal.invalid_request")
+            .await?;
+    Ok(Json(item))
 }
 
 async fn send(path: &str, body: &str, status: StatusCode) -> Value {
@@ -234,4 +243,21 @@ async fn json_errors_locate_nested_fields_and_preserve_syntax_errors() {
         send(path, r#"{"items":[{"hours":3}]}"#, StatusCode::OK).await,
         json!(20)
     );
+}
+
+#[tokio::test]
+async fn explicit_json_error_codes_override_the_route_default() {
+    let app = Router::new().route("/api/v2/demo/goal", post(submit_with_explicit_error_code));
+
+    for body in ["{", r#"{"hours":"SECRET"}"#] {
+        let request = Request::post("/api/v2/demo/goal")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["error_code"], "session.goal.invalid_request");
+    }
 }
