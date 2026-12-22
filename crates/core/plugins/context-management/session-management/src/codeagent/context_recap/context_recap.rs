@@ -475,7 +475,7 @@ impl ContextRecap {
         if let Some(selector) = self.selector.as_ref() {
             match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Main) {
                 Ok(model) => return model,
-                Err(error) => {
+                Err(_) => {
                     agent_telemetry::event!(
                         Debug,
                         "recap_session_model_unavailable",
@@ -484,7 +484,7 @@ impl ContextRecap {
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error = ?error,
+                        "error.type" = "model_selection",
                         "recap_session_model_unavailable"
                     );
                 }
@@ -603,7 +603,7 @@ impl ContextRecap {
                 log_skipped(session_id, trigger, SKIP_SESSION_FILE_NOT_FOUND);
                 return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));
             }
-            Err(error) => {
+            Err(_) => {
                 // 设计稿：磁盘回退加载 IO 异常映射 `Failed`。
                 agent_telemetry::event!(
                     Warn,
@@ -613,7 +613,7 @@ impl ContextRecap {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = "transcript_read",
                     "recap_transcript_read_failed"
                 );
                 return Err(RecapError::Failed);
@@ -828,7 +828,7 @@ impl ContextRecap {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "recap_session_messages_unavailable"
                 );
                 Vec::new()
@@ -1148,12 +1148,12 @@ fn measured_tokens(
     };
     match meter.api.estimate_messages(messages, model) {
         Ok(tokens) => usize::try_from(tokens).unwrap_or(usize::MAX),
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Debug, "recap_meter_fallback");
             tracing::debug!(
                 target: LOG_TARGET,
                 messages = messages.len(),
-                error = ?error,
+                "error.type" = "token_estimate",
                 "recap_meter_fallback"
             );
             estimate_tokens(messages)

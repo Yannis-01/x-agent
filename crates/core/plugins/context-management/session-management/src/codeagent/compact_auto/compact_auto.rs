@@ -206,12 +206,12 @@ impl CompactAuto {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "compact_auto_session_exists_failed"
                 );
                 false
             }
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "compact_auto_session_service_unavailable",
@@ -220,7 +220,7 @@ impl CompactAuto {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = %error,
+                    "error.type" = "service_unavailable",
                     "compact_auto_session_service_unavailable"
                 );
                 false
@@ -283,7 +283,7 @@ impl CompactAuto {
             InFlightCompaction::new(Arc::clone(&self.sessions), payload.session_id.clone());
         let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Warn,
                     "compact_auto_compact_service_unavailable",
@@ -292,7 +292,7 @@ impl CompactAuto {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %payload.session_id,
-                    error = ?error,
+                    "error.type" = "service_unavailable",
                     "compact_auto_compact_service_unavailable"
                 );
                 return;
@@ -460,7 +460,7 @@ impl CompactAuto {
     fn meter(&self, payload: &AutoTurnStart) -> Option<ServiceRef<ContextTokenMeterService>> {
         let meter = match self.run.get::<ContextTokenMeterService>() {
             Ok(meter) => meter,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "compact_auto_meter_unavailable",
@@ -469,7 +469,7 @@ impl CompactAuto {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %payload.session_id,
-                    error = ?error,
+                    "error.type" = "service_unavailable",
                     "compact_auto_meter_unavailable"
                 );
                 return None;
@@ -496,7 +496,7 @@ impl CompactAuto {
                     &payload.model,
                     true,
                 )
-                .map_err(|error| {
+                .map_err(|_| {
                     agent_telemetry::event!(
                         Debug,
                         "compact_auto_token_estimate_failed",
@@ -505,7 +505,7 @@ impl CompactAuto {
                     tracing::debug!(
                         target: LOG_TARGET,
                         session_id = %payload.session_id,
-                        error = ?error,
+                        "error.type" = "token_estimate",
                         "compact_auto_token_estimate_failed"
                     );
                 })
@@ -516,7 +516,7 @@ impl CompactAuto {
                     service
                         .api
                         .get_effective_context_window_size(&payload.session_id, &payload.model)
-                        .map_err(|error| {
+                        .map_err(|_| {
                             agent_telemetry::event!(
                                 Debug,
                                 "compact_auto_window_unavailable",
@@ -525,7 +525,7 @@ impl CompactAuto {
                             tracing::debug!(
                                 target: LOG_TARGET,
                                 session_id = %payload.session_id,
-                                error = ?error,
+                                "error.type" = "context_window",
                                 "compact_auto_window_unavailable"
                             );
                         })
@@ -538,7 +538,7 @@ impl CompactAuto {
         match measured {
             Ok(Some(measured)) => Some(measured),
             Ok(None) => None,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "compact_auto_meter_call_failed",
@@ -547,7 +547,7 @@ impl CompactAuto {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %payload.session_id,
-                    error = ?error,
+                    "error.type" = "service_call",
                     "compact_auto_meter_call_failed"
                 );
                 None
@@ -562,7 +562,7 @@ impl CompactAuto {
     ) -> Option<(ModelRef, Option<u64>)> {
         let service = match self.run.get::<LlmRuntimeService>() {
             Ok(service) => service,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(
                     Debug,
                     "compact_auto_llm_runtime_unavailable",
@@ -571,7 +571,7 @@ impl CompactAuto {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = "service_unavailable",
                     "compact_auto_llm_runtime_unavailable"
                 );
                 return None;
@@ -589,7 +589,7 @@ impl CompactAuto {
             .call_async(|service, _| async move {
                 let api = match service.bind(context, routes.as_ref()) {
                     Ok(api) => api,
-                    Err(error) => {
+                    Err(_) => {
                         agent_telemetry::event!(
                             Debug,
                             "compact_auto_llm_bind_failed",
@@ -598,7 +598,7 @@ impl CompactAuto {
                         tracing::debug!(
                             target: LOG_TARGET,
                             session_id = %session_id,
-                            error = ?error,
+                            "error.type" = "model_bind",
                             "compact_auto_llm_bind_failed"
                         );
                         return None;
@@ -634,7 +634,7 @@ impl CompactAuto {
     }
 
     fn publish_warning(&self, session_id: &SessionId, state: TokenWarningState) {
-        if let Err(error) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<TokenWarningStateChangedEvent>(envelope_for::<
@@ -653,14 +653,14 @@ impl CompactAuto {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "publish",
                 "compact_auto_warning_publish_failed"
             );
         }
     }
 
     fn publish_started(&self, session_id: &SessionId, operation_id: &str) {
-        if let Err(error) =
+        if let Err(_publish) =
             self.run
                 .context()
                 .emit::<CompactionStartedEvent>(public_envelope_for::<CompactionStartedEvent, _>(
@@ -680,7 +680,7 @@ impl CompactAuto {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?error,
+                "error.type" = "publish",
                 "compact_auto_started_publish_failed"
             );
         }
@@ -768,7 +768,7 @@ impl CompactAuto {
                 operation_id: operation_id.to_owned(),
                 text: text.clone(),
             };
-            if let Err(error) =
+            if let Err(_publish) =
                 self.run
                     .context()
                     .emit::<CompactionDeltaEvent>(public_envelope_for::<CompactionDeltaEvent, _>(
@@ -784,7 +784,7 @@ impl CompactAuto {
                     target: LOG_TARGET,
                     session_id = %session_id,
                     operation_id,
-                    error = ?error,
+                    "error.type" = "publish",
                     "compact_auto_delta_publish_failed"
                 );
             }
@@ -800,12 +800,12 @@ impl CompactAuto {
             post_tokens: None,
             summary_text,
         };
-        if let Err(error) = self
-            .run
-            .context()
-            .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
-                session_id, ended,
-            ))
+        if let Err(_publish) =
+            self.run
+                .context()
+                .emit::<CompactionEndedEvent>(public_envelope_for::<CompactionEndedEvent, _>(
+                    session_id, ended,
+                ))
         {
             agent_telemetry::event!(
                 Warn,
@@ -816,7 +816,7 @@ impl CompactAuto {
                 target: LOG_TARGET,
                 session_id = %session_id,
                 operation_id,
-                error = ?error,
+                "error.type" = "publish",
                 "compact_auto_ended_publish_failed"
             );
         }

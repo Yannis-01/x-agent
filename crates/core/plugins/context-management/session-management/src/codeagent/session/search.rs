@@ -154,12 +154,12 @@ impl Session {
         };
         let indices = match ranker.rank(query, &candidates).await {
             Ok(indices) => indices,
-            Err(error) => {
+            Err(_) => {
                 agent_telemetry::event!(Warn, "session_search_ranker_failed");
                 tracing::warn!(
                     target: LOG_TARGET,
                     query_chars = query.chars().count(),
-                    error = %error,
+                    "error.type" = "ranking",
                     "session_search_ranker_failed"
                 );
                 return Ok(Vec::new());
@@ -195,17 +195,7 @@ impl Session {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             Err(error) => {
-                agent_telemetry::event!(
-                    Warn,
-                    "session_meta_read_failed",
-                    session_id = session_id.as_str(),
-                );
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session_id.as_str(),
-                    error = ?error,
-                    "session_meta_read_failed"
-                );
+                Self::log_meta_read_failure(session_id, &error);
                 None
             }
         }
@@ -246,7 +236,7 @@ impl Session {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error = ?error,
+                    "error.type" = crate::diagnostics::transcript_error_type(&error),
                     "session_search_excerpt_unavailable"
                 );
                 String::new()

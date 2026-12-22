@@ -2012,6 +2012,12 @@ fn tool_hook_decision(bridge: &SidecarBridge, dispatch: ToolHookDispatch) -> Pre
     }
 }
 
+// 调用标识来自外部输入。只在诊断边界采用与工具运行时相同的字符和长度限制。
+fn diagnostic_id(id: &str) -> Option<&str> {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    ((1..=128).contains(&id.len()) && id.bytes().all(valid)).then_some(id)
+}
+
 async fn tool_before_hook(
     hooks: &SidecarToolHooks,
     call: &ToolCall,
@@ -2027,7 +2033,7 @@ async fn tool_before_hook(
     tracing::debug!(
         target: LOG_TARGET,
         tool = %call.name.as_str(),
-        call_id = %call.call_id.as_str(),
+        call_id = diagnostic_id(call.call_id.as_str()),
         "tool before hook dispatch"
     );
     let call_id = if call.call_id.as_str().is_empty() {
@@ -2087,7 +2093,7 @@ async fn tool_after(
     tracing::debug!(
         target: LOG_TARGET,
         tool = %execution.call().name.as_str(),
-        call_id = %execution.call().call_id.as_str(),
+        call_id = diagnostic_id(execution.call().call_id.as_str()),
         "tool after hook dispatch"
     );
     // 没有监听者或单元不可用：输出原样保留。
@@ -2353,9 +2359,9 @@ async fn notify_server_event(bridge: &SidecarBridge, event: ServerEvent) {
         truncated: false,
         payload,
     };
-    if let Err(error) = bridge.notify_event(event.clone()).await {
+    if let Err(error) = bridge.notify_event(event).await {
         agent_telemetry::event!(Warn, "extension public event notify failed");
-        tracing::warn!(target: LOG_TARGET, event = %event.r#type, error = ?error, "extension public event notify failed");
+        tracing::warn!(target: LOG_TARGET, { "error.type" = ?error.kind }, "extension public event notify failed");
     }
 }
 
@@ -2378,7 +2384,7 @@ async fn notify(bridge: &SidecarBridge, event_type: &str, payload: Value) {
     };
     if let Err(error) = bridge.notify_event(event).await {
         agent_telemetry::event!(Warn, "extension event notify failed");
-        tracing::warn!(event = event_type, error = ?error, "extension event notify failed");
+        tracing::warn!({ "error.type" = ?error.kind }, "extension event notify failed");
     }
 }
 
@@ -2444,7 +2450,12 @@ fn apply_plugin_patches(
         };
         if let Err(error) = apply_patches(view, event, phase, patches) {
             agent_telemetry::event!(Warn, "extension patch was skipped");
-            tracing::warn!(target = ?event, plugin = %outcome.plugin_id, detail = %error.detail, "extension patch was skipped");
+            tracing::warn!(
+                event,
+                phase = ?phase,
+                "error.type" = if error.pinned_violation { "pinned_violation" } else { "invalid_patch" },
+                "extension patch was skipped"
+            );
         }
     }
     Ok(())

@@ -372,12 +372,12 @@ struct CordisRevertEvents {
 
 impl CordisRevertEvents {
     fn emit<E: Event>(&self, payload: E::Args) {
-        if let Err(error) = self.ctx.emit::<E>(payload) {
+        if let Err(_publish) = self.ctx.emit::<E>(payload) {
             agent_telemetry::event!(Warn, "session_revert_event_emit_failed");
             tracing::warn!(
                 target: LOG_TARGET,
                 event = E::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_revert_event_emit_failed"
             );
         }

@@ -45,6 +45,9 @@ pub struct PermissionRequestAskedProperties {
     /// 客户端只从 `sessionID` 读取最终路由。
     #[serde(skip_serializing)]
     pub identity: Option<AgentIdentity>,
+    /// 这次询问是否命中危险操作规则；只有 Bash 和 PowerShell 的询问才设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_danger: Option<bool>,
 }
 
 /// `permission-approval/request.timed_out` 的属性：请求等待回复已到期。

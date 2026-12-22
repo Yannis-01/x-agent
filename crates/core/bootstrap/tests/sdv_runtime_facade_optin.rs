@@ -293,7 +293,7 @@ async fn sdv_optin_facade_replaces_same_slot() {
         entry["type"] == "busy" || entry["type"] == "idle" || entry["type"] == "requires_action",
         "public status shape unchanged: {entry}"
     );
-    // 中止：裸布尔（受理与否取决于 Run 是否仍活体，协议形状不变）。
+    // 中止：返回会话标识、状态和是否命中活动 Run。
     let (status, body) = http_raw(
         address,
         post(
@@ -305,9 +305,9 @@ async fn sdv_optin_facade_replaces_same_slot() {
     .await
     .expect("abort");
     assert_eq!(status, 200);
-    assert!(
-        body == b"true" || body == b"false",
-        "abort payload must stay a bare boolean"
-    );
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("abort response");
+    assert_eq!(body["id"], "33333333-4444-5555-6666-777777777777");
+    assert!(body["status"] == "busy" || body["status"] == "idle");
+    assert!(body["aborted"].is_boolean());
     stop_server(stop, server).await;
 }

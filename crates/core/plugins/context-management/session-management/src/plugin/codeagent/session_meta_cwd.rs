@@ -244,7 +244,7 @@ impl CwdScopeSwitch for CordisScopeSwitch {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session,
-                    error = %restore_error,
+                    "error.type" = "workspace_restore",
                     "session_cwd_scope_restore_failed"
                 );
                 return Err(format!(
@@ -259,7 +259,7 @@ impl CwdScopeSwitch for CordisScopeSwitch {
 
 impl CwdEventSink for CordisCwdEventSink {
     fn directory_changed(&self, session_id: &SessionId, payload: SessionCwdChangePayload) {
-        if let Err(error) = self
+        if let Err(_publish) = self
             .ctx
             .emit::<SessionCwdChangeEvent>(envelope_for::<SessionCwdChangeEvent, _>(
                 session_id, payload,
@@ -269,7 +269,7 @@ impl CwdEventSink for CordisCwdEventSink {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = SessionCwdChangeEvent::NAME,
-                error = %error,
+                "error.type" = "publish",
                 "session_cwd_event_emit_failed"
             );
         }
@@ -282,7 +282,7 @@ impl CwdEventSink for CordisCwdEventSink {
     ) -> BoxFuture<'a, ()> {
         let envelope = envelope_for::<SessionCwdChangeSyncEvent, _>(session_id, payload);
         Box::pin(async move {
-            if let Err(error) = self
+            if let Err(_publish) = self
                 .ctx
                 .parallel::<SessionCwdChangeSyncEvent>(envelope)
                 .await
@@ -291,7 +291,7 @@ impl CwdEventSink for CordisCwdEventSink {
                 tracing::warn!(
                     target: LOG_TARGET,
                     event = SessionCwdChangeSyncEvent::NAME,
-                    error = %error,
+                    "error.type" = "publish",
                     "session_cwd_sync_event_emit_failed"
                 );
             }

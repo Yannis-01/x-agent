@@ -10,7 +10,8 @@ use std::{
 };
 
 use codeagent_plugin_memory_management::memory_dream::{
-    DreamConfig, MemoryDream, SESSION_SCAN_THROTTLE_MS,
+    DreamConfig, DreamEventEmitter, DreamExecutionOutcome, DreamExecutor, DreamRequest,
+    MemoryDream, ProcessProbe, SESSION_SCAN_THROTTLE_MS,
 };
 use codeagent_plugin_memory_management::plugin::memory_dream::{
     REGISTRANT, field_registration,
@@ -20,9 +21,15 @@ use codeagent_plugin_memory_management::plugin::memory_dream::{
     },
 };
 use configuration_and_feature_flags_contracts::settings::FieldType;
+use context_management_contracts::BoxFuture;
 use context_management_contracts::SessionId;
+use context_management_contracts::memory::MemoryError;
 use context_management_contracts::session::{
     ParentType, SessionInfo, SessionResponse, SessionTime,
+};
+use core_wire::events::dream::{
+    EventDreamAbortedProperties, EventDreamCompletedProperties, EventDreamFailedProperties,
+    EventDreamProgressProperties, EventDreamStartedProperties,
 };
 
 #[test]
@@ -208,4 +215,121 @@ async fn scheduler_loop_cancels_in_flight_tick() {
         .await
         .expect("in-flight tick should be cancelled")
         .unwrap();
+}
+
+struct AliveProbe;
+
+impl ProcessProbe for AliveProbe {
+    fn is_alive(&self, _: u32) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+struct SlowExecutor {
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl DreamExecutor for SlowExecutor {
+    fn consolidate<'a>(
+        &'a self,
+        _: DreamRequest,
+    ) -> BoxFuture<'a, Result<DreamExecutionOutcome, MemoryError>> {
+        let started = Arc::clone(&self.started);
+        Box::pin(async move {
+            started.notify_one();
+            tokio::time::sleep(Duration::from_secs(30_u64)).await;
+            Ok(DreamExecutionOutcome::default())
+        })
+    }
+}
+
+#[derive(Default)]
+struct AbortEmitter {
+    aborted: Arc<AtomicUsize>,
+}
+
+impl DreamEventEmitter for AbortEmitter {
+    fn emit_write(&self, _: &str, _: &str, _: &str) {}
+    fn emit_started(&self, _: EventDreamStartedProperties) {}
+    fn emit_progress(&self, _: EventDreamProgressProperties) {}
+    fn emit_completed(&self, _: EventDreamCompletedProperties) {}
+    fn emit_failed(&self, _: EventDreamFailedProperties) {}
+    fn emit_aborted(&self, _: EventDreamAbortedProperties) {
+        self.aborted.fetch_add(1_usize, Ordering::SeqCst);
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn stopping_scheduler_rolls_back_in_flight_dream_and_emits_aborted() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory_dir = temp.path().join("memory");
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    let memory_dir_text = memory_dir.to_string_lossy().into_owned();
+    let emitter = Arc::new(AbortEmitter::default());
+    let mut cfg = DreamConfig {
+        auto_memory_enabled: true,
+        auto_dream_enabled: true,
+        schedule: codeagent_plugin_memory_management::memory_dream::DreamScheduleConfig {
+            min_hours: 24_u32,
+            min_sessions: 1_u32,
+        },
+        timeout_ms: 0_u64,
+        ..DreamConfig::default()
+    };
+    cfg.lock_stale_ms = 3_600_000_i64;
+    let workspace = MemoryDream::new(cfg).with_event_emitter(emitter.clone());
+    let (decision, prior) =
+        workspace.prepare_schedule(&memory_dir_text, now_ms(), 1_u32, &AliveProbe);
+    assert!(decision.allowed);
+    let request = DreamRequest {
+        memory_dir: memory_dir_text,
+        session_id: "s1".into(),
+        now_ms: now_ms(),
+        operation_id: "op-scheduler-abort".into(),
+        prior_mtime_ms: prior.unwrap_or(0_i64),
+        hours_since: 25.0_f64,
+        sessions_reviewing: 1.0_f64,
+        prompt: String::new(),
+    };
+    assert!(memory_dir.join(".consolidate-lock").exists());
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop = async move {
+        let mut receiver = stop_rx;
+        let _ = receiver.wait_for(|value| *value).await;
+    };
+    let started = Arc::new(tokio::sync::Notify::new());
+    let tick_workspace = workspace.clone();
+    let tick_started = Arc::clone(&started);
+    let tick = move || {
+        let workspace = tick_workspace.clone();
+        let request = request.clone();
+        let executor = SlowExecutor {
+            started: Arc::clone(&tick_started),
+        };
+        async move {
+            let _ = workspace.run_dream_task(request, &executor).await;
+        }
+    };
+    let handle = tokio::spawn(run_scheduler_loop(Duration::from_millis(5_u64), stop, tick));
+    tokio::time::timeout(Duration::from_secs(2_u64), started.notified())
+        .await
+        .expect("dream task should start");
+    stop_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1_u64), handle)
+        .await
+        .expect("scheduler should stop after cleanup")
+        .unwrap();
+
+    assert!(!memory_dir.join(".consolidate-lock").exists());
+    assert_eq!(emitter.aborted.load(Ordering::SeqCst), 1_usize);
+    assert!(!memory_dir.join("dream-reports").exists());
 }

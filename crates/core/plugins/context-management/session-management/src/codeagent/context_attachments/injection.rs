@@ -124,7 +124,7 @@ impl ContextAttachments {
             session_id = %session_id,
             attachment_type = %attachment_type,
             count = unmetered,
-            error.type = "estimate_failed",
+            "error.type" = "estimate_failed",
             "attachment_estimate_unavailable"
         );
     }

@@ -66,6 +66,8 @@ enum FakeOutcome {
     Empty,
     Fail,
     Delay(u64),
+    DelayFail(u64),
+    PartialWriteAndFail,
 }
 
 struct FakeExecutor {
@@ -84,9 +86,11 @@ impl ForkExecutor for FakeExecutor {
             FakeOutcome::WriteFile => 0_u8,
             FakeOutcome::Empty | FakeOutcome::Delay(_) => 1_u8,
             FakeOutcome::Fail => 2_u8,
+            FakeOutcome::PartialWriteAndFail => 3_u8,
+            FakeOutcome::DelayFail(_) => 4_u8,
         };
         let delay_ms = match &self.outcome {
-            FakeOutcome::Delay(ms) => *ms,
+            FakeOutcome::Delay(ms) | FakeOutcome::DelayFail(ms) => *ms,
             _ => 0_u64,
         };
         Box::pin(async move {
@@ -111,6 +115,23 @@ impl ForkExecutor for FakeExecutor {
                     })
                 }
                 1_u8 => Ok(ExtractionOutcome::default()),
+                2_u8 => Err(MemoryError::Internal("fork failed".into())),
+                3_u8 => {
+                    let partial = format!("{memory_dir}/partial_topic.md");
+                    fs::write(
+                        &partial,
+                        "---\ntype: project\ndescription: partial\n---\nbody",
+                    )
+                    .unwrap();
+                    let nested = format!("{memory_dir}/nested/new_topic.md");
+                    fs::create_dir_all(format!("{memory_dir}/nested")).unwrap();
+                    fs::write(&nested, "nested partial").unwrap();
+                    let existing = format!("{memory_dir}/existing.md");
+                    fs::write(&existing, "modified existing").unwrap();
+                    let memory_md = format!("{memory_dir}/MEMORY.md");
+                    fs::write(&memory_md, "- [Partial](partial_topic.md)\n").unwrap();
+                    Err(MemoryError::Internal("partial fork failed".into()))
+                }
                 _ => Err(MemoryError::Internal("fork failed".into())),
             }
         })
@@ -372,4 +393,101 @@ async fn disabled_gate_returns_skip_without_fork() {
         .unwrap();
     assert_eq!(outcome.gate.decision, GateDecision::Skip);
     assert_eq!(calls.load(Ordering::SeqCst), 0_usize);
+}
+
+#[tokio::test]
+async fn failed_extraction_rolls_back_new_and_modified_files() {
+    let (temp, workspace, events, messages) = setup();
+    let dir = temp.path().to_string_lossy().into_owned();
+    let memory_dir = temp.path().join("memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+    let memory_dir_text = memory_dir.to_string_lossy().into_owned();
+    fs::write(memory_dir.join("MEMORY.md"), "- [Old](old.md)\n").unwrap();
+    fs::write(memory_dir.join("old.md"), "old body").unwrap();
+    fs::write(memory_dir.join("existing.md"), "keep existing").unwrap();
+    let executor = FakeExecutor {
+        calls: Arc::new(AtomicUsize::new(0)),
+        outcome: FakeOutcome::PartialWriteAndFail,
+    };
+    let result = workspace
+        .run_turn_end(
+            request(
+                &dir,
+                &memory_dir_text,
+                vec![msg("u1", MessageRole::User, "remember")],
+            ),
+            &executor,
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(!memory_dir.join("partial_topic.md").exists());
+    assert!(!memory_dir.join("nested/new_topic.md").exists());
+    assert!(!memory_dir.join("nested").exists());
+    assert_eq!(
+        fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap(),
+        "- [Old](old.md)\n"
+    );
+    assert_eq!(
+        fs::read_to_string(memory_dir.join("old.md")).unwrap(),
+        "old body"
+    );
+    assert_eq!(
+        fs::read_to_string(memory_dir.join("existing.md")).unwrap(),
+        "keep existing"
+    );
+    assert_eq!(workspace.covered_range("s1").cursor_uuid, None);
+    assert!(events.writes.lock().unwrap().is_empty());
+    assert!(messages.messages.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn slow_failure_uses_completion_time_for_breaker_cooldown() {
+    let (temp, workspace, _events, _messages) = setup();
+    let dir = temp.path().to_string_lossy().into_owned();
+    let memory_dir = temp.path().join("memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+    let memory_dir_text = memory_dir.to_string_lossy().into_owned();
+    let mut config = config();
+    config.idle_timeout_ms = 5_000_i64;
+    config.gate.cooldown_ms = 300_i64;
+    workspace.update_config(config);
+    let fail_calls = Arc::new(AtomicUsize::new(0));
+    let slow_failure = FakeExecutor {
+        calls: Arc::clone(&fail_calls),
+        outcome: FakeOutcome::DelayFail(400_u64),
+    };
+    for now_ms in [1_000_i64, 2_000_i64, 3_000_i64] {
+        let mut failure = request(
+            &dir,
+            &memory_dir_text,
+            vec![msg("u1", MessageRole::User, "remember")],
+        );
+        failure.now_ms = now_ms;
+        assert!(
+            workspace
+                .run_turn_end(failure, &slow_failure)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 3_usize);
+
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+    let retry_executor = FakeExecutor {
+        calls: Arc::clone(&retry_calls),
+        outcome: FakeOutcome::Empty,
+    };
+    let mut second = request(
+        &dir,
+        &memory_dir_text,
+        vec![msg("u1", MessageRole::User, "remember")],
+    );
+    second.now_ms = 3_000_i64 + 400_i64 + 20_i64;
+    let outcome = workspace
+        .run_turn_end(second, &retry_executor)
+        .await
+        .unwrap();
+    assert_eq!(outcome.gate.decision, GateDecision::Skip);
+    assert_eq!(outcome.gate.reason, GateReason::CircuitBreaker);
+    assert_eq!(retry_calls.load(Ordering::SeqCst), 0_usize);
 }

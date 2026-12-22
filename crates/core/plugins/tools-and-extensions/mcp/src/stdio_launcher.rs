@@ -174,15 +174,14 @@ impl McpStdioProcess for StreamingStdioProcess {
                 .is_err()
             {
                 if process.terminate().await.is_err() {
-                    agent_telemetry::event!(Warn, "an MCP server process could not be terminated");
-                    tracing::warn!("an MCP server process could not be terminated");
+                    mcp_log!(Warn, "an MCP server process could not be terminated");
                 }
-                if let Err(error) = process.wait().await {
-                    agent_telemetry::event!(
+                if process.wait().await.is_err() {
+                    mcp_log!(
                         Warn,
                         "the exit of an MCP server process cannot be confirmed",
+                        "error.type" = "process_wait"
                     );
-                    tracing::warn!(error = ?error, "the exit of an MCP server process cannot be confirmed");
                 }
             }
         })

@@ -2,7 +2,11 @@
 
 use std::path::Path;
 
-use context_management_contracts::memory::{ExperienceIndex, FeedbackResult, FeedbackType};
+use context_management_contracts::memory::{
+    ExperienceIndex, FeedbackResult, FeedbackType, MemoryError, MemoryStats,
+};
+
+use crate::memory_experience::frontmatter::now_ms;
 
 /// Strong negative patterns (64).
 pub const STRONG_NEGATIVE_PATTERNS: &[&str] = &[
@@ -178,6 +182,47 @@ fn matches_hit(entry_filename: &str, hit: &str) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == entry_filename)
+}
+
+/// Normalize hit paths to unique stat/index filenames.
+pub(crate) fn hit_filenames(hit_paths: &[String]) -> Vec<String> {
+    let mut filenames = Vec::new();
+    for hit in hit_paths {
+        let filename = Path::new(hit)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(hit);
+        if filename.is_empty() || filenames.iter().any(|seen| seen == filename) {
+            continue;
+        }
+        filenames.push(filename.to_owned());
+    }
+    filenames
+}
+
+/// Record positive feedback in `_recallStats.json` by incrementing recall counts
+/// and refreshing the positive-feedback timestamp.
+pub(crate) fn record_positive_feedback_stats(
+    memory_dir: &str,
+    hit_paths: &[String],
+) -> Result<(), MemoryError> {
+    let filenames = hit_filenames(hit_paths);
+    if filenames.is_empty() {
+        return Ok(());
+    }
+    let stats_exists = Path::new(memory_dir).join("_recallStats.json").exists();
+    let mut stats = match crate::memory_stats::read_memory_stats(memory_dir) {
+        Ok(stats) => stats,
+        Err(MemoryError::StatsUnavailable) if !stats_exists => MemoryStats::new(),
+        Err(error) => return Err(error),
+    };
+    let now = now_ms();
+    for filename in filenames {
+        let entry = stats.entry(filename).or_default();
+        entry.recall_count = entry.recall_count.saturating_add(1_i32);
+        entry.last_positive_feedback_at_ms = now;
+    }
+    crate::memory_stats::write_memory_stats(memory_dir, &stats)
 }
 
 /// Apply feedback to index entries and return affected filenames.

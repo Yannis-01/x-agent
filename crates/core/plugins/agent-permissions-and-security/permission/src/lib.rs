@@ -24,3 +24,9 @@ pub use plugin::permission_evaluate::PermissionEvaluatePlugin;
 pub use plugin::{Activation, Factory};
 
 mod env_access;
+
+// 外部标识仅在诊断边界过滤，不改动协议值和关联键。
+fn diagnostic_id(id: &str) -> Option<&str> {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    ((1..=128).contains(&id.len()) && id.bytes().all(valid)).then_some(id)
+}

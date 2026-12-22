@@ -185,7 +185,21 @@ pub(crate) fn capture_snapshot(store: &dyn RuntimeApprovalStore, turn: &TurnSnap
         &format!("{}:snapshot:{}", turn.turn_id, turn.state_version),
         SNAPSHOT_SCHEMA_VERSION,
     ) {
-        tracing::warn!(%error, "threshold snapshot capture failed after approval transition");
+        use authorization_and_approval_contracts::RuntimeApprovalStoreError as StoreError;
+        let error_type = match error {
+            StoreError::NotFound => "not_found",
+            StoreError::StateConflict => "state_conflict",
+            StoreError::IdempotencyConflict => "idempotency_conflict",
+            StoreError::SessionRecoveryRequired => "session_recovery_required",
+            StoreError::WriteContention => "write_contention",
+            StoreError::OutcomeUnknown => "outcome_unknown",
+            StoreError::Unavailable => "unavailable",
+        };
+        tracing::warn!(
+            turn_id = turn.turn_id.as_str(),
+            "error.type" = error_type,
+            "threshold snapshot capture failed after approval transition"
+        );
     }
 }
 

@@ -231,7 +231,7 @@ impl CompactLlm {
                     target: LOG_TARGET,
                     session_id = %session_id,
                     phase = recovery_phase_name(phase),
-                    error.type = "prompt_too_long",
+                    "error.type" = "prompt_too_long",
                     "compact_llm_prompt_too_long_recovery_unavailable"
                 );
                 break;
@@ -411,7 +411,7 @@ fn log_summary(
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = crate::codeagent::compact::compact_error_kind(error),
                 "compact_llm_summary_failed"
             )
         }

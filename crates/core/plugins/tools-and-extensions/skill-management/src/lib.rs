@@ -13,6 +13,25 @@
 //!
 //! 文件监控、市场安装留作后续独立工作。
 
+macro_rules! warn_skill {
+    ($kind:literal, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
+        agent_telemetry::event!(Warn, $message);
+        tracing::warn!({ "error.type" = $kind $(, $key = $value)* }, $message);
+    }};
+}
+
+macro_rules! warn_skill_task {
+    ($error:ident, $message:literal $(,)?) => {{
+        let kind = if $error.is_panic() {
+            "task_panicked"
+        } else {
+            "task_cancelled"
+        };
+        agent_telemetry::event!(Warn, $message);
+        tracing::warn!({ "error.type" = kind }, $message);
+    }};
+}
+
 mod analyze_details;
 mod builtin;
 mod catalog;

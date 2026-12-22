@@ -68,8 +68,7 @@ pub async fn discover_extensions(sources: &DiscoverySources) -> Vec<PathBuf> {
     agent_telemetry::event!(Debug, "scanning CodeAgent extension directories");
     tracing::debug!(
         target: LOG_TARGET,
-        data_dir = %sources.data_dir.display(),
-        user_dir = ?user_dir,
+        user_dir_configured = user_dir.is_some(),
         "scanning CodeAgent extension directories"
     );
     let directories = [
@@ -128,8 +127,8 @@ pub fn configured_extensions(config_paths: Vec<(PathBuf, PathBuf)>) -> Vec<PathB
         else {
             agent_telemetry::event!(Warn, "extension config has no extensions array");
             tracing::warn!(
-                target = LOG_TARGET,
-                config = %config_path.display(),
+                target: LOG_TARGET,
+                { "error.type" = "missing_extensions" },
                 "extension config has no extensions array"
             );
             continue;
@@ -240,7 +239,7 @@ pub async fn install_npm_extensions(
             );
             tracing::warn!(
                 target: LOG_TARGET,
-                spec = %entry.spec,
+                { "error.type" = "subprocess_unavailable" },
                 "CodeAgent npm extension is skipped because no subprocess service is mounted"
             );
             continue;
@@ -261,11 +260,7 @@ pub async fn install_npm_extensions(
                 install_npm_extension(subprocess, &install_dir, &entry.spec, &entry.options).await
         {
             agent_telemetry::event!(Warn, "CodeAgent npm extension install failed");
-            tracing::warn!(
-                target = LOG_TARGET,
-                error = %error,
-                "CodeAgent npm extension install failed"
-            );
+            tracing::warn!(target: LOG_TARGET, { "error.type" = ?error.kind() }, "CodeAgent npm extension install failed");
             continue;
         }
         if let Some(entrypoint) = npm_entrypoint(&package_path) {
@@ -557,7 +552,7 @@ pub fn plugin_ids(entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
                 );
                 tracing::warn!(
                     target: LOG_TARGET,
-                    entry = %entry.display(),
+                    { "error.type" = "reserved_prefix" },
                     "legacy extension is skipped because its id collides with the plugin extension prefix"
                 );
                 return None;

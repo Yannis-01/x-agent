@@ -399,7 +399,7 @@ impl SessionRevert {
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        error_kind = history_error_kind(&error),
+                        error_kind = crate::diagnostics::history_error_type(&error),
                         "session_revert_file_rollback_failed"
                     );
                 }
@@ -555,7 +555,7 @@ impl SessionRevert {
                         target: LOG_TARGET,
                         session_id = child.session_id.as_str(),
                         depth = child.depth,
-                        error_kind = history_error_kind(&error),
+                        error_kind = crate::diagnostics::history_error_type(&error),
                         "session_revert_subagent_effects_failed"
                     );
                 }
@@ -611,7 +611,7 @@ impl SessionRevert {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = session_id.as_str(),
-                    error_kind = session_error_kind(&error),
+                    error_kind = crate::diagnostics::session_error_type(&error),
                     "session_revert_turn_end_view_unavailable"
                 );
                 return;
@@ -773,31 +773,6 @@ pub(crate) fn map_history_error(error: HistoryError) -> RevertError {
         HistoryError::Service(service_key, _) => {
             RevertError::Internal(format!("backup service failed: {service_key}"))
         }
-    }
-}
-
-/// 日志用的错误类别：只记类别，不记服务内部消息（可能含本机绝对路径）。
-pub(crate) fn history_error_kind(error: &HistoryError) -> &'static str {
-    match error {
-        HistoryError::Io(_) => "io",
-        HistoryError::UnknownService(_) => "unknown_service",
-        HistoryError::Service(_, _) => "service",
-    }
-}
-
-/// 日志用的会话错误类别。
-pub(crate) fn session_error_kind(error: &SessionError) -> &'static str {
-    match error {
-        SessionError::NotFound => "not_found",
-        SessionError::InvalidInput(_) => "invalid_input",
-        SessionError::AlreadyExists => "already_exists",
-        SessionError::StaleRevision { .. } => "stale_revision",
-        SessionError::PersistenceDisabled => "persistence_disabled",
-        SessionError::PersistenceFenced => "persistence_fenced",
-        SessionError::FileAlreadyExists(_) => "file_already_exists",
-        SessionError::Transcript(_) => "transcript",
-        SessionError::CloseIncomplete(_) => "close_incomplete",
-        SessionError::Internal(_) => "internal",
     }
 }
 

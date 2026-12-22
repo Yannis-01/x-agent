@@ -280,3 +280,67 @@ async fn idle_timeout_and_written_path_filter() {
     assert!(result.is_err());
     assert!(!workspace.state_snapshot("s1").in_progress);
 }
+
+#[tokio::test]
+async fn extra_new_experience_files_are_discarded_without_touching_existing_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_string_lossy().into_owned();
+    let memory_dir = temp.path().join("memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+    fs::write(memory_dir.join("experience_existing.md"), "existing").unwrap();
+    let events = Arc::new(RecordingEvents::default());
+    let messages = Arc::new(RecordingMessages::default());
+    let workspace = MemoryAutoExperience::new(config())
+        .with_event_emitter(events.clone())
+        .with_message_emitter(messages.clone());
+    let file_a = memory_dir.join("experience_a.md");
+    let file_b = memory_dir.join("experience_b.md");
+    struct WriteFiles {
+        a: std::path::PathBuf,
+        b: std::path::PathBuf,
+    }
+    impl ExperienceExecutor for WriteFiles {
+        fn extract<'a>(
+            &'a self,
+            _: ExperienceExtractionRequest,
+        ) -> BoxFuture<'a, Result<ExperienceExtractionOutcome, MemoryError>> {
+            let a = self.a.clone();
+            let b = self.b.clone();
+            Box::pin(async move {
+                fs::write(&a, "a").unwrap();
+                fs::write(&b, "b").unwrap();
+                fs::write(
+                    a.parent().unwrap().join("MEMORY.md"),
+                    "- [A](experience_a.md) — a\n- [B](experience_b.md) — b\n",
+                )
+                .unwrap();
+                Ok(ExperienceExtractionOutcome {
+                    written_files: vec!["experience_a.md".into(), "experience_b.md".into()],
+                    summary: None,
+                })
+            })
+        }
+    }
+    let outcome = workspace
+        .run_extraction(
+            request(&dir, &memory_dir.to_string_lossy()),
+            &WriteFiles {
+                a: file_a,
+                b: file_b,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.written_files, vec!["experience_a.md"]);
+    assert!(memory_dir.join("experience_a.md").exists());
+    assert!(!memory_dir.join("experience_b.md").exists());
+    assert!(memory_dir.join("experience_existing.md").exists());
+    assert_eq!(events.writes.lock().unwrap().len(), 1_usize);
+    assert_eq!(messages.messages.lock().unwrap().len(), 1_usize);
+    let saved = messages.messages.lock().unwrap()[0].2.clone();
+    assert!(saved.contains("experience_a.md"));
+    assert!(!saved.contains("experience_b.md"));
+    let index = fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
+    assert!(index.contains("experience_a.md"));
+    assert!(!index.contains("experience_b.md"));
+}

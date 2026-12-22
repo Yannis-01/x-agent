@@ -95,7 +95,7 @@ impl ContextPersist {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
+                    "error.type" = crate::diagnostics::session_error_type(&error),
                     "context_persist_session_view_unavailable"
                 );
                 return summary;
@@ -116,7 +116,7 @@ impl ContextPersist {
             }
             match self.persist_message(session_id, message, &selected).await {
                 Ok(persisted) => summary.persisted += persisted,
-                Err(error) => {
+                Err(_) => {
                     summary.failed += 1_u32;
                     agent_telemetry::event!(
                         Warn,
@@ -126,7 +126,7 @@ impl ContextPersist {
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = %session_id,
-                        error = ?error,
+                        "error.type" = "message_write",
                         "context_persist_write_back_failed"
                     );
                 }
@@ -276,7 +276,7 @@ pub(super) async fn write_back(
         .replace_message(session_id, range, vec![replacement], None)
         .await
         .map(|_| ())
-        .map_err(|error| {
+        .map_err(|_| {
             agent_telemetry::event!(
                 Warn,
                 "context_persist_replace_message_failed",
@@ -285,7 +285,7 @@ pub(super) async fn write_back(
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,
-                error = ?error,
+                "error.type" = "message_replace",
                 "context_persist_replace_message_failed"
             );
             PersistToolResultError {

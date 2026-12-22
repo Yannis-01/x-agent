@@ -9,6 +9,7 @@ mod support;
 pub mod turn_storage;
 
 mod descriptor;
+mod diagnostics;
 mod shutdown_snapshot;
 mod snapshot_worker;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};

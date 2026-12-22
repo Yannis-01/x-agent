@@ -55,7 +55,7 @@ pub(super) fn register(
                         agent_telemetry::event!(Warn, "summarize_v1_failed");
                         tracing::warn!(
                             target: LOG_TARGET,
-                            error = ?failure,
+                            { "error.type" = match failure { CompactionFailure::Aborted { .. } => "aborted", CompactionFailure::Failed { kind, .. } => kind } },
                             "summarize_v1_failed"
                         );
                     }

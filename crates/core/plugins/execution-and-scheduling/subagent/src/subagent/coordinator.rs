@@ -60,10 +60,10 @@ fn result_agent_id(result: &DispatchResult) -> &AgentId {
     }
 }
 
-/// 派发在计划铸造之前被拒绝时的告警：此时还没有 `agent_id`，用调用方会话与请求的定义名定位。
+/// 派发在计划铸造之前被拒绝时的告警：此时还没有 `agent_id`，用调用方会话与稳定错误码定位。
 ///
 /// 拒绝原因只记稳定 `code()`，不带上游自由文本；日志落在子代理模块的专属 target 上。
-fn warn_dispatch_rejected(caller: &CallerContext, input: &DispatchInput, error: &SubagentError) {
+fn warn_dispatch_rejected(caller: &CallerContext, error: &SubagentError) {
     agent_telemetry::event!(
         Warn,
         "the subagent dispatch was rejected",
@@ -72,7 +72,6 @@ fn warn_dispatch_rejected(caller: &CallerContext, input: &DispatchInput, error: 
     tracing::warn!(
         target: crate::LOG_TARGET,
         caller_session = %caller.session_id,
-        agent_type = input.agent_type.as_deref().unwrap_or_default(),
         code = error.code(),
         "the subagent dispatch was rejected"
     );
@@ -346,7 +345,7 @@ impl Subagent for SubagentCoordinator {
             {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    warn_dispatch_rejected(&caller, &input, &error);
+                    warn_dispatch_rejected(&caller, &error);
                     return Err(error);
                 }
             };
@@ -362,7 +361,7 @@ impl Subagent for SubagentCoordinator {
                     match self.ports.definition.resolve_model(model, &caller).await {
                         Ok(resolved_model) => resolved_model,
                         Err(error) => {
-                            warn_dispatch_rejected(&caller, &input, &error);
+                            warn_dispatch_rejected(&caller, &error);
                             return Err(error);
                         }
                     };
@@ -391,7 +390,7 @@ impl Subagent for SubagentCoordinator {
             {
                 Ok(planned) => planned,
                 Err(error) => {
-                    warn_dispatch_rejected(&caller, &input, &error);
+                    warn_dispatch_rejected(&caller, &error);
                     return Err(error);
                 }
             };
@@ -407,22 +406,18 @@ impl Subagent for SubagentCoordinator {
                     target: crate::LOG_TARGET,
                     agent_id = %plan.agent_id,
                     parent_session = %plan.caller.session_id,
-                    definition = %plan.definition_name,
                     code = error.code(),
                     "the subagent dispatch could not be registered in the ledger"
                 );
                 return Err(error);
             }
-            // 受理即记一条生命周期日志：`agent_id`、定义名与形态在这里对齐，此后按
-            // `agent_id` 就能在 `logs/subagent.log` 里串起这次派发的全部诊断。
-            let definition_name = plan.definition_name.clone();
+            // 定义名来自工具输入；用内部 agent_id 关联受理与结算。
             let form = plan.form;
             agent_telemetry::event!(Info, "the subagent dispatch was accepted");
             tracing::info!(
                 target: crate::LOG_TARGET,
                 agent_id = %plan.agent_id,
                 parent_session = %plan.caller.session_id,
-                definition = %definition_name,
                 form = ?form,
                 depth = plan.depth,
                 "the subagent dispatch was accepted"
@@ -446,7 +441,6 @@ impl Subagent for SubagentCoordinator {
                     tracing::info!(
                         target: crate::LOG_TARGET,
                         agent_id = %result_agent_id(result),
-                        definition = %definition_name,
                         form = ?form,
                         outcome = dispatch_outcome(result),
                         duration_ms,
@@ -458,7 +452,6 @@ impl Subagent for SubagentCoordinator {
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %planned_agent_id,
-                        definition = %definition_name,
                         form = ?form,
                         code = error.code(),
                         duration_ms,

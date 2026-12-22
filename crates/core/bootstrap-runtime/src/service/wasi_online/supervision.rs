@@ -4,7 +4,7 @@ use super::{WasiOnline, WasiSnapshot};
 use crate::wasi_tool::invocation::WasiProbeOutcome;
 use codeagent_plugin_configuration_and_feature_flags::{PluginHealth, PublishedProfile};
 use codeagent_plugin_extension_management::RuntimeHealthPolicy;
-use codeagent_plugin_sandbox_isolation::wasm_host::WasiHealthSample;
+use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHealthError, WasiHealthSample};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
@@ -47,7 +47,14 @@ impl WasiOnline {
                     policy(&profile.profile.runtime.plugin_health),
                     Instant::now().into_std(),
                 ) {
-                    tracing::warn!(%error, "WASI health profile could not be applied");
+                    let error_type = match error {
+                        WasiHealthError::InvalidPolicy(_) => "invalid_policy",
+                        WasiHealthError::Unavailable => "unavailable",
+                    };
+                    tracing::warn!(
+                        { "error.type" = error_type },
+                        "WASI health profile could not be applied"
+                    );
                 }
             }
             let targets = self.health_targets();

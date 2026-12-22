@@ -48,11 +48,11 @@ pub(super) fn register(
         .defer(
             "permission-working-directories-section",
             move || async move {
-                if let Err(error) = service.api.unregister_section(handle) {
+                if service.api.unregister_section(handle).is_err() {
                     agent_telemetry::event!(Warn, "working_directories_section_unregister_failed");
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        error = ?error,
+                        { "error.type" = "section_unregister_failed" },
                         "working_directories_section_unregister_failed"
                     );
                 }

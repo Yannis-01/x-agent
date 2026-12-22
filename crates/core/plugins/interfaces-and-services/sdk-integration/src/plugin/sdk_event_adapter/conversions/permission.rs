@@ -127,6 +127,12 @@ fn asked(event: &PublicEventEnvelope) -> Result<Option<AdaptedEvent>, SseOutputE
         metadata: object(source, "input")?,
         tool,
         extras: optional_object(source, "extras")?,
+        // 危险标记由审批插件按工具和命令判定；只有 Bash 和 PowerShell 的询问才带。
+        is_danger: match source.get("is_danger") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(is_danger)) => Some(*is_danger),
+            Some(_) => return Err(SseOutputError::ConversionFailed),
+        },
     })
     .map(Some)
 }

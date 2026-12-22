@@ -209,11 +209,11 @@ pub(super) async fn session_info(root: &Context, item: &SessionResponse) -> Sess
         .await
     {
         Ok(body) => SessionInfoResponse::from_waterfall(session, &original, body),
-        Err(error) => {
+        Err(_) => {
             agent_telemetry::event!(Warn, "session_info_get_waterfall_failed");
             tracing::warn!(
                 target: "codeagent_session",
-                error = ?error,
+                { "error.type" = "waterfall" },
                 "session_info_get_waterfall_failed"
             );
             SessionInfoResponse::Projected {

@@ -1,4 +1,4 @@
-//! Extractor tool projection, refresh wrapper and runtime canUseTool semantics.
+//! Extractor tool allowlist projection and runtime canUseTool semantics.
 
 use context_management_contracts::memory::{EXTRACTOR_ALLOWED_TOOL_NAMES, MemoryToolDecision};
 use serde_json::Value;
@@ -24,7 +24,7 @@ fn schema_name(value: &Value) -> Option<&str> {
     })
 }
 
-/// Project tool schemas using a whitelist; `ToolSearch` is retained with defer_loading.
+/// Project tool schemas using a whitelist.
 pub fn project_tool_schemas(schemas: &[Value], allowed: &[&str]) -> Vec<Value> {
     schemas
         .iter()
@@ -33,13 +33,7 @@ pub fn project_tool_schemas(schemas: &[Value], allowed: &[&str]) -> Vec<Value> {
             if !allowed.contains(&name) {
                 return None;
             }
-            let mut projected = schema.clone();
-            if name == "ToolSearch"
-                && let Some(object) = projected.as_object_mut()
-            {
-                object.insert("defer_loading".into(), Value::Bool(true));
-            }
-            Some(projected)
+            Some(schema.clone())
         })
         .collect()
 }
@@ -86,6 +80,41 @@ fn command(input: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+/// Resolve a relative Write/Edit path against the session workspace before gating, matching the
+/// file tools' own path resolution.
+pub fn resolve_write_path(tool_name: &str, input: &Value, directory: &str) -> Value {
+    if !matches!(tool_name, "Edit" | "Write") {
+        return input.clone();
+    }
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let key = ["file_path", "path", "filePath"].into_iter().find(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|path| !path.trim().is_empty())
+    });
+    let Some(key) = key else {
+        return input.clone();
+    };
+    let Some(path) = object.get(key).and_then(Value::as_str).map(str::trim) else {
+        return input.clone();
+    };
+    if std::path::Path::new(path).is_absolute() || path.starts_with('~') {
+        return input.clone();
+    }
+    let resolved = std::path::Path::new(directory).join(path);
+    let mut effective = input.clone();
+    if let Some(object) = effective.as_object_mut() {
+        object.insert(
+            key.to_owned(),
+            Value::String(resolved.to_string_lossy().into_owned()),
+        );
+    }
+    effective
 }
 
 fn bash_denial(command: &str) -> Option<String> {

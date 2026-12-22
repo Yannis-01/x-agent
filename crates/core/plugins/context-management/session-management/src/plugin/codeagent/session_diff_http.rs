@@ -61,10 +61,12 @@ pub(super) fn register(
         move |Path(SessionWorkingTreeDiffPath { session_id: id }): Path<
             SessionWorkingTreeDiffPath,
         >,
-              Query(_): Query<SessionWorkingTreeDiffQuery>| {
+              Query(query): Query<SessionWorkingTreeDiffQuery>| {
             let routes = routes.clone();
             async move {
-                let target = routes.target(parse_session_id(&id)?).await?;
+                let target = routes
+                    .target(parse_session_id(&id)?, query.directory)
+                    .await?;
                 let diff = routes
                     .git_diff(target, GitDiffFormat::Hunks)
                     .await
@@ -80,6 +82,8 @@ struct DiffTarget {
     cwd: PathBuf,
     /// 已登记活动工作树的规范根目录，供仓库发现后再次校验。
     active_root: Option<PathBuf>,
+    /// 目标会话是否存在：不存在的会话回退目录级 diff，没有会话文件历史。
+    session_present: bool,
 }
 
 struct DiffRoutes {
@@ -90,18 +94,23 @@ struct DiffRoutes {
 }
 
 impl DiffRoutes {
-    /// 目标由会话自身的绑定工作区与工作目录决定，查询参数不参与定位或校验。
-    async fn target(&self, id: SessionId) -> Result<DiffTarget, ApiError> {
+    /// 已存在会话的目标由自身绑定工作区与工作目录决定；不存在的会话回退到查询
+    /// `directory` 或进程当前目录，不打开也不创建会话。
+    async fn target(
+        &self,
+        id: SessionId,
+        directory: Option<String>,
+    ) -> Result<DiffTarget, ApiError> {
         let session_id = id.clone();
         let bound = self
             .sessions
             .call_async(move |sessions, _| async move {
                 if !sessions.api.session_exists(&id).await? {
-                    return Err(SessionError::NotFound);
+                    return Ok(None);
                 }
                 // 仅使用会话自身的持久化绑定恢复，绝不把查询目录传给 open_session。
                 sessions.api.open_session(&id, None, None).await?;
-                sessions.api.get_workspace(&id)
+                sessions.api.get_workspace(&id).map(Some)
             })
             .await
             .map_err(|_| unavailable())?
@@ -111,6 +120,9 @@ impl DiffRoutes {
                 }
                 _ => ApiError::internal("session workspace unavailable"),
             })?;
+        let Some(bound) = bound else {
+            return fallback_target(directory).await;
+        };
         let cwd = bound
             .cwd
             .ok_or_else(|| invalid("session has no working directory"))?;
@@ -135,7 +147,11 @@ impl DiffRoutes {
         } else {
             None
         };
-        Ok(DiffTarget { cwd, active_root })
+        Ok(DiffTarget {
+            cwd,
+            active_root,
+            session_present: true,
+        })
     }
 
     async fn git_diff(
@@ -144,7 +160,9 @@ impl DiffRoutes {
         format: GitDiffFormat,
     ) -> Result<GitDiffResult, GitError> {
         let git = self.git.as_ref().ok_or(GitError::GitUnavailable)?;
-        let DiffTarget { cwd, active_root } = target;
+        let DiffTarget {
+            cwd, active_root, ..
+        } = target;
         let result = git
             .call_async(move |service, _| async move {
                 service
@@ -179,10 +197,11 @@ impl DiffRoutes {
         {
             return Err(invalid("messageID must not be empty"));
         }
-        let target = self.target(id.clone()).await?;
+        let target = self.target(id.clone(), query.directory).await?;
+        let session_present = target.session_present;
         let backup = self.backup.clone();
         if let Some(message_id) = query.message_id {
-            return tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 backup
                     .message_diff(&id, &message_id, patch, &target.cwd)
                     .map(|files| files.into_iter().map(message_file).collect())
@@ -190,6 +209,11 @@ impl DiffRoutes {
             })
             .await
             .map_err(|_| ApiError::internal("message diff unavailable"))?;
+            return match result {
+                Ok(files) => Ok(files),
+                Err(_) if !session_present => Ok(Vec::new()),
+                Err(error) => Err(error),
+            };
         }
         let active = target.active_root.is_some();
         if self.git.is_some() || active {
@@ -204,11 +228,44 @@ impl DiffRoutes {
                 Err(err) => return Err(git_error(err)),
             }
         }
+        if !session_present {
+            // 不存在的会话没有文件历史；Git 不可用或目录不是仓库时返回空差异。
+            return Ok(Vec::new());
+        }
         // 仅非 Git 项目和未装配 Git 的宿主兼容原始会话历史视图。空 Git diff 仍是空数组。
         tokio::task::spawn_blocking(move || history_diff(&backup, &id, patch))
             .await
             .map_err(|_| ApiError::internal("session diff unavailable"))?
     }
+}
+
+/// 未知会话的差异目标：优先使用查询 `directory`（相对路径按进程当前目录解析），
+/// 缺省或空白时使用进程当前目录。
+async fn fallback_target(directory: Option<String>) -> Result<DiffTarget, ApiError> {
+    let directory = directory.filter(|dir| !dir.trim().is_empty());
+    let cwd = match directory {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                path
+            } else {
+                process_cwd().await?.join(path)
+            }
+        }
+        None => process_cwd().await?,
+    };
+    Ok(DiffTarget {
+        cwd,
+        active_root: None,
+        session_present: false,
+    })
+}
+
+async fn process_cwd() -> Result<PathBuf, ApiError> {
+    tokio::task::spawn_blocking(std::env::current_dir)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())
 }
 
 async fn canonical(path: PathBuf) -> Result<PathBuf, ApiError> {

@@ -33,7 +33,7 @@ use core_wire::requests::prompt::{
     PromptAsyncRequestPartsItem, SessionPromptAsyncPath, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
-use model_selection_contracts::TranscriptModelWriter;
+use model_selection_contracts::{TranscriptModelError, TranscriptModelWriter};
 use permission_contracts::{
     SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
 };
@@ -435,7 +435,10 @@ async fn persist_requested_model(
             );
             tracing::warn!(
                 session_id,
-                error = ?error,
+                "error.type" = match error {
+                    TranscriptModelError::SessionNotFound => "session_not_found",
+                    TranscriptModelError::Unavailable => "unavailable",
+                },
                 "prompt_model_selection_not_persisted"
             )
         }

@@ -76,7 +76,7 @@ fn windows_roots() -> CertificateResult {
             agent_telemetry::event!(Warn, "Could not read the Windows model gateway root store");
             tracing::warn!(
                 target: super::HTTPS_MODEL_REQUEST_TARGET,
-                kind = ?error.kind(),
+                { "error.type" = ?error.kind() },
                 "Could not read the Windows model gateway root store"
             );
             return native;
@@ -126,7 +126,7 @@ fn root_store(
                 );
                 tracing::warn!(
                     target: super::HTTPS_MODEL_REQUEST_TARGET,
-                    kind = ?error.kind(),
+                    { "error.type" = ?error.kind() },
                     "The additional model gateway CA bundle could not be loaded"
                 )
             }

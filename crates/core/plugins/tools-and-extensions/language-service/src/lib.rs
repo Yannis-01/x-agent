@@ -4,6 +4,20 @@
 //! 订阅工具结果里的文件变更并同步给已打开该文件的服务器，上报 `lsp.updated`。
 //! 它不注册任何模型工具；进程的创建经启动端口交给装配层。
 
+macro_rules! lsp_log {
+    (@level Warn) => { tracing::Level::WARN };
+    (@level Debug) => { tracing::Level::DEBUG };
+    (@level Error) => { tracing::Level::ERROR };
+    (Info $(, $kind:literal)? => $message:literal) => {{
+        agent_telemetry::event!(Info, $message);
+        tracing::info!(target: crate::LOG_TARGET, $({ "error.type" = $kind },)? $message);
+    }};
+    ($level:ident $(, $kind:literal)? => $message:literal) => {{
+        agent_telemetry::event!($level, $message);
+        tracing::event!(lsp_log!(@level $level), $({ "error.type" = $kind },)? $message);
+    }};
+}
+
 mod client;
 mod descriptor;
 mod host;

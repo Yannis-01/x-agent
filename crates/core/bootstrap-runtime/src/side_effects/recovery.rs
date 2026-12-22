@@ -84,7 +84,16 @@ fn settle<D: EffectEvidence + ?Sized>(state: &ServerState, driver: &D, historica
         match recorded {
             Ok(turn) => turn_metrics::record_terminal(turn.state),
             Err(error) => {
-                tracing::warn!(turn_id = %candidate.turn_id, %error, reason = "effect_reconciliation_commit_failed", "effect reconciliation deferred")
+                let error_type = match error {
+                    ReconciliationError::Application(_) => "application",
+                    ReconciliationError::Ledger(_) => "ledger",
+                };
+                tracing::warn!(
+                    turn_id = %candidate.turn_id,
+                    "error.type" = error_type,
+                    reason = "effect_reconciliation_commit_failed",
+                    "effect reconciliation deferred"
+                )
             }
         }
     }

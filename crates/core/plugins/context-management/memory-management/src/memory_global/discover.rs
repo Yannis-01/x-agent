@@ -12,6 +12,9 @@ use crate::memory_global::{
     config::MemoryGlobalConfig,
     frontmatter::{parse_frontmatter, processed_content},
 };
+use crate::memory_workspace::instructions::{
+    compat_instruction_files, compat_rule_dir, layer_instruction_files, layer_rule_dirs,
+};
 
 /// Lexically normalize a path without touching disk.
 pub fn normalize_path(path: &Path) -> PathBuf {
@@ -80,22 +83,18 @@ fn mtime_ms(path: &Path) -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
-struct Discovery<'a> {
-    config: &'a MemoryGlobalConfig,
+struct Discovery {
+    include_external: bool,
     files: Vec<MemoryFileInfo>,
     processed: HashSet<String>,
 }
 
-impl<'a> Discovery<'a> {
+impl Discovery {
     fn external_allowed(&self, is_user: bool) -> bool {
-        // TODO(memory-external: AR-WS-FP05 / AR-GLOB-03 require
-        // per-request includeExternal approval keyed by the request
-        // directory's git root; shared with the phase1 workspace TODO.
-        // Current workaround: user layer is always allowed (AR-GLOB-01) and
-        // non-user uses fail-closed config. Unblock by exposing a
-        // request-directory approval query in the configuration/permission
-        // contract and forwarding it here.
-        is_user || self.config.include_external
+        // AR-GLOB-01: User-layer external includes are always allowed.
+        // AR-GLOB-03: other layers require the request directory's approval,
+        // which defaults to false (fail-closed) when it cannot be read.
+        is_user || self.include_external
     }
 
     fn add_file(
@@ -174,15 +173,28 @@ impl<'a> Discovery<'a> {
             return;
         }
         let external_allowed = self.external_allowed(is_user);
-        self.add_file(
-            &directory.join("AGENTS.md"),
-            memory_type,
-            None,
-            external_allowed,
-        );
-        for rules in [directory.join("rules"), directory.join(".cac/rules")] {
+        for candidate in layer_instruction_files(directory) {
+            self.add_file(&candidate, memory_type, None, external_allowed);
+        }
+        for rules in layer_rule_dirs(directory) {
             self.scan_rules(&rules, memory_type, external_allowed);
         }
+    }
+
+    fn scan_compat_user(&mut self, home: &Path) {
+        let compat = home.join(".claude");
+        if !compat.is_dir() {
+            return;
+        }
+        let external_allowed = self.external_allowed(true);
+        for candidate in compat_instruction_files(&compat) {
+            self.add_file(&candidate, MemoryType::User, None, external_allowed);
+        }
+        self.scan_rules(
+            &compat_rule_dir(&compat),
+            MemoryType::User,
+            external_allowed,
+        );
     }
 
     fn scan_rules(&mut self, directory: &Path, memory_type: MemoryType, external_allowed: bool) {
@@ -208,14 +220,22 @@ impl<'a> Discovery<'a> {
 }
 
 pub(crate) fn discover_global_files(config: &MemoryGlobalConfig) -> Vec<MemoryFileInfo> {
+    discover_global_files_with_approval(config, None)
+}
+
+pub(crate) fn discover_global_files_with_approval(
+    config: &MemoryGlobalConfig,
+    include_external: Option<bool>,
+) -> Vec<MemoryFileInfo> {
     let mut discovery = Discovery {
-        config,
+        include_external: include_external.unwrap_or(config.include_external),
         files: Vec::new(),
         processed: HashSet::new(),
     };
     discovery.scan_layer(&config.managed_dir(), MemoryType::Managed, false);
     if config.user_settings_enabled {
         discovery.scan_layer(&config.user_dir(), MemoryType::User, true);
+        discovery.scan_compat_user(&config.home_dir());
     }
     discovery.files
 }

@@ -111,6 +111,10 @@ fn capture_snapshot(state: &ServerState, transition: &TurnTransition) {
     if let Some(store) = state.storage.as_ref()
         && let Err(error) = store.capture_turn_transition_snapshot(transition)
     {
-        tracing::warn!(%error, "threshold snapshot capture failed after durable Turn transition");
+        tracing::warn!(
+            turn_id = transition.after.turn_id.as_str(),
+            "error.type" = super::storage_error_type(&error),
+            "threshold snapshot capture failed after durable Turn transition"
+        );
     }
 }

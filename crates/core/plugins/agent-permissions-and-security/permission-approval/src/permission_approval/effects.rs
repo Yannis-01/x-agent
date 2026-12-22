@@ -28,7 +28,7 @@ pub(crate) async fn process(
             tracing::error!(
                 target: crate::LOG_TARGET,
                 request_id = %claim.request_id,
-                error.type = "effect_cancelled_before_apply",
+                "error.type" = "effect_cancelled_before_apply",
                 "approval_always_allow_effect_failed"
             );
             return EffectApplyOutcome::NotApplied("effect cancelled before applying".into());
@@ -48,8 +48,8 @@ pub(crate) async fn process(
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     request_id = %claim.request_id,
-                    handler_id = claim.plan.handler_id.as_str(),
-                    error.type = "effect_handler_unavailable",
+                    handler_id = crate::diagnostic_id(claim.plan.handler_id.as_str()),
+                    "error.type" = "effect_handler_unavailable",
                     "approval_always_allow_effect_failed"
                 );
                 return EffectApplyOutcome::NotApplied(
@@ -71,7 +71,7 @@ pub(crate) async fn process(
                 tracing::error!(
                     target: crate::LOG_TARGET,
                     request_id = %claim.request_id,
-                    error.type = "effect_apply_failed",
+                    "error.type" = "effect_apply_failed",
                     "approval_always_allow_effect_failed"
                 );
                 EffectApplyOutcome::OutcomeUnknown(error.to_string())
@@ -89,7 +89,7 @@ pub(crate) async fn process(
         tracing::error!(
             target: crate::LOG_TARGET,
             request_id = %claim.request_id,
-            error.type = "effect_handler_panicked",
+            "error.type" = "effect_handler_panicked",
             "approval_always_allow_effect_failed"
         );
         EffectApplyOutcome::OutcomeUnknown("effect handler panicked after admission".into())

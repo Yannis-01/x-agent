@@ -231,6 +231,7 @@ impl<'a> Run<'a> {
             call_id: Some(call.into()),
             message_id: None,
             identity: None,
+            is_danger: None,
         });
         self.emit::<PermissionRequestResolved, _>(PermissionRequestResolvedProperties {
             request_id: request,
