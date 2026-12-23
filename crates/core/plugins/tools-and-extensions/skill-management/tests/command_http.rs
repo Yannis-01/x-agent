@@ -244,6 +244,7 @@ async fn command_delete_removes_the_file_and_v2_returns_its_path() {
 }
 
 /// 问题 #79：清单和详情里的 `template` 是命令的正文，不含文件头。
+/// 问题 #113：v2 的详情还带有 `id`、`name`、`scope` 和 `template`。
 #[tokio::test]
 async fn command_list_and_detail_carry_the_body_as_template() {
     let user = tempfile::tempdir().unwrap();
@@ -278,8 +279,8 @@ async fn command_list_and_detail_carry_the_body_as_template() {
     }
 
     // The v1 detail returns the list item's contract type (`CommandInfo`), so
-    // it carries the body too. The v2 detail (`CommandDetailData`) has no
-    // `template` field in the contract and is left as it is.
+    // it carries the body too. The v2 detail carries the metadata and the
+    // same `id`, `name`, `scope` and `template` as the list item (issue #113).
     let (status, body) = call(
         &router,
         "GET",
@@ -301,7 +302,10 @@ async fn command_list_and_detail_carry_the_body_as_template() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["commandId"], "probe");
-    assert!(body.get("template").is_none(), "{body}");
+    assert_eq!(body["id"], "probe", "{body}");
+    assert_eq!(body["name"], "probe", "{body}");
+    assert_eq!(body["scope"], "global", "{body}");
+    assert_eq!(body["template"], "Probe body: $ARGUMENTS", "{body}");
 }
 
 #[tokio::test]
