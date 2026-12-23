@@ -17,12 +17,12 @@ use crate::tools::{self, ToolSet};
 use codeagent_plugin_tool_runtime::ToolSessionDiscoveryService;
 use cordis_plugin_sdk::Context;
 use mcp_contracts::{
-    ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpCapabilities,
-    McpConfigOrigin, McpContent, McpElicitation, McpError, McpFuture, McpReadResult,
-    McpRemovedServer, McpResourceInfo, McpScope, McpServerEntry, McpServerState, McpServerStatus,
-    McpServerSummary, McpService, McpStdioLauncher, McpToolHookError, McpToolHookExecutor,
-    McpToolHookFuture, McpToolHookOutput, McpToolHookRequest, McpToolInfo, McpToolResult,
-    ToolsChanged, ToolsChangedEvent,
+    ConfigChangeAction, ConfigChanged, ConfigChangedEvent, ElicitationAction, McpAddOutcome,
+    McpAddRequest, McpAddSource, McpBackend, McpCapabilities, McpConfigOrigin, McpContent,
+    McpElicitation, McpError, McpFuture, McpReadResult, McpRemovedServer, McpResourceInfo,
+    McpScope, McpServerEntry, McpServerState, McpServerStatus, McpServerSummary, McpService,
+    McpStdioLauncher, McpToolHookError, McpToolHookExecutor, McpToolHookFuture, McpToolHookOutput,
+    McpToolHookRequest, McpToolInfo, McpToolResult, ToolsChanged, ToolsChangedEvent,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
@@ -68,6 +68,8 @@ pub(crate) enum ServerEvent {
 
 enum Command {
     Servers(Reply<Vec<McpServerStatus>>),
+    /// 项目本地级的服务器在用户级状态文件里的目录键。
+    LocalProjectKey(Reply<String>),
     /// 写入配置。回复说明写入之前是否已有同名服务器。
     Add(McpAddRequest, Reply<bool>),
     Remove(String, Option<McpScope>, Reply<McpRemovedServer>),
@@ -512,6 +514,11 @@ impl Actor {
             Command::Servers(reply) => {
                 let statuses = self.statuses().await;
                 self.reply(reply, statuses);
+            }
+            Command::LocalProjectKey(reply) => {
+                // 更换目录时存储与这里同时更新，所以这里的工作目录就是存储使用的目录。
+                let key = crate::store::display_path(&self.directory);
+                self.reply(reply, Ok(key));
             }
             Command::Add(request, reply) => {
                 let existed = self.add(request).await;
@@ -1094,6 +1101,22 @@ impl Actor {
         );
     }
 
+    /// 发布配置变化的事件：一台持久保存的服务器被添加或删除，客户端据此刷新
+    /// 配置的显示。与工具列表的变化一样，事件不属于某个会话，归属服务的工作目录。
+    fn config_changed(&self, action: ConfigChangeAction, name: &str, scope: Option<McpScope>) {
+        let workspace = self.directory.to_string_lossy().into_owned();
+        events::publish::<ConfigChangedEvent>(
+            &self.context,
+            None,
+            Some(&workspace),
+            ConfigChanged {
+                action,
+                name: name.to_owned(),
+                scope: scope.map(|scope| scope.as_str().to_owned()),
+            },
+        );
+    }
+
     /// 会话切换工作目录：项目级的配置改从 `directory` 读取，然后按新目录下的配置重载
     /// 全部作用域的连接。新目录与当前目录相同时只更新信任状态，不更换来源目录。
     async fn switch_directory(
@@ -1249,12 +1272,14 @@ impl Actor {
             .iter()
             .any(|source| source.scope == scope && source.servers.contains_key(&name));
         if existed && !request.overwrite {
-            return Err(McpError::Conflict(format!(
-                "MCP server {name} already exists in scope \"{}\"",
-                scope.as_str()
+            return Err(McpError::AlreadyExists(format!(
+                "MCP server {name} already exists and isOverWrite is false"
             )));
         }
         self.store.set_server(writable, &name, Some(&raw)).await?;
+        // 配置文件有了变化：告诉订阅了配置变化的客户端。只登记在会话内存里的
+        // 服务器不改动配置文件，在上面返回时不发布。
+        self.config_changed(ConfigChangeAction::Added, &name, Some(scope));
         Ok(existed)
     }
 
@@ -1376,6 +1401,11 @@ impl Actor {
                     self.store.set_server(writable, name, None).await?;
                 }
             }
+        }
+        // 到这里配置文件已经改好：条目被删除，或者兼容来源的条目被记为停用。只登记
+        // 在内存里的服务器不涉及配置文件，不发布。
+        if removed.scope != McpScope::Dynamic {
+            self.config_changed(ConfigChangeAction::Removed, name, Some(removed.scope));
         }
         self.drop_server(name);
         Ok(removed)
@@ -1526,6 +1556,10 @@ impl McpBackend for Registry {
         // 借用的参数先转成拥有所有权的值，返回的将来只借用登记表本身。
         let name = name.to_owned();
         Box::pin(self.request(move |reply| Command::Remove(name, scope, reply)))
+    }
+
+    fn local_project_key(&self) -> McpFuture<'_, Option<String>> {
+        Box::pin(async move { self.request(Command::LocalProjectKey).await.map(Some) })
     }
 
     fn connect(&self, name: &str) -> McpFuture<'_, McpServerStatus> {
