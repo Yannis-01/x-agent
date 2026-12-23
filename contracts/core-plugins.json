@@ -323,6 +323,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "perf_monitor",
+      "domain": "observability",
+      "directory": "crates/core/plugins/observability/perf-monitor",
+      "package": "codeagent-plugin-perf-monitor",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "fs",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/fs",

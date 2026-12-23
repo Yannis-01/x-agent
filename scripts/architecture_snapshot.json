@@ -137,7 +137,7 @@
       "pub_fanout": 4
     },
     "crates/core/bootstrap-runtime": {
-      "lines": 41579,
+      "lines": 41612,
       "islands": 3,
       "pub_fanout": 13
     },
@@ -177,7 +177,7 @@
       "pub_fanout": 4
     },
     "crates/core/contracts/core-plugin-catalog": {
-      "lines": 630,
+      "lines": 637,
       "islands": 1,
       "pub_fanout": 0
     },
@@ -570,6 +570,11 @@
       "lines": 5391,
       "islands": 1,
       "pub_fanout": 3
+    },
+    "crates/core/plugins/observability/perf-monitor": {
+      "lines": 1491,
+      "islands": 1,
+      "pub_fanout": 4
     },
     "crates/core/plugins/session-controller": {
       "lines": 6322,

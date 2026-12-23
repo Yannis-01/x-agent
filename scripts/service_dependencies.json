@@ -763,6 +763,13 @@
         "StorageService"
       ],
       "optional": []
+    },
+    {
+      "plugin": "perf_monitor",
+      "require": [],
+      "optional": [
+        "HttpServerService"
+      ]
     }
   ]
 }

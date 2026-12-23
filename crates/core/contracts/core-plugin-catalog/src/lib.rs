@@ -318,6 +318,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "perf_monitor",
+        domain: "observability",
+        directory: "crates/core/plugins/observability/perf-monitor",
+        crate_name: Some("codeagent_plugin_perf_monitor"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "fs",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/fs",
