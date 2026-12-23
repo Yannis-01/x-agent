@@ -2314,6 +2314,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-perf-monitor"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-http",
+ "axum",
+ "codeagent-plugin-environment-management",
+ "codeagent-plugin-http-server",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
+ "environment-management-contracts",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "codeagent-plugin-permission"
 version = "0.1.0"
 dependencies = [
@@ -3993,6 +4017,7 @@ dependencies = [
  "codeagent-plugin-model-selection",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-otel-telemetry",
+ "codeagent-plugin-perf-monitor",
  "codeagent-plugin-permission",
  "codeagent-plugin-permission-approval",
  "codeagent-plugin-plugin-framework",
