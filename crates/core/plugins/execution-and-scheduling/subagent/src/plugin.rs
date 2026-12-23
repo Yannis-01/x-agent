@@ -71,7 +71,9 @@ use crate::subagent::{
     MetadataStoreLayer, RecoveryLayer, ResultLayer, SubagentCoordinator, SubagentPorts,
     SubagentProgress, SubagentResults, SyncExecution,
 };
-use crate::tools::{AGENT_TOOL, SEND_MESSAGE_TOOL, agent_tool, message_tool, tool_name, tool_source_id};
+use crate::tools::{
+    AGENT_TOOL, SEND_MESSAGE_TOOL, agent_tool, message_tool, tool_name, tool_source_id,
+};
 
 /// 代次清理的标签：每一代只登记这一个 defer。
 const DEFER_LABEL: &str = "subagent";
@@ -245,8 +247,8 @@ impl Plugin for SubagentPlugin {
                 metadata_store.clone(),
                 Arc::clone(&workspace),
             )),
-            // 继承型 fork：分叉父会话、写台账与元数据、登记任务。
-            inherited: Arc::new(ForkExecution::tracked(
+            // 继承型 fork：分叉父会话；写不写台账与元数据、登不登记任务由请求的静默开关决定。
+            inherited: Arc::new(ForkExecution::new(
                 agent_runtime.clone(),
                 session.clone(),
                 task_runtime.clone(),
@@ -254,15 +256,6 @@ impl Plugin for SubagentPlugin {
                 activations.clone(),
                 Arc::clone(&progress),
                 metadata_store.clone(),
-                Arc::clone(&workspace),
-            )),
-            // 静默 fork：同一个分叉骨架，但不写 meta、不登记任务、不写派发台账。
-            silent_fork: Arc::new(ForkExecution::silent(
-                agent_runtime.clone(),
-                session.clone(),
-                results.clone(),
-                activations.clone(),
-                Arc::clone(&progress),
                 Arc::clone(&workspace),
             )),
             results,
@@ -326,14 +319,16 @@ impl Plugin for SubagentPlugin {
         }
         // 派发与投递是子代理域的自身能力，不访问用户文件：向权限插件登记豁免。
         // 登记表缺席时照常进入权限判断。豁免句柄随工具一起退役。
-        let exempt_receipt = optional::<permission_contracts::PermissionExemptToolsService>(&context)
-            .map(|registry| {
-                permission_contracts::ManagePermissionExemptTools::register(
-                    registry.as_ref(),
-                    source.clone(),
-                    Some(vec![tool_name(AGENT_TOOL), tool_name(SEND_MESSAGE_TOOL)]),
-                )
-            });
+        let exempt_receipt = optional::<permission_contracts::PermissionExemptToolsService>(
+            &context,
+        )
+        .map(|registry| {
+            permission_contracts::ManagePermissionExemptTools::register(
+                registry.as_ref(),
+                source.clone(),
+                Some(vec![tool_name(AGENT_TOOL), tool_name(SEND_MESSAGE_TOOL)]),
+            )
+        });
 
         // 6. 两条 REST：挂在 HTTP 服务器的本次代次上，代次退役即不可达（不需要注销回执）。
         //    失败时按工具注册的同一方式回滚：外部注册表不能留下"半个装配"。
@@ -352,7 +347,8 @@ impl Plugin for SubagentPlugin {
         let cleanup_registrations = registrations.clone();
         let cleanup_background = activations;
         let cleanup_signal = signal;
-        let cleanup_registry = optional::<permission_contracts::PermissionExemptToolsService>(&context);
+        let cleanup_registry =
+            optional::<permission_contracts::PermissionExemptToolsService>(&context);
         let deferred = context.defer(DEFER_LABEL, move || async move {
             // (0) 撤回权限豁免登记：工具即将注销，豁免不能比工具活得久。
             if let (Some(registry), Some(receipt)) = (cleanup_registry, exempt_receipt) {

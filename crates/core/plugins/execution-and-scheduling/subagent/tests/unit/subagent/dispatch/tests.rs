@@ -92,11 +92,19 @@ fn input_inherit() -> DispatchInput {
     }
 }
 
-/// 显式请求静默 fork。
+/// 显式请求静默的继承型 fork：静默与运行方式正交，形态仍由 `run_mode` 决定。
 fn input_silent() -> DispatchInput {
     DispatchInput {
-        run_mode: Some(RunMode::SilentFork),
-        ..input_default()
+        silent: Some(true),
+        ..input_inherit()
+    }
+}
+
+/// 显式请求静默后台：静默不登记任务，因此不依赖后台能力。
+fn input_silent_background() -> DispatchInput {
+    DispatchInput {
+        silent: Some(true),
+        ..input_background()
     }
 }
 
@@ -529,27 +537,106 @@ async fn an_explicit_permission_mode_override_replaces_bubble() {
 }
 
 #[tokio::test]
-async fn a_silent_fork_takes_its_own_form_without_the_background_capability() {
-    // 静默 fork 不需要任务运行时：宿主没有后台能力时照样判成 SilentFork。
+async fn a_silent_fork_keeps_the_inherited_form_without_the_background_capability() {
+    // 静默请求不登记任务，因此不需要任务运行时：宿主没有后台能力时照样判成继承型。
     let layer = layer(false);
     assert_eq!(
         layer
             .decide_form(&input_silent(), &general(), 0)
             .expect("a silent fork has a form"),
-        SubagentForm::SilentFork
+        SubagentForm::InheritFork
     );
     let planned = layer
         .route_and_gate(general(), &input_silent(), &caller())
         .await
         .expect("a silent fork is routable");
-    assert_eq!(planned.plan.form, SubagentForm::SilentFork);
+    assert_eq!(planned.plan.form, SubagentForm::InheritFork);
     planned.slot.release();
     assert_eq!(layer.gate.running(&caller().session_id), 0);
 }
 
 #[tokio::test]
+async fn a_silent_background_keeps_its_form_and_is_not_downgraded() {
+    // 非静默后台缺能力会降级同步；静默后台不登记任务，因此保留后台形态。
+    let layer = layer(false);
+    assert_eq!(
+        layer
+            .decide_form(&input_silent_background(), &general(), 0)
+            .expect("a silent background request has a form"),
+        SubagentForm::Background
+    );
+    let planned = layer
+        .route_and_gate(general(), &input_silent_background(), &caller())
+        .await
+        .expect("a silent background request is routable");
+    assert_eq!(planned.plan.form, SubagentForm::Background);
+    assert!(planned.plan.is_silent());
+    planned.slot.release();
+}
+
+#[tokio::test]
+async fn a_silent_sync_request_is_rejected_as_an_input_error() {
+    // Sync 不支持静默：显式同步请求与未给运行方式且定义未声明后台（最终落成同步）都拒绝，
+    // 不生成计划、不占用槽位。
+    let layer = layer(true);
+    for (input, what) in [
+        (
+            DispatchInput {
+                silent: Some(true),
+                ..input_default()
+            },
+            "default run mode resolves to sync",
+        ),
+        (
+            DispatchInput {
+                run_mode: Some(RunMode::Sync),
+                silent: Some(true),
+                ..input_default()
+            },
+            "explicit sync request",
+        ),
+    ] {
+        let error = layer.decide_form(&input, &general(), 0).expect_err(what);
+        assert_eq!(error.code(), "silent_requires_async", "{what}");
+        let error = layer
+            .route_and_gate(general(), &input, &caller())
+            .await
+            .expect_err(what);
+        assert_eq!(error.code(), "silent_requires_async", "{what}");
+        assert_eq!(
+            layer.gate.running(&caller().session_id),
+            0,
+            "a rejected silent sync request takes no gate slot: {what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_silent_request_with_a_background_definition_stays_background() {
+    // 未给运行方式时按定义：定义声明后台就是静默后台，而不是被当成同步拒绝。
+    let layer = layer(false);
+    let input = DispatchInput {
+        silent: Some(true),
+        ..input_default()
+    };
+    assert_eq!(
+        layer
+            .decide_form(&input, &background_definition(), 0)
+            .expect("a silent request on a background definition has a form"),
+        SubagentForm::Background
+    );
+    let planned = layer
+        .route_and_gate(background_definition(), &input, &caller())
+        .await
+        .expect("a silent request on a background definition is routable");
+    assert_eq!(planned.plan.form, SubagentForm::Background);
+    assert!(planned.plan.is_silent());
+    planned.slot.release();
+}
+
+#[tokio::test]
 async fn a_nested_silent_fork_is_rejected_as_async() {
-    // 静默 fork 是异步形态：嵌套层只能同步，这条规则同样生效。
+    // 静默的继承型是异步形态：嵌套层只能同步，这条规则同样生效。
     let layer = layer(true);
     let error = layer
         .decide_form(&input_silent(), &general(), 1)

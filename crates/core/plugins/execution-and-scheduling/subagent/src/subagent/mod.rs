@@ -14,7 +14,9 @@
 //!
 //! 执行层再分四组：形态在 [`execution::forms`]（[`execution::forms::sync`] 阻塞到终态，
 //! [`execution::forms::background`] 登记任务后立即返回，[`execution::forms::fork`] 从父会话分叉出
-//! 子会话后按后台推进，同一个骨架承载可跟踪的继承型与只留内存记录的静默型）；三种形态共用的
+//! 子会话后按后台推进）；静默不是第四种形态，只对异步形态有效：后台与继承型两个实现按
+//! [`subagent_contracts::subagent::DispatchInput::silent`] 收窄落盘与任务登记，同步请求静默在
+//! 派发层被拒绝（`silent_requires_async`）。三种形态共用的
 //! 固定步骤在 [`execution::session`]（建子会话）、[`execution::options`]（装配运行选项）、
 //! [`execution::isolation`]（工作副本的检查、建立与收尾）、[`execution::submission`]（提交运行并把
 //! 回执写回台账）；任务登记簿的三个接缝在 [`execution::task`]（登记信息、进度上报表与取消钩子）；
@@ -42,7 +44,7 @@
 //! # 槽位归还时机（裁决 48）
 //!
 //! - `Sync`：`execute` 返回即归还。同步形态本来就阻塞到子代理终态，返回就是收场。
-//! - `Background` / `InheritFork` / `SilentFork`：`execute` 返回（受理）即归还。运行本身继续在
+//! - `Background` / `InheritFork`：`execute` 返回（受理）即归还。运行本身继续在
 //!   自己的轮次里推进，直到任务服务接管计数之前都不算进并发上限。
 //!
 //! 因此当前的并发上限只统计“在途的 `execute` 调用”，而**不是**“正在跑的子代理”：异步形态受理
@@ -58,8 +60,8 @@
 //!
 //! # 异步形态的终态归属（裁决 50）
 //!
-//! 后台、继承型与静默 fork 在受理时把记录写成 `Running`（继承型与静默型见
-//! [`SubagentResults::rekey`] 后的 `attach_submission`；静默记录没有任务编号，因此不经过
+//! 后台、继承型与静默派发在受理时把记录写成 `Running`（继承型见
+//! [`SubagentResults::rekey`] 后的 `attach_submission`；静默派发没有任务编号，因此不经过
 //! `attach_task`），此后不再由协调器改写。终态由 [`execution::activation::Activations`] 在运行收场
 //! 时结算：它的监控任务等 `wait_submission`，按运行报告结算任务与派发记录。调用方因此不能把
 //! “非终态的后台记录”当成卡死：从受理到收场之间它就是 `Running`，只有运行报告到达（或被终止

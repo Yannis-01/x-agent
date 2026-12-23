@@ -1147,7 +1147,7 @@ async fn silent_records_keep_only_the_latest_twenty_per_parent() {
     let layer = layer();
     for index in 0..21 {
         let mut plan = plan(&format!("agent-{index}"), "parent");
-        plan.form = SubagentForm::SilentFork;
+        plan.input.silent = Some(true);
         layer
             .register(plan.clone())
             .await

@@ -51,9 +51,9 @@ fn every_dispatch_form_keeps_its_wire_name() {
         agent_id: AgentId::from("agent-1"),
         description: "review".into(),
         task_prompt: "review the diff".into(),
-        output_path: "output.json".into(),
+        output_path: Some("output.json".into()),
         result_owner: ResultOwner::Parent,
-        task_id: TaskId::from("task-1"),
+        task_id: Some(TaskId::from("task-1")),
     });
     let json = serde_json::to_value(&background).unwrap();
     assert_eq!(json["form"], "Background");
@@ -61,13 +61,24 @@ fn every_dispatch_form_keeps_its_wire_name() {
 
     let inherited = DispatchResult::Inherited(InheritedResult {
         agent_id: AgentId::from("agent-1"),
-        task_id: TaskId::from("task-2"),
+        task_id: Some(TaskId::from("task-2")),
         workspace_path: None,
         workspace_branch: None,
     });
     let json = serde_json::to_value(&inherited).unwrap();
     assert_eq!(json["form"], "Inherited");
     assert_eq!(json["task_id"], "task-2");
+
+    // 静默派发落在同一组变体里：没有任务编号，字段为 `null`，形态不多出一支。
+    let silent = DispatchResult::Inherited(InheritedResult {
+        agent_id: AgentId::from("agent-1"),
+        task_id: None,
+        workspace_path: None,
+        workspace_branch: None,
+    });
+    let json = serde_json::to_value(&silent).unwrap();
+    assert_eq!(json["form"], "Inherited");
+    assert!(json["task_id"].is_null());
 }
 
 #[test]
@@ -128,7 +139,6 @@ fn subagent_status_and_form_serialize_as_snake_case() {
         (SubagentForm::Sync, "sync"),
         (SubagentForm::Background, "background"),
         (SubagentForm::InheritFork, "inherit_fork"),
-        (SubagentForm::SilentFork, "silent_fork"),
     ];
     for (form, expected) in cases {
         assert_eq!(serde_json::to_value(form).unwrap(), expected);
@@ -154,13 +164,12 @@ fn dispatch_input_call_context_and_sync_result_have_defaults_for_port_stubs() {
 }
 
 #[test]
-fn run_mode_carries_the_four_forms_and_the_fork_requests() {
-    // 形态请求全部收在 run_mode：四个取值都按 snake_case 上线。
+fn run_mode_carries_the_three_ways_to_run_and_fork_is_one_of_them() {
+    // 运行方式只有三档：静默是独立开关，不再是运行方式。
     for (mode, expected) in [
         (RunMode::Sync, "sync"),
         (RunMode::Background, "background"),
         (RunMode::Fork, "fork"),
-        (RunMode::SilentFork, "silent_fork"),
     ] {
         assert_eq!(serde_json::to_value(mode).unwrap(), expected);
     }
@@ -168,17 +177,49 @@ fn run_mode_carries_the_four_forms_and_the_fork_requests() {
     let input = DispatchInput {
         description: "review".into(),
         task_prompt: "review the diff".into(),
-        run_mode: Some(RunMode::SilentFork),
+        run_mode: Some(RunMode::Fork),
         ..DispatchInput::default()
     };
     let json = serde_json::to_value(&input).unwrap();
-    assert_eq!(json["run_mode"], "silent_fork");
+    assert_eq!(json["run_mode"], "fork");
     // 形态只有这一个入口：旧的布尔字段已经不存在。
     assert!(json.get("inherit_context").is_none());
     assert!(json.get("ephemeral").is_none());
 
     let restored: DispatchInput = serde_json::from_value(json).unwrap();
-    assert_eq!(restored.run_mode, Some(RunMode::SilentFork));
+    assert_eq!(restored.run_mode, Some(RunMode::Fork));
+}
+
+#[test]
+fn a_silent_request_and_its_extra_values_round_trip() {
+    let mut extra = agent_runtime_contracts::execution_and_scheduling::AgentExtras::new();
+    extra.insert("caller".into(), serde_json::json!({ "workflow": "review" }));
+
+    let input = DispatchInput {
+        description: "review".into(),
+        task_prompt: "review the diff".into(),
+        silent: Some(true),
+        extra: Some(extra.clone()),
+        ..DispatchInput::default()
+    };
+    let json = serde_json::to_value(&input).unwrap();
+    assert_eq!(json["silent"], true);
+    assert_eq!(json["extra"]["caller"]["workflow"], "review");
+
+    let restored: DispatchInput = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.silent, Some(true));
+    assert_eq!(restored.extra, Some(extra));
+
+    // 两者都是可选参数：旧载荷没有这两个键时读回 `None`（按默认非静默、无扩展处理），
+    // 而不是解析失败。
+    let legacy = serde_json::json!({
+        "description": "review",
+        "task_prompt": "review the diff",
+    });
+    let restored: DispatchInput = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored.silent, None);
+    assert_eq!(restored.extra, None);
+    assert!(!restored.silent.unwrap_or_default());
 }
 
 #[test]

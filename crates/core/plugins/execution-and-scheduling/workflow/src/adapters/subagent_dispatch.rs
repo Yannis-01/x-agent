@@ -62,6 +62,7 @@ impl AgentDispatcher for SubagentDispatcher {
             task_prompt: request.prompt.clone(),
             agent_type,
             run_mode: Some(run_mode),
+            silent: None,
             isolation,
             model: text("model"),
             permission_mode: text("permissionMode"),
@@ -69,6 +70,7 @@ impl AgentDispatcher for SubagentDispatcher {
             max_turns,
             system_prompt: None,
             tool_policy: None,
+            extra: None,
             tool_call: None,
         };
         let caller = request

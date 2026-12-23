@@ -7,6 +7,12 @@
 //! [`SubagentExecution`] 这一个接口，协调器按 [`DispatchPlan::form`] 选择实现，执行层不再判断
 //! 形态。
 //!
+//! # 静默不同步支持
+//!
+//! 静默只服务异步形态（后台与继承型 fork）：同步请求静默（`DispatchInput::silent = Some(true)`
+//! 且最终落成同步）在派发层就以 [`SubagentError::SilentRequiresAsync`] 拒绝。本层收到的同步
+//! 计划一律按非静默执行——写元数据、落派发台账、登记前台任务、上报进度。
+//!
 //! # 为什么持有 `Arc<AgentRuntimeService>` / `Arc<SessionService>`
 //!
 //! 两个上游服务槽都**不是** `Clone`：槽里是 `Box<dyn …Api>`，克隆不了，也不该克隆——同一
@@ -42,6 +48,7 @@
 //!
 //!    句柄一给出就把这次运行登记进进度上报表（[`SubagentProgress`]），等待终态返回后删除：
 //!    前台没有在途 activation 表来收场，本层自己是唯一的删除点。
+//!
 //! 4. 用计划里的字段组装 [`agent_runtime_contracts::execution_and_scheduling::AgentOptions`] 并提交一次输入（`source` 固定 `subagent`，
 //!    `agent_kind` 按形态取同步/后台/继承型 fork，后台与 fork 的工具策略关闭后台能力，
 //!    见 [`agent_options`]）。
@@ -223,8 +230,8 @@ impl SubagentExecution for SyncExecution {
             // 写失败只记 WARN，不影响执行。
             self.results.persist_dispatch(plan.clone()).await;
 
-            // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
-            // 元数据是旁路事实，不改写派发结果；隔离路径随之写进 `worktreePath`。
+            // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记
+            // WARN，元数据是旁路事实，不改写派发结果；隔离路径随之写进 `worktreePath`。
             record_metadata(
                 self.metadata.as_ref(),
                 &plan,

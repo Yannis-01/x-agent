@@ -165,7 +165,7 @@ pub const RESULT_MAX_CHARS: usize = 8_000;
 /// 提示词，长摘要会把父级的上下文挤掉。由协调器发送通知时使用，本层只提供常量。
 pub const WAKEUP_SUMMARY_MAX_CHARS: usize = 120;
 
-/// 静默 fork 的内存保留条数：每个父会话只留最近这么多条终态记录。
+/// 静默派发的内存保留条数：每个父会话只留最近这么多条终态记录。
 ///
 /// 静默记录不写盘，终态后也不会像持久化台账那样用文件保留历史；没有上限会让内存随调用次数
 /// 无限增长。并发上限（每会话 10）小于本值，因此在途记录不会被淘汰。
@@ -1445,7 +1445,7 @@ impl SubagentResults for ResultLayer {
             let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
             // 静默记录：无任务可结算，只把终态写回内存记录并做保留淘汰。
             //
-            // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默 fork
+            // TODO(silent-result-summary): `summary` 已按 [`RESULT_MAX_CHARS`] 截断；静默派发
             // 的子会话不写转录、没有正文可回读，调用方要拿完整正文只能靠为该形态单独放宽上限
             // 或另存内存正文。
             if self.is_silent_record(agent_id) {

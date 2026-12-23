@@ -54,6 +54,10 @@ fn codes_are_stable() {
         "nested_async_subagent_not_allowed"
     );
     assert_eq!(
+        SubagentError::SilentRequiresAsync.code(),
+        "silent_requires_async"
+    );
+    assert_eq!(
         SubagentError::BackgroundUnavailable.code(),
         "background_unavailable"
     );

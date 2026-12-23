@@ -1,5 +1,10 @@
 # 子代理静默 fork（SilentFork）实现计划
 
+> **已被取代**：`RunMode::SilentFork` / `SubagentForm::SilentFork` / `DispatchResult::SilentFork` 现已并入
+> `DispatchInput.silent`（与运行方式正交，三种形态都支持），接口与落地状态以
+> [子代理设计：状态与待办](../../execution-and-scheduling/agent_coordination/subagent/14-status-and-todo.md)
+> 为准。本文保留为当时的实现记录，不要再按这里的四态枚举改代码。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 新增 `RunMode::SilentFork`：继承父上下文的异步 fork，不写 meta、不登记任务、不发通知、不写派发台账；对外仍只用一套 `Subagent` 接口（dispatch / wait_subagents / get_subagent_result / terminate）。

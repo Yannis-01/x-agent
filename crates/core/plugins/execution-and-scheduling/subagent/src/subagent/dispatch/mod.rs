@@ -6,16 +6,26 @@
 //! # 形态判定顺序（固定）
 //!
 //! 1. 「想异步」= 定义声明 `background: true`，**或** `run_mode` 是
-//!    [`RunMode::Background`]、[`RunMode::Fork`]、[`RunMode::SilentFork`] 之一；
+//!    [`RunMode::Background`]、[`RunMode::Fork`] 之一；
 //! 2. 嵌套层（`caller_depth > 0`）想异步 → [`SubagentError::NestedAsyncSubagentNotAllowed`]。
 //!    这条**先于**降级与 fork 判定：嵌套层只能同步，请求不会被悄悄降级成同步放行；
-//! 3. [`RunMode::SilentFork`] → [`SubagentForm::SilentFork`]：异步受理、只留内存记录，
-//!    不需要任务运行时；
+//! 3. 静默请求（[`DispatchInput::silent`]）→ 仅异步形态可用：`Fork` → `InheritFork`，
+//!    `Background` 或声明 `background: true` 的定义 → `Background`（静默不登记任务，因此既不查
+//!    后台能力，也不降级）；同步请求（显式 `Sync`，或未声明后台而落成同步）→
+//!    [`SubagentError::SilentRequiresAsync`]；
 //! 4. [`RunMode::Fork`]：后台不可用 → [`SubagentError::BackgroundUnavailable`]，
 //!    否则 [`SubagentForm::InheritFork`]。继承型强制后台，因此**不降级**；
 //! 5. 其余「想异步」：后台可用 → [`SubagentForm::Background`]，不可用 → [`SubagentForm::Sync`]
 //!    （降级由 `SyncResult.actual_form` 标注）；
 //! 6. 其余 → [`SubagentForm::Sync`]。
+//!
+//! # 静默只收窄落盘，不改变形态
+//!
+//! [`DispatchInput::silent`] 与 `run_mode` 正交：异步形态（后台、继承型 fork）可以静默执行，静默
+//! 本身不是第四种形态。它只决定写不写盘（元数据、派发台账）、登不登记任务、发不发通知、进不进
+//! 列表，判定统一收在 [`DispatchPlan::is_silent`]；本层因此只在步骤 3 放行一次，不参与静默的
+//! 具体行为。同步形态在父回合内阻塞并把结果直接交给调用方，没有可静默的落盘与任务，请求静默
+//! 一律拒绝（[`SubagentError::SilentRequiresAsync`]）。
 //!
 //! # 调用方显式值优先
 //!
@@ -42,7 +52,7 @@
 //! [`tools_for`] 的入参是 `Option<&ToolPolicy>`：定义没有声明工具约束时得到默认空策略。
 //! 本层总是把它包成 `Some(..)`，于是执行层永远拿到「显式策略」的两种取值之一，不必区分
 //! 「没有策略」与「默认策略」；空策略表示不施加白名单与排除项，运行时用上游缺省。
-//! C-3 的深度裁剪也在这一步完成：`depth >= max_nested_depth`、fork 形态（继承型与静默型）、
+//! C-3 的深度裁剪也在这一步完成：`depth >= max_nested_depth`、fork 形态（继承型，无论是否静默）、
 //! 或定义已排除 `Agent` 工具时都不补派发工具。
 //!
 //! # 与定义层、执行层的边界
@@ -140,31 +150,36 @@ impl DispatchLayer {
         resolved: &ResolvedDefinition,
         caller_depth: u32,
     ) -> Result<SubagentForm, SubagentError> {
-        // ① 「想异步」：显式后台、两种 fork，或定义声明后台。嵌套层只能同步，这一步先于降级
+        // ① 「想异步」：显式后台、继承型 fork，或定义声明后台。嵌套层只能同步，这一步先于降级
         //    与 fork 判定，因此嵌套请求不会被静默降级放行。
         let wants_async = resolved.background
-            || matches!(
-                input.run_mode,
-                Some(RunMode::Background | RunMode::Fork | RunMode::SilentFork)
-            );
+            || matches!(input.run_mode, Some(RunMode::Background | RunMode::Fork));
         if caller_depth > 0 && wants_async {
             return Err(SubagentError::NestedAsyncSubagentNotAllowed);
         }
-        // ② 两种 fork 由 `run_mode` 直接指定，不再看具名定义。
-        match input.run_mode {
-            // 静默 fork：异步受理，只留内存记录；不需要任务运行时。
-            Some(RunMode::SilentFork) => return Ok(SubagentForm::SilentFork),
-            // 可跟踪的继承型 fork：强制后台，宿主给不出后台时拒绝而不是降级。
-            Some(RunMode::Fork) => {
-                return if self.background_enabled {
-                    Ok(SubagentForm::InheritFork)
-                } else {
-                    Err(SubagentError::BackgroundUnavailable)
-                };
-            }
-            _ => {}
+        // ② 静默请求不登记任务：形态只按请求落成，不借宿主后台能力做门控或降级。静默不是
+        //    一种形态，因此这里不额外造变体——`Fork` 仍是继承型，`Background` 或声明后台的
+        //    定义仍是后台；同步形态没有可静默的落盘与任务，请求静默直接拒绝。
+        if input.silent.unwrap_or_default() {
+            return match input.run_mode {
+                Some(RunMode::Fork) => Ok(SubagentForm::InheritFork),
+                Some(RunMode::Background) => Ok(SubagentForm::Background),
+                // 显式同步请求没有静默语义：拒绝，而不是忽略 silent 或悄悄改成异步。
+                Some(RunMode::Sync) => Err(SubagentError::SilentRequiresAsync),
+                // 未给运行方式：定义声明后台就落成静默后台；否则会落成同步，同样拒绝。
+                None if resolved.background => Ok(SubagentForm::Background),
+                None => Err(SubagentError::SilentRequiresAsync),
+            };
         }
-        // ③ 其余异步请求：可用则后台，不可用降级为同步。
+        // ③ 可跟踪的继承型 fork：强制后台，宿主给不出后台时拒绝而不是降级。
+        if matches!(input.run_mode, Some(RunMode::Fork)) {
+            return if self.background_enabled {
+                Ok(SubagentForm::InheritFork)
+            } else {
+                Err(SubagentError::BackgroundUnavailable)
+            };
+        }
+        // ④ 其余异步请求：可用则后台，不可用降级为同步。
         if wants_async {
             return Ok(if self.background_enabled {
                 SubagentForm::Background
@@ -172,7 +187,7 @@ impl DispatchLayer {
                 SubagentForm::Sync
             });
         }
-        // ④ 其余同步。
+        // ⑤ 其余同步。
         Ok(SubagentForm::Sync)
     }
 }
@@ -214,13 +229,11 @@ impl SubagentDispatch for DispatchLayer {
                 tool_policy.as_ref(),
                 depth,
                 self.gates.max_nested_depth,
-                matches!(form, SubagentForm::InheritFork | SubagentForm::SilentFork),
+                matches!(form, SubagentForm::InheritFork),
             );
-            // 后台与两种 fork 形态不允许把调用转到后台；同步形态不额外收窄。
-            if matches!(
-                form,
-                SubagentForm::Background | SubagentForm::InheritFork | SubagentForm::SilentFork
-            ) {
+            // 后台与继承型形态不允许把调用转到后台；同步形态不额外收窄。静默不改变这条：
+            // 形态决定子代理能否再派发后台，静默只决定落不落盘。
+            if matches!(form, SubagentForm::Background | SubagentForm::InheritFork) {
                 effective_tool_policy.allow_background = Some(false);
             }
             let presenter = AgentPresenter {

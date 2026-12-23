@@ -23,14 +23,15 @@ const GENERAL_PURPOSE: &str = "general-purpose";
 /// 把计划里的执行选项翻译成运行时 [`AgentOptions`]。
 ///
 /// 字段一一对应：身份取计划里的标识（标识类型不同，只换类型不改值）；`agent_type` 取请求
-/// 原始值，未声明时按通用代理；系统提示原样透传；`extras` 留空，因为定义层目前不产生扩展值；
-/// `source` 固定 [`SOURCE`]，使实例复用比较能识别来源；`agent_kind` 按 [`DispatchPlan::form`]
-/// 取形态，运行时会把它带进事件。
+/// 原始值，未声明时按通用代理；系统提示原样透传；`extras` 取调用方在
+/// [`DispatchInput::extra`](subagent_contracts::subagent::DispatchInput::extra) 里给的自定义
+/// 扩展值，本层不解释、不增减；`source` 固定 [`SOURCE`]，使实例复用比较能识别来源；
+/// `agent_kind` 按 [`DispatchPlan::form`] 取形态，运行时会把它带进事件。
 ///
 /// 配置快照原样取 [`DispatchPlan::presenter`]：工具策略、模型、权限模式与展示字段都已在
 /// 派发层写回本次实际生效的值，这里不再逐项拼装。
 ///
-/// 各执行形态共用这一份翻译：后台原样使用，两种 fork 只覆写 `agent_id` 与 `parent_agent_id`
+/// 各执行形态共用这一份翻译：后台原样使用，继承型只覆写 `agent_id` 与 `parent_agent_id`
 /// （子会话由分叉产生）。
 pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
     AgentOptions {
@@ -47,7 +48,7 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
             .unwrap_or_else(|| GENERAL_PURPOSE.to_owned()),
         agent_kind: Some(agent_kind(plan.form)),
         system_prompt: plan.system_prompt.clone(),
-        extras: Default::default(),
+        extras: plan.input.extra.clone().unwrap_or_default(),
         source: SOURCE.to_owned(),
         // 配置快照由派发计划携带：工具策略、模型、权限模式与展示字段都已在派发层写回。
         presenter: plan.presenter.clone(),
@@ -60,8 +61,6 @@ fn agent_kind(form: SubagentForm) -> AgentKind {
         SubagentForm::Sync => AgentKind::Sync,
         SubagentForm::Background => AgentKind::Background,
         SubagentForm::InheritFork => AgentKind::InheritFork,
-        // 运行时没有「静默」这一档：静默 fork 复用 fork 的形态。
-        SubagentForm::SilentFork => AgentKind::InheritFork,
     }
 }
 

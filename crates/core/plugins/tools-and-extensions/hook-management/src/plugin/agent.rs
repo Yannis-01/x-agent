@@ -11,12 +11,15 @@ pub(super) fn dispatch_for(request: &ReadonlyAgentRequest) -> (DispatchInput, Ca
         agent_type: Some("Explore".into()),
         run_mode: Some(RunMode::Sync),
         isolation: None,
+        // Hook 触发的派发是只读门回答，必须留在任务/派发台账里可追溯：不静默、不带自定义扩展。
+        silent: None,
         model: request.model.clone(),
         permission_mode: None,
         cwd: None,
         max_turns: None,
         system_prompt: None,
         tool_policy: None,
+        extra: None,
         // hook 触发的派发不是工具调用：没有调用编号与轮次可带。
         tool_call: None,
     };

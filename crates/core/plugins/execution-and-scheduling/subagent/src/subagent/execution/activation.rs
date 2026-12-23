@@ -2,7 +2,7 @@
 //!
 //! # 为什么需要它
 //!
-//! 后台、继承型与静默 fork 在 `run_agent` 受理后立刻返回；如果没有谁继续等 `wait_submission`，
+//! 后台、继承型与静默派发在 `run_agent` 受理后立刻返回；如果没有谁继续等 `wait_submission`，
 //! 任务登记簿里的记录会永远停在 `Running`。同步形态没有这个窗口——它阻塞到子代理终态，结算就在
 //! [`crate::subagent::execution::forms::sync`] 里原位完成——因此本表只服务“`execute` 已返回、
 //! 运行还在飞”的那些形态。
@@ -190,9 +190,9 @@ impl Activations {
         Ok(())
     }
 
-    /// 登记一次静默 fork 并启动无任务监控。
+    /// 登记一次静默派发（后台或继承型）并启动无任务监控。
     ///
-    /// 静默形态不登记任务，因此监控只等 `wait_submission` 的终态，把状态与摘要写回内存派发记录；
+    /// 静默派发不登记任务，因此监控只等 `wait_submission` 的终态，把状态与摘要写回内存派发记录；
     /// 不碰任务端口，也不触发任何通知事件。取消语义与 [`Activations::track`] 相同。
     ///
     /// # 错误
@@ -271,9 +271,9 @@ pub struct TrackedRun {
     pub lease: Option<WorkspaceLease>,
 }
 
-/// 一条静默 fork 的入参：没有任务句柄，只有等待与结算需要的东西。
+/// 一条静默派发的入参：没有任务句柄，只有等待与结算需要的东西。
 ///
-/// 静默形态不登记任务，因此也不需要任务端口；其余端口与 [`TrackedRun`] 同一口径。
+/// 静默派发不登记任务，因此也不需要任务端口；其余端口与 [`TrackedRun`] 同一口径。
 pub struct SilentRun {
     /// 代理运行时服务：`wait_submission` 等终态。
     pub runtime: Arc<AgentRuntimeService>,
@@ -295,9 +295,9 @@ pub struct SilentRun {
     pub lease: Option<WorkspaceLease>,
 }
 
-/// 静默 fork 的监控：等终态后只写内存记录，不碰任务端口、不发任何通知。
+/// 静默派发的监控：等终态后只写内存记录，不碰任务端口、不发任何通知。
 ///
-/// 与 [`settle_run`] 的差别只在收场：静默形态没有任务可 `finish/stop`，结算只走
+/// 与 [`settle_run`] 的差别只在收场：静默派发没有任务可 `finish/stop`，结算只走
 /// [`SubagentResults::settle_background_classified`] 的内存分支（结果层按记录是否静默决定
 /// 是否落盘与写元数据）。取消分支直接丢弃等待——没有报告就没有终态可写；被取消的运行不收尾
 /// 工作副本，运行可能仍在推进。报告属于当前运行（含记录已缺失）时收尾工作副本。
@@ -318,7 +318,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                         target: crate::LOG_TARGET,
                         agent_id = %run.agent_id,
                         code = error.code(),
-                        "the silent fork could not be awaited; the record is settled as failed"
+                        "the silent run could not be awaited; the record is settled as failed"
                     );
                     Settled::not_awaited()
                 }
@@ -339,7 +339,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                 Ok(crate::subagent::BackgroundSettlement::Stale) => tracing::warn!(
                     target: crate::LOG_TARGET,
                     agent_id = %run.agent_id,
-                    "a stale silent fork report arrived for a run that was resumed; the record keeps the current run"
+                    "a stale silent run report arrived for a run that was resumed; the record keeps the current run"
                 ),
                 // 报告属于当前运行（或记录已经收场）：运行结束，收尾工作副本。
                 Ok(_) => isolation::release(&run.workspace, run.lease.clone()).await,
@@ -348,7 +348,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                     tracing::warn!(
                         target: crate::LOG_TARGET,
                         agent_id = %run.agent_id,
-                        "the silent fork record is missing from the ledger; the run is settled"
+                        "the silent run record is missing from the ledger; the run is settled"
                     );
                     isolation::release(&run.workspace, run.lease.clone()).await;
                 }
@@ -356,7 +356,7 @@ async fn settle_silent(run: SilentRun, generation: CancellationToken, rounds: Ca
                     target: crate::LOG_TARGET,
                     agent_id = %run.agent_id,
                     code = error.code(),
-                    "the silent fork record could not be settled in memory"
+                    "the silent run record could not be settled in memory"
                 ),
             }
         }
