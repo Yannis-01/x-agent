@@ -27,6 +27,8 @@ pub(crate) fn error_type(error: &workspace::WorkspaceError) -> &'static str {
         WorkspaceError::UnresolvablePath => "unresolvable_path",
         WorkspaceError::InvalidId => "invalid_id",
         WorkspaceError::InvalidQuery => "invalid_query",
+        WorkspaceError::InvalidCursor => "invalid_cursor",
+        WorkspaceError::LimitTooLarge => "limit_too_large",
         WorkspaceError::NotFound => "not_found",
         WorkspaceError::Rejected => "rejected",
         WorkspaceError::Unavailable => "unavailable",

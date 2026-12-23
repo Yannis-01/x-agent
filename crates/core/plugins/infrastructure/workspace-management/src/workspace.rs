@@ -22,8 +22,8 @@ use tokio::sync::Mutex;
 
 /// 未指定 `limit` 时的页大小。
 const DEFAULT_LIMIT: i64 = 100;
-/// `limit` 的上限，即契约规定的最大安全整数。
-const MAX_LIMIT: i64 = 9_007_199_254_740_991;
+/// `limit` 的上限。
+const MAX_LIMIT: i64 = 1000;
 
 /// Workspace 标识，格式为 `ws_<N>`；序号从 1 起只增不减，删除后不复用。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -135,6 +135,12 @@ pub enum WorkspaceError {
     /// 查询参数不合法。
     #[error("workspace query is invalid")]
     InvalidQuery,
+    /// 游标不是非负整数。
+    #[error("workspace cursor is invalid")]
+    InvalidCursor,
+    /// `limit` 超过上限。
+    #[error("workspace limit is invalid")]
+    LimitTooLarge,
     /// Workspace 不存在。
     #[error("workspace not found")]
     NotFound,
@@ -238,11 +244,20 @@ impl WorkspaceService {
     ) -> Result<WorkspacePage, WorkspaceError> {
         self.state.check()?;
         let limit = query.and_then(|query| query.limit).unwrap_or(DEFAULT_LIMIT);
-        if !(1..=MAX_LIMIT).contains(&limit) {
+        if limit < 1 {
             return Err(WorkspaceError::InvalidQuery);
         }
+        if limit > MAX_LIMIT {
+            return Err(WorkspaceError::LimitTooLarge);
+        }
+        let limit = usize::try_from(limit).expect("limit is a positive i64");
         let cursor = query.and_then(|query| query.cursor.as_deref());
         let cwd = query.and_then(|query| query.cwd.as_deref());
+        // 游标是过滤后列表的整数偏移量；空串与缺省等价。
+        let cursor = match cursor.filter(|cursor| !cursor.is_empty()) {
+            None => 0,
+            Some(cursor) => Self::parse_offset(cursor).ok_or(WorkspaceError::InvalidCursor)?,
+        };
         let mut records = self.state.list().await?;
         if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
             // 过滤条件按与登记相同的规则规范化；无法规范化的目录没有已登记的 Workspace。
@@ -256,33 +271,23 @@ impl WorkspaceService {
                 None => records.clear(),
             }
         }
-        // 游标是上一页最后一条的标识，从序号大于它的条目开始。按序号而不是位置定位，
-        // 游标指向的 Workspace 在两次请求之间被删除时也不会跳过条目。
-        let start = match cursor.filter(|cursor| !cursor.is_empty()) {
-            None => 0,
-            Some(cursor) => match WorkspaceId::parse(cursor) {
-                Some(cursor) => {
-                    records.partition_point(|record| record.id.sequence() <= cursor.sequence())
-                }
-                // 契约没有规定游标的格式，无法识别的游标返回空页。
-                None => {
-                    return Ok(WorkspacePage {
-                        data: Vec::new(),
-                        next_cursor: None,
-                    });
-                }
-            },
-        };
-        let end = start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX));
+        let start = cursor.min(records.len());
+        let end = start.saturating_add(limit);
         let page = &records[start..end.min(records.len())];
         // 还有后续条目时才返回游标。
-        let next_cursor = (end < records.len())
-            .then(|| page.last().map(|record| record.id.as_str().to_owned()))
-            .flatten();
+        let next_cursor = (end < records.len()).then(|| end.to_string());
         Ok(WorkspacePage {
             data: page.iter().map(response).collect(),
             next_cursor,
         })
+    }
+
+    /// 解析非负整数形式的游标。
+    fn parse_offset(cursor: &str) -> Option<usize> {
+        if cursor.is_empty() || !cursor.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        cursor.parse::<usize>().ok()
     }
 
     /// 对应 `workspaces.get`：按标识查询 Workspace，不存在时返回 [`WorkspaceError::NotFound`]。

@@ -99,7 +99,7 @@ async fn workspaces_are_created_listed_and_read_over_http() {
     assert_eq!(body["data"].as_array().expect("page").len(), 2);
     assert!(body["next_cursor"].is_null());
 
-    // 分页：游标是上一页最后一条的标识。
+    // 分页：游标是过滤后列表的整数偏移量。
     let (_, page) = send(
         &harness,
         axum::http::Method::GET,
@@ -108,15 +108,35 @@ async fn workspaces_are_created_listed_and_read_over_http() {
     )
     .await;
     assert_eq!(page["data"][0]["id"], "ws_1");
-    assert_eq!(page["next_cursor"], "ws_1");
+    assert_eq!(page["next_cursor"], "1");
     let (_, page) = send(
         &harness,
         axum::http::Method::GET,
-        "/api/v2/workspaces?limit=1&cursor=ws_1",
+        "/api/v2/workspaces?limit=1&cursor=1",
         None,
     )
     .await;
     assert_eq!(page["data"][0]["id"], "ws_2");
+    assert!(page["next_cursor"].is_null());
+
+    // 空串游标与缺省等价；越界游标返回空页。
+    let (_, page) = send(
+        &harness,
+        axum::http::Method::GET,
+        "/api/v2/workspaces?limit=1&cursor=",
+        None,
+    )
+    .await;
+    assert_eq!(page["data"][0]["id"], "ws_1");
+    let (status, page) = send(
+        &harness,
+        axum::http::Method::GET,
+        "/api/v2/workspaces?cursor=999",
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+    assert_eq!(page["data"], json!([]));
     assert!(page["next_cursor"].is_null());
 
     // 按 cwd 过滤。
@@ -212,7 +232,7 @@ async fn invalid_workspace_requests_yield_the_error_envelope() {
     assert!(message.contains("not found"), "{message}");
     assert!(!body.to_string().contains("ws-smoke-nonexistent-0000"));
 
-    for query in ["limit=0", "limit=-1", "limit=abc"] {
+    for query in ["limit=0", "limit=-1", "limit=1.5", "limit=abc"] {
         let (status, body) = send(
             &harness,
             axum::http::Method::GET,
@@ -228,37 +248,50 @@ async fn invalid_workspace_requests_yield_the_error_envelope() {
         assert_eq!(body["error"]["error_code"], "workspace.invalid_request");
     }
 
-    // 契约只要求 limit 是正整数：超过一页常用大小的取值同样被接受。
-    let directory = support::directory(&harness, "accepted");
-    let (status, body) = send(
-        &harness,
-        axum::http::Method::POST,
-        "/api/v2/workspaces",
-        Some(json!({ "cwd": directory.to_string_lossy() })),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    // 上限按规格固定为 1000；超出时返回独立的错误码。
+    for query in ["limit=1001", "limit=9007199254740991"] {
+        let (status, body) = send(
+            &harness,
+            axum::http::Method::GET,
+            &format!("/api/v1/workspaces?{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{query}: {body}"
+        );
+        assert_eq!(body["error"]["error_code"], "workspace.limit_invalid");
+        assert!(body.get("data").is_none());
+        let text = body.to_string();
+        assert!(text.contains("limit"), "{text}");
+    }
     let (status, body) = send(
         &harness,
         axum::http::Method::GET,
-        "/api/v2/workspaces?limit=9007199254740991",
+        "/api/v1/workspaces?limit=1000",
         None,
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-    assert_eq!(body["data"].as_array().expect("page").len(), 1);
 
-    // 契约没有规定游标的格式：无法识别的游标返回空页，而不是报错。
+    // 游标必须是偏移量；无法解析的游标返回错误而不是空页。
     let (status, body) = send(
         &harness,
         axum::http::Method::GET,
-        "/api/v1/workspaces?cursor=bogus",
+        "/api/v1/workspaces?cursor=invalid-cursor-smoke-0000",
         None,
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-    assert_eq!(body["data"], json!([]));
-    assert!(body["next_cursor"].is_null());
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["error_code"], "workspace.cursor_invalid");
+    let text = body.to_string();
+    assert!(
+        text.contains("cursor") && text.contains("invalid"),
+        "{text}"
+    );
+    assert!(body.get("data").is_none());
 }
 
 /// 在数据目录下布置一个带安全风险的项目，返回项目内的一个子目录。
