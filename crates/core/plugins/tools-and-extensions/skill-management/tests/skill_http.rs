@@ -272,7 +272,7 @@ async fn skill_writes_accept_an_authenticated_principal_and_persist() {
 }
 
 #[tokio::test]
-async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
+async fn skill_delete_removes_the_asset_and_reports_a_second_delete_as_not_found() {
     let (_runtime, router, user, _project) = start().await;
     write_skill(user.path(), "safe-edit", "Edit with care.");
 
@@ -288,6 +288,7 @@ async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
     assert_eq!(body["success"], true);
     assert!(!user.path().join("safe-edit").exists());
 
+    // 重复删除：技能已经不存在，回答 200 和 `success: false`（问题 #85）。
     let (status, body) = call(
         &router,
         "DELETE",
@@ -296,8 +297,48 @@ async fn skill_delete_removes_the_asset_and_reports_a_second_delete() {
         Some(r#"{"id":"safe-edit"}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], false, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("not found"),
+        "{body}"
+    );
+}
+
+/// 问题 #85：对不存在的技能启用、禁用、删除时，回答 200 和 `success: false`，
+/// 说明文字里带有 `not found`，不用 404。v1 和 v2 相同。
+#[tokio::test]
+async fn skill_enable_disable_and_remove_report_a_missing_skill_as_success_false() {
+    let (_runtime, router, _user, _project) = start().await;
+    for version in ["v1", "v2"] {
+        for (method, path) in [
+            ("POST", "skill/disable"),
+            ("POST", "skill/enable"),
+            ("DELETE", "skill"),
+        ] {
+            let (status, body) = call(
+                &router,
+                method,
+                &format!("/api/{version}/{path}"),
+                Some(RequestPrincipal::Launcher),
+                Some(r#"{"id":"ghost-skill-not-exist"}"#),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{method} /api/{version}/{path}: {body}"
+            );
+            assert_eq!(
+                body["success"], false,
+                "{method} /api/{version}/{path}: {body}"
+            );
+            assert!(
+                body["message"].as_str().unwrap().contains("not found"),
+                "{method} /api/{version}/{path}: {body}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

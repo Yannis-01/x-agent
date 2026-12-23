@@ -727,17 +727,33 @@ fn set_state(
     directory: &std::path::Path,
 ) -> Response {
     match service.set_state_at(id, state, Some(directory)) {
-        Ok(_) if state == SkillState::Off => Json(SkillDisableResponse {
-            success: true,
-            message: format!("skill {id} disabled"),
-        })
-        .into_response(),
-        Ok(_) => Json(SkillEnableResponse {
-            success: true,
-            message: format!("skill {} set to {}", id, state.as_str()),
-        })
-        .into_response(),
+        Ok(_) => state_receipt(id, state, true),
+        // 技能不存在（包括没有安装）时回答 200 和 `success: false`，不用 404：启用、
+        // 禁用和删除这三个接口的响应类型用 `success` 表达“目标不存在”，契约只
+        // 登记了 200（问题 #85）。对同一个技能重复操作时也是 200。
+        Err(skill_command_contracts::ExtensionError::NotFound(_)) => {
+            state_receipt(id, state, false)
+        }
         Err(error) => extension_error(error),
+    }
+}
+
+/// 启用和禁用的回执。`success` 为 `false` 表示技能不存在，这时说明文字里带有
+/// `not found`。
+fn state_receipt(id: &str, state: SkillState, success: bool) -> Response {
+    let message = if success {
+        if state == SkillState::Off {
+            format!("skill {id} disabled")
+        } else {
+            format!("skill {} set to {}", id, state.as_str())
+        }
+    } else {
+        format!("skill {id} not found")
+    };
+    if state == SkillState::Off {
+        Json(SkillDisableResponse { success, message }).into_response()
+    } else {
+        Json(SkillEnableResponse { success, message }).into_response()
     }
 }
 
@@ -783,10 +799,16 @@ async fn delete(
             message: format!("skill {} removed", request.id),
         })
         .into_response(),
-        // 目录里已经没有这个技能：如实报告未删除，不回执成功。
-        Ok(false) => extension_error(skill_command_contracts::ExtensionError::NotFound(
-            request.id,
-        )),
+        // 目录里没有这个技能（包括已经删除过，或者指定的作用域里没有这一份）：
+        // 按契约回答 200 和 `success: false`，说明文字里带有 `not found`，不回执
+        // 成功（问题 #85）。所以重复删除也是 200。
+        Ok(false) | Err(skill_command_contracts::ExtensionError::NotFound(_)) => {
+            Json(SkillRemoveResponse {
+                success: false,
+                message: format!("skill {} not found", request.id),
+            })
+            .into_response()
+        }
         Err(error) => extension_error(error),
     }
 }
