@@ -208,3 +208,54 @@ fn a_changed_tool_list_becomes_the_public_tools_changed_event() {
     // 对外只有 `server` 一个字段，与重构前的约定一致。
     assert_eq!(payload, serde_json::json!({ "server": "files" }));
 }
+
+#[test]
+fn a_changed_configuration_is_published_under_its_public_name() {
+    // 事件名直接使用对外的名称，读取时不需要翻译。
+    assert_eq!(ConfigChangedEvent::NAME, "mcp.config_changed");
+    assert_eq!(ConfigChangedEvent::VISIBILITY, EventVisibility::Public);
+    takes_the_envelope::<ConfigChangedEvent, _>();
+    let event = ConfigChangedEvent::envelope(
+        "id-4".to_owned(),
+        "2026-12-12T08:00:00.000Z".to_owned(),
+        None,
+        Some("D:\\work"),
+        ConfigChanged {
+            action: ConfigChangeAction::Added,
+            name: "files".to_owned(),
+            scope: Some("project".to_owned()),
+        },
+    );
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["type"], "mcp.config_changed");
+    assert_eq!(json["source"], "mcp");
+    assert_eq!(json["workspace"], "D:\\work");
+    assert_eq!(json["properties"]["action"], "added");
+    assert_eq!(json["properties"]["name"], "files");
+    assert_eq!(json["properties"]["scope"], "project");
+}
+
+#[test]
+fn a_changed_configuration_becomes_the_public_config_changed_event() {
+    let added = ConfigChanged {
+        action: ConfigChangeAction::Added,
+        name: "files".to_owned(),
+        scope: Some("project".to_owned()),
+    }
+    .public_payload();
+    assert_eq!(
+        added,
+        serde_json::json!({ "action": "added", "name": "files", "scope": "project" })
+    );
+    // 没有级别时不输出 `scope`。
+    let removed = ConfigChanged {
+        action: ConfigChangeAction::Removed,
+        name: "files".to_owned(),
+        scope: None,
+    }
+    .public_payload();
+    assert_eq!(
+        removed,
+        serde_json::json!({ "action": "removed", "name": "files" })
+    );
+}

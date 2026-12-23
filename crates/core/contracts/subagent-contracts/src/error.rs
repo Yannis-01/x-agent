@@ -87,6 +87,13 @@ pub enum SubagentError {
     #[error("nested agents may only dispatch synchronously")]
     NestedAsyncSubagentNotAllowed,
 
+    /// 静默只服务异步形态（后台与继承型 fork）；同步派发请求静默被拒绝。
+    ///
+    /// 静默的语义（不落盘、不登记任务、只留内存记录、按标识等待）依赖异步受理；同步形态在
+    /// 父回合内阻塞并把结果直接交回调用方，没有可静默的东西。
+    #[error("silent dispatch requires an asynchronous run mode")]
+    SilentRequiresAsync,
+
     /// 本宿主无法提供后台执行（任务运行时不可用，或继承型所需的会话分叉不可用）。
     #[error("background execution is unavailable in this host")]
     BackgroundUnavailable,
@@ -211,6 +218,7 @@ impl SubagentError {
             Self::ConcurrencyExceeded { .. } => "concurrency_exceeded",
             Self::InstanceLimit => "instance_limit",
             Self::NestedAsyncSubagentNotAllowed => "nested_async_subagent_not_allowed",
+            Self::SilentRequiresAsync => "silent_requires_async",
             Self::BackgroundUnavailable => "background_unavailable",
             Self::InheritForkNotInteractive => "inherit_fork_not_interactive",
             Self::SessionNotFound { .. } => "session_not_found",

@@ -56,6 +56,8 @@ impl LoopEngine {
         );
         tracing::debug!(
             target: LOG_TARGET,
+            session_id = %ctx.input.session_id,
+            agent_id = %ctx.input.agent_context.agent_id,
             waterfall = LoopPhaseWaterfall::NAME,
             run_id = %ctx.run_id(),
             turn_id = %ctx.turn().summary.turn_id,
@@ -76,6 +78,8 @@ impl LoopEngine {
         );
         tracing::debug!(
             target: LOG_TARGET,
+            session_id = %ctx.input.session_id,
+            agent_id = %ctx.input.agent_context.agent_id,
             waterfall = LoopPhaseWaterfall::NAME,
             run_id = %ctx.run_id(),
             turn_id = %ctx.turn().summary.turn_id,

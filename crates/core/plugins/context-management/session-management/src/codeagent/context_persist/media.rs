@@ -126,12 +126,17 @@ pub async fn absolute_path(
 /// Windows 的反斜杠进模型请求的 JSON 后会被转义成 `\\`，模型把路径照抄回工具参数时必须再转义
 /// 一次才正确，少转义一次就会把 `\t`、`\n` 这类片段变成控制字符（落盘路径固定含
 /// `\tool_result-…`），多转义一次则得到找不到的路径。正斜杠不需要转义，Windows 的文件接口与
-/// 工具的路径归一化都接受。
+/// 工具的路径归一化都接受。verbatim 前缀必须先去掉：`\\?\D:\…` 直接换分隔符会得到
+/// `//?/D:/…`，以两个分隔符开头，被工具当成网络路径（UNC）而触发本不该出现的审批。
 pub fn display_path(path: &std::path::Path) -> String {
-    display_path_with(path, std::path::MAIN_SEPARATOR)
+    display_path_with(
+        &crate::codeagent::session::queries::simplify_verbatim(path),
+        std::path::MAIN_SEPARATOR,
+    )
 }
 
 /// 把 `path` 里的 `separator` 换成 `/`；分隔符本来就是 `/` 的平台原样返回。
+/// `path` 必须已经去掉 verbatim 前缀，见 [`display_path`]。
 fn display_path_with(path: &std::path::Path, separator: char) -> String {
     path.to_string_lossy().replace(separator, "/")
 }

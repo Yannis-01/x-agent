@@ -19,6 +19,10 @@ pub enum McpError {
     /// 与现有状态冲突，例如已有同名服务器而不允许覆盖。
     #[error("{0}")]
     Conflict(String),
+    /// 已有同名的服务器，而这次请求不允许覆盖。与 [`Self::Conflict`] 一样对应 409，
+    /// 另有单独的错误码 `mcp.already_exists`。
+    #[error("{0}")]
+    AlreadyExists(String),
     /// 策略不允许这项操作。
     #[error("{0}")]
     PermissionDenied(String),
@@ -117,7 +121,9 @@ impl McpError {
             | Self::ToolNotFound { .. }
             | Self::ResourcesUnsupported(_)
             | Self::ResourceNotFound { .. } => McpErrorKind::NotFound,
-            Self::Conflict(_) | Self::NotConnected { .. } => McpErrorKind::Conflict,
+            Self::Conflict(_) | Self::AlreadyExists(_) | Self::NotConnected { .. } => {
+                McpErrorKind::Conflict
+            }
             Self::Unsupported(_) => McpErrorKind::Unsupported,
             Self::PermissionDenied(_) => McpErrorKind::PermissionDenied,
             Self::Unavailable(_) => McpErrorKind::Unavailable,

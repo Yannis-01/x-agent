@@ -218,7 +218,7 @@
     },
     {
       "crate": "crates/core/contracts/core-plugin-catalog",
-      "lines": 630,
+      "lines": 637,
       "islands": 1,
       "pub_fanout": 0
     },
@@ -869,6 +869,12 @@
       "crate": "crates/core/plugins/tools-and-extensions/web-search-tencent-cloud",
       "lines": 719,
       "islands": 2,
+      "pub_fanout": 4
+    },
+    {
+      "crate": "crates/core/plugins/observability/perf-monitor",
+      "lines": 1491,
+      "islands": 1,
       "pub_fanout": 4
     }
   ]

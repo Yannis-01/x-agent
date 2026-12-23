@@ -130,9 +130,9 @@ impl Dispatcher for FakeDispatcher {
                     agent_id: AgentId::new("agent-1"),
                     description: String::new(),
                     task_prompt: String::new(),
-                    output_path: PathBuf::new(),
+                    output_path: Some(PathBuf::new()),
                     result_owner: ResultOwner::Parent,
-                    task_id: TaskId::new(task),
+                    task_id: Some(TaskId::new(task)),
                 }),
                 Reply::Refused => return Err(SubagentError::BackgroundUnavailable),
             })

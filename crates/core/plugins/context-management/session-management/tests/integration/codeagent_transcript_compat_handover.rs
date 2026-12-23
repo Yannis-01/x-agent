@@ -10,6 +10,7 @@ use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig, SharedJsonlStore,
 };
+use context_management_contracts::session::ListSessionsParams;
 use context_management_contracts::transcript::transcript::{
     EntryRecord, ReadParams, TranscriptApi, TranscriptError, TranscriptTarget,
 };
@@ -46,7 +47,7 @@ fn read(transcript: &Transcript, id: &str) -> Vec<EntryRecord> {
 }
 
 fn listed_ids(transcript: &Transcript) -> Vec<String> {
-    block_on(transcript.list_transcripts(None))
+    block_on(transcript.list_transcripts(&ListSessionsParams::default()))
         .unwrap()
         .into_iter()
         .map(|summary| summary.session_id.as_str().to_owned())

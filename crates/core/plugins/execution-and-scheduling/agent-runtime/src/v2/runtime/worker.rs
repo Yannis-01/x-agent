@@ -92,6 +92,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = input.session_id.as_str(),
+                    agent_id = input.agent_context.agent_id.as_str(),
                     submission_id = input.submission_id.as_str(),
                     reason = "run_checkpoint_failed",
                     "error.type" = error.code(),

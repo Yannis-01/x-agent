@@ -140,6 +140,18 @@ fn mcp_error(error: McpError) -> Response {
         return ApiError::not_found("mcp.not_found", format!("MCP server {name} not found"))
             .into_response();
     }
+    // 已有同名服务器而不允许覆盖：与其他的冲突区分开，调用方据此判断是否要先删除
+    // 或者改为覆盖。
+    if let McpError::AlreadyExists(message) = &error {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            ApiErrorCode::Conflict,
+            message.clone(),
+        )
+        .unwrap_or_else(|invalid| ApiError::internal(invalid.to_string()))
+        .with_error_code("mcp.already_exists")
+        .into_response();
+    }
     let (status, code) = match error.kind() {
         McpErrorKind::Invalid => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
         McpErrorKind::NotFound => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
@@ -165,6 +177,20 @@ fn mcp_error(error: McpError) -> Response {
 
 fn validation(message: impl Into<String>) -> Response {
     ApiError::invalid_request("mcp.invalid_request", message).into_response()
+}
+
+/// 添加结果里的写入位置（`writeLocation`）。
+///
+/// 项目本地级的服务器和用户级的服务器保存在同一个文件里，前者在
+/// `projects["<目录键>"]` 之下。只报告文件路径时两者没有区别，所以项目本地级的位置
+/// 写成 `<文件路径> -> projects["<目录键>"]`，与重构前的约定一致。调用方取
+/// ` -> ` 之前的部分就是写入的文件。`local_key` 是这个目录键，其他级别为空。
+fn write_location(config_path: Option<&str>, local_key: Option<String>) -> Option<String> {
+    let path = config_path?;
+    Some(match local_key {
+        Some(key) => format!("{path} -> projects[\"{key}\"]"),
+        None => path.to_owned(),
+    })
 }
 
 // The untagged union cannot report which branch failed. Only inspect rejected
@@ -510,16 +536,26 @@ impl HttpState {
             })
             .await;
         match outcome {
-            Ok(outcome) => Json(McpAddResponse {
-                success: true,
-                mcp_id: outcome.status.name.clone(),
-                version: None,
-                name: outcome.status.name.clone(),
-                config: masked_config(&transport),
-                is_exist: outcome.existed,
-                write_location: outcome.status.config_path.clone(),
-            })
-            .into_response(),
+            Ok(outcome) => {
+                let local_key = if outcome.status.scope == McpScope::Local {
+                    self.service.local_project_key().await
+                } else {
+                    None
+                };
+                Json(McpAddResponse {
+                    success: true,
+                    mcp_id: outcome.status.name.clone(),
+                    version: None,
+                    name: outcome.status.name.clone(),
+                    config: masked_config(&transport),
+                    is_exist: outcome.existed,
+                    write_location: write_location(
+                        outcome.status.config_path.as_deref(),
+                        local_key,
+                    ),
+                })
+                .into_response()
+            }
             Err(error) => mcp_error(error),
         }
     }
@@ -924,3 +960,7 @@ pub(crate) fn register(
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/http/tests.rs"]
+mod tests;

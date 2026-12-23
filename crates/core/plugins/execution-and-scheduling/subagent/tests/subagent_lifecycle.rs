@@ -287,7 +287,7 @@ async fn a_background_dispatch_is_recorded_as_running() {
     assert_eq!(record.status, SubagentStatus::Running);
     assert_eq!(
         record.task_id.as_ref().map(|task_id| task_id.as_str()),
-        Some(background.task_id.as_str()),
+        background.task_id.as_ref().map(|task_id| task_id.as_str()),
         "the registered task id is recorded for later termination"
     );
     assert!(
@@ -450,7 +450,13 @@ async fn terminating_a_live_agent_aborts_then_disposes_and_settles_the_ledger() 
     // 后台任务按父级来源终止一次（记录里带着任务编号）。
     assert_eq!(
         harness.tasks.stop_calls(),
-        vec![(background.task_id.clone(), CancelOrigin::Parent)]
+        vec![(
+            background
+                .task_id
+                .clone()
+                .expect("a background result carries the registered task id"),
+            CancelOrigin::Parent
+        )]
     );
 
     let record = harness
@@ -520,7 +526,13 @@ async fn terminate_wins_the_settlement_race_when_the_run_report_arrives_during_a
     // 被认领的运行不再经过 `finish`，否则登记簿会先记成完成再被 stop 覆盖。
     assert_eq!(
         harness.tasks.stop_calls(),
-        vec![(background.task_id.clone(), CancelOrigin::Parent)],
+        vec![(
+            background
+                .task_id
+                .clone()
+                .expect("a background result carries the registered task id"),
+            CancelOrigin::Parent
+        )],
         "the task is stopped once by the termination path"
     );
     assert!(
@@ -1089,7 +1101,13 @@ async fn an_abort_failure_that_races_a_settled_claim_still_stops_the_task() {
     );
     assert_eq!(
         harness.tasks.stop_calls(),
-        vec![(background.task_id.clone(), CancelOrigin::Parent)],
+        vec![(
+            background
+                .task_id
+                .clone()
+                .expect("a background result carries the registered task id"),
+            CancelOrigin::Parent
+        )],
         "the registry task is stopped even though abort failed"
     );
     assert!(
@@ -1207,7 +1225,13 @@ async fn the_background_ledger_settles_an_accepted_background_run() {
         1,
         "the monitor settles the task exactly once"
     );
-    assert_eq!(finishes[0].0.task_id, background.task_id);
+    assert_eq!(
+        finishes[0].0.task_id,
+        background
+            .task_id
+            .clone()
+            .expect("a background result carries the registered task id")
+    );
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
     assert_eq!(finishes[0].1.summary.as_deref(), Some("done"));
 
@@ -1267,7 +1291,13 @@ async fn the_background_ledger_settles_an_accepted_inherited_run() {
         1,
         "the monitor settles the task exactly once"
     );
-    assert_eq!(finishes[0].0.task_id, inherited.task_id);
+    assert_eq!(
+        finishes[0].0.task_id,
+        inherited
+            .task_id
+            .clone()
+            .expect("an inherited result carries the registered task id")
+    );
     assert_eq!(finishes[0].1.status, TaskTerminalStatus::Completed);
     assert_eq!(finishes[0].1.summary.as_deref(), Some("done"));
 
@@ -1317,7 +1347,7 @@ async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_too
     assert_eq!(result.agent_id, inherited.agent_id);
     assert_eq!(
         result.task_id.as_ref().map(|task_id| task_id.as_str()),
-        Some(inherited.task_id.as_str())
+        inherited.task_id.as_ref().map(|task_id| task_id.as_str())
     );
     assert_eq!(result.status, SubagentStatus::Running);
     assert!(
@@ -1367,7 +1397,13 @@ async fn an_inherited_subagent_is_queried_and_terminated_by_the_id_the_agent_too
     );
     assert_eq!(
         harness.tasks.stop_calls(),
-        vec![(inherited.task_id.clone(), CancelOrigin::Parent)],
+        vec![(
+            inherited
+                .task_id
+                .clone()
+                .expect("an inherited result carries the registered task id"),
+            CancelOrigin::Parent
+        )],
         "the registered task is stopped by the termination path"
     );
 

@@ -129,6 +129,7 @@ Core 的 L2 插件、实现与预留 ID 以 [插件清单](../contracts/core-plu
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 | `observability` | `lightweight_memory_monitor` | `codeagent-plugin-lightweight-memory-monitor` | MVP，周期采集 Core 自身进程的内存、缺页次数与活跃会话数并保存为样本，发布 `codeagent.observability.lightweightmemory` 供只读查询，并经 ITF-I16 导出 7 项指标；采样默认关闭，由三个环境变量控制 |
 | `observability` | `otel_telemetry` | `codeagent-plugin-otel-telemetry` | 可选的 [Agent 链路遥测](../crates/core/plugins/observability/otel-telemetry/README.md)，负责生成 Trace、关联 Span 并通过 OTLP/HTTP 发往指定接收端。默认关闭，宿主只负责按配置挂载和卸载。 |
+| `observability` | `perf_monitor` | `codeagent-plugin-perf-monitor` | MVP，复刻旧系统 `/perf` 五接口：采样器启停、进程内存/CPU 采样、性能事件时间线与 span 热点聚合，内存环形缓冲加 JSONL 持久化；经 `PerfRecorderService`（`codeagent.observability.perf`）接收工具/模型/存储的 span 埋点 |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 
 | —（根层） | `session_state` | `codeagent-plugin-session-state` | [会话队列](session-state.md)、互斥领取、状态迁移和两种公开排队事件；由本地 `session-state-contracts` 向 Runtime、Controller 和 Compact 提供契约。 |

@@ -373,7 +373,7 @@ fn wrap_write_init_summary(
     Box::pin(SummaryStream {
         inner,
         store,
-        path,
+        path: path.clone(),
         stamp,
         format,
         max_revision: None,
@@ -1093,11 +1093,16 @@ impl TranscriptStoreBackend for JsonlStore {
         })
     }
 
-    fn list_sub_transcripts(
-        &self,
+    fn list_sub_transcripts<'a>(
+        &'a self,
         limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
-        Box::pin(lite::scan_sub_summaries(&self.layout, limit))
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(lite::scan_sub_summaries(
+            &self.layout,
+            limit,
+            parent_session_id,
+        ))
     }
 
     /// 只读定位会话主转录文件（语义见 trait 文档）：登记项 → 缓存 → 全局扫描 → 按工作目录推导。
@@ -1283,7 +1288,7 @@ impl JsonlStore {
                     .all(|record| record_kind(&record.entry) != Some(RecordKind::Branch))
             {
                 self.remember_write_init(
-                    path,
+                    path.clone(),
                     stamp,
                     super::write_init::from_records(&records, head.format),
                 );

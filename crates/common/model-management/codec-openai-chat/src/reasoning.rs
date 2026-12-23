@@ -11,6 +11,21 @@ pub(super) struct Fields {
 }
 
 impl Fields {
+    /// Only recognized textual deltas may extend a finished response.
+    pub(super) fn valid_tail(&self) -> bool {
+        [&self.reasoning_content, &self.reasoning]
+            .into_iter()
+            .all(|field| field.as_ref().is_none_or(Value::is_string))
+            && self.reasoning_details.as_ref().is_none_or(|value| {
+                value.as_array().is_some_and(|items| {
+                    items.iter().all(|item| {
+                        item.get("type").and_then(Value::as_str) == Some("reasoning.text")
+                            && item.get("text").is_some_and(Value::is_string)
+                    })
+                })
+            })
+    }
+
     pub(super) fn text(&self) -> Option<String> {
         for value in [&self.reasoning_content, &self.reasoning] {
             if let Some(Value::String(text)) = value

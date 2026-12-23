@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::ListSessionsParams;
 use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, DeleteReport, EntryInput, EntryRecord, OperationId, ReadChunk,
@@ -134,11 +135,11 @@ impl TranscriptApi for FakeTranscript {
         unreachable!("export only reads")
     }
 
-    fn list_transcripts(
-        &self,
-        _: Option<u32>,
+    fn list_transcripts<'a>(
+        &'a self,
+        _: &'a ListSessionsParams,
     ) -> BoxFuture<
-        '_,
+        'a,
         Result<Vec<context_management_contracts::transcript::TranscriptSummary>, TranscriptError>,
     > {
         unreachable!("export only reads")

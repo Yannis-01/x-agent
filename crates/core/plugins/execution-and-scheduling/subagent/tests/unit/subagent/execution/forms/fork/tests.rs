@@ -63,10 +63,10 @@ struct Rig {
     runtime: FakeAgentRuntime,
     /// 会话替身：记录分叉请求，按脚本给出结果。
     session: FakeSession,
-    /// 运行时服务：静默形态的替身执行层也要共用同一份。
+    /// 运行时服务：静默口径与可跟踪口径共用同一份。
     runtime_service:
         Arc<agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService>,
-    /// 会话服务：静默形态的替身执行层也要共用同一份。
+    /// 会话服务：静默口径与可跟踪口径共用同一份。
     session_service: Arc<context_management_contracts::session::service::SessionService>,
     /// 任务端口替身：记录登记与结算。
     tasks: FakeTaskRuntime,
@@ -114,7 +114,7 @@ impl Rig {
         let workspace_port: Arc<dyn subagent_contracts::SubagentWorkspacePort> =
             Arc::new(workspace.clone());
         let ledger = Arc::new(Activations::new(CancellationToken::new()));
-        let execution = ForkExecution::tracked(
+        let execution = ForkExecution::new(
             runtime_service.clone(),
             session_service.clone(),
             task_runtime,
@@ -138,21 +138,6 @@ impl Rig {
             metadata,
             workspace,
         }
-    }
-
-    /// 同一个分叉骨架的静默形态：不登记任务、不写元数据，只留内存记录。
-    ///
-    /// 静默形态仍要登记在途运行（权限改写按它判断答复能力），因此给一份只用于登记的上报表。
-    fn silent_execution(&self) -> ForkExecution {
-        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(self.tasks.clone());
-        ForkExecution::silent(
-            self.runtime_service.clone(),
-            self.session_service.clone(),
-            Arc::clone(&self.results),
-            Arc::clone(&self.ledger),
-            Arc::new(SubagentProgress::new(task_runtime)),
-            Arc::new(self.workspace.clone()),
-        )
     }
 
     /// 元数据存储：与执行层共用同一份。
@@ -277,7 +262,10 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
     assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
     // 任务编号沿用子代理标识（= 子会话标识）：登记簿按生产方指定的编号登记，界面不需要
     // “任务 → 子代理”对照表。
-    assert_eq!(inherited.task_id.as_str(), "forked-session");
+    assert_eq!(
+        inherited.task_id.as_ref().map(|task_id| task_id.as_str()),
+        Some("forked-session")
+    );
     assert_eq!(inherited.workspace_path, None);
     assert_eq!(inherited.workspace_branch, None);
 
@@ -493,7 +481,7 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
     let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks);
     let progress = Arc::new(SubagentProgress::new(Arc::clone(&task_runtime)));
     let ledger = Arc::new(Activations::new(CancellationToken::new()));
-    let execution = ForkExecution::tracked(
+    let execution = ForkExecution::new(
         Arc::new(agent_runtime_service(runtime)),
         Arc::clone(&session_service),
         task_runtime,
@@ -653,7 +641,7 @@ async fn an_isolated_silent_fork_provisions_and_releases_its_worktree() {
     // 静默 fork 的隔离口径与继承型相同：建副本、收场后收尾；差别只是不写盘、不登记任务。
     let rig = Rig::with_workspace(FakeWorkspace::available());
     let mut plan = plan();
-    plan.form = SubagentForm::SilentFork;
+    plan.input.silent = Some(true);
     plan.isolation = Some(IsolationMode::Worktree);
     rig.results
         .register(plan.clone())
@@ -662,11 +650,14 @@ async fn an_isolated_silent_fork_provisions_and_releases_its_worktree() {
     rig.gate.record_depth(&plan.agent_id, plan.depth);
 
     let result = rig
-        .silent_execution()
+        .execution
         .execute(plan)
         .await
         .expect("the fake session forks the parent");
-    assert!(matches!(result, DispatchResult::SilentFork(_)));
+    let DispatchResult::Inherited(inherited) = result else {
+        panic!("a silent fork is still an inherited fork");
+    };
+    assert!(inherited.task_id.is_none());
 
     let child_session = SessionId::from("forked-session");
     assert_eq!(rig.workspace.creations(), vec![child_session.clone()]);
@@ -690,14 +681,14 @@ async fn a_silent_fork_asks_for_a_non_persistent_child_session() {
     // `ForkOptions` 全等断言覆盖（值为 `false`）。
     let rig = Rig::new();
     let mut plan = plan();
-    plan.form = SubagentForm::SilentFork;
+    plan.input.silent = Some(true);
     rig.results
         .register(plan.clone())
         .await
         .expect("the dispatch ledger accepts the plan");
     rig.gate.record_depth(&plan.agent_id, plan.depth);
 
-    rig.silent_execution()
+    rig.execution
         .execute(plan)
         .await
         .expect("the fake session forks the parent");

@@ -18,7 +18,7 @@ use codeagent_plugin_execution_plans::workflow::execution::sandbox::{
 use codeagent_plugin_execution_plans::workflow::runs::acceptance::{
     RegistrationRequest, RunEventSink, TaskRegistrar,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 use workflow_contracts::{DiscoveryRoot, WorkflowSource};
 
@@ -68,6 +68,54 @@ impl AgentDispatcher for FakeDispatcher {
     fn dispatch(&self, request: AgentRequest) -> Result<Value, String> {
         self.callers.lock().unwrap().push(request.caller.clone());
         Ok(Value::String(request.prompt))
+    }
+}
+
+/// 内置工作流的脚本替身：按 `schema` 生成满足必填字段的结果，无 `schema` 时返回文本。
+struct StructuredDispatcher;
+
+impl AgentDispatcher for StructuredDispatcher {
+    fn dispatch(&self, request: AgentRequest) -> Result<Value, String> {
+        Ok(match request.options.get("schema") {
+            Some(schema) => satisfy_schema(schema),
+            None => Value::String("ok".to_owned()),
+        })
+    }
+}
+
+/// 按 workflow 的最小 schema 子集生成一个通过校验的返回值。
+fn satisfy_schema(schema: &Value) -> Value {
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let mut object = Map::new();
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            for key in required {
+                let property = schema
+                    .get("properties")
+                    .and_then(|properties| properties.get(key));
+                let kind = property
+                    .and_then(|property| property.get("type"))
+                    .and_then(Value::as_str);
+                let value = match (key, kind) {
+                    ("tasks", Some("array")) => json!(["task"]),
+                    ("risks", Some("array")) => json!(["risk"]),
+                    ("ready" | "supported", Some("boolean")) => Value::Bool(true),
+                    _ => property.map(satisfy_schema).unwrap_or(Value::Null),
+                };
+                object.insert(key.to_owned(), value);
+            }
+            Value::Object(object)
+        }
+        Some("array") => Value::Array(Vec::new()),
+        Some("string") => Value::String("ok".to_owned()),
+        Some("number" | "integer") => Value::from(0),
+        Some("boolean") => Value::Bool(false),
+        _ => Value::Null,
     }
 }
 
@@ -173,6 +221,47 @@ async fn latest_run_id(router: &Router) -> String {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no run appeared in the list");
+}
+
+/// 通过已登记的 HTTP 路由启动命名工作流，并等到运行到达终态。
+async fn run_workflow_to_terminal(
+    router: &Router,
+    name: &str,
+    args: Value,
+    session: &str,
+) -> Value {
+    let (status, response) = post_json(
+        router,
+        &format!("/api/v2/workflow/{name}/run"),
+        json!({ "session_id": session, "args": args.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "running", "{response}");
+    assert_eq!(response["workflowName"], name, "{response}");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, list) = get(router, "/api/v2/workflow/list").await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            let run_id = list["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|run| run["workflowName"] == name)
+                .and_then(|run| run["runId"].as_str());
+            if let Some(run_id) = run_id {
+                let (status, detail) = get(router, &format!("/api/v2/workflow/{run_id}")).await;
+                assert_eq!(status, StatusCode::OK, "{detail}");
+                if detail["status"] == "completed" || detail["status"] == "failed" {
+                    return detail;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the workflow run reached a terminal state")
 }
 
 #[test]
@@ -537,4 +626,109 @@ async fn registered_workflow_paths_reach_the_service_with_camel_case_captures() 
     for (status, body) in results {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
+}
+
+/// 端到端：通过插件实际登记的 `/api/v2` 路由查询两个内置工作流，并运行到完成。
+#[tokio::test]
+async fn builtin_workflows_are_listed_and_executed_through_registered_http_routes() {
+    use agent_plugin_http::HttpRegistrar;
+    use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime};
+    use std::{convert::Infallible, io};
+
+    struct Routes(HttpRegistrar, Arc<WorkflowService>);
+
+    impl Plugin for Routes {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = io::Error;
+
+        fn name(&self) -> &str {
+            "test.workflow.builtin.routes"
+        }
+        fn prepare(&self, _: ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn inject(&self, _: &()) -> InjectSpec {
+            InjectSpec::none()
+        }
+        async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+            codeagent_plugin_execution_plans::workflow::api::http::register(
+                &ctx,
+                &self.0,
+                self.1.clone(),
+            )
+        }
+    }
+
+    let dir = TempDir::new();
+    let service = Arc::new(WorkflowService::new(
+        dir.path(),
+        Vec::new(),
+        Arc::new(FakeRegistrar {
+            sessions: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Arc::new(FakeSink),
+        Arc::new(StructuredDispatcher),
+        Quota::default(),
+        None,
+    ));
+    let routes = Arc::new(Mutex::new(Router::new()));
+    let target = routes.clone();
+    let registrar = HttpRegistrar::new(move |_, _, _, route| {
+        let mut router = target.lock().unwrap();
+        *router = std::mem::take(&mut *router).merge(route);
+        Ok(())
+    });
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let plugin = runtime
+        .context()
+        .plugin(Routes(registrar, Arc::clone(&service)), ())
+        .await
+        .unwrap();
+    plugin.ready().await.unwrap();
+    let router = routes.lock().unwrap().clone();
+
+    let (status, templates) = get(&router, "/api/v2/workflow/templates").await;
+    assert_eq!(status, StatusCode::OK, "{templates}");
+    let workflows = templates["workflows"].as_array().expect("template list");
+    for name in ["large-refactor", "deep-verification"] {
+        let template = workflows
+            .iter()
+            .find(|template| template["name"] == name)
+            .unwrap_or_else(|| panic!("missing builtin workflow {name}"));
+        assert_eq!(template["source"], "bundled", "{template}");
+        assert_eq!(template["isHidden"], false, "{template}");
+        assert!(
+            template["description"]
+                .as_str()
+                .is_some_and(|description| !description.is_empty()),
+            "{template}"
+        );
+    }
+
+    let large = run_workflow_to_terminal(
+        &router,
+        "large-refactor",
+        json!({"request": "e2e smoke refactor", "cwd": "."}),
+        "session-large",
+    )
+    .await;
+    assert_eq!(large["status"], "completed", "{large}");
+    assert_eq!(large["workflowName"], "large-refactor", "{large}");
+    assert_eq!(large["agentCount"].as_f64(), Some(5.0), "{large}");
+    assert_eq!(large["result"]["ready"], true, "{large}");
+    assert_eq!(large["result"]["needsRepair"], false, "{large}");
+
+    let deep = run_workflow_to_terminal(
+        &router,
+        "deep-verification",
+        json!({"target": "crate", "claim": "the change is safe"}),
+        "session-deep",
+    )
+    .await;
+    assert_eq!(deep["status"], "completed", "{deep}");
+    assert_eq!(deep["workflowName"], "deep-verification", "{deep}");
+    assert_eq!(deep["agentCount"].as_f64(), Some(8.0), "{deep}");
+    assert_eq!(deep["result"]["verdict"]["supported"], true, "{deep}");
 }

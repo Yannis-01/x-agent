@@ -1,20 +1,30 @@
-//! 后台执行：登记任务、提交运行后立即返回，由任务运行时跟踪结果。
+//! 后台执行：建子会话 →（可选）登记任务 → 提交运行后立即返回，由任务运行时或内存记录跟踪结果。
 //!
 //! 后台形态与同步形态的差别只有两处：**等不等**与**记不记账**。子会话参数、运行选项与提示词
 //! 完全一致（建会话也直接复用 `session::create_child_session`），后台在
 //! `run_agent` 受理后立刻返回 [`BackgroundResult`]，父级不必等子代理终态。
 //!
+//! # 静默后台
+//!
+//! [`DispatchInput::silent`](subagent_contracts::subagent::DispatchInput::silent) 与运行方式正交，
+//! 后台也接受静默请求：子会话照建、运行照提交，但**不**写派发台账文件、**不**写元数据、**不**
+//! 登记任务、**不**发结果通知，收场只写内存派发记录。静默口径因此不依赖任务运行时（可用性检查与
+//! 降级都不适用），结果里的 `task_id` 与 `output_path` 都是 `None`。
+//!
 //! # 步骤（顺序固定）
 //!
-//! 1. **任务运行时不可用 → 降级同步**：用同一份运行时/会话服务临时构造 [`SyncExecution`] 并
-//!    原样返回它的结果。这是本层**唯一**的降级点，依据是 [`TaskRuntimePort::is_available`]；
-//!    降级结果里的 `actual_form` 仍是 `Sync`，调用方据此区分形态。
+//! 1. **任务运行时不可用 → 降级同步**（仅非静默）：用同一份运行时/会话服务临时构造
+//!    [`SyncExecution`] 并原样返回它的结果。这是本层**唯一**的降级点，依据是
+//!    [`TaskRuntimePort::is_available`]；降级结果里的 `actual_form` 仍是 `Sync`，调用方据此
+//!    区分形态。
 //! 2. 建子会话：与同步形态同一个函数、同一组参数、同一套错误映射；返回的子会话标识被绑定下来，
 //!    后续 `run_agent` 直接用这个值，不再从计划重新推导。
 //!
-//! **2.1 元数据落盘**：把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`（与同步形态同一个
-//! [`record_metadata`](crate::subagent::result::metadata::record_metadata)）——子会话已经存在，元数据
-//! 与它一一对应；写失败只记 WARN，不改写派发结果。
+//! **2.1 元数据落盘**（仅非静默）：把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
+//! （与同步形态同一个
+//! [`record_metadata`](crate::subagent::result::metadata::record_metadata)）——子会话已经存在，
+//! 元数据与它一一对应；写失败只记 WARN，不改写派发结果。静默派发直接在 2.0 之后转入静默收场
+//! （见 [`BackgroundExecution::finish_silent`]）。
 //!
 //! 3. 登记任务：`kind = LocalAgent`、`description = 任务描述`、
 //!    `owner_session_id = 父会话`（登记簿的 `owner`，按设计 §7.3 的口径是父/leader 会话）、
@@ -101,12 +111,13 @@ use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use subagent_contracts::SubagentError;
 use subagent_contracts::SubagentWorkspacePort;
+use subagent_contracts::WorkspaceLease;
 use subagent_contracts::ports::{TaskError, TaskRuntimePort};
 use subagent_contracts::subagent::{
     BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentForm, SubagentMetadataStore,
 };
 
-use crate::subagent::execution::activation::{Activations, TrackedRun};
+use crate::subagent::execution::activation::{Activations, SilentRun, TrackedRun};
 use crate::subagent::execution::isolation;
 use crate::subagent::execution::options::agent_options;
 use crate::subagent::execution::session::create_child_session;
@@ -183,9 +194,83 @@ impl BackgroundExecution {
         }
     }
 
+    /// 静默后台的收场：不写盘、不登记任务，只提交运行并交给无任务监视。
+    ///
+    /// 子会话与工作副本已经在调用前建好；运行没有开始就由本层收尾工作副本，开始之后交给无任务
+    /// 监视。子会话已经存在，因此提交之前先登记在途运行（权限改写据此把它的 `Ask` 改成拒绝）；
+    /// 静默派发没有任务句柄，轮次只推进不上报。结果仍是 [`DispatchResult::Background`]，只是
+    /// `task_id` 与 `output_path` 为 `None`——静默没有任务登记，也没有输出文件。
+    async fn finish_silent(
+        &self,
+        plan: DispatchPlan,
+        session_id: SessionId,
+        lease: Option<WorkspaceLease>,
+    ) -> Result<DispatchResult, SubagentError> {
+        round::track(
+            &self.progress,
+            &plan,
+            &session_id,
+            None,
+            SubagentForm::Background,
+        );
+        let submission = match run_background(
+            &self.runtime,
+            &plan,
+            session_id.clone(),
+            agent_options(&plan),
+        )
+        .await
+        {
+            Ok(submission) => submission,
+            Err(error) => {
+                self.progress.forget(&session_id);
+                // 运行没有开始：工作副本由本层收尾，不留无人认领的目录。
+                isolation::release(&self.workspace, lease).await;
+                return Err(error);
+            }
+        };
+        // 受理之后把提交标识写回内存记录：wait/terminate 都按它工作。
+        record_submission(self.results.as_ref(), &plan, &submission).await;
+        // 交给无任务监视：等终态、写回内存记录，不发通知；工作副本的收尾与表项的删除都在收场时做。
+        if let Err(error) = self.ledger.track_silent(SilentRun {
+            runtime: Arc::clone(&self.runtime),
+            results: Arc::clone(&self.results),
+            workspace: Arc::clone(&self.workspace),
+            progress: Arc::clone(&self.progress),
+            submission,
+            agent_id: plan.agent_id.clone(),
+            session_id: session_id.clone(),
+            parent_session: plan.parent_session_id.clone(),
+            lease,
+        }) {
+            self.progress.forget(&session_id);
+            agent_telemetry::event!(
+                Warn,
+                "the accepted silent background run could not be tracked by the activations table",
+            );
+            tracing::warn!(
+                target: crate::LOG_TARGET,
+                agent_id = %plan.agent_id,
+                code = error.code(),
+                "the accepted silent background run could not be tracked by the activations table"
+            );
+        }
+
+        Ok(DispatchResult::Background(BackgroundResult {
+            agent_id: plan.agent_id.clone(),
+            description: plan.input.description.clone(),
+            task_prompt: plan.input.task_prompt.clone(),
+            // 静默不登记任务：没有输出文件，也没有任务编号。
+            output_path: None,
+            result_owner: ResultOwner::Parent,
+            task_id: None,
+        }))
+    }
+
     /// 降级同步：用同一份上游服务临时构造 [`SyncExecution`] 并返回它的结果。
     ///
-    /// 只在 [`TaskRuntimePort::is_available`] 说“不可用”时调用：构造只复制 `Arc`，没有额外
+    /// 只在 [`TaskRuntimePort::is_available`] 说“不可用”时调用（静默后台不走这里：它不登记
+    /// 任务，不需要降级）：构造只复制 `Arc`，没有额外
     /// 状态；走的是完整的同步路径（建会话 → 元数据 → 提交 → 等待终态），因此结果里的
     /// `actual_form` 天然是 `Sync`，隔离工作副本也由同步路径自己建立与收尾。
     async fn degrade_to_sync(&self, plan: DispatchPlan) -> Result<DispatchResult, SubagentError> {
@@ -210,8 +295,9 @@ impl SubagentExecution for BackgroundExecution {
         plan: DispatchPlan,
     ) -> BoxFuture<'a, Result<DispatchResult, SubagentError>> {
         Box::pin(async move {
-            // 1. 没有任务运行时就没有后台：直接按同步执行，不登记任何任务。
-            if !self.task_runtime.is_available() {
+            // 1. 没有任务运行时就没有可跟踪的后台：直接按同步执行，不登记任何任务。静默后台不
+            //    登记任务，因此不受这项能力限制，也不降级。
+            if !plan.is_silent() && !self.task_runtime.is_available() {
                 return self.degrade_to_sync(plan).await;
             }
 
@@ -224,6 +310,11 @@ impl SubagentExecution for BackgroundExecution {
 
             // 2.0 子会话已经建好：请求隔离时为它建立工作副本，子会话的工作目录随之切进副本。
             let lease = isolation::provision(&plan, &self.workspace, &session_id).await?;
+
+            // 2.1 静默请求在这里转入静默收场：不写台账与元数据、不登记任务。
+            if plan.is_silent() {
+                return self.finish_silent(plan, session_id, lease).await;
+            }
 
             // 2.1 子会话已经建好：把这次派发的台账第一次落盘。盘上的 id 是最终 id；写失败只记
             //     WARN，不影响后台执行。
@@ -367,9 +458,9 @@ impl SubagentExecution for BackgroundExecution {
                 agent_id: plan.agent_id.clone(),
                 description: plan.input.description.clone(),
                 task_prompt: plan.input.task_prompt.clone(),
-                output_path: output.path,
+                output_path: Some(output.path),
                 result_owner: ResultOwner::Parent,
-                task_id: handle.task_id,
+                task_id: Some(handle.task_id),
             }))
         })
     }

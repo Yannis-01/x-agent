@@ -1,7 +1,8 @@
 //! 各执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
 //!
-//! 这些用例走真实的门控、定义层、派发层与执行实现（同步、后台、继承型与静默 fork），只把上游服务
-//! 换成 `tests/support` 里的内存替身；断言落在“替身记录了什么”与“返回值投影成什么”上，
+//! 这些用例走真实的门控、定义层、派发层与执行实现（同步、后台与继承型；静默只对异步形态生效，
+//! 同步静默在派发层被拒绝），
+//! 只把上游服务换成 `tests/support` 里的内存替身；断言落在“替身记录了什么”与“返回值投影成什么”上，
 //! 不依赖实现内部结构。
 
 mod support;
@@ -20,8 +21,8 @@ use core_contracts::{AgentId, SessionId};
 use subagent_contracts::SubagentError;
 use subagent_contracts::ports::{TaskKind, TaskTerminalStatus};
 use subagent_contracts::subagent::{
-    DispatchResult, IsolationMode, ResultOwner, Subagent, SubagentForm, SubagentMetadataLocation,
-    SubagentStatus,
+    DispatchInput, DispatchResult, IsolationMode, ResultOwner, RunMode, Subagent, SubagentForm,
+    SubagentMetadataLocation, SubagentStatus,
 };
 use subagent_management_contracts::{
     AgentConfig, AgentDefinition, AgentPermissionMode, AgentSource,
@@ -32,7 +33,8 @@ use codeagent_plugin_subagent::subagent::definition::ResolvedDefinition;
 use codeagent_plugin_subagent::subagent::result::SubagentResults;
 use support::fake_services::{FakeTaskRuntime, FakeWorkspace, default_usage};
 use support::harness::{
-    Harness, background_input, caller, inherit_input, input, input_for, silent_input,
+    Harness, background_input, caller, inherit_input, input, input_for, silent_background_input,
+    silent_fork_input, silent_input,
 };
 
 /// 只改权限模式的具名定义；用于核对未知名称与未声明的兜底。
@@ -504,8 +506,11 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     assert_eq!(background.agent_id, plan.agent_id);
     // 任务编号沿用子代理标识（= 子会话标识）：登记簿只换标识类型、不改值，界面因此不需要
     // “任务 → 子代理”对照表。
-    assert_eq!(background.task_id.as_str(), plan.agent_id.as_str());
-    assert_eq!(background.output_path, PathBuf::from("task-1.out"));
+    assert_eq!(
+        background.task_id.as_ref().map(|task_id| task_id.as_str()),
+        Some(plan.agent_id.as_str())
+    );
+    assert_eq!(background.output_path, Some(PathBuf::from("task-1.out")));
     assert_eq!(background.description, "review");
     assert_eq!(background.task_prompt, "say hi");
     assert_eq!(background.result_owner, ResultOwner::Parent);
@@ -532,7 +537,7 @@ async fn background_registers_a_task_and_returns_without_waiting() {
     );
 
     // 输出位置来自登记回执，不再有第二次取输出的调用。
-    assert_eq!(background.output_path, PathBuf::from("task-1.out"));
+    assert_eq!(background.output_path, Some(PathBuf::from("task-1.out")));
 
     // 本层只负责受理：等待终态与结算由后台监控台账的监控任务承担，它的行为在
     // `subagent_lifecycle.rs` 里断言。这里不检查 `wait_calls`/`finishes`——监控任务可能已经在
@@ -807,7 +812,10 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
     };
     assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
     // 任务编号沿用分叉出来的子代理标识：与后台形态同一口径。
-    assert_eq!(inherited.task_id.as_str(), "forked-session");
+    assert_eq!(
+        inherited.task_id.as_ref().map(|task_id| task_id.as_str()),
+        Some("forked-session")
+    );
     assert_eq!(
         inherited.workspace_path, None,
         "worktree isolation is out of scope for this form"
@@ -924,14 +932,19 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     let caller = caller();
     let subagent = harness.coordinator();
     let result = subagent
-        .dispatch(silent_input(), caller.clone())
+        .dispatch(silent_fork_input(), caller.clone())
         .await
         .expect("the fake session forks the parent");
 
-    let DispatchResult::SilentFork(silent) = result else {
-        panic!("a silent request returns the silent fork variant");
+    // 静默不是独立结果变体：继承型仍是 `Inherited`，只是没有任务编号。
+    let DispatchResult::Inherited(inherited) = result else {
+        panic!("a silent fork is still an inherited fork");
     };
-    assert_eq!(silent.agent_id, AgentId::from("forked-session"));
+    assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
+    assert!(
+        inherited.task_id.is_none(),
+        "a silent fork registers no task, so it has no task id"
+    );
 
     // 分叉请求：clone 形态、不落盘；子代理标识即分叉出来的会话标识。
     let forks = harness.session.fork_calls();
@@ -983,7 +996,7 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     // 内存记录仍可按标识读取，提交标识已经写回。
     let record = harness
         .results()
-        .record(&caller.session_id, &silent.agent_id)
+        .record(&caller.session_id, &inherited.agent_id)
         .await
         .expect("the in-memory record exists");
     assert!(record.submission_id.is_some());
@@ -992,7 +1005,7 @@ async fn a_silent_fork_runs_on_the_forked_session_without_persistent_traces() {
     let results = subagent
         .wait_subagents(
             &caller.session_id,
-            std::slice::from_ref(&silent.agent_id),
+            std::slice::from_ref(&inherited.agent_id),
             Some(Duration::from_secs(2)),
         )
         .await
@@ -1009,16 +1022,16 @@ async fn a_silent_fork_can_be_terminated_through_the_same_entry() {
     harness.runtime.hold_waits();
     let caller = caller();
     let subagent = harness.coordinator();
-    let DispatchResult::SilentFork(silent) = subagent
-        .dispatch(silent_input(), caller.clone())
+    let DispatchResult::Inherited(inherited) = subagent
+        .dispatch(silent_fork_input(), caller.clone())
         .await
         .expect("the fake session forks the parent")
     else {
-        panic!("a silent request returns the silent fork variant");
+        panic!("a silent fork is still an inherited fork");
     };
 
     let terminated = subagent
-        .terminate(&caller, &silent.agent_id)
+        .terminate(&caller, &inherited.agent_id)
         .await
         .expect("the silent fork can be terminated");
     assert_eq!(terminated.status, SubagentStatus::Terminated);
@@ -1074,6 +1087,128 @@ async fn an_explicitly_requested_working_directory_wins_over_the_parent_sessions
         created[0].cwd,
         Some(PathBuf::from("C:/projects/isolation-worktree")),
         "an explicitly requested directory is never replaced"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_sync_dispatch_is_rejected_before_creating_a_session() {
+    // Sync 不支持静默：未给运行方式且定义未声明后台（最终落成同步）的静默请求直接拒绝，
+    // 不建会话、不写元数据、不登记任务、也不占门控槽位。
+    let harness = Harness::new();
+    let caller = caller();
+    let subagent = harness.coordinator();
+    for (input, what) in [
+        (silent_input(), "default run mode resolves to sync"),
+        (
+            DispatchInput {
+                run_mode: Some(RunMode::Sync),
+                ..silent_input()
+            },
+            "explicit sync request",
+        ),
+    ] {
+        let error = subagent
+            .dispatch(input, caller.clone())
+            .await
+            .expect_err(what);
+        assert_eq!(error.code(), "silent_requires_async", "{what}");
+    }
+
+    assert!(
+        harness.session.created_sessions().is_empty(),
+        "a rejected silent sync dispatch creates no session"
+    );
+    assert!(
+        harness.tasks.registrations().is_empty(),
+        "a rejected silent sync dispatch registers no foreground task"
+    );
+    assert!(
+        harness
+            .results()
+            .list(&caller.session_id)
+            .await
+            .expect("a list of the parent session")
+            .is_empty(),
+        "a rejected silent sync dispatch records nothing"
+    );
+    let metadata_root = harness.metadata_root().join(caller.session_id.as_str());
+    assert!(
+        !metadata_root.join("subagents").exists(),
+        "a rejected silent sync dispatch writes no metadata or ledger"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_background_dispatch_keeps_its_form_without_the_task_runtime() {
+    // 任务运行时不可用时，非静默后台会降级同步；静默后台不登记任务，因此保留后台形态。
+    let harness = Harness::with_background(FakeTaskRuntime::disabled());
+    let caller = caller();
+    let subagent = harness.coordinator();
+    let result = subagent
+        .dispatch(silent_background_input(), caller.clone())
+        .await
+        .expect("a silent background dispatch is accepted without the task runtime");
+
+    let DispatchResult::Background(background) = result else {
+        panic!("a silent background request is not downgraded to sync");
+    };
+    assert!(background.task_id.is_none(), "no task is registered");
+    assert!(
+        background.output_path.is_none(),
+        "no output file is created"
+    );
+    assert!(
+        harness.tasks.registrations().is_empty(),
+        "a silent background dispatch registers no task"
+    );
+
+    // 运行落在新建的子会话上，形态仍是后台；轮次预算照常写入本次 Run。
+    let requests = harness.runtime.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].session_id,
+        SessionId::from(background.agent_id.as_str())
+    );
+    assert_eq!(
+        requests[0].agent_options.agent_kind,
+        Some(AgentKind::Background)
+    );
+    assert_eq!(requests[0].limits.max_turns, Some(7));
+
+    let results = subagent
+        .wait_subagents(
+            &caller.session_id,
+            std::slice::from_ref(&background.agent_id),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("the silent background run can be awaited");
+    assert_eq!(results[0].status, SubagentStatus::Completed);
+    assert_eq!(results[0].summary.as_deref(), Some("done"));
+}
+
+#[tokio::test]
+async fn the_caller_extra_values_reach_the_run_options() {
+    // `DispatchInput.extra` 是调用方自定义的扩展位：派发层不解释，执行层原样交给运行时。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let mut input = background_input();
+    let mut extra = agent_runtime_contracts::execution_and_scheduling::AgentExtras::new();
+    extra.insert(
+        "caller".to_owned(),
+        serde_json::json!({ "workflow": "review" }),
+    );
+    input.extra = Some(extra);
+    input.silent = Some(true);
+    harness
+        .dispatch_background(input, caller())
+        .await
+        .expect("the fake runtime accepts the guarded input");
+
+    let requests = harness.runtime.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].agent_options.extras["caller"]["workflow"],
+        serde_json::json!("review")
     );
 }
 

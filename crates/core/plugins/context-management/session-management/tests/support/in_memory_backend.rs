@@ -491,11 +491,14 @@ impl TranscriptStoreBackend for InMemoryBackend {
         })))
     }
 
-    fn list_sub_transcripts(
-        &self,
+    fn list_sub_transcripts<'a>(
+        &'a self,
         limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
-        Box::pin(ready(self.with(|state| Ok(sub_summaries(state, limit)))))
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        Box::pin(ready(self.with(|state| {
+            Ok(sub_summaries(state, limit, parent_session_id))
+        })))
     }
 }
 
@@ -805,10 +808,15 @@ fn summaries(state: &State, limit: Option<u32>) -> Vec<TranscriptSummary> {
 }
 
 /// 全部子代理会话的摘要（父会话 ID + 会话自己的摘要），排序与截取规则同 [`summaries`]。
-fn sub_summaries(state: &State, limit: Option<u32>) -> Vec<SubSessionSummary> {
+fn sub_summaries(
+    state: &State,
+    limit: Option<u32>,
+    parent_session_id: Option<&SessionId>,
+) -> Vec<SubSessionSummary> {
     let mut listed: Vec<SubSessionSummary> = state
         .sub_parents
         .iter()
+        .filter(|(_, parent)| parent_session_id.is_none_or(|wanted| wanted == *parent))
         .filter_map(|(session_id, parent_session_id)| {
             state
                 .sessions

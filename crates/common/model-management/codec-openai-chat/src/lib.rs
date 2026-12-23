@@ -317,6 +317,17 @@ fn finalize(
 
 impl Usage {
     fn receipt(&self) -> Result<ModelUsage, ErrorCategory> {
+        let usage = self.validated_usage()?;
+        agent_model_inference_support::observation::record_model_cache_creation(
+            self.cache_creation_input_tokens
+                .as_ref()
+                .and_then(serde_json::Value::as_u64),
+        );
+        Ok(usage)
+    }
+
+    // Validate snapshots without publishing provisional cache accounting.
+    fn validated_usage(&self) -> Result<ModelUsage, ErrorCategory> {
         let actual_total = self
             .prompt_tokens
             .checked_add(self.completion_tokens)
@@ -335,11 +346,6 @@ impl Usage {
         {
             return Err(ErrorCategory::Validation);
         }
-        agent_model_inference_support::observation::record_model_cache_creation(
-            self.cache_creation_input_tokens
-                .as_ref()
-                .and_then(serde_json::Value::as_u64),
-        );
         Ok(ModelUsage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,

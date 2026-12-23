@@ -38,6 +38,14 @@ pub trait McpBackend: Send + Sync + 'static {
     fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome>;
     /// 从 `scope` 里移除名为 `name` 的服务器。`scope` 为空时移除生效的那一个。
     fn remove(&self, name: &str, scope: Option<McpScope>) -> McpFuture<'_, McpRemovedServer>;
+    /// 项目本地级（`scope` 为 `local`）的服务器保存在用户级状态文件的
+    /// `projects["<目录键>"]` 下，这里给出这个目录键。接口用它说明这类服务器写到了
+    /// 哪里，与同在一个文件里的用户级服务器区分。
+    ///
+    /// 默认不提供；不写配置文件的实现可以不覆盖它。
+    fn local_project_key(&self) -> McpFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
     /// 连接或重新连接一台服务器，返回它的状态。
     fn connect(&self, name: &str) -> McpFuture<'_, McpServerStatus>;
     /// 断开一台服务器并把它记为停用，返回它的状态。
@@ -144,6 +152,11 @@ impl McpService {
         scope: Option<McpScope>,
     ) -> Result<McpRemovedServer, McpError> {
         self.0.remove(name, scope).await
+    }
+
+    /// 项目本地级的服务器在用户级状态文件里的目录键。实现不提供时返回空值。
+    pub async fn local_project_key(&self) -> Option<String> {
+        self.0.local_project_key().await.ok().flatten()
     }
 
     /// 让项目级的配置改从 `directory` 读取，并在后台让连接与新的配置一致。

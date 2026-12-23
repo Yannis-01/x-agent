@@ -1934,8 +1934,8 @@ async fn frozen_v2_history_survives_recovery_append_and_another_restart() {
         let disk = fs::read_to_string(&file).unwrap();
         let suffix = disk.strip_prefix(&prefix).expect("续写不改动完整的历史行");
         let next: Value = serde_json::from_str(suffix).unwrap();
-        // !828 起行内不再写 _codeagentRevision；续写只追加一行，前缀不变已经证明行序完整。
-        assert!(next.get("_codeagentRevision").is_none());
+        // 续写只追加一行，历史前缀不变；新增行由写入端分配修订号（历史 8 行 → 8）。
+        assert_eq!(next["revision"], 8);
         assert_eq!(next["message"]["id"], "user-2");
         let routes = support::http::RecordedRoutes::default();
         let third = boot(home.path(), Some(routes.clone())).await;

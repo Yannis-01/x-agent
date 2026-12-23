@@ -323,8 +323,13 @@ pub async fn invoke<D: Dispatcher + ?Sized>(
                 .content
                 .map(|content| crate::plugin::truncate(&content, MAX_RESULT_CHARS)),
         },
-        Ok(DispatchResult::Background(result)) => Outcome::Running {
-            task_id: result.task_id.to_string(),
+        Ok(DispatchResult::Background(result)) => match result.task_id {
+            Some(task_id) => Outcome::Running {
+                task_id: task_id.to_string(),
+            },
+            None => Outcome::Failed {
+                reason: "a background subagent without a task id cannot be tracked".to_owned(),
+            },
         },
         Ok(_) => Outcome::Failed {
             reason: "派发模块选择了一种这里没有请求的运行方式".to_owned(),

@@ -40,6 +40,7 @@ pub const PARENT_UUID: &str = "parentUuid";
 pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
 /// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
 pub const INTERNAL_REVISION: &str = "revision";
+
 /// 内部消息计数（`msg_count`）：写入端为每条记录写入截至本条（含）的累积消息数，列表摘要从
 /// 尾行直接读取；读取时剥离，不暴露给调用方。
 pub const INTERNAL_MESSAGE_COUNT: &str = "msg_count";
@@ -63,6 +64,15 @@ pub const SESSION_ID: &str = "sessionId";
     reason = "磁盘字段名表的一员；生产代码的 message 解析已内联在解析/快扫函数中"
 )]
 pub const MESSAGE: &str = "message";
+
+/// 修订号的来源。行内 [`INTERNAL_REVISION`] 会在记录暴露前被剥离，所以来源单独保存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RevisionSource {
+    /// 行内没有修订号，按文件位置推算。
+    Fallback,
+    /// 行内显式修订号，是写入端分配好的磁盘事实，读取与续号时原样保留。
+    Explicit,
+}
 
 /// 落盘行顶层最先写出的键，按此顺序；条目里没有的键跳过。
 const LEADING_KEYS: [&str; 5] = [TYPE, SUBTYPE, UUID, TIMESTAMP, INTERNAL_REVISION];
@@ -183,10 +193,20 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 
 /// 解析一行 JSON 为记录；空行、JSON 解析失败、非对象或类别未知的行返回 `None`。
 ///
-/// `revision` 原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
+/// 行内修订号（`revision`）原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
 /// `operation_id` 恒为 `None`。
 pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
     parse_record_with_message_count(line, revision).map(|(record, _)| record)
+}
+
+/// Like [`parse_record`], but also reports which on-disk revision key was used.
+/// Both internal keys are removed from the returned entry.
+pub(crate) fn parse_record_with_revision_source(
+    line: &[u8],
+    revision: Revision,
+) -> Option<(EntryRecord, RevisionSource)> {
+    parse_record_with_message_count_and_source(line, revision)
+        .map(|(record, _, source)| (record, source))
 }
 
 /// 解析一行 JSON 为记录，并取出写入端随行携带的累积消息数（缺省或非无符号整数时为 `None`）。
@@ -196,22 +216,36 @@ pub(crate) fn parse_record_with_message_count(
     line: &[u8],
     revision: Revision,
 ) -> Option<(EntryRecord, Option<u64>)> {
+    parse_record_with_message_count_and_source(line, revision)
+        .map(|(record, count, _)| (record, count))
+}
+
+fn parse_record_with_message_count_and_source(
+    line: &[u8],
+    revision: Revision,
+) -> Option<(EntryRecord, Option<u64>, RevisionSource)> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
     let mut value: EntryValue = serde_json::from_slice(line).ok()?;
     record_kind(&value)?;
     let created_at = entry_timestamp_millis(&value).unwrap_or(0);
-    let (revision, message_count) = value.as_object_mut().map_or((revision, None), |fields| {
-        let revision = fields
-            .remove(INTERNAL_REVISION)
-            .and_then(|revision| revision.as_u64())
-            .unwrap_or(revision);
-        let message_count = fields
-            .remove(INTERNAL_MESSAGE_COUNT)
-            .and_then(|count| count.as_u64());
-        (revision, message_count)
-    });
+    let (revision, message_count, source) =
+        value
+            .as_object_mut()
+            .map_or((revision, None, RevisionSource::Fallback), |fields| {
+                let explicit = fields
+                    .remove(INTERNAL_REVISION)
+                    .and_then(|revision| revision.as_u64());
+                let (revision, source) = match explicit {
+                    Some(revision) => (revision, RevisionSource::Explicit),
+                    None => (revision, RevisionSource::Fallback),
+                };
+                let message_count = fields
+                    .remove(INTERNAL_MESSAGE_COUNT)
+                    .and_then(|count| count.as_u64());
+                (revision, message_count, source)
+            });
     Some((
         EntryRecord {
             revision,
@@ -220,6 +254,7 @@ pub(crate) fn parse_record_with_message_count(
             created_at,
         },
         message_count,
+        source,
     ))
 }
 
@@ -238,7 +273,7 @@ pub(crate) fn entry_message_count(entry: &EntryValue) -> u64 {
 
 /// 编码为一行：紧凑 JSON + 末尾 `\n`。
 ///
-/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp`、`revision`，便于按行
+/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp` 以及修订键，便于按行
 /// 浏览与检索；
 /// 其余键（含嵌套对象里的键）按键名排序排在其后。读取方按键取值，不依赖键序。
 pub fn encode_line(value: &EntryValue) -> Vec<u8> {
@@ -509,17 +544,24 @@ fn scan_string_or_skip(line: &[u8], at: usize) -> Option<(Option<&[u8]>, usize)>
 }
 
 /// 顶层 `revision` 是否为可用的无符号整数；不是时照常跳过该值并返回 `false`。
+///
+/// 与完整解析的 `as_u64()` 同口径：超出 `u64` 范围的数字串视为无效（返回 `false`），
+/// 由调用方回退到完整解析 / 按位置编号，不能被快扫误判为有效行内修订号。
 fn scan_inline_revision(line: &[u8], at: usize) -> Option<(bool, usize)> {
     let mut index = at;
     while line.get(index).is_some_and(u8::is_ascii_digit) {
         index += 1;
     }
-    if index > at
+    let valid = index > at
         && matches!(
             line.get(index),
             None | Some(b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
         )
-    {
+        && std::str::from_utf8(&line[at..index])
+            .ok()
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .is_some();
+    if valid {
         return Some((true, index));
     }
     Some((false, skip_json_value(line, at)?))

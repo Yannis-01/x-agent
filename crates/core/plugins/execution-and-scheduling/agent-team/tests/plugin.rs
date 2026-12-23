@@ -875,15 +875,21 @@ async fn the_team_tools_are_absent_when_the_feature_is_explicitly_off() {
 }
 
 #[tokio::test]
-async fn an_undefined_team_flag_keeps_the_team_tools_off() {
-    // 宿主接了开关基础设施但没配 `team.enabled`：按关闭处理（缺省 false），需要显式开启。
+async fn an_undefined_team_flag_keeps_the_team_tools_on() {
+    // 宿主接了开关基础设施但没配 `team.enabled`：按开启处理（缺省 true），需要显式 false 才关闭。
     let mut harness = PluginHarness::new();
     harness.team_flag = TeamFlag::Undefined;
     harness.mount().await.expect("the assembly succeeds");
 
-    assert!(
-        harness.tool_names().is_empty(),
-        "an unconfigured team flag keeps the team capability off: {:?}",
+    assert_eq!(
+        harness.tool_names(),
+        vec![
+            "TeamCreate".to_owned(),
+            "TeamDelete".to_owned(),
+            "TeamMessage".to_owned(),
+            "Teammate".to_owned(),
+        ],
+        "an unconfigured team flag keeps the default-on team capability: {:?}",
         harness.tool_names()
     );
 
@@ -891,22 +897,29 @@ async fn an_undefined_team_flag_keeps_the_team_tools_off() {
 }
 
 #[tokio::test]
-async fn an_absent_feature_flag_service_keeps_the_team_tools_off_and_warns() {
-    // 开关服务缺席：按关闭处理，并记一条固定 WARN。WARN 的正文也断言，免得"漏掉这条诊断"没人发现。
+async fn an_absent_feature_flag_service_keeps_the_team_tools_on_and_warns() {
+    // 开关服务缺席：按开启处理，并记一条固定 WARN。WARN 的正文也断言，免得"漏掉这条诊断"没人发现。
     let mut harness = PluginHarness::new();
     harness.team_flag = TeamFlag::Absent;
     let warnings = CapturedWarnings::new();
     let _guard = tracing::subscriber::set_default(warnings.clone());
     harness.mount().await.expect("the assembly succeeds");
 
-    assert!(
-        harness.tool_names().is_empty(),
-        "a host without a feature flag service keeps the team capability off: {:?}",
+    assert_eq!(
+        harness.tool_names(),
+        vec![
+            "TeamCreate".to_owned(),
+            "TeamDelete".to_owned(),
+            "TeamMessage".to_owned(),
+            "Teammate".to_owned(),
+        ],
+        "a host without a feature flag service keeps the default-on team capability: {:?}",
         harness.tool_names()
     );
     assert!(
-        warnings.messages().iter().any(|message| message
-            .contains("the feature flag service is absent; the team tools stay off")),
+        warnings.messages().iter().any(|message| message.contains(
+            "the feature flag service is absent; the team tools are registered as if the feature were on"
+        )),
         "the absent switch service is reported: {:?}",
         warnings.messages()
     );

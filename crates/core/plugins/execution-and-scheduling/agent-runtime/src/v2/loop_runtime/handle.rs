@@ -110,6 +110,8 @@ impl LoopHandle for DefaultLoopHandle {
         );
         tracing::debug!(
             target: super::LOG_TARGET,
+            session_id = %self.input.session_id,
+            agent_id = %self.input.agent_context.agent_id,
             outcome = ?report.outcome,
             turn_count = report.turns.len(),
             "loop_finished"

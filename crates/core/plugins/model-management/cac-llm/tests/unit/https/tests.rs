@@ -1832,7 +1832,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 let failure = match messages[0]["content"].as_str() {
                     Some("length without usage") => Some(("length", true)),
                     Some("filter without usage") => Some(("content_filter", true)),
-                    Some("disconnect after usage" | "conflicting usage") => Some(("stop", false)),
+                    Some("clean eof after usage" | "updated usage") => Some(("stop", false)),
                     _ => None,
                 };
                 if let Some((reason, done)) = failure {
@@ -1850,7 +1850,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                             "usage": {"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
                         }).to_string())));
                     }
-                    if messages[0]["content"] == "conflicting usage" {
+                    if messages[0]["content"] == "updated usage" {
                         frames.push(Ok(Event::default().data(json!({
                             "choices": [],
                             "usage": {"prompt_tokens":16,"completion_tokens":3,"total_tokens":19}
@@ -2200,6 +2200,15 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     ] if text == "working" && usage.input_tokens == 15
         && matches!(reply.content.as_slice(), [ContentBlock::Text { text, .. }] if text == "working")));
 
+    for (prompt, expected) in [("clean eof after usage", 15), ("updated usage", 16)] {
+        call.messages[0].content = MessageContent::Text(prompt.into());
+        let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+        let reply = prepared.complete(call.clone()).await.unwrap();
+        assert_eq!(reply.usage.input_tokens, expected);
+        assert!(
+            matches!(reply.content.as_slice(), [ContentBlock::Text { text, .. }] if text == "partial")
+        );
+    }
     for (prompt, category, input_tokens) in [
         (
             "length without usage",
@@ -2211,12 +2220,6 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             ErrorCategory::PermissionDenied,
             None,
         ),
-        (
-            "disconnect after usage",
-            ErrorCategory::Unavailable,
-            Some(15),
-        ),
-        ("conflicting usage", ErrorCategory::Validation, None),
     ] {
         call.messages[0].content = MessageContent::Text(prompt.into());
         let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
@@ -2364,7 +2367,12 @@ async fn http_body_cut_and_clean_eof_without_done_have_distinct_diagnostics() {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
-            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
+            let body = if missing_bytes == 0 {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n"
+            } else {
+                // A valid finish and usage cannot turn an HTTP body error into a clean EOF.
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"
+            };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len() + missing_bytes,

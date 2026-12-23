@@ -315,13 +315,18 @@ fn stream_with_mode<const N: usize>(
 }
 
 #[tokio::test]
-async fn gateway_tail_preserves_tool_action_and_waits_for_done() {
+async fn gateway_tail_preserves_tool_action_on_done_or_clean_eof() {
     let tool = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"echo","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
     let tail =
         r#"{"choices":[{"index":0,"delta":{}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
-    let events = stream_with_mode([tool, tail, tail, "[DONE]"], false, UsageMode::GatewayFinal)
-        .collect::<Vec<_>>()
-        .await;
+    let repeated = r#"{"choices":[{"finish_reason":"tool_calls","delta":null}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    let events = stream_with_mode(
+        [tool, tail, repeated, "[DONE]"],
+        false,
+        UsageMode::GatewayFinal,
+    )
+    .collect::<Vec<_>>()
+    .await;
     assert_eq!(
         events
             .iter()
@@ -333,15 +338,59 @@ async fn gateway_tail_preserves_tool_action_and_waits_for_done() {
         if reply.finish == StopReason::ToolUse && reply.content.len() == 1
         && reply.usage.input_tokens == 7 && reply.usage.output_tokens == 3));
 
-    let truncated = stream_with_mode([tool, tail], false, UsageMode::GatewayFinal)
+    let conflict = repeated.replace("tool_calls", "stop");
+    let mismatched = stream_with_mode([tool, &conflict, "[DONE]"], false, UsageMode::GatewayFinal)
         .collect::<Vec<_>>()
         .await;
-    assert!(matches!(truncated.last(), Some(Ok(Chunk::Finish(Err(_))))));
-    assert!(
-        !truncated
-            .iter()
-            .any(|e| matches!(e, Ok(Chunk::BlockCompleted { .. })))
-    );
+    assert!(matches!(mismatched.last(), Some(Ok(Chunk::Finish(Err(_))))));
+
+    let eof = stream_with_mode([tool, repeated], false, UsageMode::GatewayFinal)
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(eof.last(), Some(Ok(Chunk::Finish(Ok(reply))))
+        if reply.finish == StopReason::ToolUse && reply.content.len() == 1));
+    let broken = tool.replace("\"arguments\":\"{}\"", "\"arguments\":\"{\"");
+    let late =
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#;
+    for frames in [[broken.as_str(), tail, repeated], [tool, tail, late]] {
+        let rejected = stream_with_mode(frames, false, UsageMode::GatewayFinal)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(rejected.last(), Some(Ok(Chunk::Finish(Err(_))))));
+        assert!(
+            !rejected
+                .iter()
+                .any(|e| matches!(e, Ok(Chunk::BlockCompleted { .. })))
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_late_deltas_and_snapshots_emit_only_new_text_and_reasoning() {
+    let start = r#"{"choices":[{"index":0,"delta":{"content":"hello","reasoning_content":"plan"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+    let late = r#"{"choices":[{"delta":{"content":"!","reasoning":" more"}}]}"#;
+    let snapshot = r#"{"choices":[{"index":0,"delta":{"content":"hello!","reasoning_details":[{"type":"reasoning.text","text":"plan more"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":4}}"#;
+    let output = stream_with_mode([start, late, snapshot], false, UsageMode::GatewayFinal)
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(output.as_slice(), [
+        Ok(Chunk::Start(_)),
+        Ok(Chunk::ReasoningDelta { block_index: 0,.. }),
+        Ok(Chunk::TextDelta { block_index: 1,.. }),
+        Ok(Chunk::ReasoningDelta { block_index: 0,.. }),
+        Ok(Chunk::TextDelta { block_index: 1, text }),
+        Ok(Chunk::BlockCompleted { block_index: 0, .. }),
+        Ok(Chunk::BlockCompleted { block_index: 1, .. }),
+        Ok(Chunk::Usage(usage)),
+        Ok(Chunk::Finish(Ok(reply)))
+    ] if text == "!" && usage.output_tokens == 4 && reply.usage == *usage
+        && matches!(reply.content.as_slice(), [ContentBlock::Thinking {thinking,..}, ContentBlock::Text {text,..}]
+            if thinking == "plan more" && text == "hello!")));
+
+    let strict = stream_with_mode([start, late, "[DONE]"], false, UsageMode::Strict)
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(strict.last(), Some(Ok(Chunk::Finish(Err(_))))));
 }
 
 #[tokio::test]

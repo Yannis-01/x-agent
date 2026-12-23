@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use agent_runtime_contracts::UsageSummary;
+use agent_runtime_contracts::execution_and_scheduling::AgentExtras;
 use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
@@ -37,9 +38,25 @@ pub struct DispatchInput {
     pub agent_type: Option<String>,
     /// 请求的运行方式；`None` 表示由派发层按默认规则决定。
     ///
-    /// 这是唯一的形态请求入口：[`RunMode::Fork`] 请求可跟踪的继承型 fork，
-    /// [`RunMode::SilentFork`] 请求静默 fork。两者都不再看 [`Self::agent_type`]。
+    /// 这是唯一的形态请求入口：[`RunMode::Fork`] 请求可跟踪的继承型 fork，其余取值分别请求
+    /// 同步与后台。是否静默不由运行方式表达，见 [`Self::silent`]。
     pub run_mode: Option<RunMode>,
+    /// 是否请求静默派发；可选，`None` 与 `Some(false)` 等价，都表示不静默。
+    ///
+    /// 静默只服务异步形态（`Background` 与 `Fork`）：显式请求同步（`run_mode: Some(RunMode::Sync)`），
+    /// 或未给运行方式且定义未声明后台（最终落成同步）时请求静默，按
+    /// [`crate::SubagentError::SilentRequiresAsync`] 拒绝。静默口径只看这一个开关，与最终异步
+    /// 执行形态无关：不写 `agent-<id>.meta.json`、不写派发台账文件、不登记任务、不发
+    /// `task_notification`，也不出现在
+    /// [`crate::subagent::Subagent::list_subagents`] 里；派发记录只留在内存。结果仍可按
+    /// `agent_id` 经 [`crate::subagent::Subagent::wait_subagents`] 与
+    /// [`crate::subagent::Subagent::get_subagent_result`] 取得，终止仍走
+    /// [`crate::subagent::Subagent::terminate`]。内存记录按父会话保留最近 20 条，进程重启后
+    /// 不可恢复，因此静默派发也不参与恢复。
+    ///
+    /// 静默异步派发不登记任务，也就不依赖任务运行时：后台能力缺席不会把它拒绝或降级。
+    #[serde(default)]
+    pub silent: Option<bool>,
     /// 请求的隔离方式；当前只支持临时 git worktree。
     pub isolation: Option<IsolationMode>,
     /// 调用方显式指定的模型；`None` 表示沿用定义里的模型。
@@ -70,6 +87,14 @@ pub struct DispatchInput {
     /// 无论是否指定，深度裁剪（C-3）都会施加在最终策略上，因此这份覆盖不能绕过嵌套深度
     /// 限制。TODO(fork-prefix): 继承型 fork 在不指定时应当沿用父会话的完整工具面。
     pub tool_policy: Option<ToolPolicy>,
+    /// 调用方自定义的扩展值；可选，`None` 表示不透传任何扩展。
+    ///
+    /// 派发层不解释这些键值，也不据此改变形态、门控或落盘行为：执行层原样放进
+    /// `RunAgentRequest` 的 `AgentOptions::extras`（`None` 按空映射处理），由 `agent_runtime`
+    /// 随实例配置交给订阅方（与会话上下文现有的扩展位同一通道）。静默派发同样透传，只是这些值
+    /// 不随派发台账落盘——静默派发本来就没有落盘副本。
+    #[serde(default)]
+    pub extra: Option<AgentExtras>,
     /// 发起这次派发的工具调用；只有工具入口（`Agent` 工具）才会填，内部派发与恢复为 `None`。
     ///
     /// 这是**可信字段**：工具从执行上下文取调用编号与轮次（模型不能指定），派发层原样放进
@@ -83,22 +108,18 @@ pub struct DispatchInput {
 #[serde(rename_all = "snake_case")]
 pub enum RunMode {
     /// 同步：跟随父回合阻塞等待结果。
+    ///
+    /// 不支持静默（[`DispatchInput::silent`] 为 `Some(true)` 时按
+    /// [`crate::SubagentError::SilentRequiresAsync`] 拒绝）。
     Sync,
     /// 后台：登记为独立任务，可跨回合运行；任务运行时不可用时降级同步。
     Background,
     /// 继承父上下文的 fork：可跟踪（写 meta 与派发台账、登记任务），以后台推进。
     ///
     /// 依赖后台能力：任务运行时不可用（或门控整体禁用后台）时整次派发被拒绝
-    /// （`background_unavailable`），不降级同步。
+    /// （`background_unavailable`），不降级同步。静默请求（[`DispatchInput::silent`]）不需要
+    /// 任务运行时，因此不受这条能力检查约束。
     Fork,
-    /// 静默 fork：继承父上下文、异步受理并立即返回，只保留内存派发记录。
-    ///
-    /// 不写 `meta.json`、不登记任务、不发 `task_notification`、不写派发台账文件；结果经
-    /// [`crate::subagent::Subagent::wait_subagents`] 或
-    /// [`crate::subagent::Subagent::get_subagent_result`] 按 `agent_id` 取得，终止走
-    /// [`crate::subagent::Subagent::terminate`]。内存记录按父会话保留最近 20 条，且不出现在
-    /// `list_subagents` 里；进程重启后不可恢复。
-    SilentFork,
 }
 
 /// 请求的隔离方式。
@@ -125,7 +146,10 @@ pub enum SubagentStatus {
     Terminated,
 }
 
-/// 子代理的执行形态（四态）。
+/// 子代理的执行形态（三态）。
+///
+/// 静默不是形态：它由 [`DispatchInput::silent`] 表达，只对异步形态（后台与继承型）有效；
+/// 同步请求静默会被拒绝（`silent_requires_async`）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentForm {
@@ -137,19 +161,14 @@ pub enum SubagentForm {
     ///
     /// 只有在派发时显式请求隔离（[`DispatchInput::isolation`]）才在临时工作区里运行。
     InheritFork,
-    /// 静默 fork：继承父上下文、异步受理，不写 meta、不登记任务、不发通知、不写派发台账。
-    ///
-    /// 只保留内存派发记录，因此 `list_subagents` 看不到，但
-    /// [`crate::subagent::Subagent::wait_subagents`] 与
-    /// [`crate::subagent::Subagent::terminate`] 仍按 `agent_id` 工作。
-    SilentFork,
 }
 
 impl SubagentForm {
-    /// 这次运行是否脱离父回合推进：后台、继承型与静默 fork 都在 `execute` 返回之后继续运行。
+    /// 这次运行是否脱离父回合推进：后台与继承型都在 `execute` 返回之后继续运行。
     ///
-    /// 同步形态在父回合里阻塞等待，因此调用方还在，可以等到审批答复；其余三种形态没有实时
-    /// 答复方——需要确认的操作按策略拒绝，而不是无限期等待。
+    /// 同步形态在父回合里阻塞等待，因此调用方还在，可以等到审批答复；其余两种形态没有实时
+    /// 答复方——需要确认的操作按策略拒绝，而不是无限期等待。静默只对异步形态有效，不改变
+    /// 这条判定。
     pub fn is_detached(self) -> bool {
         !matches!(self, Self::Sync)
     }
@@ -165,10 +184,11 @@ pub enum ResultOwner {
     Caller,
 }
 
-/// 一次派发的执行结果，按实际形态分四支。
+/// 一次派发的执行结果，按实际形态分三支。
 ///
-/// 序列化时以 `form` 为标签，变体名保持 `Sync`/`Background`/`Inherited`/`SilentFork`；
-/// 消费方按标签判断实际形态，而不是按请求的运行方式。
+/// 序列化时以 `form` 为标签，变体名保持 `Sync`/`Background`/`Inherited`；消费方按标签判断实际
+/// 形态，而不是按请求的运行方式。静默派发落在同一组变体里：它只是少了任务登记与落盘，形态
+/// 本身没有多出一支，任务相关的字段因此为 `None`。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "form")]
 pub enum DispatchResult {
@@ -178,18 +198,6 @@ pub enum DispatchResult {
     Background(BackgroundResult),
     /// 继承型 fork 结果。
     Inherited(InheritedResult),
-    /// 静默 fork 结果：只给标识，结果经 `wait_subagents` 按 `agent_id` 取得。
-    SilentFork(SilentForkResult),
-}
-
-/// 静默 fork 的受理结果。
-///
-/// 没有任务编号与输出位置：静默形态不登记任务、不写输出文件。调用方拿 `agent_id` 去
-/// `wait_subagents` 等结果、去 `terminate` 终止；记录只在内存里，进程重启后不可恢复。
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SilentForkResult {
-    /// 分叉出的子代理标识，等于子会话标识。
-    pub agent_id: AgentId,
 }
 
 /// 同步执行的结果。
@@ -228,8 +236,10 @@ impl Default for SyncResult {
 
 /// 后台执行的结果。
 ///
-/// 返回时任务已经登记、子代理在后台继续运行，结果由任务运行时落盘到
-/// `output_path`；`task_id` 是这次登记的任务编号，终止、查询与结果通知都用它定位。
+/// 非静默时返回即表示任务已经登记、子代理在后台继续运行，结果由任务运行时落盘到
+/// `output_path`；`task_id` 是这次登记的任务编号，终止、查询与结果通知都用它定位。静默派发
+/// 不登记任务、也没有输出文件，两个字段都是 `None`，调用方只能拿 `agent_id` 去
+/// [`crate::subagent::Subagent::wait_subagents`] 等结果。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BackgroundResult {
     /// 本次运行的子代理标识，等于子会话标识。
@@ -238,24 +248,25 @@ pub struct BackgroundResult {
     pub description: String,
     /// 任务说明。
     pub task_prompt: String,
-    /// 输出位置：任务运行时创建的输出文件路径。
-    pub output_path: PathBuf,
+    /// 输出位置：任务运行时创建的输出文件路径；静默派发没有输出文件时为 `None`。
+    pub output_path: Option<PathBuf>,
     /// 结果归属方。
     pub result_owner: ResultOwner,
-    /// 任务编号：任务运行时在登记受理后分配。
-    pub task_id: TaskId,
+    /// 任务编号：任务运行时在登记受理后分配；静默派发不登记任务时为 `None`。
+    pub task_id: Option<TaskId>,
 }
 
 /// 继承型 fork 的结果。
 ///
 /// fork 出来的子代理继承父会话的上下文，以后台形态在父会话的工作目录里运行；只有
-/// 派发显式请求隔离时才在临时工作区里运行。`task_id` 是这次后台任务登记返回的编号。
+/// 派发显式请求隔离时才在临时工作区里运行。`task_id` 是这次后台任务登记返回的编号；静默
+/// 派发不登记任务，因此为 `None`。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InheritedResult {
     /// 分叉出的子代理标识，等于子会话标识。
     pub agent_id: AgentId,
-    /// 任务编号：任务运行时在登记受理后分配。
-    pub task_id: TaskId,
+    /// 任务编号：任务运行时在登记受理后分配；静默派发不登记任务时为 `None`。
+    pub task_id: Option<TaskId>,
     /// 隔离工作区路径；只有派发显式请求隔离时才可能有值，未请求隔离时为 `None`。
     ///
     /// 请求了隔离时，有变更保留、无变更清理。

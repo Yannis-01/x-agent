@@ -1,6 +1,6 @@
 //! MCP 客户端发布的通知事件。
 //!
-//! 这里定义三个对外事件，都由 `core-domain-events` 定义的统一外层包装，业务数据只在
+//! 这里定义四个对外事件，都由 `core-domain-events` 定义的统一外层包装，业务数据只在
 //! `properties` 里。对内还是对外由事件定义决定，发布方不能修改。
 //!
 //! - [`ElicitationRequestedEvent`] 表示服务器向用户发起的问询（elicitation）已经登记、
@@ -9,11 +9,12 @@
 //!   问询标识。
 //! - [`ToolsChangedEvent`] 表示一台服务器提供的工具列表发生了变化，客户端据此刷新可用
 //!   的工具。
+//! - [`ConfigChangedEvent`] 表示持久保存的 MCP 配置有了变化：添加或删除了一台服务器。
 //!
 //! 把属性转换成对外 SSE 事件的方法也在这里，事件名分别是 `mcp.elicitation_request`、
-//! `mcp.elicitation_complete` 和 `mcp.tools.changed`：
-//! [`ElicitationRequested::public_payload`]、[`ElicitationCompleted::public_payload`] 和
-//! [`ToolsChanged::public_payload`]。
+//! `mcp.elicitation_complete`、`mcp.tools.changed` 和 `mcp.config_changed`：
+//! [`ElicitationRequested::public_payload`]、[`ElicitationCompleted::public_payload`]、
+//! [`ToolsChanged::public_payload`] 和 [`ConfigChanged::public_payload`]。
 
 use cordis_rs::Event;
 use serde::{Deserialize, Serialize};
@@ -243,6 +244,52 @@ impl ToolsChanged {
         serde_json::json!({
             "server": self.server_name,
         })
+    }
+}
+
+/// 对持久保存的 MCP 配置所做的修改。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigChangeAction {
+    /// 添加了一台服务器。
+    Added,
+    /// 删除了一台服务器。
+    Removed,
+}
+
+/// 持久保存的 MCP 配置有了变化：通过 `mcp.add` 添加或通过 `mcp.remove` 删除了一台
+/// 服务器。只在会话内存里登记的服务器不改变配置文件，不发布这个事件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChanged {
+    /// 做了什么：`added` 或 `removed`。
+    pub action: ConfigChangeAction,
+    /// 服务器的名称。
+    pub name: String,
+    /// 这台服务器所在的级别，例如 `project`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+notification!(
+    /// 持久保存的 MCP 配置有了变化：添加或删除了一台服务器。事件名直接使用对外的
+    /// 名称 `mcp.config_changed`，属性与对外的事件一致，读取时不经过翻译。
+    ConfigChangedEvent => "mcp.config_changed",
+    ConfigChanged
+);
+
+impl ConfigChanged {
+    /// 转换成对外 SSE 事件 `mcp.config_changed` 的属性：`action`、`name`，以及有值时的
+    /// `scope`。
+    #[must_use]
+    pub fn public_payload(&self) -> Value {
+        let mut payload = serde_json::json!({
+            "action": self.action,
+            "name": self.name,
+        });
+        if let Some(scope) = &self.scope {
+            payload["scope"] = Value::String(scope.clone());
+        }
+        payload
     }
 }
 

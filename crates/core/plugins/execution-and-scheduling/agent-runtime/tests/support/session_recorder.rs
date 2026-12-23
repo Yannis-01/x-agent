@@ -40,6 +40,10 @@ struct RecordingState {
     revision: AtomicU64,
     /// 下一次读取返回后推进修订，模拟读取与追加之间的外部写入。
     race_next_read: AtomicBool,
+    /// 在指定的读取调用返回后推进修订，便于把竞争安排到某个结算阶段。
+    race_read_at: AtomicUsize,
+    /// 已读取会话修订的次数。
+    reads: AtomicUsize,
 }
 
 impl Default for RecordingSessions {
@@ -56,6 +60,8 @@ impl Default for RecordingSessions {
                 expected_revisions: std::sync::Mutex::new(Vec::new()),
                 revision: AtomicU64::new(0),
                 race_next_read: AtomicBool::new(false),
+                race_read_at: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
             }),
         }
     }
@@ -94,6 +100,11 @@ impl RecordingSessions {
     /// 下一次读取返回当前修订后立即推进它，模拟并发写入竞争。
     pub fn race_next_read(&self) {
         self.state.race_next_read.store(true, Ordering::SeqCst);
+    }
+
+    /// 在指定的读取调用返回后推进修订，模拟该阶段发生了一次并发追加。
+    pub fn race_read_at(&self, read_number: usize) {
+        self.state.race_read_at.store(read_number, Ordering::SeqCst);
     }
 
     /// 让之后的每次追加先等待 `delay`，用于检验写入超过时限时的结算。
@@ -216,6 +227,7 @@ impl SessionApi for RecordingSessions {
         _: &SessionId,
         _: Option<&MessageRevision>,
     ) -> Result<MessageView, SessionError> {
+        let read_number = self.state.reads.fetch_add(1, Ordering::SeqCst) + 1;
         let revision = self.state.revision.load(Ordering::SeqCst);
         let view = MessageView {
             revision: MessageRevision {
@@ -223,7 +235,10 @@ impl SessionApi for RecordingSessions {
             },
             messages: self.appended(),
         };
-        if self.state.race_next_read.swap(false, Ordering::SeqCst) {
+        let race_at = self.state.race_read_at.load(Ordering::SeqCst);
+        if self.state.race_next_read.swap(false, Ordering::SeqCst)
+            || (race_at != 0 && race_at == read_number)
+        {
             self.state.revision.fetch_add(1, Ordering::SeqCst);
         }
         Ok(view)

@@ -149,6 +149,10 @@ async fn gateway_accepts_only_empty_usage_placeholders_after_finish() {
         r#"{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":null,"tool_calls":[]}}"#,
         r#"{"index":0,"delta":null}"#,
         r#"{"index":0}"#,
+        r#"{}"#,
+        r#"{"index":0,"delta":{},"finish_reason":"stop"}"#,
+        r#"{"index":null,"delta":{"content":"","refusal":"","extra":null},"x":1}"#,
+        r#"{"delta":{"metadata":{"cached":true}},"finish_reason":"stop"}"#,
     ] {
         let tail = format!(r#"{{"choices":[{choice}],"usage":{MATCHING_USAGE}}}"#);
         let output = gateway_with_tail(&tail, UsageMode::GatewayFinal)
@@ -170,16 +174,41 @@ async fn gateway_accepts_only_empty_usage_placeholders_after_finish() {
 }
 
 #[tokio::test]
-async fn gateway_never_discards_late_output_or_conflicting_receipts() {
+async fn gateway_does_not_relax_choice_validation_before_finish() {
+    for choice in [r#"{"delta":{}}"#, r#"{"index":0}"#, r#"{"delta":null}"#] {
+        let body = format!(
+            "data: {{\"choices\":[{choice}],\"usage\":{MATCHING_USAGE}}}\n\n{GATEWAY_REPLY}data: [DONE]\n\n"
+        );
+        let output = chunks(
+            Full::new(Bytes::from(body)),
+            &[],
+            test_context(),
+            UsageMode::GatewayFinal,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            matches!(output.last(), Some(ModelChunk::Finish(Err(e))) if e.public_code()=="protocol")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_rejects_unsafe_tail_choices_and_invalid_receipts() {
     for choices in [
-        r#"[{"index":0,"delta":{"content":"late"}}]"#,
-        r#"[{"index":0,"delta":{"reasoning":"late"}}]"#,
+        r#"[{"index":0,"delta":{"content":"late","tool_calls":[{}]}}]"#,
+        r#"[{"index":0,"delta":{"reasoning":true}}]"#,
         r#"[{"index":0,"delta":{"reasoning_details":[{}]}}]"#,
         r#"[{"index":0,"delta":{"refusal":"late"}}]"#,
         r#"[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]"#,
         r#"[{"index":0,"delta":{"function_call":{}}}]"#,
         r#"[{"index":0,"delta":{"role":"user"}}]"#,
-        r#"[{"index":0,"delta":{},"finish_reason":"stop"}]"#,
+        r#"[{"index":0,"delta":{},"finish_reason":"length"}]"#,
+        r#"[{"delta":{"content":"late"},"finish_reason":"tool_calls"}]"#,
+        r#"[{"delta":{"thinking":"late"}}]"#,
+        r#"[{"delta":{"extra":[{"text":"late"}]}}]"#,
+        r#"[{"delta":{"tool_calls":[{}]},"finish_reason":"stop"}]"#,
+        r#"[{"index":-1,"delta":{}}]"#,
         r#"[{"index":1,"delta":{}}]"#,
         r#"[{"index":0},{"index":0}]"#,
         r#"[{"index":0,"message":{"content":"late"}}]"#,
@@ -203,9 +232,9 @@ async fn gateway_never_discards_late_output_or_conflicting_receipts() {
             matches!(stream.last(), Some(ModelChunk::Finish(Err(e))) if e.public_code()=="protocol")
         );
     }
-    for (receipt, valid) in [
-        (MATCHING_USAGE, true),
-        (r#"{"prompt_tokens":1,"completion_tokens":2}"#, false),
+    for (receipt, expected) in [
+        (MATCHING_USAGE, 91),
+        (r#"{"prompt_tokens":1,"completion_tokens":2}"#, 1),
     ] {
         let body = format!(
             "{GATEWAY_REPLY}data: {{\"choices\":[{{\"index\":0,\"delta\":{{}}}}],\"usage\":{receipt}}}\n\ndata: [DONE]\n\n"
@@ -219,7 +248,7 @@ async fn gateway_never_discards_late_output_or_conflicting_receipts() {
         .collect::<Vec<_>>()
         .await;
         assert!(
-            matches!(stream.last(), Some(ModelChunk::Finish(result)) if result.is_ok() == valid)
+            matches!(stream.last(), Some(ModelChunk::Finish(Ok(reply))) if reply.usage.input_tokens == expected)
         );
     }
 }
@@ -271,11 +300,11 @@ async fn gateway_duplicate_terminal_usage_is_accounted_once() {
 }
 
 #[tokio::test]
-async fn duplicate_usage_remains_strict_and_gateway_rejects_conflicts() {
+async fn duplicate_usage_remains_strict_and_gateway_rejects_invalid_snapshots() {
     for (mode, usage) in [
         (UsageMode::Strict, MATCHING_USAGE),
         (
-            UsageMode::GatewayFinal,
+            UsageMode::Strict,
             r#"{"prompt_tokens":91,"completion_tokens":18,"total_tokens":109}"#,
         ),
         (
@@ -284,7 +313,7 @@ async fn duplicate_usage_remains_strict_and_gateway_rejects_conflicts() {
         ),
         (
             UsageMode::GatewayFinal,
-            r#"{"prompt_tokens":91,"completion_tokens":17,"total_tokens":108,"prompt_tokens_details":{"cached_tokens":1}}"#,
+            r#"{"prompt_tokens":91,"completion_tokens":17,"total_tokens":108,"prompt_tokens_details":{"cached_tokens":92}}"#,
         ),
     ] {
         let mut output = gateway_output(usage, mode);
@@ -299,6 +328,53 @@ async fn duplicate_usage_remains_strict_and_gateway_rejects_conflicts() {
         assert_eq!(failure.category, ErrorCategory::Validation);
         assert!(failure.usage.is_none());
         assert!(output.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn gateway_accepts_only_clean_eof_and_latest_valid_usage() {
+    let update = r#"{"choices":[{"delta":{"content":"!"}}],"usage":{"prompt_tokens":91,"completion_tokens":18,"total_tokens":109,"prompt_tokens_details":{"cached_tokens":1}}}"#;
+    for end in ["", "data: [DONE]\n\n"] {
+        let body = format!("{GATEWAY_REPLY}data: {update}\n\n{end}");
+        let result = chunks(
+            Full::new(Bytes::from(body)),
+            &[],
+            test_context(),
+            UsageMode::GatewayFinal,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(matches!(result.as_slice(), [
+            ModelChunk::Start(_), ModelChunk::TextDelta { .. },
+            ModelChunk::TextDelta { text, .. }, ModelChunk::BlockCompleted { .. },
+            ModelChunk::Finish(Ok(reply))
+        ] if text == "!" && reply.usage.output_tokens == 18 && reply.usage.cached_input_tokens == 1
+            && matches!(&reply.action, ModelAction::Final(text) if text == "hello!")));
+    }
+    for body in [
+        GATEWAY_REPLY.replace(&format!(",\"usage\":{MATCHING_USAGE}"), ""),
+        GATEWAY_REPLY.replace(",\"finish_reason\":\"stop\"", ""),
+        format!("{GATEWAY_REPLY}data: {{"),
+        format!("{GATEWAY_REPLY}data: {update}\n"),
+        format!("{GATEWAY_REPLY}event: error\n"),
+        format!(
+            "{GATEWAY_REPLY}data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":1}}}}\n\ndata: {update}\n\ndata: [DONE]\n\n"
+        ),
+    ] {
+        let result = chunks(
+            Full::new(Bytes::from(body)),
+            &[],
+            test_context(),
+            UsageMode::GatewayFinal,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(matches!(result.last(), Some(ModelChunk::Finish(Err(_)))));
+        assert!(
+            !result
+                .iter()
+                .any(|event| matches!(event, ModelChunk::BlockCompleted { .. }))
+        );
     }
 }
 

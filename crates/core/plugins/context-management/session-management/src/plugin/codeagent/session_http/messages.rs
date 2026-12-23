@@ -20,9 +20,9 @@ use axum::response::{IntoResponse, Response};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    ConversationMessage, Message, MessageBlock, MessageExt, MessageView, SessionError,
+    ConversationMessage, ListSessionsParams, Message, MessageBlock, MessageExt, MessageView,
+    SessionError,
 };
-use context_management_contracts::transcript::SubSessionSummary;
 use context_management_contracts::transcript::service::TranscriptService;
 use core_contracts::SessionId;
 use core_wire::requests::session::{SessionMessagesQuery, SessionMessagesQueryRole};
@@ -221,50 +221,28 @@ async fn expand_subagents(
     settings: Option<&SettingsProvider>,
     session_id: &SessionId,
 ) -> Result<Vec<(SessionId, Vec<Message>)>, ApiError> {
-    let listed = transcripts
-        .api
-        .list_sub_transcripts(None)
-        .await
-        .map_err(|error| session_error(SessionError::Transcript(error)))?;
-    let descendants = descendants_of(session_id, listed);
-    let mut expanded = Vec::with_capacity(descendants.len());
-    for (child, parent) in descendants {
-        let messages = child_messages(sessions, transcripts, settings, &child, &parent).await?;
-        expanded.push((child, messages));
-    }
-    Ok(expanded)
-}
-
-/// 按父子关系从 `session_id` 出发广度优先收集全部下级会话（父会话在前的确定性顺序）。
-fn descendants_of(
-    session_id: &SessionId,
-    listed: Vec<SubSessionSummary>,
-) -> Vec<(SessionId, SessionId)> {
-    let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
-    for entry in listed {
-        children
-            .entry(entry.parent_session_id)
-            .or_default()
-            .push(entry.summary.session_id);
-    }
-    for ids in children.values_mut() {
-        ids.sort();
-    }
+    let params = ListSessionsParams::default();
     let mut queue = VecDeque::from([session_id.clone()]);
     let mut visited = HashSet::from([session_id.clone()]);
-    let mut descendants = Vec::new();
+    let mut expanded = Vec::new();
     while let Some(parent) = queue.pop_front() {
-        let Some(ids) = children.get(&parent) else {
-            continue;
-        };
-        for child in ids {
-            if visited.insert(child.clone()) {
-                queue.push_back(child.clone());
-                descendants.push((child.clone(), parent.clone()));
+        let mut listed = transcripts
+            .api
+            .list_sub_transcripts(&params, Some(&parent))
+            .await
+            .map_err(|error| session_error(SessionError::Transcript(error)))?;
+        listed.sort_by(|left, right| left.summary.session_id.cmp(&right.summary.session_id));
+        for entry in listed {
+            let child = entry.summary.session_id;
+            if !visited.insert(child.clone()) {
+                continue;
             }
+            let messages = child_messages(sessions, transcripts, settings, &child, &parent).await?;
+            expanded.push((child.clone(), messages));
+            queue.push_back(child);
         }
     }
-    descendants
+    Ok(expanded)
 }
 
 /// 读取一个子代理会话的展示消息：未登记时先按父会话精确打开，失败再按会话 ID 兜底。

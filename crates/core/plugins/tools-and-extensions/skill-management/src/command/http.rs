@@ -32,11 +32,13 @@ use core_wire::requests::command::{
     CommandDetailQuery, CommandDetailQueryScope, CommandListAllQuery, CommandListQuery,
 };
 use core_wire::responses::command::{
-    CommandDeleteResponse, CommandDetailData, CommandDetailResponse, CommandInfo, CommandInfoScope,
-    CommandInfoSource, CommandInfoType,
+    CommandDeleteResponse, CommandInfo, CommandInfoScope, CommandInfoSource, CommandInfoType,
 };
 use extension_management_contracts::extensions::{
     CommandAllResponse, CommandNameParams, CommandRemoveResponse,
+};
+use extension_management_contracts::responses::command::{
+    CommandDetailData, CommandDetailResponse,
 };
 use skill_command_contracts::{
     CommandCatalogService, CommandDefinition, CompatSource, ExtensionError, ExtensionScope,
@@ -408,8 +410,9 @@ async fn list_all_v2(
     Json(items).into_response()
 }
 
-/// `GET /api/v2/command/{commandId}/detail`：v2 的命令详情，只返回元数据。
-/// 契约把回执定义为可空：命令不存在时返回 `null`。
+/// `GET /api/v2/command/{commandId}/detail`：v2 的命令详情。契约把回执定义为
+/// 可空：命令不存在时返回 `null`。除了契约定义的元数据，还返回 `id`、`name`、
+/// `scope` 和 `template`（与 v1 的详情和清单项相同），与 3.2 的基线一致。
 fn detail_v2(
     service: &CommandCatalogService,
     _headers: &HeaderMap,
@@ -432,11 +435,17 @@ fn detail_v2(
     if wanted.is_some_and(|scope| scope != command.summary.scope) {
         return Json(CommandDetailResponse::None).into_response();
     }
+    // 标识、名称、级别和正文与清单项（`CommandInfo`）取相同的值。
+    let item = info(&command);
     Json(CommandDetailResponse::Some(CommandDetailData {
         command_id: command.summary.name.clone(),
         location: command.summary.path.clone(),
         description: Some(command.summary.description.clone()),
         version: command.summary.fields.version.clone(),
+        id: item.id,
+        name: item.name,
+        scope: item.scope,
+        template: item.template,
     }))
     .into_response()
 }

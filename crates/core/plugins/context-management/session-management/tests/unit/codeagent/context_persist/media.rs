@@ -91,6 +91,17 @@ fn display_path_writes_windows_paths_with_forward_slashes() {
     );
 }
 
+/// Windows 的 verbatim 前缀不能进入落盘引用：直接换分隔符会得到 `//?/D:/…`，
+/// 它以两个分隔符开头，会被文件工具当成网络路径（UNC）而要求审批。
+#[cfg(windows)]
+#[test]
+fn display_path_strips_the_windows_verbatim_prefix() {
+    assert_eq!(
+        display_path(Path::new(r"\\?\D:\data\media\plain\tool_result-1")),
+        "D:/data/media/plain/tool_result-1"
+    );
+}
+
 #[test]
 fn errno_is_guessed_from_error_kind_text() {
     assert_eq!(

@@ -287,11 +287,7 @@ fn a_sync_run_that_can_be_answered_keeps_asking() {
 
 #[test]
 fn every_detached_form_denies_asks() {
-    for form in [
-        SubagentForm::Background,
-        SubagentForm::InheritFork,
-        SubagentForm::SilentFork,
-    ] {
+    for form in [SubagentForm::Background, SubagentForm::InheritFork] {
         let (progress, _tasks) = rig();
         track_detached(&progress, "agent-1", form, false);
 
@@ -348,7 +344,8 @@ fn a_finished_run_stops_denying_asks() {
 #[test]
 fn a_silent_run_advances_rounds_without_reporting_progress() {
     let (progress, tasks) = rig();
-    track_detached(&progress, "agent-1", SubagentForm::SilentFork, false);
+    // 静默不是形态：这里用继承型代表静默的后台/继承型派发（无任务句柄、脱离父回合）。
+    track_detached(&progress, "agent-1", SubagentForm::InheritFork, false);
     progress.observe_tool_completed(&session("agent-1"), "Bash");
 
     progress.complete_turn(&session("agent-1"));
@@ -356,7 +353,7 @@ fn a_silent_run_advances_rounds_without_reporting_progress() {
     assert_eq!(
         tasks.attempts(),
         0,
-        "a silent fork registers no task, so there is nothing to report to"
+        "a silent run registers no task, so there is nothing to report to"
     );
     assert!(progress.denies_asks(&session("agent-1")));
 }

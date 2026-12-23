@@ -61,3 +61,4 @@ pub(crate) fn record_snapshot_duration(elapsed: Duration) {
         metric.record(elapsed.as_secs_f64(), &[]);
     }
 }
+

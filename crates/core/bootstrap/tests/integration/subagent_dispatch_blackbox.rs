@@ -132,15 +132,26 @@ enum Call {
     ParentContinuation,
 }
 
+/// 自动记忆提取请求携带的内部标记前缀（与 `memory-management` 的
+/// `memory_extraction::EXTRACTION_MARKER_PREFIX` 同一约定）。
+///
+/// 这类旁路请求也带工具清单，且提示词里嵌着父会话轨迹（包含 `PROMPT`），仅按最后一条消息会
+/// 被误判成父回合请求；识别标记后直接排除。
+const MEMORY_EXTRACTION_MARKER: &str = "<!-- codeagent-memory-extraction:v1";
+
 /// 按「最后一条消息」判定一段推理属于哪一步；旁路调用返回 `None`。
 ///
 /// 同步派发在父回合里阻塞，所以三步严格串行；内容判定比请求计数更稳：子会话只看得到任务
 /// 说明，父回合的最后一次推理只看得到工具结果，而标题、记忆提取这类旁路调用两者都不匹配。
 fn classify(request: &Value) -> Option<Call> {
+    if request_mentions(request, MEMORY_EXTRACTION_MARKER) {
+        return None;
+    }
     let last = last_message(request)?;
     let role = last["role"].as_str().unwrap_or_default();
     let content = last["content"].as_str().unwrap_or_default();
-    if role == "tool" && content == CHILD_REPLY {
+    // 工具结果正文是「the subagent's agent_id is <id>\\n<子代理回复>」，按回复结尾识别续跑。
+    if role == "tool" && content.ends_with(CHILD_REPLY) {
         return Some(Call::ParentContinuation);
     }
     if role == "user" && content.contains(CHILD_TASK) && !request_mentions(request, PROMPT) {
@@ -397,7 +408,8 @@ impl Running {
             let text = String::from_utf8_lossy(&response);
             let (headers, body) = text.split_once("\r\n\r\n").unwrap();
             let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-            (status, serde_json::from_str(body).unwrap_or(Value::Null))
+            let body = decode_body(headers, body);
+            (status, serde_json::from_str(&body).unwrap_or(Value::Null))
         })
         .await
         .unwrap()
@@ -629,8 +641,10 @@ async fn dispatch_subagent() {
         last["role"], "tool",
         "the parent continuation is driven by the tool result: {last}"
     );
-    assert_eq!(
-        last["content"], CHILD_REPLY,
+    assert!(
+        last["content"]
+            .as_str()
+            .is_some_and(|content| content.ends_with(CHILD_REPLY)),
         "the tool result is the subagent's final reply: {last}"
     );
 
@@ -653,8 +667,10 @@ async fn dispatch_subagent() {
         call["state"]["status"], "completed",
         "the dispatched call completed: {call}"
     );
-    assert_eq!(
-        call["state"]["output"], CHILD_REPLY,
+    assert!(
+        call["state"]["output"]
+            .as_str()
+            .is_some_and(|output| output.ends_with(CHILD_REPLY)),
         "the message view exposes the subagent's reply: {call}"
     );
     let assistant_text = parent_messages
@@ -735,6 +751,29 @@ async fn dispatch_subagent() {
     );
 
     running.shutdown().await;
+}
+
+/// 解码 chunked 传输编码：`/message` 的分页/流式回答按块发送，最小 HTTP 客户端自己拆块。
+fn decode_body(headers: &str, body: &str) -> String {
+    let chunked = headers.lines().any(|line| {
+        let lowered = line.to_ascii_lowercase();
+        lowered.starts_with("transfer-encoding:") && lowered.contains("chunked")
+    });
+    if !chunked {
+        return body.to_owned();
+    }
+    let mut decoded = String::new();
+    let mut rest = body;
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+        if size == 0 || after.len() < size {
+            break;
+        }
+        let (chunk, after_chunk) = after.split_at(size);
+        decoded.push_str(chunk);
+        rest = after_chunk.strip_prefix("\r\n").unwrap_or(after_chunk);
+    }
+    decoded
 }
 
 /// 请求里每一条消息的文本片段，按消息顺序拼接。

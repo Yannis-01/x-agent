@@ -56,8 +56,6 @@ fn agent_options_carry_the_form_and_the_plan_snapshot() {
         (SubagentForm::Sync, AgentKind::Sync),
         (SubagentForm::Background, AgentKind::Background),
         (SubagentForm::InheritFork, AgentKind::InheritFork),
-        // 运行时没有「静默」这一档：静默 fork 复用 fork 的形态。
-        (SubagentForm::SilentFork, AgentKind::InheritFork),
     ] {
         plan.form = form;
         let options = agent_options(&plan);
@@ -73,6 +71,36 @@ fn agent_options_carry_the_form_and_the_plan_snapshot() {
         assert_eq!(options.agent_id.as_str(), plan.agent_id.as_str());
         assert_eq!(options.agent_name, plan.definition_name);
     }
+}
+
+/// 调用方给的自定义扩展值原样透传到运行选项，派发层不解释也不增减。
+#[test]
+fn caller_extra_values_travel_into_the_run_options() {
+    let mut plan = plan();
+    let mut extra = agent_runtime_contracts::execution_and_scheduling::AgentExtras::new();
+    extra.insert(
+        "caller".to_owned(),
+        serde_json::json!({ "workflow": "review" }),
+    );
+    extra.insert("silent".to_owned(), serde_json::json!(true));
+    plan.input.extra = Some(extra.clone());
+
+    let options = agent_options(&plan);
+    assert_eq!(options.extras, extra);
+    assert_eq!(
+        options.extras["caller"]["workflow"],
+        serde_json::json!("review")
+    );
+}
+
+/// 没有扩展值（`extra` 为 `None` 或空映射）时运行选项里的映射为空：透传不影响既有装配。
+#[test]
+fn absent_extra_values_leave_the_run_extras_empty() {
+    assert!(agent_options(&plan()).extras.is_empty());
+
+    let mut empty = plan();
+    empty.input.extra = Some(Default::default());
+    assert!(agent_options(&empty).extras.is_empty());
 }
 
 /// 计划里的工具策略原样保留，派发层写回的后台能力位不再被覆盖。

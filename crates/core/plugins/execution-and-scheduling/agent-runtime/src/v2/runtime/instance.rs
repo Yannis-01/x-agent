@@ -171,6 +171,11 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
 }
 
 impl<H: LoopHandle + 'static> AgentInstance<H> {
+    /// 返回当前实例冻结的代理标识；准入校验保证后续配置不会改变它。
+    pub(super) fn agent_id(&self) -> AgentId {
+        self.state.lock().unwrap().options.agent_id.clone()
+    }
+
     /// 为新代次构造上下文，用弱引用启动 worker，避免两个对象相互持有。
     pub fn new<F: LoopFactory<Handle = H> + 'static>(
         assembly: AgentInstanceAssembly<F>,
@@ -517,6 +522,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %self.session_id,
+                    agent_id = %self.agent_id(),
                     "error.type" = dispatch_error_type(&error),
                     "run_continuation_inquiry_failed"
                 );
