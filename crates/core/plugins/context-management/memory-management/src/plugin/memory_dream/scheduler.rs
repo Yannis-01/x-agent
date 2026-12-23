@@ -278,7 +278,8 @@ async fn touched_sessions(
     let Some(transcripts) = transcripts else {
         return 0_u32;
     };
-    let summaries = match transcripts.api.list_transcripts(None).await {
+    let params = ListSessionsParams::default();
+    let summaries = match transcripts.api.list_transcripts(&params).await {
         Ok(summaries) => summaries,
         Err(_) => {
             workspace.finish_session_scan(now, false);

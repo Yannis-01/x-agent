@@ -30,6 +30,7 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
 };
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::ListSessionsParams;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session::{
     CreateSessionParams, ForkError, ForkMode, ForkOptions, ForkOutcome, MessageView, SessionApi,
@@ -570,7 +571,11 @@ async fn agent_fork_stores_the_transcript_under_the_session_subagents_directory(
         "子代理形态的 created 把父会话与形态带成类型化字段"
     );
 
-    let listed = h.transcript_api().list_transcripts(None).await.unwrap();
+    let listed = h
+        .transcript_api()
+        .list_transcripts(&ListSessionsParams::default())
+        .await
+        .unwrap();
     assert!(
         listed.iter().all(|s| s.session_id != outcome.session_id),
         "子代理形态不进主转录扫描（会话列表只扫项目目录一级的主文件）"

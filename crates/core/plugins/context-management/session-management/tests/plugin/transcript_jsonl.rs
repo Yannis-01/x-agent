@@ -21,7 +21,7 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::{
     TranscriptJsonl, TranscriptJsonlApplyError, TranscriptJsonlPrepareError,
 };
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::{MessageBlock, MessageId};
+use context_management_contracts::session::{ListSessionsParams, MessageBlock, MessageId};
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::empty_entry_stream;
 use context_management_contracts::transcript::service::TranscriptService;
@@ -347,7 +347,11 @@ async fn transcript_jsonl_plugin_registers_the_backend_and_the_service_routes_to
         text_content("hello from the plugin")
     );
     // 条目落在 `config_home` 之下：后端的全量扫描能列出这个会话。
-    let listed = service.api.list_transcripts(None).await.unwrap();
+    let listed = service
+        .api
+        .list_transcripts(&ListSessionsParams::default())
+        .await
+        .unwrap();
     assert_eq!(
         listed
             .iter()
@@ -662,10 +666,10 @@ impl TranscriptApi for ScriptedApi {
         unreachable!("this test only calls register_store")
     }
 
-    fn list_transcripts(
-        &self,
-        _limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
+    fn list_transcripts<'a>(
+        &'a self,
+        _params: &'a ListSessionsParams,
+    ) -> BoxFuture<'a, Result<Vec<TranscriptSummary>, TranscriptError>> {
         unreachable!("this test only calls register_store")
     }
 }

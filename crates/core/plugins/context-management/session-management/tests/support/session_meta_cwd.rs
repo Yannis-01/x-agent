@@ -647,10 +647,10 @@ impl TranscriptApi for CwdFakeTranscript {
         Box::pin(async move { Ok(report) })
     }
 
-    fn list_transcripts(
-        &self,
-        _limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
+    fn list_transcripts<'a>(
+        &'a self,
+        _params: &'a ListSessionsParams,
+    ) -> BoxFuture<'a, Result<Vec<TranscriptSummary>, TranscriptError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }

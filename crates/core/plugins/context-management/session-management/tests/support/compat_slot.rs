@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::transcript::with_entry_envelope;
+use context_management_contracts::session::ListSessionsParams;
 use context_management_contracts::transcript::transcript::{
     SubSessionSummary, TranscriptCompatibleBackend, TranscriptError, TranscriptStoreBackend,
     TranscriptSummary, TranscriptTranslateEnvironment,
@@ -122,6 +123,8 @@ struct SlotState {
     kind: &'static str,
     fingerprint: Option<String>,
     sessions: Mutex<HashMap<SessionId, Held>>,
+    list_calls: Mutex<Vec<ListSessionsParams>>,
+    sub_list_calls: Mutex<Vec<ListSessionsParams>>,
     translate_calls: Mutex<Vec<SessionId>>,
     translate_requests: Mutex<Vec<TranslateCall>>,
     translate: Mutex<TranslateMode>,
@@ -191,6 +194,16 @@ impl FakeCompatSlot {
 
     pub fn translate_calls(&self) -> Vec<SessionId> {
         self.state.translate_calls.lock().unwrap().clone()
+    }
+
+    /// 主会话列表调用记录的入参。
+    pub fn list_calls(&self) -> Vec<ListSessionsParams> {
+        self.state.list_calls.lock().unwrap().clone()
+    }
+
+    /// 子会话列表调用记录的入参。
+    pub fn sub_list_calls(&self) -> Vec<ListSessionsParams> {
+        self.state.sub_list_calls.lock().unwrap().clone()
     }
 
     /// 每次翻译调用收到的会话数据目录与运行环境。
@@ -300,10 +313,11 @@ impl TranscriptCompatibleBackend for FakeCompatSlot {
         self.state.fingerprint.clone()
     }
 
-    fn list_transcript(
-        &self,
-        _limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
+    fn list_transcript<'a>(
+        &'a self,
+        params: &'a ListSessionsParams,
+    ) -> BoxFuture<'a, Result<Vec<TranscriptSummary>, TranscriptError>> {
+        self.state.list_calls.lock().unwrap().push(params.clone());
         let listed = self
             .state
             .sessions
@@ -316,10 +330,16 @@ impl TranscriptCompatibleBackend for FakeCompatSlot {
         Box::pin(ready(Ok(listed)))
     }
 
-    fn list_sub_transcripts(
-        &self,
-        _limit: Option<u32>,
-    ) -> BoxFuture<'_, Result<Vec<SubSessionSummary>, TranscriptError>> {
+    fn list_sub_transcripts<'a>(
+        &'a self,
+        params: &'a ListSessionsParams,
+        parent_session_id: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<Vec<SubSessionSummary>, TranscriptError>> {
+        self.state
+            .sub_list_calls
+            .lock()
+            .unwrap()
+            .push(params.clone());
         let listed = self
             .state
             .sessions
@@ -329,6 +349,7 @@ impl TranscriptCompatibleBackend for FakeCompatSlot {
             .filter_map(|held| {
                 held.parent_session_id
                     .as_ref()
+                    .filter(|parent| parent_session_id.is_none_or(|wanted| wanted == *parent))
                     .map(|parent_session_id| SubSessionSummary {
                         parent_session_id: parent_session_id.clone(),
                         summary: held.summary.clone(),

@@ -6,7 +6,7 @@ use std::task::{Context, Poll, Waker};
 
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::{MessageBlock, MessageId};
+use context_management_contracts::session::{ListSessionsParams, MessageBlock, MessageId};
 use context_management_contracts::transcript::chunked_entries_stream;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, BoxEntryStream, ChainEntryInput, DeleteReport, EntryInput, EntryRecord,
@@ -43,7 +43,12 @@ fn re_registering_the_same_kind_with_an_identical_config_fingerprint_is_idempote
     transcript.register_store(Box::new(second)).unwrap();
 
     // 注册表里仍只有一个 jsonl 候选：list 对全部候选取并集，占位摘要每个后端一份。
-    assert_eq!(resolve(transcript.list_transcripts(None)).unwrap().len(), 1);
+    assert_eq!(
+        resolve(transcript.list_transcripts(&ListSessionsParams::default()))
+            .unwrap()
+            .len(),
+        1
+    );
     // 先注册者保留：会话选型到第一个实例，第二个实例从未被调用。
     let session = SessionId::from("session");
     resolve(transcript.create_transcripts(&session, Path::new("/project"), None)).unwrap();
@@ -99,7 +104,12 @@ fn different_or_missing_config_fingerprints_conflict_for_the_same_kind() {
         Err(StoreError::AlreadyRegistered { backend_kind }) if backend_kind == "jsonl"
     ));
     // 三种情形下注册表都没有膨胀。
-    assert_eq!(resolve(transcript.list_transcripts(None)).unwrap().len(), 1);
+    assert_eq!(
+        resolve(transcript.list_transcripts(&ListSessionsParams::default()))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

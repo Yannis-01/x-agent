@@ -14,13 +14,13 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig, SharedJsonlStore,
 };
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::{MessageBlock, MessageId, SessionScope};
 use context_management_contracts::transcript::transcript::{
     ChainEntryInput, EntryInput, EntryRecord, ReadParams, StoreError, TranscriptApi,
     TranscriptError, TranscriptMessageInput, TranscriptTarget, UserEntryInput, UserMessage,
 };
 use context_management_contracts::transcript::{UserEntryInputExt, UserMessageExt};
-use context_management_contracts::{session::MessageBlock, session::MessageId};
-use core_contracts::SessionId;
+use core_contracts::{SessionId, WorkspaceId};
 use futures_executor::block_on;
 
 use crate::support::{
@@ -84,7 +84,11 @@ fn transcript_with(primary: &InMemoryBackend, slot: &FakeCompatSlot) -> Transcri
 }
 
 fn listed_ids(transcript: &Transcript, limit: Option<u32>) -> Vec<String> {
-    block_on(transcript.list_transcripts(limit))
+    let params = ListSessionsParams {
+        limit: limit.map(|limit| limit as usize),
+        ..ListSessionsParams::default()
+    };
+    block_on(transcript.list_transcripts(&params))
         .unwrap()
         .into_iter()
         .map(|summary| summary.session_id.as_str().to_owned())
@@ -92,7 +96,11 @@ fn listed_ids(transcript: &Transcript, limit: Option<u32>) -> Vec<String> {
 }
 
 fn listed_sub_ids(transcript: &Transcript, limit: Option<u32>) -> Vec<(String, String)> {
-    block_on(transcript.list_sub_transcripts(limit))
+    let params = ListSessionsParams {
+        limit: limit.map(|limit| limit as usize),
+        ..ListSessionsParams::default()
+    };
+    block_on(transcript.list_sub_transcripts(&params, None))
         .unwrap()
         .into_iter()
         .map(|listed| {
@@ -115,7 +123,7 @@ fn listing_merges_compat_slots_and_the_primary_backend_overrides_the_same_sessio
     primary.touch(&session("shared"), 10);
     let transcript = transcript_with(&primary, &slot);
 
-    let listed = block_on(transcript.list_transcripts(None)).unwrap();
+    let listed = block_on(transcript.list_transcripts(&ListSessionsParams::default())).unwrap();
 
     let ids: Vec<&str> = listed
         .iter()
@@ -138,6 +146,63 @@ fn listing_applies_the_limit_after_merging() {
     let transcript = transcript_with(&primary, &slot);
 
     assert_eq!(listed_ids(&transcript, Some(2)), ["a", "b"]);
+}
+
+/// 会话列表把查询条件透传给兼容插槽；分页与当前会话剔除留给会话层/传输层。
+#[tokio::test]
+async fn session_list_forwards_query_params_to_compat_slots() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    let primary = InMemoryBackend::new();
+    let (_dir, core, _meta) = session_harness(&primary, &slot);
+    let params = ListSessionsParams {
+        directory: Some(PathBuf::from("/project")),
+        workspace_id: Some(WorkspaceId::from("ws-a")),
+        scope: Some(SessionScope::Project),
+        path: Some(PathBuf::from("/project/sub")),
+        roots: Some(true),
+        start: Some(10),
+        end: Some(20),
+        search: Some("hello".to_owned()),
+        limit: Some(5),
+        offset: Some(2),
+        include_worktrees: Some(true),
+        exclude_current_session: Some(true),
+        exclude_team: Some(true),
+        include_archived: Some(true),
+        with_sub_session: Some(true),
+    };
+
+    core.list_sessions(params).await.unwrap();
+
+    let calls = slot.list_calls();
+    let forwarded = calls.last().expect("compat slot receives the main listing");
+    assert_eq!(forwarded.directory.as_deref(), Some(Path::new("/project")));
+    assert_eq!(forwarded.workspace_id, Some(WorkspaceId::from("ws-a")));
+    assert_eq!(forwarded.scope, Some(SessionScope::Project));
+    assert_eq!(forwarded.path.as_deref(), Some(Path::new("/project/sub")));
+    assert_eq!(forwarded.roots, Some(true));
+    assert_eq!(forwarded.start, Some(10));
+    assert_eq!(forwarded.end, Some(20));
+    assert_eq!(forwarded.search.as_deref(), Some("hello"));
+    assert_eq!(forwarded.include_worktrees, Some(true));
+    assert_eq!(forwarded.exclude_team, Some(true));
+    assert_eq!(forwarded.include_archived, Some(true));
+    assert_eq!(forwarded.with_sub_session, Some(true));
+    assert_eq!(forwarded.limit, None);
+    assert_eq!(forwarded.offset, None);
+    assert_eq!(forwarded.exclude_current_session, None);
+
+    let sub_calls = slot.sub_list_calls();
+    let sub_forwarded = sub_calls
+        .last()
+        .expect("compat slot receives the sub-session listing");
+    assert_eq!(
+        sub_forwarded.directory.as_deref(),
+        Some(Path::new("/project"))
+    );
+    assert_eq!(sub_forwarded.scope, Some(SessionScope::Project));
+    assert_eq!(sub_forwarded.limit, None);
+    assert_eq!(sub_forwarded.offset, None);
 }
 
 /// 子会话列表合并主后端与兼容插槽：同一子会话以主后端为准，仅插槽持有的子会话也会出现。
@@ -169,7 +234,8 @@ fn listing_sub_sessions_merges_compat_slots_and_primary_wins() {
     primary.set_parent(&session("shared-child"), &session("parent"));
     let transcript = transcript_with(&primary, &slot);
 
-    let listed = block_on(transcript.list_sub_transcripts(None)).unwrap();
+    let listed =
+        block_on(transcript.list_sub_transcripts(&ListSessionsParams::default(), None)).unwrap();
 
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].summary.session_id, session("shared-child"));
@@ -178,6 +244,27 @@ fn listing_sub_sessions_merges_compat_slots_and_primary_wins() {
     assert_eq!(listed[1].summary.session_id, session("slot-child"));
     assert_eq!(listed[1].parent_session_id, session("parent"));
     assert_eq!(listed[1].summary.updated_at, 7);
+}
+
+/// 子会话列表支持按父会话过滤，只向兼容插槽取该父会话名下的子会话。
+#[test]
+fn listing_sub_sessions_filters_by_parent() {
+    let slot = FakeCompatSlot::new(LEGACY_KIND);
+    slot.holds_sub("parent-a", "child-a", 5, vec![legacy_user("a")]);
+    slot.holds_sub("parent-b", "child-b", 7, vec![legacy_user("b")]);
+    let primary = InMemoryBackend::new();
+    let transcript = transcript_with(&primary, &slot);
+
+    let listed = block_on(
+        transcript.list_sub_transcripts(&ListSessionsParams::default(), Some(&session("parent-a"))),
+    )
+    .unwrap();
+
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].summary.session_id, session("child-a"));
+    assert_eq!(listed[0].parent_session_id, session("parent-a"));
+    let calls = slot.sub_list_calls();
+    assert_eq!(calls.last().unwrap().limit, None);
 }
 
 /// 子会话的 `limit` 作用在合并去重并排序之后。

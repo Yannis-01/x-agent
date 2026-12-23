@@ -204,9 +204,11 @@ fn session_stem(path: &Path) -> Option<&str> {
 pub async fn scan_sub_summaries(
     layout: &Layout,
     limit: Option<u32>,
+    parent_session_id: Option<&SessionId>,
 ) -> Result<Vec<SubSessionSummary>, TranscriptError> {
     let projects_root = layout.projects_root().to_path_buf();
-    spawn_blocking(move || scan_sub_root(&projects_root, limit))
+    let parent_session_id = parent_session_id.cloned();
+    spawn_blocking(move || scan_sub_root(&projects_root, limit, parent_session_id.as_ref()))
         .await
         .unwrap_or_else(|error| {
             Err(TranscriptError::IoError {
@@ -220,6 +222,7 @@ pub async fn scan_sub_summaries(
 fn scan_sub_root(
     projects_root: &Path,
     limit: Option<u32>,
+    parent_session_id: Option<&SessionId>,
 ) -> Result<Vec<SubSessionSummary>, TranscriptError> {
     match fs::metadata(projects_root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -233,8 +236,17 @@ fn scan_sub_root(
         let path = entry
             .map_err(|error| scan_error(projects_root, &error))?
             .path();
-        if path.is_dir() {
-            scan_sub_project_dir(&path, &mut scanned)?;
+        if !path.is_dir() {
+            continue;
+        }
+        match parent_session_id {
+            Some(parent) => {
+                let session_dir = path.join(parent.as_str());
+                if session_dir.is_dir() {
+                    scan_sub_session_dir(&session_dir, parent, &mut scanned)?;
+                }
+            }
+            None => scan_sub_project_dir(&path, &mut scanned)?,
         }
     }
     scanned.sort_by(|left, right| {
@@ -274,32 +286,42 @@ fn scan_sub_project_dir(
         if validate_session_id(&parent_session_id).is_err() {
             continue;
         }
-        let subagents = session_dir.join(SUBAGENTS_DIR);
-        let files = match fs::read_dir(&subagents) {
-            Ok(files) => files,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(scan_error(&subagents, &error)),
-        };
-        for file in files {
-            let path = file.map_err(|error| scan_error(&subagents, &error))?.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(stem) = agent_stem(&path) else {
-                continue;
-            };
-            let session_id = SessionId::from(stem);
-            if validate_session_id(&session_id).is_err() {
-                continue;
-            }
-            let Some(summary) = scan_file(&path, &session_id) else {
-                continue;
-            };
-            scanned.push(SubSessionSummary {
-                parent_session_id: parent_session_id.clone(),
-                summary,
-            });
+        scan_sub_session_dir(&session_dir, &parent_session_id, scanned)?;
+    }
+    Ok(())
+}
+
+/// 扫描一个父会话目录的 `subagents/`，把该父会话名下的子代理会话摘要追加到 `scanned`。
+fn scan_sub_session_dir(
+    session_dir: &Path,
+    parent_session_id: &SessionId,
+    scanned: &mut Vec<SubSessionSummary>,
+) -> Result<(), TranscriptError> {
+    let subagents = session_dir.join(SUBAGENTS_DIR);
+    let files = match fs::read_dir(&subagents) {
+        Ok(files) => files,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(scan_error(&subagents, &error)),
+    };
+    for file in files {
+        let path = file.map_err(|error| scan_error(&subagents, &error))?.path();
+        if !path.is_file() {
+            continue;
         }
+        let Some(stem) = agent_stem(&path) else {
+            continue;
+        };
+        let session_id = SessionId::from(stem);
+        if validate_session_id(&session_id).is_err() {
+            continue;
+        }
+        let Some(summary) = scan_file(&path, &session_id) else {
+            continue;
+        };
+        scanned.push(SubSessionSummary {
+            parent_session_id: parent_session_id.clone(),
+            summary,
+        });
     }
     Ok(())
 }
